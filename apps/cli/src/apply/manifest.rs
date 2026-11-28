@@ -332,12 +332,21 @@ pub(super) fn resolve_secret(
         AccountSecretPayload::SshKey { private_key_pem } => AccountSecretPayload::SshKey {
             private_key_pem: read_secret(&private_key_pem, source_dir)?,
         },
-        AccountSecretPayload::SecretKv { entries } => AccountSecretPayload::SecretKv {
-            entries: entries
-                .into_iter()
-                .map(|(key, value)| Ok((key, read_secret(&value, source_dir)?)))
-                .collect::<Result<_>>()?,
-        },
+        AccountSecretPayload::SecretKv { mut entries } => {
+            if !(1..=efferian_protocol::MAX_SECRET_KV_ENTRIES).contains(&entries.len()) {
+                return Err(CliError::message("invalid secret entries count"));
+            }
+            // Key and value bytes alone are a lower bound on the final JSON body.
+            let mut remaining = super::MAX_APPLY_PUT_BYTES;
+            for (key, reference) in &mut entries {
+                let value = read_secret(reference, source_dir)?;
+                remaining = remaining
+                    .checked_sub(key.len() + value.len())
+                    .ok_or_else(|| CliError::message("serialized request exceeds 256 KiB"))?;
+                *reference = value;
+            }
+            AccountSecretPayload::SecretKv { entries }
+        }
     };
     result
         .validate()

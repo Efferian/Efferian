@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CliError, Result, Runtime,
-    support::{Output, Pagination},
+    support::{Output, Pagination, mutation_outcome_unknown},
 };
 
 const CATCH_UP_LIMIT: u32 = 500;
@@ -189,15 +189,7 @@ fn show_invocation(
     request_id: RequestId,
 ) -> Result<()> {
     let execution = result.map_err(|error| {
-        let uncertain = error.is_transport()
-            || matches!(
-                error,
-                ClientError::InvalidJson { .. } | ClientError::ResponseTooLarge { .. }
-            )
-            || error
-                .status()
-                .is_some_and(|status| status.is_success() || status.is_server_error());
-        if uncertain {
+        if mutation_outcome_unknown(&error) {
             CliError::message(format!(
                 "Invocation outcome is unknown for request_id {request_id}. {error}"
             ))

@@ -13,7 +13,8 @@ use efferian_protocol::{
 use crate::{
     CliError, Result, Runtime,
     support::{
-        MAX_INPUT_BYTES, Pagination, decode_json_input, read_bearer_with_limit, read_private_input,
+        MAX_INPUT_BYTES, Pagination, decode_json_input, mutation_outcome_unknown,
+        read_bearer_with_limit, read_private_input,
     },
 };
 
@@ -279,7 +280,7 @@ async fn bind(runtime: &Runtime, args: BindArgs) -> Result<()> {
             )
             .await
             .map_err(|error| {
-                let state = if error.is_transport() {
+                let state = if mutation_outcome_unknown(&error) {
                     "binding outcome is uncertain"
                 } else {
                     "binding failed"

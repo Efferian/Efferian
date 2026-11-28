@@ -8,11 +8,11 @@ use efferian_client::{
     AccountBindingPut, AccountPut, ClientError, DiscoverSelection, GrantOutcome, HubClient,
     Outcome, PrincipalPut, PrincipalRef, PutGrant,
 };
-use efferian_protocol::{GrantScope, TraceId, error_codes, json_fits_byte_limit};
+use efferian_protocol::{Capability, GrantScope, TraceId, error_codes, json_fits_byte_limit};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::support::{MAX_INPUT_BYTES, read_input};
+use crate::support::{MAX_INPUT_BYTES, mutation_outcome_unknown, read_input};
 use crate::{CliError, Result, Runtime};
 
 use manifest::{GrantScopeInput, Manifest};
@@ -135,12 +135,16 @@ async fn apply(
             secret: input.secret,
         };
         let slug = &input.key.slug;
+        let resource = match &input.key.owner {
+            Some(owner) => format!("private/{owner}/{slug}"),
+            None => format!("shared/{slug}"),
+        };
         let response = report.check(
             "account",
-            slug,
+            &resource,
             client.put_account(slug, &scope, &request).await,
         )?;
-        report.outcome("account", slug, response.outcome);
+        report.outcome("account", &resource, response.outcome);
         catalog.accounts.insert(input.key, response.account);
     }
 
@@ -201,13 +205,13 @@ async fn apply(
             client.put_tool(&input.slug, &request).await,
         )?;
         report.outcome("tool", &input.slug, response.outcome);
-        catalog.tools.insert(input.slug, response.tool);
+        catalog.tools.insert(input.slug, response.tool.into());
     }
 
     for input in &prepared.profiles {
         let request = input.request(|slug| {
-            let tool = &catalog.tool(slug)?.summary;
-            Ok((tool.tool_id, tool.current_version))
+            let tool = catalog.tool(slug)?;
+            Ok((tool.id, tool.current_version))
         })?;
         if let Err(error) = check_put_body("profile", &input.slug, &request) {
             report.failure = Some(Failure {
@@ -242,21 +246,30 @@ async fn apply(
     }
 
     for input in prepared.grants {
-        let scope = match input.scope {
-            GrantScopeInput::Global {} => GrantScope::Global,
-            GrantScopeInput::Profile { profile } => GrantScope::Profile(catalog.profile(&profile)?),
+        let (scope, scope_name) = match input.scope {
+            GrantScopeInput::Global {} => (GrantScope::Global, "global".to_owned()),
+            GrantScopeInput::Profile { profile } => (
+                GrantScope::Profile(catalog.profile(&profile)?),
+                format!("profile/{profile}"),
+            ),
         };
+        let capability = match input.capability {
+            Capability::Discover => "discover",
+            Capability::Invoke => "invoke",
+            Capability::Admin => "admin",
+        };
+        let resource = format!("{}/{capability}/{scope_name}", input.principal);
         let request = PutGrant {
             principal_id: catalog.principal(&input.principal)?,
             capability: input.capability,
             scope,
         };
-        let response = report.check("grant", &input.principal, client.put_grant(&request).await)?;
+        let response = report.check("grant", &resource, client.put_grant(&request).await)?;
         let outcome = match response.outcome {
             GrantOutcome::Created => Outcome::Created,
             GrantOutcome::Unchanged => Outcome::Unchanged,
         };
-        report.outcome("grant", &input.principal, outcome);
+        report.outcome("grant", &resource, outcome);
     }
     Ok(())
 }
@@ -308,16 +321,7 @@ impl Report {
     ) -> Result<T> {
         result.map_err(|error| {
             let problem = error.problem();
-            let outcome_unknown = error.is_transport()
-                || error
-                    .status()
-                    .is_some_and(|status| status.is_server_error())
-                || matches!(
-                    &error,
-                    ClientError::InvalidJson { .. }
-                        | ClientError::ResponseTooLarge { .. }
-                        | ClientError::UnexpectedHttpStatus(_)
-                );
+            let outcome_unknown = mutation_outcome_unknown(&error);
             self.failure = Some(Failure {
                 stage,
                 resource: resource.to_owned(),

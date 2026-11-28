@@ -17,6 +17,19 @@ use crate::{CliError, Result};
 pub(crate) const MAX_INPUT_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_BEARER_BYTES: u64 = 512;
 
+pub(crate) fn mutation_outcome_unknown(error: &ClientError) -> bool {
+    error.is_transport()
+        || error
+            .status()
+            .is_some_and(|status| status.is_server_error())
+        || matches!(
+            error,
+            ClientError::InvalidJson { .. }
+                | ClientError::ResponseTooLarge { .. }
+                | ClientError::UnexpectedHttpStatus(_)
+        )
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Output {
     Text,

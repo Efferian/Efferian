@@ -139,8 +139,9 @@ impl TokenCreate {
             None => self.expires_at_ms,
         };
         let mut allowed_profiles = Vec::new();
+        let mut profiles = ProfileLookup::default();
         for value in &self.allowed_profile {
-            allowed_profiles.push(resolve_profile(client, value).await?);
+            allowed_profiles.push(profiles.resolve(client, value).await?);
         }
         Ok(MintToken {
             principal_id,
@@ -172,7 +173,12 @@ impl TokenCommand {
             }
             Self::Create(args) => {
                 let result = client.mint_token(&args.request(client).await?).await?;
-                write_token(result.token.expose_secret())?;
+                write_token(result.token.expose_secret()).map_err(|error| {
+                    CliError::message(format!(
+                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}'. {error}",
+                        result.token_id, result.token_id
+                    ))
+                })?;
                 eprintln!("Token ID {}", result.token_id);
                 Ok(())
             }
@@ -221,7 +227,9 @@ impl GrantPut {
             .ok_or_else(|| CliError::message("supply a capability"))?;
         let scope = match self.profile {
             None => GrantScope::Global,
-            Some(value) => GrantScope::Profile(resolve_profile(client, &value).await?),
+            Some(value) => {
+                GrantScope::Profile(ProfileLookup::default().resolve(client, &value).await?)
+            }
         };
         Ok(PutGrant {
             principal_id,
@@ -259,16 +267,26 @@ impl GrantCommand {
     }
 }
 
-async fn resolve_profile(client: &HubClient, value: &str) -> Result<ProfileId> {
-    if let Ok(id) = value.parse() {
-        return Ok(id);
+#[derive(Default)]
+struct ProfileLookup {
+    checked_admin: bool,
+}
+
+impl ProfileLookup {
+    async fn resolve(&mut self, client: &HubClient, value: &str) -> Result<ProfileId> {
+        if let Ok(id) = value.parse() {
+            return Ok(id);
+        }
+        if !self.checked_admin {
+            if client.me().await?.principal.kind != PrincipalKind::Admin {
+                return Err(CliError::message(
+                    "use a profile ID. Only admins can resolve profile slugs",
+                ));
+            }
+            self.checked_admin = true;
+        }
+        Ok(client.get_profile(value).await?.summary.profile_id)
     }
-    if client.me().await?.principal.kind != PrincipalKind::Admin {
-        return Err(CliError::message(
-            "use a profile ID. Only admins can resolve profile slugs",
-        ));
-    }
-    Ok(client.get_profile(value).await?.summary.profile_id)
 }
 
 fn expiry_after(ttl: i64) -> Result<i64> {

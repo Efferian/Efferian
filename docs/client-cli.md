@@ -17,7 +17,7 @@ A successful login makes its context active and pins the Hub ID. Use `context us
 
 For HTTPS with a private CA, pass `--ca-cert PATH` to login. The context stores a copy of the PEM bundle alongside its Hub ID and continues to trust the public WebPKI roots. Provide an updated bundle on the next login to rotate the CA, or use `--clear-ca-cert` to return to public roots only. Use `--allow-insecure-http` for intentional plaintext beyond loopback or when moving an existing context from HTTPS to HTTP.
 
-Use `-o json` for scripts. Node enrollment, reenrollment, and `token create` always write one credential and one newline to stdout, with instructions or IDs on stderr. Save their stdout to a private file.
+Use `-o json` for scripts. Node enrollment, reenrollment, and `token create` write one credential and one newline to stdout, with instructions or IDs on stderr. Save their stdout to a private file. If writing a newly issued API token fails, stderr includes the token ID and its revocation command.
 
 ```sh
 (umask 077; efferian node enroll lab-node --tag lab --ttl 15m > ./node.ticket)
@@ -89,6 +89,8 @@ Resolve secret values with `env:NAME` or `file:PATH`. The CLI reads files relati
 `--dry-run` validates local input, resolves references and checks fixed nodes using read-only requests. The Hub checks deployment-specific limits and the selected revisions when it accepts the writes. A normal apply upserts principals, upstreams, accounts and bindings, refreshes missing upstream discovery caches, then upserts tools and profiles. `--discover` forces discovery refresh. `--publish` publishes the profile drafts before grants are applied. An explicit binding list replaces that profile's draft bindings. Top-level resources omitted from the manifest are kept.
 
 Apply reports Hub outcomes of `created`, `updated`, or `unchanged`. If a request fails, it reports the operations completed before the failure. Retry the same input after resolving the error. Reapplying an identical definition, edition, or secret preserves its current version. A Member can apply personal accounts and bindings for upstreams visible in `status`, and can declare agents they own as allowed by the Hub.
+
+In the apply report, account resources are named `private/OWNER/SLUG` or `shared/SLUG`. Grant resources are named `PRINCIPAL/CAPABILITY/global` or `PRINCIPAL/CAPABILITY/profile/SLUG`. Failed operations use the same names. Only administrators and members can apply accounts and account bindings. A service orchestrator can apply the agents it manages.
 
 ## Work with tools, executions and events
 

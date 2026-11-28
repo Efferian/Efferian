@@ -176,6 +176,15 @@ eff token create "$member_id" --label smoke --ttl 15m -o json >"$work/member.tok
 [ "$(wc -l <"$work/member.token")" = 1 ] || fail "Expected only the Member token on stdout"
 grep -Eq '^eff_tok_[^[:space:]]+$' "$work/member.token" || fail "Invalid Member token output"
 
+if [ -c /dev/full ]; then
+    if eff token create "$member_id" --label unwritable --ttl 15m >/dev/full 2>"$work/write-error"; then
+        fail "Expected an output error for the issued token"
+    fi
+    lost_id=$(sed -n "s/.*efferian token revoke \(tok_[a-z0-9]*\)'.*/\1/p" "$work/write-error")
+    [ -n "$lost_id" ] || fail "Missing revocation ID after credential output failed"
+    eff token revoke "$lost_id" >"$work/revoked.json"
+fi
+
 eff --context member auth login --hub "http://$bound" --token-file "$work/member.token"
 eff status -o json >"$work/member.status"
 contains "$work/member.status" '"kind": "member"'

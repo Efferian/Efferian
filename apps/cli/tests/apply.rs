@@ -288,6 +288,10 @@ fn member_apply_uses_own_scope_and_retry_preserves_completed_progress() -> TestR
             );
             assert_eq!(requests[2].json()?, json!({"account_id": account_id}));
             let report = output_json(&output)?;
+            assert_eq!(
+                report["operations"][0]["resource"],
+                format!("private/{name}/personal")
+            );
             assert_eq!(report["operations"][0]["outcome"], account_outcome);
             if succeeds {
                 assert_eq!(report["operations"][1]["stage"], "account_binding");
@@ -490,6 +494,12 @@ grants:
             output_json(&output)?["operations"][5]["discovered_tool_count"],
             1
         );
+        let report = output_json(&output)?;
+        assert_eq!(report["operations"][3]["resource"], "shared/remote-auth");
+        assert_eq!(
+            report["operations"][9]["resource"],
+            "worker/invoke/profile/jobs"
+        );
     }
     Ok(())
 }
@@ -611,6 +621,112 @@ fn pinned_tool_preflight_checks_only_provably_impossible_versions() -> TestResul
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|request| request.method == "GET"));
         assert_eq!(requests[1].url.path(), "/v1/tools/on");
+    }
+    Ok(())
+}
+
+#[test]
+fn orchestrator_account_sections_fail_before_creating_an_agent() -> TestResult {
+    let harness = Harness::new()?;
+    let mut service = who(
+        "orchestrator",
+        PrincipalId::new_for_kind(efferian_protocol::PrincipalKind::Service),
+        "service",
+        json!([]),
+    );
+    service["principal"]["is_orchestrator"] = json!(true);
+    for section in [
+        "accounts: [{slug: cred, secret: {kind: secret_kv, entries: {KEY: 'env:UNUSED'}}}]",
+        "account_bindings: [{principal: me, upstream: remote, account: cred}]",
+    ] {
+        let manifest = format!("principals: [{{name: worker}}]\n{section}");
+        for args in [
+            vec!["apply", "-f", "-"],
+            vec!["apply", "-f", "-", "--dry-run"],
+        ] {
+            let (output, requests) = harness.run_with_input(
+                &args,
+                vec![Reply::json("200 OK", &service)?],
+                manifest.as_bytes(),
+            )?;
+            assert!(!output.status.success());
+            assert!(stderr(&output).contains("require an administrator or member"));
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url.path(), "/v1/me");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_invocation_account_checks_upstream_headers_before_writes() -> TestResult {
+    let harness = Harness::new()?;
+    let manifest = harness.directory.join("apply.yaml");
+    efferian_platform::PrivateFs::write_private_file_atomic(
+        &harness.directory,
+        "auth",
+        b"fixture",
+    )?;
+    fs::write(
+        &manifest,
+        r#"
+upstreams:
+  - {slug: remote, url: 'https://example.org/mcp', headers: {X-Credential: placeholder}}
+accounts:
+  - slug: auth
+    upstream: remote
+    visibility: shared
+    secret: {kind: http_auth, auth: {kind: header, name: x-credential, value: 'file:auth'}}
+tools:
+  - slug: echo
+    spec: {kind: upstream_ref, upstream: remote, upstream_tool_name: echo, account_mode: shared_account, shared_account: auth, runtime_ms: 1000}
+"#,
+    )?;
+    let (output, requests) = harness.run(
+        &["apply", "-f", path_str(&manifest)?],
+        vec![Reply::json("200 OK", &admin())?],
+    )?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("collides with the authentication header"));
+    assert_eq!(requests.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn secret_kv_rejects_oversize_input_before_reading_further_references() -> TestResult {
+    let harness = Harness::new()?;
+    let file = harness.directory.join("apply.yaml");
+    efferian_platform::PrivateFs::write_private_file_atomic(
+        &harness.directory,
+        "large",
+        &vec![b'a'; 128 * 1024],
+    )?;
+    for (entries, error) in [
+        (
+            (0..=efferian_protocol::MAX_SECRET_KV_ENTRIES)
+                .map(|i| format!("K{i}: 'file:missing'"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "secret entries count",
+        ),
+        (
+            "A: 'file:large', B: 'file:large', C: 'file:missing'".to_owned(),
+            "serialized request exceeds 256 KiB",
+        ),
+    ] {
+        fs::write(
+            &file,
+            format!(
+                "accounts: [{{slug: one, secret: {{kind: secret_kv, entries: {{{entries}}}}}}}]"
+            ),
+        )?;
+        let (output, requests) = harness.run(
+            &["apply", "-f", path_str(&file)?],
+            vec![Reply::json("200 OK", &admin())?],
+        )?;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(error), "{}", stderr(&output));
+        assert_eq!(requests.len(), 1);
     }
     Ok(())
 }

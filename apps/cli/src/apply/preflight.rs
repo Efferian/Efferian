@@ -130,6 +130,13 @@ impl Prepared {
         source_dir: Option<&Path>,
     ) -> Result<Self> {
         let caller = &identity.principal;
+        if !matches!(caller.kind, PrincipalKind::Admin | PrincipalKind::Member)
+            && !(manifest.accounts.is_empty() && manifest.account_bindings.is_empty())
+        {
+            return Err(CliError::message(
+                "account and account binding sections require an administrator or member",
+            ));
+        }
         if caller.kind != PrincipalKind::Admin
             && !(manifest.upstreams.is_empty()
                 && manifest.tools.is_empty()
@@ -399,11 +406,8 @@ impl Prepared {
                     .map(|account| &account.secret)
             };
             if let Some(AccountSecretPayload::HttpAuth { auth }) = payload {
-                let headers = if let Some(upstream) = local_upstreams.get(item.upstream.as_str()) {
-                    &upstream.headers
-                } else {
-                    &resolver.catalog.upstream(&item.upstream)?.headers
-                };
+                let headers =
+                    upstream_headers(&item.upstream, &local_upstreams, &resolver.catalog)?;
                 validate_http_headers_no_auth_collision(headers, Some(auth.header_name()))
                     .map_err(|error| identified("upstream", &item.upstream, error))?;
             }
@@ -423,6 +427,14 @@ impl Prepared {
                     .await?;
                 if let Some(secret) = secret {
                     check_tool_account(tool, secret)?;
+                    if let (Some(upstream), AccountSecretPayload::HttpAuth { auth }) =
+                        (&tool.upstream, secret)
+                    {
+                        let headers =
+                            upstream_headers(upstream, &local_upstreams, &resolver.catalog)?;
+                        validate_http_headers_no_auth_collision(headers, Some(auth.header_name()))
+                            .map_err(|error| identified("tool", &tool.slug, error))?;
+                    }
                 }
             }
             if let Some(TargetSelector::Fixed { node_ids }) = tool.selector() {
@@ -449,8 +461,7 @@ impl Prepared {
                 let tool = resolver.catalog.tools.get(&binding.tool);
                 if let Some(version) = binding.tool_version {
                     let maximum = tool.map_or(1, |tool| {
-                        tool.summary
-                            .current_version
+                        tool.current_version
                             .saturating_add(u64::from(local_tool.is_some()))
                     });
                     if version > maximum {
@@ -467,32 +478,28 @@ impl Prepared {
                     continue;
                 };
                 let tags = require_node(client, &mut nodes, id).await?;
-                let spec = match (local_tool, tool, binding.tool_version) {
-                    (_, Some(tool), Some(version)) if version == tool.summary.current_version => {
-                        Some(&tool.definition.spec)
+                let selector = match (local_tool, tool, binding.tool_version) {
+                    (_, Some(tool), Some(version)) if version == tool.current_version => {
+                        tool.selector.as_ref()
                     }
                     // Older revisions may have a different selector. The API
                     // exposes the current definition, so leave these to the Hub.
-                    (_, Some(tool), Some(version)) if version < tool.summary.current_version => {
-                        None
-                    }
-                    (Some(local), _, _) => Some(&local.definition.spec),
-                    (None, Some(tool), None) => Some(&tool.definition.spec),
-                    _ => None,
+                    (_, Some(tool), Some(version)) if version < tool.current_version => continue,
+                    (Some(local), _, _) => local.selector(),
+                    (None, Some(tool), _) => tool.selector.as_ref(),
+                    _ => continue,
                 };
-                if let Some(spec) = spec {
-                    let matches = match spec.target_selector() {
-                        Some(TargetSelector::Fixed { node_ids }) => node_ids.contains(&id),
-                        Some(TargetSelector::Tag { tag }) => tags.contains(tag),
-                        None => false,
-                    };
-                    if !matches {
-                        return Err(identified(
-                            "profile",
-                            &profile.slug,
-                            format_args!("fixed node {id} does not match tool {}", binding.tool),
-                        ));
-                    }
+                let matches = match selector {
+                    Some(TargetSelector::Fixed { node_ids }) => node_ids.contains(&id),
+                    Some(TargetSelector::Tag { tag }) => tags.contains(tag),
+                    None => false,
+                };
+                if !matches {
+                    return Err(identified(
+                        "profile",
+                        &profile.slug,
+                        format_args!("fixed node {id} does not match tool {}", binding.tool),
+                    ));
                 }
             }
             if resolve_local_versions {
@@ -502,9 +509,7 @@ impl Prepared {
                         .catalog
                         .tools
                         .get(slug)
-                        .map_or((placeholder_id, 1), |tool| {
-                            (tool.summary.tool_id, tool.summary.current_version)
-                        }))
+                        .map_or((placeholder_id, 1), |tool| (tool.id, tool.current_version)))
                 })?;
                 check_put_body("profile", &profile.slug, &request)?;
             }
@@ -542,6 +547,22 @@ impl Prepared {
     }
 }
 
+pub(super) struct CatalogTool {
+    pub id: ToolId,
+    pub current_version: u64,
+    selector: Option<TargetSelector>,
+}
+
+impl From<ToolDetail> for CatalogTool {
+    fn from(tool: ToolDetail) -> Self {
+        Self {
+            id: tool.summary.tool_id,
+            current_version: tool.summary.current_version,
+            selector: tool.definition.spec.target_selector().cloned(),
+        }
+    }
+}
+
 pub(super) struct Upstream {
     pub id: UpstreamId,
     pub discovered: bool,
@@ -574,7 +595,7 @@ pub(super) struct Catalog {
     principals: BTreeMap<String, PrincipalRecord>,
     pub upstreams: BTreeMap<String, Upstream>,
     pub accounts: BTreeMap<AccountKey, AccountMetadata>,
-    pub tools: BTreeMap<String, ToolDetail>,
+    pub tools: BTreeMap<String, CatalogTool>,
     pub profiles: BTreeMap<String, ProfileId>,
 }
 
@@ -611,7 +632,7 @@ impl Catalog {
             .ok_or_else(|| identified("account", &key.slug, "unresolved account"))
     }
 
-    pub fn tool(&self, slug: &str) -> Result<&ToolDetail> {
+    pub fn tool(&self, slug: &str) -> Result<&CatalogTool> {
         self.tools
             .get(slug)
             .ok_or_else(|| identified("tool", slug, "unresolved slug"))
@@ -726,7 +747,7 @@ impl<'a> Resolver<'a> {
         }
         match self.client.get_tool(slug).await {
             Ok(tool) => {
-                self.catalog.tools.insert(slug.to_owned(), tool);
+                self.catalog.tools.insert(slug.to_owned(), tool.into());
             }
             Err(error)
                 if declared
@@ -812,6 +833,17 @@ async fn require_node<'a>(
             }
             Ok(entry.insert(node.tags))
         }
+    }
+}
+
+fn upstream_headers<'a>(
+    slug: &str,
+    declared: &BTreeMap<&str, &'a UpstreamInput>,
+    catalog: &'a Catalog,
+) -> Result<&'a BTreeMap<String, String>> {
+    match declared.get(slug) {
+        Some(upstream) => Ok(&upstream.headers),
+        None => Ok(&catalog.upstream(slug)?.headers),
     }
 }
 

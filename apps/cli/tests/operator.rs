@@ -523,6 +523,34 @@ fn member_binding_resolves_visible_upstream_and_keeps_secrets_out_of_output() ->
     );
     assert_eq!(requests[2].json()?, json!({"account_id": account}));
 
+    for (reply, diagnostic) in [
+        (
+            Reply::json("201 Created", &Value::Null)?,
+            "binding outcome is uncertain",
+        ),
+        (
+            Reply::problem(
+                "403 Forbidden",
+                &ProblemDetails::new(403, "forbidden", "Forbidden", false, TraceId::new()),
+            )?,
+            "binding failed",
+        ),
+    ] {
+        let (output, requests) = harness.run_with_input(
+            &["account", "bind", "private-api", "--bearer-stdin"],
+            vec![
+                Reply::json("200 OK", &who)?,
+                Reply::json("200 OK", &account_reply)?,
+                reply,
+            ],
+            input.as_bytes(),
+        )?;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(diagnostic));
+        assert!(stderr(&output).contains(&account.to_string()));
+        assert_eq!(requests.len(), 3);
+    }
+
     let (output, requests) = harness.run(
         &[
             "account",
@@ -613,5 +641,54 @@ fn token_mint_accepts_profile_ids_without_an_admin_lookup() -> TestResult {
             "max_capability": "invoke", "withhold_sensitive": true, "expires_at_ms": 6000000
         })
     );
+    Ok(())
+}
+
+#[test]
+fn token_mint_resolves_multiple_slugs_with_one_identity_read() -> TestResult {
+    let harness = Harness::new()?;
+    let admin = PrincipalId::new_user();
+    let mut replies = vec![Reply::json(
+        "200 OK",
+        &identity(PrincipalKind::Admin, admin, "admin", json!([])),
+    )?];
+    let mut expected = Vec::new();
+    for slug in ["dev", "prod"] {
+        let id = ProfileId::new();
+        expected.push(id);
+        replies.push(Reply::json("200 OK", &json!({
+            "profile_id": id, "slug": slug, "discovery_mode": "full",
+            "published_version": 0, "created_at_ms": 1, "updated_at_ms": 1, "draft_bindings": [],
+        }))?);
+    }
+    replies.push(Reply::json(
+        "201 Created",
+        &json!({"token_id": TokenId::new_user_or_agent(), "token": "fixture"}),
+    )?);
+    let (output, requests) = harness.run(
+        &[
+            "token",
+            "create",
+            &admin.to_string(),
+            "--label",
+            "ci",
+            "--allowed-profile",
+            "dev",
+            "--allowed-profile",
+            "prod",
+        ],
+        replies,
+    )?;
+    require_success(&output)?;
+    assert_eq!(
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+        [
+            "/v1/me",
+            "/v1/profiles/dev",
+            "/v1/profiles/prod",
+            "/v1/tokens"
+        ]
+    );
+    assert_eq!(requests[3].json()?["allowed_profiles"], json!(expected));
     Ok(())
 }
