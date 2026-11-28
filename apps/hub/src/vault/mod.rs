@@ -102,7 +102,12 @@ impl VaultKeys {
     }
 
     pub fn bind_hub(self, hub_id: HubId) -> Vault {
-        Vault { hub_id, keys: self }
+        Vault {
+            hub_id,
+            keys: self,
+            #[cfg(test)]
+            before_result_open: Default::default(),
+        }
     }
 
     pub fn issue_token(&self, id: TokenId) -> Result<IssuedCredential, VaultError> {
@@ -157,6 +162,8 @@ impl VaultKeys {
 pub struct Vault {
     hub_id: HubId,
     keys: VaultKeys,
+    #[cfg(test)]
+    pub(crate) before_result_open: crate::test_support::TestPause,
 }
 
 impl fmt::Debug for Vault {
@@ -271,6 +278,8 @@ impl Vault {
         aad: ExecutionAad,
         envelope: Vec<u8>,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        #[cfg(test)]
+        self.before_result_open.wait_if_armed().await;
         if envelope.len() > MAX_WORK_BYTES {
             return Err(VaultError::PayloadTooLarge);
         }

@@ -19,12 +19,14 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use super::McpRouteTarget;
 use crate::http::{
     ApiCaller, ApiError, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, Page, RouteGroups,
     checked_page_limit,
 };
 use crate::storage::{
-    ExecutionSnapshot, InvokeOutcome, PriorityKind, RevocationWatch, WriteTxError, json,
+    ExecutionSnapshot, InvokeOutcome, PriorityKind, RevocationWatch, StorageError, WriteTxError,
+    json,
 };
 use crate::vault::{ExecutionAad, auth::refresh_api};
 
@@ -121,25 +123,20 @@ async fn get_execution(
     ApiPath(id): ApiPath<ExecutionId>,
     ApiQuery(query): ApiQuery<ExecutionReadQuery>,
 ) -> ApiResult<Response> {
-    let detail = read_execution_detail(&state, caller, id, query.wait_ms, query.sensitive).await?;
-    detail_json_response(detail).await
-}
-
-/// Typed read seam for REST and in-process gateways (`#8`).
-pub(crate) async fn read_execution_detail(
-    state: &AppState,
-    caller: ApiCaller,
-    id: ExecutionId,
-    wait_ms: Option<u32>,
-    sensitive: bool,
-) -> ApiResult<ExecutionDetail> {
-    let wait_ms = checked_wait_ms(wait_ms.unwrap_or_default())?;
+    let wait_ms = checked_wait_ms(query.wait_ms.unwrap_or_default())?;
     if wait_ms != 0 {
         let revocations = state.storage.subscribe_revocations()?;
-        wait_if_active(state, &caller, id, None, wait_ms, revocations, None).await?;
+        wait_if_active(&state, &caller, id, None, wait_ms, revocations, None).await?;
     }
-    let (_, view) = read_view(state, caller, id, Sensitive::Requested(sensitive)).await?;
-    render_detail(state, view).await
+    let (_, view) = read_view(
+        &state,
+        caller,
+        id,
+        Sensitive::Requested(query.sensitive),
+        None,
+    )
+    .await?;
+    detail_json_response(render_detail(&state, view).await?).await
 }
 
 #[utoipa::path(
@@ -158,7 +155,7 @@ async fn cancel_execution(
     ApiPath(id): ApiPath<ExecutionId>,
     _: EmptyBody,
 ) -> ApiResult<Response> {
-    let (terminal, metadata) = cancel_execution_row(&state, caller, id).await?;
+    let (terminal, metadata) = cancel_execution_row(&state, caller, id, None).await?;
     let status = if terminal {
         StatusCode::OK
     } else {
@@ -172,6 +169,7 @@ pub(crate) async fn cancel_execution_row(
     state: &AppState,
     caller: ApiCaller,
     id: ExecutionId,
+    route: Option<McpRouteTarget>,
 ) -> ApiResult<(bool, ExecutionMetadata)> {
     let bridge = Arc::clone(&state.bridge);
     let upstream = Arc::clone(&state.upstream);
@@ -180,7 +178,10 @@ pub(crate) async fn cancel_execution_row(
         .storage
         .execute_priority(PriorityKind::CancelExecution, move |tx| {
             let ctx = refresh_api(tx.conn(), &caller.0.credential, tx.now_ms())?;
-            let row = authorized_row(tx.conn(), &ctx, id, ExecutionAccess::Cancel)?;
+            if let Some(route) = route {
+                route.active_version(tx.conn(), &ctx)?;
+            }
+            let row = authorized_row(tx.conn(), &ctx, id, ExecutionAccess::Cancel, route)?;
             if row.fields.state.is_terminal() {
                 return Ok::<_, WriteTxError<ApiError>>(row);
             }
@@ -244,7 +245,7 @@ pub(crate) async fn invocation_response(
         )
         .await?;
     }
-    let (_, view) = read_view(state, caller, id, Sensitive::IfTerminal).await?;
+    let (_, view) = read_view(state, caller, id, Sensitive::IfTerminal, None).await?;
     if view.row.fields.state.is_terminal() {
         detail_json_response(render_detail(state, view).await?).await
     } else {
@@ -280,7 +281,7 @@ async fn wait_if_active(
         Some(ctx) if receiver.is_some() => ctx,
         _ => {
             let (ctx, view) =
-                read_view(state, caller.clone(), id, Sensitive::Requested(false)).await?;
+                read_view(state, caller.clone(), id, Sensitive::Requested(false), None).await?;
             if view.row.fields.state.is_terminal() {
                 return Ok(());
             }
@@ -329,30 +330,80 @@ async fn wait_for_terminal(
 }
 
 #[derive(Clone, Copy)]
-enum Sensitive {
+pub(crate) enum Sensitive {
     Requested(bool),
     IfTerminal,
 }
 
-struct ExecutionView {
+pub(crate) struct ExecutionView {
     row: ExecutionRow,
+    pub route_version: Option<u64>,
     latest_summary: Option<ExecutionSummary>,
     result_access: ResultAccess,
     sealed: Option<Vec<u8>>,
 }
 
-async fn read_view(
+impl ExecutionView {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.row.fields.state.is_terminal()
+    }
+}
+
+pub(crate) enum ReadViewError {
+    Route(ApiError),
+    Other(ApiError),
+}
+
+impl From<ApiError> for ReadViewError {
+    fn from(error: ApiError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<StorageError> for ReadViewError {
+    fn from(error: StorageError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<rusqlite::Error> for ReadViewError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<ReadViewError> for ApiError {
+    fn from(error: ReadViewError) -> Self {
+        match error {
+            ReadViewError::Route(error) | ReadViewError::Other(error) => error,
+        }
+    }
+}
+
+pub(crate) async fn read_view(
     state: &AppState,
     caller: ApiCaller,
     id: ExecutionId,
     sensitive: Sensitive,
-) -> ApiResult<(AuthContext, ExecutionView)> {
+    route: Option<McpRouteTarget>,
+) -> Result<(AuthContext, ExecutionView), ReadViewError> {
     let clock = Arc::clone(&state.clock);
     state
         .storage
         .read_snapshot(move |conn| {
-            let ctx = refresh_api(conn, &caller.0.credential, clock.wall_now_ms())?;
-            let row = authorized_row(conn, &ctx, id, ExecutionAccess::ReadMetadata)?;
+            let ctx =
+                refresh_api(conn, &caller.0.credential, clock.wall_now_ms()).map_err(|error| {
+                    if route.is_some() {
+                        ReadViewError::Route(error.into())
+                    } else {
+                        ReadViewError::Other(error.into())
+                    }
+                })?;
+            let route_version = route
+                .map(|route| route.active_version(conn, &ctx))
+                .transpose()
+                .map_err(ReadViewError::Route)?;
+            let row = authorized_row(conn, &ctx, id, ExecutionAccess::ReadMetadata, route)?;
             let requested = match sensitive {
                 Sensitive::Requested(requested) => requested,
                 Sensitive::IfTerminal => row.fields.state.is_terminal(),
@@ -383,6 +434,7 @@ async fn read_view(
                 ctx,
                 ExecutionView {
                     row,
+                    route_version,
                     latest_summary,
                     result_access,
                     sealed,
@@ -397,13 +449,24 @@ fn authorized_row(
     ctx: &AuthContext,
     id: ExecutionId,
     access: ExecutionAccess,
+    route: Option<McpRouteTarget>,
 ) -> ApiResult<ExecutionRow> {
-    let row = read_execution(conn, id)?;
+    let row = read_execution(conn, id)?.filter(|row| {
+        route.is_none_or(|route| {
+            row.fields.profile_id == Some(route.profile_id)
+                && route
+                    .pinned_version
+                    .is_none_or(|version| row.fields.profile_version == Some(version.get()))
+        })
+    });
     authorize_execution_access(ctx, row.as_ref().map(|row| &row.target), access)?;
     row.ok_or_else(ApiError::not_found)
 }
 
-async fn render_detail(state: &AppState, view: ExecutionView) -> ApiResult<ExecutionDetail> {
+pub(crate) async fn render_detail(
+    state: &AppState,
+    view: ExecutionView,
+) -> ApiResult<ExecutionDetail> {
     let mut detail = view.row.detail(view.result_access);
     if let Some(summary) = view.latest_summary {
         detail.summary = summary;

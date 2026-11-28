@@ -11,9 +11,9 @@ use efferian_authz::{
 use efferian_protocol::{
     AccountSecretPayload, EgressUrlMode, ExecuteReqPayload, ExecutionId, ManagedAccount, NodeId,
     PrincipalId, ProfileId, ProfileToolBinding, TargetSelector, ToolSpec, UpstreamAccountMode,
-    UpstreamId, error_codes as code, validate_egress_url, validate_http_headers_no_auth_collision,
+    UpstreamId, error_codes as code, mcp_headers, validate_egress_url,
 };
-use http::StatusCode;
+use http::{HeaderName, HeaderValue, StatusCode};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -30,9 +30,13 @@ use crate::storage::{
     ExecutionTarget as WriteTarget, FollowUpWrite, InvokeResource, NewExecutionWrite, WriteTx, id,
     json, opt_id,
 };
-use crate::upstream_dispatch::{InvokeUpstream, UpstreamCredential};
+use crate::upstream_dispatch::{
+    InvokePermit, InvokeUpstream, UpstreamCredential, UpstreamKey, policy_epoch,
+    validate_upstream_headers,
+};
+use crate::vault::auth::{AuthenticatedApi, refresh_invoke};
 
-use super::{InvokeInput, invalid_arguments};
+use super::{InvokeInput, allows_direct, invalid_arguments};
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub(super) struct AvailableTarget {
@@ -353,11 +357,19 @@ impl Candidate {
                     (None, None) => None,
                     _ => return Err(ApiError::internal()),
                 };
-                validate_http_headers_no_auth_collision(
-                    &config.headers,
-                    auth.as_ref().map(|auth| auth.secret.header_name()),
-                )
-                .map_err(|_| invalid_arguments())?;
+                validate_upstream_headers(&config.headers, auth.as_ref())
+                    .map_err(|_| invalid_arguments())?;
+                let headers = mcp_headers::project(schema, arguments)
+                    .map_err(|_| invalid_arguments())?
+                    .into_iter()
+                    .map(|(name, value)| {
+                        Ok((
+                            HeaderName::from_bytes(name.as_bytes())
+                                .map_err(|_| invalid_arguments())?,
+                            HeaderValue::from_str(&value).map_err(|_| invalid_arguments())?,
+                        ))
+                    })
+                    .collect::<ApiResult<_>>()?;
                 Dispatch::Upstream(Box::new(InvokeUpstream {
                     execution_id,
                     principal_id,
@@ -368,12 +380,36 @@ impl Candidate {
                     auth,
                     tool_name: upstream_tool_name.clone(),
                     arguments: arguments.clone(),
+                    mcp_headers: headers,
+                    permit: None,
                 }))
             }
         };
         Ok(Prepared {
             execution_id,
             dispatch,
+        })
+    }
+
+    pub(super) fn upstream_permit(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedApi,
+        ctx: &AuthContext,
+        input: &InvokeInput,
+    ) -> ApiResult<InvokePermit> {
+        let ToolSpec::UpstreamRef { account_mode, .. } = self.revision.definition.spec else {
+            return Err(ApiError::internal());
+        };
+        Ok(InvokePermit {
+            credential: caller.credential.clone(),
+            resource: self.resource,
+            public_name: input.public_name.clone(),
+            tool_id: self.revision.tool_id,
+            tool_version: self.revision.version,
+            account_mode,
+            token_expires_at_ms: ctx.token.expires_at_ms,
+            epoch: policy_epoch(state),
         })
     }
 
@@ -493,10 +529,13 @@ pub(super) fn resolve_candidate(
             let binding = read_edition(conn, profile_id, version.get())?
                 .filter(|edition| edition.disabled_at_ms.is_none())
                 .and_then(|edition| {
-                    edition
-                        .bindings
-                        .into_iter()
-                        .find(|binding| binding.public_name == input.public_name)
+                    edition.bindings.into_iter().find(|binding| {
+                        binding.public_name == input.public_name
+                            && input.mcp.is_none_or(|options| {
+                                !options.direct_call
+                                    || allows_direct(edition.discovery_mode, binding)
+                            })
+                    })
                 });
             let Some(binding) = binding else {
                 check_profile_invoke_metadata(ctx, Some(profile_id), None)?;
@@ -697,6 +736,67 @@ pub(super) fn resolve_candidate(
         account,
         runtime,
     })
+}
+
+pub(crate) fn recheck_upstream(
+    conn: &Connection,
+    permit: &InvokePermit,
+    key: UpstreamKey,
+    now_ms: i64,
+) -> ApiResult<()> {
+    let ctx = refresh_invoke(conn, &permit.credential, now_ms)?;
+    let profile = match permit.resource {
+        InvokeResource::Profile {
+            profile_id,
+            version,
+        } => {
+            super::McpRouteTarget {
+                profile_id,
+                pinned_version: Some(version),
+            }
+            .active_version(conn, &ctx)?;
+            let edition =
+                read_edition(conn, profile_id, version.get())?.ok_or_else(ApiError::not_found)?;
+            if !edition.bindings.iter().any(|binding| {
+                binding.public_name == permit.public_name
+                    && binding.tool_id == permit.tool_id
+                    && binding.tool_version == permit.tool_version
+            }) {
+                return Err(ApiError::not_found());
+            }
+            Some(profile_id)
+        }
+        InvokeResource::ToolTest { .. } => {
+            authorize_admin(&ctx)?;
+            None
+        }
+    };
+    let revision = read_tool_revision(conn, permit.tool_id, permit.tool_version)?
+        .filter(|revision| revision.disabled_at_ms.is_none())
+        .ok_or_else(ApiError::not_found)?;
+    if !read_upstream_config(conn, key.upstream_id)?.is_some_and(|upstream| {
+        upstream.disabled_at_ms.is_none() && upstream.config_version == key.config_version
+    }) {
+        return Err(ApiError::not_found());
+    }
+    let target = ExecutionTarget::Upstream {
+        upstream_id: key.upstream_id,
+        account: permit.account_mode,
+    };
+    let bindings = if permit.account_mode == UpstreamAccountMode::CallerBound {
+        invoke_bindings(conn, &ctx, key.upstream_id)?
+    } else {
+        Vec::new()
+    };
+    let requested = match profile {
+        Some(id) => authorize_profile_invoke(&ctx, Some(id), Some(target), &bindings)?,
+        None => authorize_tool_test(&ctx, target, &bindings)?,
+    };
+    let account = resolve_account(conn, &ctx, profile, target, &revision, requested)?;
+    if account.map(|account| (account.account_id, account.secret_version)) != key.account {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
 }
 
 fn check_new_request(state: &AppState, input: &InvokeInput, now_ms: i64) -> ApiResult<()> {

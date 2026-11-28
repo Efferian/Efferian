@@ -26,6 +26,26 @@ use crate::upstream_dispatch::{OfflineUpstreamDispatcher, UpstreamDispatcher};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Pauses one operation at a precise boundary until its test releases it.
+#[derive(Debug, Default)]
+pub(crate) struct TestPause(Mutex<Option<Arc<tokio::sync::Barrier>>>);
+
+impl TestPause {
+    pub fn arm(&self) -> Arc<tokio::sync::Barrier> {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    pub async fn wait_if_armed(&self) {
+        let gate = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+}
+
 pub(crate) struct TestDir(pub PathBuf);
 
 impl TestDir {
@@ -225,6 +245,20 @@ impl TestHub {
         node: Option<Arc<dyn NodeDispatcher>>,
         upstream: Arc<dyn UpstreamDispatcher>,
     ) -> TestResult<Self> {
+        Self::start_inner(prefix, config, start_ms, node, Some(upstream)).await
+    }
+
+    pub async fn start_live(prefix: &str, config: Config, start_ms: i64) -> TestResult<Self> {
+        Self::start_inner(prefix, config, start_ms, None, None).await
+    }
+
+    async fn start_inner(
+        prefix: &str,
+        config: Config,
+        start_ms: i64,
+        node: Option<Arc<dyn NodeDispatcher>>,
+        upstream: Option<Arc<dyn UpstreamDispatcher>>,
+    ) -> TestResult<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = TestDir::new(prefix)?;
         let state_dir = dir.join("state");
@@ -260,7 +294,9 @@ impl TestHub {
             node.unwrap_or_else(|| Arc::clone(&bridge) as Arc<dyn NodeDispatcher>),
             egress,
         );
-        state.upstream = upstream;
+        if let Some(upstream) = upstream {
+            state.upstream = upstream;
+        }
         let router = http::router(state.clone(), 8080)?;
         Ok(Self {
             router,

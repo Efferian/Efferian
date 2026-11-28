@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -239,7 +240,13 @@ pub(crate) async fn run_upstream(
         Ok(Err(error)) => upstream_failure(error),
         Err(_) => {
             state.upstream.cancel(execution_id);
-            upstream_failure(UpstreamDispatchError::TimedOut)
+            // Dropping the invoke future fences further handoffs. A runtime
+            // budget can expire while the shared peer is still connecting.
+            upstream_failure(if cancellation.handed_off.load(Ordering::Acquire) {
+                UpstreamDispatchError::TimedOut
+            } else {
+                UpstreamDispatchError::Unavailable
+            })
         }
     };
     let Ok(outcome) = outcome else {
@@ -350,7 +357,7 @@ fn upstream_failure(
     error: UpstreamDispatchError,
 ) -> Result<PreparedOutcome, crate::storage::InvalidReceipt> {
     let (state, code, possible_effect) = match error {
-        UpstreamDispatchError::Unavailable => (
+        UpstreamDispatchError::Unavailable | UpstreamDispatchError::PolicyChanged => (
             TerminalExecutionState::Failed,
             error_codes::UPSTREAM_UNAVAILABLE,
             false,

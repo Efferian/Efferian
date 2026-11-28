@@ -75,7 +75,7 @@ The manifest accepts one UTF-8 YAML document up to 256 KiB. Each top-level secti
 | Section | Fields and references |
 | --- | --- |
 | `principals` | `name` and the principal PUT fields. Use `owner` and `managed_by` with principal names in place of IDs. Omission uses the caller's defaults. For administrators, both defaults are empty. A Member defaults both fields to itself when creating an agent. An orchestrator defaults the manager to itself and leaves the owner empty. Explicit `null` requests no parent where permitted. Repeat the original kind and parent assignments for an existing agent, whose assignments are immutable. |
-| `upstreams` | `slug`, `url`, optional `headers` and optional `discover_account`. The latter accepts an account reference. |
+| `upstreams` | `slug`, `url`, optional `headers` and optional `discover_account`. The latter accepts an account reference. The Hub supplies MCP transport headers such as `Accept` and `MCP-Protocol-Version`. Apply rejects those names in upstream headers and in custom authentication headers on upstream-specific accounts during preflight. |
 | `accounts` | `slug`, `secret`, optional `visibility` (defaults to `private`), optional private `owner` by principal name (defaults to the caller), and optional `upstream` by slug for upstream HTTP credentials. |
 | `account_bindings` | `principal` (`me`, a name, or `{name: me}` for a principal literally named `me`), `upstream` by slug, and an `account` reference. |
 | `tools` | `slug` plus fields of a tool definition. Use `spec.upstream` by slug for an upstream tool, and `spec.account` or `spec.shared_account` by slug for static shared credentials. Managed tools need a description and an object input schema. Upstream tool schemas come from discovery. |

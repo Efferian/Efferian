@@ -209,6 +209,9 @@ async fn put(
             .input_schema
             .as_ref()
             .ok_or_else(ApiError::internal)?;
+        if matches!(revision.definition.spec, ToolSpec::UpstreamRef { .. }) {
+            efferian_protocol::mcp_headers::validate(schema).map_err(|_| ApiError::bad_input())?;
+        }
         schema::compile(schema).map_err(|_| ApiError::bad_input())?;
         let serialized =
             serde_json::to_string(&revision.definition).map_err(|_| ApiError::internal())?;
@@ -346,6 +349,7 @@ async fn set_disabled(
 ) -> ApiResult<StatusCode> {
     validate_slug(&slug).map_err(|_| ApiError::bad_input())?;
     let bytes = slug.len();
+    let dispatcher = state.upstream;
     let update =
         move |tx: &mut WriteTx<'_>| -> WriteResult<()> {
             authorize_admin(&refresh_api(tx.conn(), &caller.credential, tx.now_ms())?)?;
@@ -354,6 +358,7 @@ async fn set_disabled(
                 tx.conn().prepare_cached(
                 "UPDATE tools SET disabled_at_ms = ?1, updated_at_ms = ?2 WHERE tool_id = ?3",
             )?.execute(params![disabled.then_some(tx.now_ms()), tx.now_ms(), tool.to_string()])?;
+                tx.on_commit(move || dispatcher.invalidate_policy());
             }
             Ok(())
         };

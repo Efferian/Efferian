@@ -256,6 +256,36 @@ pub fn validate_http_tool_header_name(name: &str) -> Result<(), ValidationError>
     Ok(())
 }
 
+pub fn validate_upstream_mcp_header_name(name: &str) -> Result<(), ValidationError> {
+    validate_http_tool_header_name(name)?;
+    reject_mcp_transport_header(name)
+}
+
+pub fn validate_upstream_mcp_auth_header_name(name: &str) -> Result<(), ValidationError> {
+    validate_secret_header_name(name)?;
+    reject_mcp_transport_header(name)
+}
+
+fn reject_mcp_transport_header(name: &str) -> Result<(), ValidationError> {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("mcp-param-")
+        || [
+            "accept",
+            "accept-encoding",
+            "content-type",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "last-event-id",
+            "mcp-method",
+            "mcp-name",
+        ]
+        .contains(&lower.as_str())
+    {
+        return Err(ValidationError::InvalidField("reserved MCP header"));
+    }
+    Ok(())
+}
+
 pub fn validate_http_header_value(value: &str) -> Result<(), ValidationError> {
     if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
         return Err(ValidationError::InvalidField("HTTP header value"));

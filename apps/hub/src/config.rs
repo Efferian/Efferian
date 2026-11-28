@@ -385,6 +385,24 @@ impl Config {
             return Err(ConfigError::InvalidSetting("state_dir"));
         }
         self.egress_policy()?;
+        // Tokio backs both the global dispatcher and the per-peer SDK channel
+        // with semaphores. Leave room for discovery and control requests.
+        for (key, limit, reserve) in [
+            (
+                "max_concurrent_upstream_executions",
+                self.max_concurrent_upstream_executions,
+                crate::upstream_dispatch::MAX_CONNECTIONS,
+            ),
+            (
+                "max_concurrent_upstream_executions_per_upstream",
+                self.max_concurrent_upstream_executions_per_upstream,
+                crate::upstream_dispatch::CONTROL_REQUEST_SLOTS,
+            ),
+        ] {
+            if !(1..=tokio::sync::Semaphore::MAX_PERMITS - reserve).contains(&limit) {
+                return Err(ConfigError::InvalidSetting(key));
+            }
+        }
         for (key, value, minimum) in [
             ("max_runtime_ms", self.max_runtime_ms, 1),
             ("upstream_hard_timeout_ms", self.upstream_hard_timeout_ms, 1),
@@ -429,14 +447,6 @@ impl Config {
             ));
         }
         for (key, limit) in [
-            (
-                "max_concurrent_upstream_executions",
-                self.max_concurrent_upstream_executions,
-            ),
-            (
-                "max_concurrent_upstream_executions_per_upstream",
-                self.max_concurrent_upstream_executions_per_upstream,
-            ),
             (
                 "max_concurrent_upstream_executions_per_principal",
                 self.max_concurrent_upstream_executions_per_principal,
@@ -654,6 +664,11 @@ mod tests {
         let bad_cases: &[fn(&mut Config)] = &[
             |c| c.max_tcp_connections = 0,
             |c| c.max_tcp_connections = tokio::sync::Semaphore::MAX_PERMITS + 1,
+            |c| c.max_concurrent_upstream_executions = tokio::sync::Semaphore::MAX_PERMITS,
+            |c| {
+                c.max_concurrent_upstream_executions_per_upstream =
+                    tokio::sync::Semaphore::MAX_PERMITS
+            },
             |c| c.max_pre_auth_in_flight = 0,
             |c| c.max_app_requests = 0,
             |c| c.max_control_requests = 0,

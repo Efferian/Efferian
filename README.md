@@ -47,7 +47,9 @@ efferian-hub serve --state-dir ./hub-state
 
 The default listener is `127.0.0.1:8080`. See the operator guide for configuration, live backups and offline administrator recovery. [Hub operations](docs/hub-operations.md)
 
-The Hub serves a versioned tool catalog, profile publishing, execution state, and an NDJSON event feed. The checked-in OpenAPI 3.1 snapshot is generated from the Hub's router and verified by `make check`. [Hub OpenAPI contract](contracts/openapi-hub.json)
+The Hub serves a versioned tool catalog, profile publishing, execution state, and an NDJSON event feed. The checked-in OpenAPI 3.1 snapshot is generated from the Hub's REST router and verified by `make check`. [Hub OpenAPI contract](contracts/openapi-hub.json)
+
+Connect a Streamable HTTP MCP client to `/mcp/{profile_slug}` with an API bearer token. Add `/v/{version}` to pin a published edition. Fast tool calls return inline. When a call returns an execution ID, use `efferian_execution_get` to wait for the result. [MCP gateway configuration and behavior](docs/hub-operations.md#mcp-gateway)
 
 ## Use the CLI or Rust SDK
 

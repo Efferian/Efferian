@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
@@ -11,7 +12,7 @@ use efferian_protocol::{
     ToolAnnotations, ToolDefinition, ToolSpec, UpstreamAccountMode, UpstreamId,
     validate_public_tool_name, validate_slug,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -25,8 +26,8 @@ use crate::http::{
 };
 use crate::vault::auth::refresh_api;
 
-use super::published_profile;
 use super::selection::{AvailableTarget, discovery_targets};
+use super::{allows_direct, published_profile};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -43,24 +44,24 @@ struct DiscoverQuery {
 }
 
 #[derive(Serialize, ToSchema)]
-struct DiscoveredProfileTool {
-    public_name: String,
+pub(crate) struct DiscoveredProfileTool {
+    pub public_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    execution_mode: ExecutionMode,
-    curated_featured: bool,
+    pub description: Option<String>,
+    pub execution_mode: ExecutionMode,
+    pub curated_featured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    annotations: Option<ToolAnnotations>,
+    pub annotations: Option<ToolAnnotations>,
 }
 
 #[derive(Serialize, ToSchema)]
-struct DiscoveredProfileToolDetail {
+pub(crate) struct DiscoveredProfileToolDetail {
     #[serde(flatten)]
-    summary: DiscoveredProfileTool,
+    pub summary: DiscoveredProfileTool,
     #[schema(value_type = Object)]
-    input_schema: Value,
+    pub input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fixed_node_id: Option<NodeId>,
+    pub fixed_node_id: Option<NodeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_targets: Option<Vec<AvailableTarget>>,
 }
@@ -116,52 +117,26 @@ async fn list_tools(
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
-            let mut edition = active_edition(conn, &ctx, &slug)?;
-            edition
-                .bindings
-                .sort_unstable_by(|a, b| a.public_name.cmp(&b.public_name));
+            let edition = active_edition(conn, &ctx, &slug)?;
             let mut items = Vec::new();
-            let mut visibility_cache = HashMap::<VisibilityKey, bool>::new();
-            for binding in edition.bindings {
-                if cursor
-                    .as_deref()
-                    .is_some_and(|after| binding.public_name.as_str() <= after)
-                {
-                    continue;
-                }
-                let Some(revision) =
-                    read_tool_revision(conn, binding.tool_id, binding.tool_version)?
-                else {
-                    continue;
-                };
-                if revision.disabled_at_ms.is_some() {
-                    continue;
-                }
-                let summary = summary(&binding, &revision.definition);
-                if let Some(search) = &search
-                    && !summary.public_name.to_lowercase().contains(search)
-                    && !summary
-                        .description
-                        .as_ref()
-                        .is_some_and(|description| description.to_lowercase().contains(search))
-                {
-                    continue;
-                }
-                if !cached_visible(
-                    conn,
-                    &ctx,
-                    edition.profile_id,
-                    &binding,
-                    &revision.definition,
-                    &mut visibility_cache,
-                )? {
-                    continue;
-                }
-                items.push(summary);
-                if items.len() > limit {
-                    break;
-                }
-            }
+            visit_visible_tools(
+                conn,
+                &ctx,
+                edition,
+                CatalogFilter {
+                    after: cursor.as_deref(),
+                    search: search.as_deref(),
+                    direct_tools_with_schema: false,
+                },
+                |summary, _| {
+                    items.push(summary);
+                    Ok(if items.len() > limit {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                },
+            )?;
             Ok(Page::from_rows(items, limit, |item| {
                 item.public_name.clone()
             }))
@@ -195,39 +170,120 @@ async fn get_tool(
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
             let edition = active_edition(conn, &ctx, &slug)?;
-            let binding = edition
-                .bindings
-                .iter()
-                .find(|binding| binding.public_name == public_name)
-                .ok_or_else(ApiError::not_found)?;
-            let revision = read_tool_revision(conn, binding.tool_id, binding.tool_version)?
-                .filter(|revision| revision.disabled_at_ms.is_none())
-                .ok_or_else(ApiError::not_found)?;
-            let visible = tool_visibility(
-                conn,
-                &ctx,
-                edition.profile_id,
-                binding,
-                &revision.definition,
-                false,
-            )?;
-            let available_targets = match visible {
-                Visibility::Hidden => return Err(ApiError::not_found()),
-                Visibility::Upstream => None,
-                Visibility::Nodes(nodes) => Some(nodes),
-            };
-            Ok(DiscoveredProfileToolDetail {
-                summary: summary(binding, &revision.definition),
-                input_schema: revision
-                    .definition
-                    .input_schema
-                    .ok_or_else(ApiError::internal)?,
-                fixed_node_id: binding.fixed_node_id,
-                available_targets,
-            })
+            inspect_profile_tool(conn, &ctx, &edition, &public_name)
         })
         .await?;
     Ok(Json(detail))
+}
+
+pub(crate) struct CatalogFilter<'a> {
+    pub after: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub direct_tools_with_schema: bool,
+}
+
+pub(crate) fn visit_visible_tools(
+    conn: &Connection,
+    ctx: &AuthContext,
+    mut edition: ProfileEditionSummary,
+    filter: CatalogFilter<'_>,
+    mut visit: impl FnMut(DiscoveredProfileTool, Option<Value>) -> ApiResult<ControlFlow<()>>,
+) -> ApiResult<()> {
+    edition
+        .bindings
+        .sort_unstable_by(|left, right| left.public_name.cmp(&right.public_name));
+    let mut visibility_cache = HashMap::<VisibilityKey, bool>::new();
+    // Search and REST summaries need the selector and metadata, but never
+    // return the input schema. Keep it out of the Rust JSON tree on that path.
+    let mut revisions = conn.prepare_cached(
+        "SELECT CASE WHEN ?3 THEN r.definition_json ELSE json_remove(r.definition_json, '$.input_schema') END
+         FROM tool_revisions r JOIN tools t ON t.tool_id = r.tool_id
+         WHERE r.tool_id = ?1 AND r.version = ?2 AND t.disabled_at_ms IS NULL",
+    )?;
+    for binding in edition.bindings {
+        if filter
+            .after
+            .is_some_and(|after| binding.public_name.as_str() <= after)
+            || (filter.direct_tools_with_schema && !allows_direct(edition.discovery_mode, &binding))
+        {
+            continue;
+        }
+        let Ok(version) = i64::try_from(binding.tool_version) else {
+            continue;
+        };
+        let Some(definition) = revisions
+            .query_row(
+                params![
+                    binding.tool_id.to_string(),
+                    version,
+                    filter.direct_tools_with_schema
+                ],
+                |row| crate::storage::json::<ToolDefinition>(row, 0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let summary = summary(&binding, &definition);
+        if let Some(search) = filter.search
+            && !summary.public_name.to_lowercase().contains(search)
+            && !summary
+                .description
+                .as_ref()
+                .is_some_and(|description| description.to_lowercase().contains(search))
+        {
+            continue;
+        }
+        if cached_visible(
+            conn,
+            ctx,
+            edition.profile_id,
+            &binding,
+            &definition,
+            &mut visibility_cache,
+        )? && visit(summary, definition.input_schema)?.is_break()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn inspect_profile_tool(
+    conn: &Connection,
+    ctx: &AuthContext,
+    edition: &ProfileEditionSummary,
+    public_name: &str,
+) -> ApiResult<DiscoveredProfileToolDetail> {
+    let binding = edition
+        .bindings
+        .iter()
+        .find(|binding| binding.public_name == public_name)
+        .ok_or_else(ApiError::not_found)?;
+    let revision = read_tool_revision(conn, binding.tool_id, binding.tool_version)?
+        .filter(|revision| revision.disabled_at_ms.is_none())
+        .ok_or_else(ApiError::not_found)?;
+    let available_targets = match tool_visibility(
+        conn,
+        ctx,
+        edition.profile_id,
+        binding,
+        &revision.definition,
+        false,
+    )? {
+        Visibility::Hidden => return Err(ApiError::not_found()),
+        Visibility::Upstream => None,
+        Visibility::Nodes(nodes) => Some(nodes),
+    };
+    Ok(DiscoveredProfileToolDetail {
+        summary: summary(binding, &revision.definition),
+        input_schema: revision
+            .definition
+            .input_schema
+            .ok_or_else(ApiError::internal)?,
+        fixed_node_id: binding.fixed_node_id,
+        available_targets,
+    })
 }
 
 fn active_edition(

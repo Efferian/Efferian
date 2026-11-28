@@ -43,6 +43,7 @@ pub struct StorageHandle {
     max_page_count: u32,
     pub(super) active_waiters: Arc<AtomicUsize>,
     gc_errors: Arc<AtomicU64>,
+    revocation_epoch: Arc<AtomicU64>,
     mailbox: Arc<Mailbox>,
     readers: Arc<ReadPool>,
     events: broadcast::WeakSender<Arc<StoredEvent>>,
@@ -115,6 +116,10 @@ impl StorageHandle {
 
     pub fn gc_error_count(&self) -> u64 {
         self.gc_errors.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch.load(Ordering::Acquire)
     }
 
     pub fn subscribe_events(&self) -> Result<broadcast::Receiver<Arc<StoredEvent>>, StorageError> {
@@ -297,11 +302,13 @@ impl OpenedDb {
         let waiters = restore_waiters(&self.conn)?;
         let active_waiters = Arc::new(AtomicUsize::new(waiters.len()));
         let gc_errors = Arc::new(AtomicU64::new(0));
+        let revocation_epoch = Arc::new(AtomicU64::new(0));
         let handle = StorageHandle {
             hub_id: self.hub_id,
             max_page_count: self.config.max_page_count,
             active_waiters: Arc::clone(&active_waiters),
             gc_errors: Arc::clone(&gc_errors),
+            revocation_epoch: Arc::clone(&revocation_epoch),
             mailbox: Arc::clone(&mailbox),
             readers: Arc::clone(&readers),
             events: events.downgrade(),
@@ -313,6 +320,7 @@ impl OpenedDb {
             maintenance: Maintenance::new(&self, gc_errors)?,
             events,
             revocations,
+            revocation_epoch,
         };
         let writer_mailbox = Arc::clone(&mailbox);
         let writer_readers = Arc::clone(&readers);
@@ -377,6 +385,7 @@ struct DbActor {
     maintenance: Maintenance,
     events: broadcast::Sender<Arc<StoredEvent>>,
     revocations: broadcast::Sender<Arc<RevocationSignal>>,
+    revocation_epoch: Arc<AtomicU64>,
 }
 
 impl DbActor {
@@ -514,6 +523,9 @@ impl DbActor {
     }
 
     fn publish(&mut self, effects: Effects) -> (Vec<Box<dyn Command>>, bool) {
+        if !effects.revocations.is_empty() {
+            self.revocation_epoch.fetch_add(1, Ordering::Release);
+        }
         for signal in effects.revocations {
             let _ = self.revocations.send(Arc::new(signal));
         }

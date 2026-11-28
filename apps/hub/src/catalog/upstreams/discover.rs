@@ -7,7 +7,7 @@ use efferian_authz::authorize_admin;
 use efferian_protocol::{
     AccountId, AccountKind, AccountSecretPayload, AccountVisibility, DiscoveredUpstreamTool,
     EgressUrlMode, PrincipalId, ProblemDetails, ToolAnnotations, UpstreamId, error_codes as code,
-    validate_egress_url, validate_http_headers_no_auth_collision, validate_slug,
+    mcp_headers, validate_egress_url, validate_slug,
 };
 use http::StatusCode;
 use rusqlite::{Connection, params};
@@ -22,12 +22,15 @@ use crate::catalog::accounts::{
 };
 use crate::http::{ApiCaller, ApiError, ApiJson, ApiPath, ApiResult, AppState};
 use crate::storage::WriteTxError;
-use crate::upstream_dispatch::{DiscoverUpstream, UpstreamCredential, UpstreamDispatchError};
+use crate::upstream_dispatch::{
+    DiscoverUpstream, UpstreamCredential, UpstreamDispatchError, policy_epoch,
+    validate_upstream_headers,
+};
 use crate::vault::auth::refresh_api;
 
 use super::{UpstreamConfig, read_upstream_config, upstream_id};
 
-const MAX_DISCOVERED_TOOLS: usize = 512;
+pub(crate) const MAX_DISCOVERED_TOOLS: usize = 512;
 const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, ToSchema)]
@@ -48,6 +51,17 @@ impl DiscoveredToolSummary {
             description: self.description,
             input_schema: self.input_schema,
             annotations: self.annotations,
+        }
+    }
+}
+
+impl From<DiscoveredUpstreamTool> for DiscoveredToolSummary {
+    fn from(tool: DiscoveredUpstreamTool) -> Self {
+        Self {
+            tool_name: tool.tool_name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            annotations: tool.annotations,
         }
     }
 }
@@ -164,8 +178,9 @@ async fn discover(
     validate_slug(&slug).map_err(|_| ApiError::bad_input())?;
     selection.validate()?;
     let credential = caller.credential.clone();
+    let epoch = policy_epoch(&state);
     let clock = state.clock;
-    let (starting, selection) = state
+    let (starting, selection, token_expires_at_ms) = state
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
@@ -173,6 +188,7 @@ async fn discover(
             Ok((
                 discovery_snapshot(conn, &selection, ctx.caller.principal_id, &slug)?,
                 selection,
+                ctx.token.expires_at_ms,
             ))
         })
         .await?;
@@ -207,11 +223,7 @@ async fn discover(
         EgressUrlMode::RequireHttpsByDefault,
     )
     .map_err(|_| ApiError::bad_input())?;
-    validate_http_headers_no_auth_collision(
-        &config.headers,
-        auth.as_ref().map(|auth| auth.secret.header_name()),
-    )
-    .map_err(|_| ApiError::bad_input())?;
+    validate_upstream_headers(&config.headers, auth.as_ref()).map_err(|_| ApiError::bad_input())?;
 
     let config_version = config.config_version;
     let request = DiscoverUpstream {
@@ -221,6 +233,8 @@ async fn discover(
         url: config.url,
         headers: config.headers,
         auth,
+        epoch,
+        token_expires_at_ms,
     };
     let discovered = tokio::time::timeout(
         Duration::from_millis(state.config.upstream_hard_timeout_ms),
@@ -321,6 +335,7 @@ fn discovery_conflict() -> ApiError {
 
 fn dispatch_error(error: UpstreamDispatchError) -> ApiError {
     match error {
+        UpstreamDispatchError::PolicyChanged => discovery_conflict(),
         UpstreamDispatchError::TimedOut => {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, code::UPSTREAM_TIMEOUT).retryable()
         }
@@ -350,6 +365,7 @@ fn prepare_discovery(
             || tool.tool_name.trim().is_empty()
             || tool.tool_name.bytes().any(|byte| byte.is_ascii_control())
             || !tool.input_schema.is_object()
+            || mcp_headers::validate(&tool.input_schema).is_err()
             || !names.insert(tool.tool_name.as_str())
         {
             return Err(invalid());
@@ -357,12 +373,7 @@ fn prepare_discovery(
     }
     let tools = discovered
         .into_iter()
-        .map(|tool| DiscoveredToolSummary {
-            tool_name: tool.tool_name,
-            description: tool.description,
-            input_schema: tool.input_schema,
-            annotations: tool.annotations,
-        })
+        .map(DiscoveredToolSummary::from)
         .collect::<Vec<_>>();
     let mut json = DiscoveryJson(Vec::new());
     serde_json::to_writer(&mut json, &tools).map_err(|_| invalid())?;
@@ -370,6 +381,43 @@ fn prepare_discovery(
         tools,
         String::from_utf8(json.0).map_err(|_| ApiError::internal())?,
     ))
+}
+
+#[derive(Default)]
+pub(crate) struct DiscoveryBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl DiscoveryBudget {
+    pub(crate) fn add(
+        &mut self,
+        tool: &DiscoveredToolSummary,
+    ) -> Result<(), UpstreamDispatchError> {
+        if self.count == MAX_DISCOVERED_TOOLS {
+            return Err(UpstreamDispatchError::InvalidResponse);
+        }
+        // Reserve array brackets and one separator per additional tool.
+        self.bytes += if self.count == 0 { 2 } else { 1 };
+        serde_json::to_writer(&mut *self, tool)
+            .map_err(|_| UpstreamDispatchError::InvalidResponse)?;
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl Write for DiscoveryBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_DISCOVERY_BYTES.saturating_sub(self.bytes) {
+            return Err(io::Error::other("upstream discovery cache too large"));
+        }
+        self.bytes += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct DiscoveryJson(Vec<u8>);

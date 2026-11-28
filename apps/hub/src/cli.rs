@@ -297,16 +297,23 @@ async fn serve_running(
     Ok(())
 }
 
-async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandResult {
+pub(crate) async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandResult {
     let barrier = if writer_healthy {
         app.storage.work_barrier().await
     } else {
         Ok(())
     };
     let can_flush_receipts = writer_healthy && barrier.is_ok();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     tokio::join!(
-        drain_dispatcher(app.bridge.shutdown_graceful(can_flush_receipts)),
-        drain_dispatcher(app.upstream.shutdown()),
+        drain_dispatcher(deadline, app.bridge.shutdown_graceful(can_flush_receipts)),
+        async {
+            // Workers drop incomplete calls on stop. Leave the SDK alive for
+            // validated replies already queued for delivery and persistence.
+            drain_dispatcher(deadline, app.execution.wait_upstreams_drained()).await;
+            // shutdown() stops live I/O synchronously even if the budget expired.
+            drain_dispatcher(deadline, app.upstream.shutdown(deadline)).await;
+        },
     );
     barrier?;
     if writer_healthy {
@@ -315,11 +322,11 @@ async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandRes
     Ok(())
 }
 
-async fn drain_dispatcher(shutdown: impl std::future::Future<Output = ()>) {
-    if tokio::time::timeout(Duration::from_secs(2), shutdown)
-        .await
-        .is_err()
-    {
+async fn drain_dispatcher(
+    deadline: tokio::time::Instant,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    if tokio::time::timeout_at(deadline, shutdown).await.is_err() {
         tracing::warn!("Dispatcher shutdown deadline elapsed");
     }
 }

@@ -45,14 +45,23 @@ impl EgressClient {
         Ok(Self { client, policy })
     }
 
-    #[allow(dead_code, reason = "egress policy validation seam for #6")]
     pub fn policy(&self) -> &EgressPolicy {
         &self.policy
     }
 
+    pub(crate) fn for_upstream_generation(&self) -> Result<Self, EgressError> {
+        let policy = Arc::clone(&self.policy);
+        let client = client_builder(Arc::clone(&policy), Arc::new(SystemResolver))
+            // A generation owns its connection pool. Keep one reusable idle
+            // socket without multiplying the shared per-host idle budget.
+            .pool_max_idle_per_host(1)
+            .build()
+            .map_err(EgressError::Build)?;
+        Ok(Self { client, policy })
+    }
+
     /// Send to an upstream selected by URL. The URL supplies the HTTP authority
     /// and the TLS identity for the same connection.
-    #[allow(dead_code, reason = "upstream HTTP transport seam for #6/#8")]
     pub async fn send(
         &self,
         method: Method,
@@ -79,6 +88,7 @@ fn client_builder(policy: Arc<EgressPolicy>, resolver: Arc<dyn Resolve>) -> Clie
     Client::builder()
         .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .no_proxy()
         .no_gzip()
         .no_brotli()

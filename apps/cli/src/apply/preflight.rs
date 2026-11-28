@@ -9,8 +9,9 @@ use efferian_protocol::{
     AccountKind, AccountSecretPayload, AccountVisibility, Capability, EnvBinding, NodeId,
     PrincipalId, PrincipalKind, ProfileId, TargetSelector, ToolId, ToolSpec, UpstreamId,
     validate_egress_url_syntax, validate_http_header_value,
-    validate_http_headers_no_auth_collision, validate_http_tool_header_name, validate_node_tag,
-    validate_profile_bindings, validate_resource_name, validate_slug,
+    validate_http_headers_no_auth_collision, validate_node_tag, validate_profile_bindings,
+    validate_resource_name, validate_slug, validate_upstream_mcp_auth_header_name,
+    validate_upstream_mcp_header_name,
 };
 
 use crate::{CliError, Result};
@@ -171,11 +172,13 @@ impl Prepared {
                 .map_err(|error| identified("account", &key.slug, error))?;
             if let Some(upstream) = &item.upstream {
                 require_slug(upstream)?;
-                if secret.kind() != AccountKind::HttpAuth {
+                let AccountSecretPayload::HttpAuth { auth } = &secret else {
                     return Err(CliError::message(
                         "only HTTP accounts may specify an upstream",
                     ));
-                }
+                };
+                validate_upstream_mcp_auth_header_name(auth.header_name())
+                    .map_err(|error| identified("account", &key.slug, error))?;
             }
             // The actual upstream ID can be assigned during apply. Any branded
             // ID has the same JSON size as this temporary value.
@@ -943,7 +946,7 @@ fn check_headers(item: &UpstreamInput) -> Result<()> {
         return Err(CliError::message("upstream headers exceed their limit"));
     }
     for (name, value) in &item.headers {
-        validate_http_tool_header_name(name)
+        validate_upstream_mcp_header_name(name)
             .map_err(|error| CliError::message(error.to_string()))?;
         validate_http_header_value(value).map_err(|error| CliError::message(error.to_string()))?;
     }

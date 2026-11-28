@@ -7,6 +7,7 @@ mod execution;
 mod grants_tokens;
 mod http;
 mod http_transport;
+mod mcp;
 mod node_bridge;
 mod nodes;
 mod operations;

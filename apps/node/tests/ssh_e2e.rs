@@ -187,7 +187,7 @@ async fn production_bridge_actions_and_recovery() {
         .await;
     let mut command = shell(
         &work,
-        "printf 'command-output'; printf 'command-stderr' >&2; [ \"$FIXTURE_TOKEN\" = 'node-secret-fixture-1998' ]",
+        "printf x >> command-runs; printf 'command-output'; printf 'command-stderr' >&2; [ \"$FIXTURE_TOKEN\" = 'node-secret-fixture-1998' ]",
     );
     command["account_id"] = env_account["account"]["account_id"].clone();
     command["env"] = json!({"FIXTURE_TOKEN":{"kind":"secret","key":"TOKEN"}});
@@ -289,8 +289,36 @@ async fn production_bridge_actions_and_recovery() {
     }
     hub.publish(bindings).await;
 
-    let result = assert_result(&hub, "command", "command-output").await;
+    // A managed call issued through MCP must replay through REST without
+    // dispatching a second command. The two readers project the same receipt.
+    let request_id = RequestId::new();
+    let mcp = hub
+        .mcp_call(
+            "efferian_invoke",
+            json!({"handle":"command","request_id":request_id,"wait_ms":5000}),
+        )
+        .await;
+    let id = &mcp["structuredContent"]["execution_id"];
+    assert_eq!(mcp["structuredContent"]["state"], "succeeded", "{mcp}");
+    let replay = hub
+        .invoke(
+            json!({"public_name":"command","request_id":request_id,"wait_ms":5000}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(&replay["execution_id"], id);
+    assert_eq!(fs::read(work.join("command-runs")).unwrap(), b"x");
+    let result = hub.result(id).await;
+    assert_eq!(result["result"]["stdout"], "command-output");
     assert_eq!(result["result"]["stderr"], "command-stderr");
+    let read = hub
+        .mcp_call("efferian_execution_get", json!({"execution_id":id}))
+        .await;
+    let preview = read["content"][0]["text"].as_str().unwrap();
+    assert!(
+        preview.contains("command-output") && preview.contains("command-stderr"),
+        "{read}"
+    );
     assert_result(&hub, "script", "script-output").await;
     assert_result(&hub, "ssh", "two words and a 'quote'").await;
     let untrusted = start(&hub, invocation("ssh-untrusted")).await;

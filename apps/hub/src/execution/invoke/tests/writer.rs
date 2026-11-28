@@ -85,10 +85,11 @@ async fn duplicate_admissions_in_one_work_batch_see_staged_execution_and_waiter(
     let (anchor_result, first, second) =
         tokio::time::timeout(TIMEOUT, async { tokio::join!(anchor, first, second) }).await?;
     anchor_result?;
-    let (Admission::Execution(first, 0, _), Admission::Execution(second, 0, _)) = (first?, second?)
-    else {
+    let (Admission::Execution(first), Admission::Execution(second)) = (first?, second?) else {
         return Err("the writer did not admit both requests".into());
     };
+    assert_eq!((first.wait_ms, second.wait_ms), (0, 0));
+    let (first, second) = (first.outcome, second.outcome);
     assert!(!first.replayed);
     assert!(second.replayed);
     assert_eq!(first.execution_id, second.execution_id);

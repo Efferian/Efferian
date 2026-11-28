@@ -156,7 +156,7 @@ impl HttpAuthSecret {
     }
 
     /// Materialize the credential after accounting for the exact header bytes.
-    pub(crate) fn resolve_header(
+    pub fn resolve_header(
         &self,
         remaining: &mut usize,
     ) -> Result<(String, SecretString), ValidationError> {

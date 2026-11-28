@@ -1,10 +1,11 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::convert::Infallible;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use efferian_protocol::{ExecutionId, PrincipalId, UpstreamId};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::config::Config;
 use crate::http::AppState;
@@ -15,11 +16,16 @@ use crate::upstream_dispatch::UpstreamDispatcher;
 
 /// Shared limits and cancellation handles for active execution I/O and REST waiters.
 pub(crate) struct ExecutionControl {
+    #[cfg(test)]
+    pub(crate) before_mcp_snapshot: crate::test_support::TestPause,
+    #[cfg(test)]
+    pub(crate) after_wire_reply: Arc<crate::test_support::TestPause>,
     shutdown: watch::Sender<bool>,
     waiters: Arc<Semaphore>,
     waiters_per_principal: Mutex<HashMap<PrincipalId, usize>>,
     waiter_principal_limit: usize,
     upstreams: Mutex<UpstreamReservations>,
+    upstreams_drained: Notify,
     upstream_limit: usize,
     upstream_resource_limit: usize,
     upstream_principal_limit: usize,
@@ -41,11 +47,16 @@ struct ReservedUpstream {
 impl ExecutionControl {
     pub(crate) fn new(config: &Config) -> Self {
         Self {
+            #[cfg(test)]
+            before_mcp_snapshot: Default::default(),
+            #[cfg(test)]
+            after_wire_reply: Default::default(),
             shutdown: watch::channel(false).0,
             waiters: Arc::new(Semaphore::new(config.max_concurrent_waiters)),
             waiters_per_principal: Mutex::default(),
             waiter_principal_limit: config.max_concurrent_waiters_per_principal,
             upstreams: Mutex::default(),
+            upstreams_drained: Notify::new(),
             upstream_limit: config.max_concurrent_upstream_executions,
             upstream_resource_limit: config.max_concurrent_upstream_executions_per_upstream,
             upstream_principal_limit: config.max_concurrent_upstream_executions_per_principal,
@@ -64,7 +75,7 @@ impl ExecutionControl {
         self.shutdown.subscribe()
     }
 
-    pub(super) fn reserve_waiter(self: &Arc<Self>, principal: PrincipalId) -> Option<WaiterPermit> {
+    pub(crate) fn reserve_waiter(self: &Arc<Self>, principal: PrincipalId) -> Option<WaiterPermit> {
         let global = Arc::clone(&self.waiters).try_acquire_owned().ok()?;
         let mut counts = lock(&self.waiters_per_principal);
         if count(&counts, principal) >= self.waiter_principal_limit {
@@ -112,7 +123,13 @@ impl ExecutionControl {
         Some(UpstreamReservation {
             control: Arc::clone(self),
             execution_id,
-            receiver,
+            cancellation: UpstreamCancellation {
+                #[cfg(test)]
+                after_wire_reply: Arc::clone(&self.after_wire_reply),
+                cancelled: receiver,
+                shutdown: self.shutdown_receiver(),
+                handed_off: Arc::default(),
+            },
         })
     }
 
@@ -122,9 +139,19 @@ impl ExecutionControl {
             slot.cancelled.send_replace(true);
         }
     }
+
+    pub(crate) async fn wait_upstreams_drained(&self) {
+        loop {
+            let drained = self.upstreams_drained.notified();
+            if lock(&self.upstreams).executions.is_empty() {
+                return;
+            }
+            drained.await;
+        }
+    }
 }
 
-pub(super) struct WaiterPermit {
+pub(crate) struct WaiterPermit {
     control: Arc<ExecutionControl>,
     principal: PrincipalId,
     _global: OwnedSemaphorePermit,
@@ -142,22 +169,23 @@ impl Drop for WaiterPermit {
 pub(crate) struct UpstreamReservation {
     control: Arc<ExecutionControl>,
     execution_id: ExecutionId,
-    receiver: watch::Receiver<bool>,
+    cancellation: UpstreamCancellation,
 }
 
 impl UpstreamReservation {
     pub(crate) fn cancellation(&self) -> UpstreamCancellation {
-        UpstreamCancellation {
-            cancelled: self.receiver.clone(),
-            shutdown: self.control.shutdown_receiver(),
-        }
+        self.cancellation.clone()
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct UpstreamCancellation {
+    #[cfg(test)]
+    pub(crate) after_wire_reply: Arc<crate::test_support::TestPause>,
     cancelled: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
+    /// Set at the transport handoff immediately before the tool POST.
+    pub(crate) handed_off: Arc<AtomicBool>,
 }
 
 impl UpstreamCancellation {
@@ -187,6 +215,9 @@ impl Drop for UpstreamReservation {
         if let Some(record) = slots.executions.remove(&self.execution_id) {
             decrement(&mut slots.resources, record.resource);
             decrement(&mut slots.principals, record.principal);
+            if slots.executions.is_empty() {
+                self.control.upstreams_drained.notify_waiters();
+            }
         }
     }
 }
