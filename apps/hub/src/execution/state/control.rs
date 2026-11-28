@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use efferian_protocol::{ExecutionId, PrincipalId, UpstreamId};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::config::Config;
 use crate::http::AppState;
@@ -21,6 +21,7 @@ pub(crate) struct ExecutionControl {
     waiters_per_principal: Mutex<HashMap<PrincipalId, usize>>,
     waiter_principal_limit: usize,
     upstreams: Mutex<UpstreamReservations>,
+    upstreams_drained: Notify,
     upstream_limit: usize,
     upstream_resource_limit: usize,
     upstream_principal_limit: usize,
@@ -47,6 +48,7 @@ impl ExecutionControl {
             waiters_per_principal: Mutex::default(),
             waiter_principal_limit: config.max_concurrent_waiters_per_principal,
             upstreams: Mutex::default(),
+            upstreams_drained: Notify::new(),
             upstream_limit: config.max_concurrent_upstream_executions,
             upstream_resource_limit: config.max_concurrent_upstream_executions_per_upstream,
             upstream_principal_limit: config.max_concurrent_upstream_executions_per_principal,
@@ -127,6 +129,16 @@ impl ExecutionControl {
             slot.cancelled.send_replace(true);
         }
     }
+
+    pub(crate) async fn wait_upstreams_drained(&self) {
+        loop {
+            let drained = self.upstreams_drained.notified();
+            if lock(&self.upstreams).executions.is_empty() {
+                return;
+            }
+            drained.await;
+        }
+    }
 }
 
 pub(crate) struct WaiterPermit {
@@ -191,6 +203,9 @@ impl Drop for UpstreamReservation {
         if let Some(record) = slots.executions.remove(&self.execution_id) {
             decrement(&mut slots.resources, record.resource);
             decrement(&mut slots.principals, record.principal);
+            if slots.executions.is_empty() {
+                self.control.upstreams_drained.notify_waiters();
+            }
         }
     }
 }

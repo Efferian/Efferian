@@ -477,34 +477,30 @@ async fn completed_upstream_reply_during_shutdown_commits_succeeded_before_sweep
         .ok_or("upstream caller not started")?;
     assert_eq!(admitted["execution_id"], json!(id));
 
-    // Signal graceful shutdown before the in-flight upstream call resolves with Ok(bytes).
     hub.state.execution.stop();
-    reply
-        .send(Bytes::from_static(
-            br#"{"structuredContent":{"saved":true}}"#,
-        ))
-        .map_err(|_| "upstream worker left early")?;
-
-    // Wait for the upstream worker to commit its terminal succeeded outcome, then run the
-    // shutdown sweep and verify the completed result was NOT overwritten with hub_shutting_down.
-    let detail = tokio::time::timeout(TEST_TIMEOUT, async {
-        loop {
-            let view = get(&hub, id, "?sensitive=true").await?;
-            if view["state"] != "running" {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(view);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
+    {
+        let cleanup = crate::cli::cleanup_dispatchers(&hub.state, true);
+        tokio::pin!(cleanup);
+        // Drive the same cleanup as SIGTERM while the worker still owns its slot.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut cleanup)
+                .await
+                .is_err()
+        );
+        reply
+            .send(Bytes::from_static(
+                br#"{"structuredContent":{"saved":true}}"#,
+            ))
+            .map_err(|_| "upstream worker left early")?;
+        cleanup.await.map_err(|error| error.to_string())?;
+    }
+    let detail = get(&hub, id, "?sensitive=true").await?;
     assert_eq!(detail["state"], "succeeded");
     assert_eq!(detail["result_access"], "available");
     assert_eq!(
         detail["result"]["result"]["structuredContent"],
         json!({"saved": true})
     );
-    super::super::finish_upstreams_for_shutdown(&hub.state).await?;
-    assert_eq!(get(&hub, id, "?sensitive=true").await?, detail);
     hub.shutdown().await;
     Ok(())
 }

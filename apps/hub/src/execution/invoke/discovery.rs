@@ -12,7 +12,7 @@ use efferian_protocol::{
     ToolAnnotations, ToolDefinition, ToolSpec, UpstreamAccountMode, UpstreamId,
     validate_public_tool_name, validate_slug,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -126,7 +126,7 @@ async fn list_tools(
                 CatalogFilter {
                     after: cursor.as_deref(),
                     search: search.as_deref(),
-                    direct: false,
+                    direct_tools_with_schema: false,
                 },
                 |summary, _| {
                     items.push(summary);
@@ -179,7 +179,7 @@ async fn get_tool(
 pub(crate) struct CatalogFilter<'a> {
     pub after: Option<&'a str>,
     pub search: Option<&'a str>,
-    pub direct: bool,
+    pub direct_tools_with_schema: bool,
 }
 
 pub(crate) fn visit_visible_tools(
@@ -187,26 +187,44 @@ pub(crate) fn visit_visible_tools(
     ctx: &AuthContext,
     mut edition: ProfileEditionSummary,
     filter: CatalogFilter<'_>,
-    mut visit: impl FnMut(DiscoveredProfileTool, ToolDefinition) -> ApiResult<ControlFlow<()>>,
+    mut visit: impl FnMut(DiscoveredProfileTool, Option<Value>) -> ApiResult<ControlFlow<()>>,
 ) -> ApiResult<()> {
     edition
         .bindings
         .sort_unstable_by(|left, right| left.public_name.cmp(&right.public_name));
     let mut visibility_cache = HashMap::<VisibilityKey, bool>::new();
+    // Search and REST summaries need the selector and metadata, but never
+    // return the input schema. Keep it out of the Rust JSON tree on that path.
+    let mut revisions = conn.prepare_cached(
+        "SELECT CASE WHEN ?3 THEN r.definition_json ELSE json_remove(r.definition_json, '$.input_schema') END
+         FROM tool_revisions r JOIN tools t ON t.tool_id = r.tool_id
+         WHERE r.tool_id = ?1 AND r.version = ?2 AND t.disabled_at_ms IS NULL",
+    )?;
     for binding in edition.bindings {
         if filter
             .after
             .is_some_and(|after| binding.public_name.as_str() <= after)
-            || (filter.direct && !allows_direct(edition.discovery_mode, &binding))
+            || (filter.direct_tools_with_schema && !allows_direct(edition.discovery_mode, &binding))
         {
             continue;
         }
-        let Some(revision) = read_tool_revision(conn, binding.tool_id, binding.tool_version)?
-            .filter(|revision| revision.disabled_at_ms.is_none())
+        let Ok(version) = i64::try_from(binding.tool_version) else {
+            continue;
+        };
+        let Some(definition) = revisions
+            .query_row(
+                params![
+                    binding.tool_id.to_string(),
+                    version,
+                    filter.direct_tools_with_schema
+                ],
+                |row| crate::storage::json::<ToolDefinition>(row, 0),
+            )
+            .optional()?
         else {
             continue;
         };
-        let summary = summary(&binding, &revision.definition);
+        let summary = summary(&binding, &definition);
         if let Some(search) = filter.search
             && !summary.public_name.to_lowercase().contains(search)
             && !summary
@@ -221,9 +239,9 @@ pub(crate) fn visit_visible_tools(
             ctx,
             edition.profile_id,
             &binding,
-            &revision.definition,
+            &definition,
             &mut visibility_cache,
-        )? && visit(summary, revision.definition)?.is_break()
+        )? && visit(summary, definition.input_schema)?.is_break()
         {
             break;
         }

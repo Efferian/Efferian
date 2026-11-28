@@ -30,7 +30,7 @@ use crate::vault::auth::refresh_api;
 
 use super::{UpstreamConfig, read_upstream_config, upstream_id};
 
-const MAX_DISCOVERED_TOOLS: usize = 512;
+pub(crate) const MAX_DISCOVERED_TOOLS: usize = 512;
 const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, ToSchema)]

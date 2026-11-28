@@ -86,6 +86,7 @@ struct MockPeer {
     bootstrap_resumed: CancellationToken,
     bootstrap_status: AtomicU16,
     bootstrap_sse: AtomicBool,
+    bootstrap_notification: AtomicBool,
     fail_initialized: AtomicBool,
     resume_status: AtomicU16,
     large_schema: AtomicBool,
@@ -106,6 +107,7 @@ impl MockPeer {
             bootstrap_resumed: CancellationToken::new(),
             bootstrap_status: AtomicU16::new(0),
             bootstrap_sse: AtomicBool::new(false),
+            bootstrap_notification: AtomicBool::new(false),
             fail_initialized: AtomicBool::new(false),
             resume_status: AtomicU16::new(0),
             large_schema: AtomicBool::new(false),
@@ -197,6 +199,22 @@ async fn mock(
         peer.bootstrap_resumed.cancelled().await;
     }
     let id = &payload["id"];
+    if rpc == "server/discover" && peer.bootstrap_notification.load(Ordering::Acquire) {
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+        if peer.bootstrap_sse.load(Ordering::Acquire) {
+            let complete = response(
+                id,
+                json!({"resultType":"complete", "supportedVersions":[MODERN],
+                "capabilities":{"tools":{}}, "cacheScope":"private", "ttlMs":0}),
+            );
+            return (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {notification}\n\ndata: {complete}\n\n"),
+            )
+                .into_response();
+        }
+        return Json(notification).into_response();
+    }
     if rpc == "server/discover"
         && let Ok(status) = StatusCode::from_u16(peer.bootstrap_status.load(Ordering::Acquire))
     {

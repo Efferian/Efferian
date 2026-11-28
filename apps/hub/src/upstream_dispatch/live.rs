@@ -6,7 +6,7 @@ use efferian_protocol::{
     DiscoveredUpstreamTool, ExecutionId, ToolAnnotations, UpstreamAccountMode,
 };
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, ListToolsRequest,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ListToolsRequest,
     PaginatedRequestParams, ServerResult, Tool,
 };
 use rmcp::service::PeerRequestOptions;
@@ -85,7 +85,7 @@ impl LiveUpstreamDispatcher {
         &self,
         request: InvokeUpstream,
         cancellation: UpstreamCancellation,
-    ) -> Result<Bytes, Failure> {
+    ) -> Result<(CallToolResult, usize), Failure> {
         if cancellation.is_cancelled() {
             return Err(Failure::Unavailable);
         }
@@ -126,20 +126,7 @@ impl LiveUpstreamDispatcher {
         let ServerResult::CallToolResult(result) = response else {
             return Err(Failure::InvalidResponse);
         };
-        let serialize = move || {
-            let bytes = serde_json::to_vec(&result).map_err(|_| Failure::InvalidResponse)?;
-            if bytes.len() > MAX_RESPONSE_BYTES {
-                return Err(Failure::InvalidResponse);
-            }
-            Ok(Bytes::from(bytes))
-        };
-        if tracker.response_bytes() >= SERIALIZE_OFFLOAD_BYTES {
-            tokio::task::spawn_blocking(serialize)
-                .await
-                .map_err(|_| Failure::InvalidResponse)?
-        } else {
-            serialize()
-        }
+        Ok((result, tracker.response_bytes()))
     }
 
     async fn discover_tools(
@@ -265,15 +252,31 @@ impl UpstreamDispatcher for LiveUpstreamDispatcher {
         Box::pin(async move {
             let id = request.execution_id;
             let dispatch_cancellation = cancellation.clone();
-            tokio::select! {
+            let (result, response_bytes) = tokio::select! {
                 biased;
+                result = self.invoke_call(request, dispatch_cancellation) => result?,
                 () = cancellation.cancelled() => {
                     if cancellation.is_execution_cancelled() {
                         self.in_flight.cancel_once(id);
                     }
-                    Err(Failure::Unavailable)
+                    return Err(Failure::Unavailable);
                 }
-                result = self.invoke_call(request, dispatch_cancellation) => result,
+            };
+            // The peer has replied. Graceful shutdown can now drain this
+            // execution through serialization, sealing and the terminal CAS.
+            let serialize = move || {
+                let bytes = serde_json::to_vec(&result).map_err(|_| Failure::InvalidResponse)?;
+                if bytes.len() > MAX_RESPONSE_BYTES {
+                    return Err(Failure::InvalidResponse);
+                }
+                Ok(Bytes::from(bytes))
+            };
+            if response_bytes >= SERIALIZE_OFFLOAD_BYTES {
+                tokio::task::spawn_blocking(serialize)
+                    .await
+                    .map_err(|_| Failure::InvalidResponse)?
+            } else {
+                serialize()
             }
         })
     }

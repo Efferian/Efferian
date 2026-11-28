@@ -1,7 +1,7 @@
 //! Upstream configuration and atomic refresh of its discovery cache.
 
 mod discover;
-pub(crate) use discover::{DiscoveredToolSummary, DiscoveryBudget};
+pub(crate) use discover::{DiscoveredToolSummary, DiscoveryBudget, MAX_DISCOVERED_TOOLS};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

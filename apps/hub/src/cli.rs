@@ -297,7 +297,7 @@ async fn serve_running(
     Ok(())
 }
 
-async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandResult {
+pub(crate) async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandResult {
     let barrier = if writer_healthy {
         app.storage.work_barrier().await
     } else {
@@ -306,7 +306,12 @@ async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandRes
     let can_flush_receipts = writer_healthy && barrier.is_ok();
     tokio::join!(
         drain_dispatcher(app.bridge.shutdown_graceful(can_flush_receipts)),
-        drain_dispatcher(app.upstream.shutdown()),
+        drain_dispatcher(async {
+            tokio::join!(
+                app.upstream.shutdown(),
+                app.execution.wait_upstreams_drained()
+            );
+        }),
     );
     barrier?;
     if writer_healthy {

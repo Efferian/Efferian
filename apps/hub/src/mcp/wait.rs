@@ -31,37 +31,28 @@ pub(super) async fn execution_detail(
     sensitive: Sensitive,
     admission: Option<AdmittedExecution>,
 ) -> Result<ExecutionDetail, ToolFailure> {
-    let mut access = if wait_ms == 0 {
-        None
-    } else {
-        Some(wait_for_result(state, route, ctx, id, wait_ms, admission).await?)
-    };
-    if let Some(access) = access.as_mut() {
-        access.drain(state, route, &ctx.ct).await?;
-    }
+    let mut access = wait_for_result(state, route, ctx, id, wait_ms, admission).await?;
+    access.drain(state, route, &ctx.ct).await?;
     let result = tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
         result = read_view(state, route.caller.clone(), id, sensitive, Some(route.target)) => result,
     };
-    if let Some(access) = access.as_mut() {
-        access.drain(state, route, &ctx.ct).await?;
-    }
+    access.drain(state, route, &ctx.ct).await?;
     let (_, view) = result.map_err(|error| {
-        if access.is_some() {
+        if wait_ms > 0 {
             view_failure(error)
         } else {
             ApiError::from(error).into()
         }
     })?;
+    access.version = access.version.max(view.route_version.ok_or_else(internal)?);
     let detail = tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
         result = render_detail(state, view) => result?,
     };
-    if let Some(access) = access.as_mut() {
-        access.drain(state, route, &ctx.ct).await?;
-    }
+    access.drain(state, route, &ctx.ct).await?;
     Ok(detail)
 }
 
@@ -97,6 +88,9 @@ async fn wait_for_result(
             None,
         ),
     };
+    if wait_ms == 0 {
+        return Ok(access);
+    }
     let Some(_permit) = state.execution.reserve_waiter(route.caller.0.principal_id) else {
         return Ok(access);
     };

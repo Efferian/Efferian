@@ -18,6 +18,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde_json::{Value, json};
 
+use crate::catalog::upstreams::MAX_DISCOVERED_TOOLS;
 use crate::egress::{EgressClient, EgressError};
 
 use super::pool::{Generation, PhysicalSlot};
@@ -492,6 +493,13 @@ impl Client {
             }
             resume.tracker.received(raw.len());
         } else {
+            // A single JSON body is complete; only SSE can carry more frames.
+            if !matches!(
+                json,
+                ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
+            ) {
+                return Err(invalid());
+            }
             validate_bootstrap(&mut json, &request.id)?;
         }
         Ok(Post::Json(json, session))
@@ -507,7 +515,7 @@ impl Client {
                 match &response.result {
                     ServerResult::CallToolResult(_) if self.discover.is_none() => Ok(true),
                     ServerResult::ListToolsResult(result) if self.discover.is_some() => {
-                        if result.tools.len() > 512
+                        if result.tools.len() > MAX_DISCOVERED_TOOLS
                             || result.tools.iter().any(|tool| {
                                 mcp_headers::validate(&Value::Object((*tool.input_schema).clone()))
                                     .is_err()

@@ -2,6 +2,58 @@ use super::*;
 use crate::storage::{PriorityKind, WriteTxError};
 
 #[tokio::test]
+async fn nonwaiting_get_and_terminal_replay_observe_expiry_during_result_open() -> TestResult {
+    use crate::storage::StorageClock;
+    let fixture = Fixture::start(true, "none").await?;
+    let request_id = RequestId::new();
+    let original = json!({"handle":"remote", "request_id":request_id});
+    let done = fixture
+        .call_json(
+            &fixture.hub.admin_token,
+            "efferian_invoke",
+            original.clone(),
+        )
+        .await?;
+    let execution_id = &done["result"]["_meta"]["efferian/execution_id"];
+    assert!(execution_id.is_string(), "{done}");
+    for (tool, args) in [
+        (
+            "efferian_execution_get",
+            json!({"execution_id":execution_id,"wait_ms":0}),
+        ),
+        ("efferian_invoke", original),
+    ] {
+        let expiry = fixture.hub.clock.wall_now_ms() + 60000;
+        let (status, minted) = fixture.hub.request_admin(Method::POST, "/v1/tokens", Some(json!({
+             "principal_id":fixture.hub.admin_id,"label":"short-lived","expires_at_ms":expiry
+        }))).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        *fixture
+            .hub
+            .state
+            .vault
+            .before_result_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate.clone());
+        let response = tokio::spawn(
+            fixture
+                .call(minted["token"].as_str().ok_or("missing token")?, tool, args)
+                .send(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), gate.wait()).await?;
+        fixture.hub.clock.set(expiry);
+        gate.wait().await;
+        let reply: Value = response.await??.json().await?;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert!(reply.get("result").is_none());
+    }
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn abandoned_discovery_releases_the_only_slot_on_either_side_of_handoff() -> TestResult {
     let fixture = Fixture::start_with_capacity(false, "none", Some(1)).await?;
     let discover = || {

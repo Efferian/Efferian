@@ -476,8 +476,8 @@ async fn await_slot(
                 return Err(Failure::Unavailable);
             }
             if !state.physical.contains_key(&reservation.id) {
-                let slot = state.occupy(generation);
-                return Ok(slot);
+                state.reserved_drains.remove(&reservation.id);
+                return Ok(state.occupy(generation));
             }
         }
         changed.await;

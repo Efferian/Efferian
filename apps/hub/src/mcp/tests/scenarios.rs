@@ -739,6 +739,39 @@ async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_rejects_bad
 }
 
 #[tokio::test]
+async fn bootstrap_notification_can_only_precede_a_response_on_an_open_stream() -> TestResult {
+    for streamed in [false, true] {
+        let fixture = Fixture::start(true, "none").await?;
+        fixture
+            .peer
+            .bootstrap_notification
+            .store(true, Ordering::Release);
+        fixture
+            .peer
+            .bootstrap_sse
+            .store(streamed, Ordering::Release);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.call_json(&fixture.hub.admin_token, "remote", json!({})),
+        )
+        .await??;
+        assert_eq!(fixture.peer.requests("initialize").len(), 0);
+        if streamed {
+            assert_eq!(reply["result"]["content"][1]["data"], PNG, "{reply}");
+            assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+        } else {
+            assert_eq!(
+                reply["result"]["structuredContent"]["state"], "failed",
+                "{reply}"
+            );
+            assert!(fixture.peer.requests("tools/call").is_empty());
+        }
+        fixture.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bootstrap_errors_and_notification_acknowledgements_respect_the_request_kind() -> TestResult
 {
     for (sse, reject_ack) in [(false, false), (true, false), (false, true)] {

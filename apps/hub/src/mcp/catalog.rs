@@ -1,7 +1,8 @@
 use std::{ops::ControlFlow, sync::OnceLock};
 
 use efferian_protocol::{
-    DiscoveryMode, ExecutionMode, RESERVED_CONTROL_TOOL_NAMES, validate_public_tool_name,
+    DEFAULT_MCP_EXECUTION_GET_WAIT_MS, DiscoveryMode, ExecutionMode, MAX_WAIT_MS,
+    RESERVED_CONTROL_TOOL_NAMES, validate_public_tool_name,
 };
 use rmcp::model::{CacheScope, ListToolsResult, Tool, ToolAnnotations};
 use serde::Serialize;
@@ -70,10 +71,10 @@ pub(super) async fn list(
                 CatalogFilter {
                     after,
                     search: None,
-                    direct: true,
+                    direct_tools_with_schema: true,
                 },
-                |summary, definition| {
-                    let mut schema = definition.input_schema.ok_or_else(ApiError::internal)?;
+                |summary, schema| {
+                    let mut schema = schema.ok_or_else(ApiError::internal)?;
                     strip_routing_hints(&mut schema);
                     let Value::Object(schema) = schema else {
                         return Err(ApiError::internal());
@@ -139,7 +140,7 @@ pub(super) async fn search(
                 CatalogFilter {
                     after: None,
                     search: query.as_deref(),
-                    direct: false,
+                    direct_tools_with_schema: false,
                 },
                 |summary, _| {
                     items.push(SearchItem {
@@ -229,12 +230,12 @@ fn controls() -> &'static [Tool; 5] {
                 "type":"object", "additionalProperties":false, "required":["handle"], "properties":{
                     "handle":{"type":"string"}, "arguments":{"type":"object"}, "target":{"type":"string","description":"Node name or ID"},
                     "request_id":{"type":"string","description":"Optional idempotency key supplied by the client (UUIDv7)"},
-                    "wait_ms":{"type":"integer","minimum":0,"maximum":25000}
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS}
                 }
             }), ToolAnnotations::from_raw(None, Some(false), None, None, None)),
             control(get, "Wait for an execution and read its result if authorized.", json!({
                 "type":"object", "additionalProperties":false, "required":["execution_id"], "properties":{
-                    "execution_id":{"type":"string"}, "wait_ms":{"type":"integer","minimum":0,"maximum":25000,"default":20000},
+                    "execution_id":{"type":"string"}, "wait_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS,"default":DEFAULT_MCP_EXECUTION_GET_WAIT_MS},
                     "sensitive":{"type":"boolean","default":true,"description":"Include the result when authorized. Use false for metadata only."}
                 }
             }), read),
