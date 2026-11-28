@@ -182,6 +182,10 @@ async fn production_bridge_actions_and_recovery() {
         })
     };
 
+    let other_hosts = ssh_root.join("other-known");
+    fs::write(&other_hosts, []).unwrap();
+    let mut untrusted_host = remote.clone();
+    untrusted_host["known_hosts_file"] = json!(other_hosts);
     let mut forbidden_ssh = remote.clone();
     forbidden_ssh["known_hosts_file"] = json!(ssh_root.join("bad%known"));
     forbidden_ssh["target_selector"] = json!({"kind":"fixed","node_ids":[node_id]});
@@ -201,6 +205,7 @@ async fn production_bridge_actions_and_recovery() {
         ("command", command),
         ("script", script),
         ("ssh", remote),
+        ("ssh-untrusted", untrusted_host),
         (
             "detached",
             shell(
@@ -246,6 +251,11 @@ async fn production_bridge_actions_and_recovery() {
     assert_eq!(result["result"]["stderr"], "command-stderr");
     assert_result(&hub, "script", "script-output").await;
     assert_result(&hub, "ssh", "two words and a 'quote'").await;
+    let untrusted = start(&hub, invocation("ssh-untrusted")).await;
+    let untrusted = hub.result(&untrusted).await;
+    assert_eq!(untrusted["state"], "failed", "{untrusted}");
+    assert_eq!(untrusted["summary"]["exit_code"], 255);
+
     let before = Instant::now();
     let detached = assert_result(&hub, "detached", "leader-exited").await;
     assert!(before.elapsed() < Duration::from_secs(2));
@@ -263,32 +273,41 @@ async fn production_bridge_actions_and_recovery() {
             .count(),
         0
     );
-    let evaluated = Command::new("ssh")
-        .args([
-            "-G",
-            "-F",
-            "/dev/null",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "IdentityAgent=none",
-            "-o",
-            "IdentityFile=/nonexistent/key",
-            "localhost",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    assert!(evaluated.status.success());
-    let config = String::from_utf8(evaluated.stdout).unwrap();
-    assert_eq!(
-        config
-            .lines()
-            .filter(|line| line.starts_with("identityfile "))
-            .collect::<Vec<_>>(),
-        ["identityfile /nonexistent/key"]
-    );
+    for known in [&ssh.known, &other_hosts] {
+        let evaluated = Command::new("ssh")
+            .args([
+                "-G",
+                "-F",
+                "/dev/null",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "IdentityFile=/nonexistent/key",
+                "-o",
+                &format!("UserKnownHostsFile={}", known.display()),
+                "localhost",
+            ])
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(evaluated.status.success());
+        let config = String::from_utf8(evaluated.stdout).unwrap();
+        assert_eq!(
+            config
+                .lines()
+                .filter(|line| line.starts_with("identityfile "))
+                .collect::<Vec<_>>(),
+            ["identityfile /nonexistent/key"]
+        );
+        assert!(
+            config
+                .lines()
+                .any(|line| line == format!("userknownhostsfile {}", known.display()))
+        );
+    }
     let full = assert_result(&hub, "http", "body").await;
     assert_eq!(full["summary"]["http_status"], 404);
     assert_eq!(full["result_truncated"], false, "{full}");
@@ -463,7 +482,11 @@ async fn production_bridge_actions_and_recovery() {
 
     proxy.set(Mode::Forbidden);
     hub.live(node_id, "offline").await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    wait_for_node_log(
+        &fixture,
+        "Node bridge connection: Hub request failed (HTTP 403)",
+    )
+    .await;
     assert!(node.try_wait().unwrap().is_none());
     proxy.set(Mode::Pass);
     hub.live(node_id, "ready").await;
@@ -657,10 +680,10 @@ async fn verify_active_revocation(
         let mut node = support::start_node(fixture, work, ssh_root, Some(&proxy.ca));
         hub.live(node_id, "ready").await;
         fs::remove_file(work.join("long-started")).unwrap();
-        start(hub, invocation("run-long")).await;
+        let process_execution = start(hub, invocation("run-long")).await;
         support::wait_for(|| work.join("long-started").is_file()).await;
         let pid = fs::read_to_string(work.join("long-pid")).unwrap();
-        start(hub, invocation("http-stalled")).await;
+        let http_execution = start(hub, invocation("http-stalled")).await;
         let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(2), stalled_http.accept())
             .await
             .unwrap()
@@ -758,6 +781,13 @@ async fn verify_active_revocation(
                 || read.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
         );
         assert!(efferian_node::storage::LockedState::acquire(&state, false).is_ok());
+        if !matches!(route, RevocationRoute::HttpManagerDisabled) {
+            for id in [&process_execution, &http_execution] {
+                let terminal = hub.result(id).await;
+                assert_eq!(terminal["state"], "unknown", "{terminal}");
+                assert_eq!(terminal["summary"]["effect_may_have_occurred"], true);
+            }
+        }
     }
 }
 

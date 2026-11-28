@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Error, hub::Socket};
+use crate::{Error, executor::Stop, hub::Socket};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const READ_IDLE: Duration = Duration::from_secs(30);
@@ -44,7 +44,7 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub fn start(socket: Socket, capacity: usize) -> Self {
+    pub fn start(socket: Socket, capacity: usize, stop: watch::Sender<Stop>) -> Self {
         let (outbound, outgoing) = mpsc::channel(capacity);
         let (incoming, inbound) = mpsc::channel(capacity);
         let (ended, end) = watch::channel(None);
@@ -64,6 +64,9 @@ impl Link {
                     return;
                 }
             };
+            if end == End::Revoked {
+                stop.send_replace(Stop::Revoked);
+            }
             ended.send_replace(Some(end));
             if let Some(code) = code {
                 close_from_reader.send_replace(Some(code));

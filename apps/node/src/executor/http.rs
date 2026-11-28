@@ -59,23 +59,6 @@ fn validate_answers(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mixed_and_empty_dns_answers_are_rejected_as_a_whole()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?;
-        let permitted = "127.0.0.1:0".parse()?;
-        let denied = "127.0.0.2:0".parse()?;
-        assert!(validate_answers(&[permitted], &policy).is_ok());
-        assert!(validate_answers(&[], &policy).is_err());
-        assert!(validate_answers(&[permitted, denied], &policy).is_err());
-        Ok(())
-    }
-}
-
 pub(super) fn request(
     client: &reqwest::Client,
     request: ExecuteReqPayload,
@@ -142,6 +125,7 @@ pub(super) async fn run(
     runtime: Duration,
     output_limit: usize,
     mut stop: watch::Receiver<Stop>,
+    mut control: watch::Receiver<Stop>,
 ) -> Completed {
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(id, error_codes::NODE_HTTP_CONNECT_FAILED, false);
@@ -149,7 +133,7 @@ pub(super) async fn run(
     let mut capture = Capture::new(output_limit);
     let mut result = tokio::select! {
         biased;
-        signal = stopped(&mut stop) => Completed::stopped(id, signal),
+        signal = stopped(&mut stop, &mut control) => Completed::stopped(id, signal),
         () = deadline(start, runtime) => Completed::timed_out(id),
         result = send(client, request, id, &mut capture) => result,
     };
@@ -197,5 +181,21 @@ fn request_failed(id: ExecutionId, error: &reqwest::Error) -> Completed {
         Completed::failure(id, error_codes::NODE_HTTP_CONNECT_FAILED, false)
     } else {
         Completed::failure(id, error_codes::NODE_HTTP_REQUEST_FAILED, true)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_and_empty_dns_answers_are_rejected_as_a_whole()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?;
+        let permitted = "127.0.0.1:0".parse()?;
+        let denied = "127.0.0.2:0".parse()?;
+        assert!(validate_answers(&[permitted], &policy).is_ok());
+        assert!(validate_answers(&[], &policy).is_err());
+        assert!(validate_answers(&[permitted, denied], &policy).is_err());
+        Ok(())
     }
 }

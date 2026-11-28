@@ -228,7 +228,11 @@ pub(super) async fn run(
     runtime: Duration,
     output_limit: usize,
     mut stop: watch::Receiver<Stop>,
+    mut control: watch::Receiver<Stop>,
 ) -> Completed {
+    if *control.borrow() != Stop::Running {
+        return Completed::stopped(id, *control.borrow());
+    }
     if *stop.borrow() != Stop::Running {
         return Completed::stopped(id, *stop.borrow());
     }
@@ -247,20 +251,20 @@ pub(super) async fn run(
         let lifecycle = async {
             tokio::select! {
                 biased;
-                signal = stopped(&mut stop) => {
+                signal = stopped(&mut stop, &mut control) => {
                     let grace = if signal == Stop::Revoked { Duration::ZERO } else { GRACE };
-                    terminate(&mut handle, grace, &mut stop).await;
+                    terminate(&mut handle, grace, &mut control).await;
                     Completed::stopped(id, signal)
                 }
                 () = deadline(start, runtime) => {
-                    terminate(&mut handle, GRACE, &mut stop).await;
+                    terminate(&mut handle, GRACE, &mut control).await;
                     Completed::timed_out(id)
                 }
                 status = handle.wait_and_cleanup() => {
                     match status {
                         Ok(status) => exit_result(id, status.code()),
                         Err(_) => {
-                            terminate(&mut handle, Duration::ZERO, &mut stop).await;
+                            terminate(&mut handle, Duration::ZERO, &mut control).await;
                             Completed::new(id, TerminalExecutionState::Unknown, true, Some(error_codes::NODE_SPAWN_FAILED))
                         }
                     }

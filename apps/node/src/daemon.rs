@@ -41,13 +41,20 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let (shutdown, stopping) = watch::channel(false);
+    let (control, _) = watch::channel(Stop::Running);
+    let signal_control = control.clone();
     let signals = SignalTask(tokio::spawn(async move {
         tokio::select! {
             _ = terminate.recv() => {},
             _ = interrupt.recv() => {},
         }
-        shutdown.send_replace(true);
+        signal_control.send_if_modified(|state| {
+            if *state != Stop::Running {
+                return false;
+            }
+            *state = Stop::Shutdown;
+            true
+        });
     }));
     let state = LockedState::acquire(&settings.state_dir, false)?;
     let identity = storage::inspect(&state, settings.max_page_count)?;
@@ -73,7 +80,7 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
         Err(error)
     } else {
         Runtime::new(&store, executor, concurrency)
-            .run(&hub, stopping)
+            .run(&hub, control)
             .await
     };
     let checkpoint = store.close().await;
@@ -138,43 +145,51 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    async fn run(mut self, hub: &Hub, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
+    async fn run(mut self, hub: &Hub, control: watch::Sender<Stop>) -> Result<(), Error> {
+        let mut stop = control.subscribe();
         let mut backoff = INITIAL_BACKOFF;
         loop {
             let connected = self.while_offline(hub.connect(), &mut stop).await;
             let mut link = match connected {
-                None => return self.shutdown(None).await,
-                Some(Err(Error::Revoked)) => return self.revoke().await,
+                None => return self.stop_offline(&control).await,
+                Some(Err(Error::Revoked)) => return self.revoke(&control).await,
                 Some(Err(error)) => {
                     eprintln!("Node bridge connection: {error}");
                     if self.backoff(backoff, &mut stop).await {
-                        return self.shutdown(None).await;
+                        return self.stop_offline(&control).await;
                     }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
-                Some(Ok(socket)) => Link::start(socket, (self.concurrency * 2).max(16) + 8),
+                Some(Ok(socket)) => {
+                    Link::start(socket, (self.concurrency * 2).max(16) + 8, control.clone())
+                }
             };
             let connected_at = Instant::now();
             let mut epoch = None;
             let mut window = Window::default();
-            let status = self
-                .connected(hub, &mut link, &mut stop, &mut epoch, &mut window)
-                .await;
+            // A terminal shutdown can interrupt any awaited database reply.
+            // Once queued, a storage operation owns its metadata and can finish
+            // independently while executor cleanup and the WS flush proceed.
+            let status = tokio::select! {
+                biased;
+                status = control_end(&mut stop) => status,
+                status = self.connected(hub, &mut link, &control, &mut epoch, &mut window) => status,
+            };
             match status {
                 SessionEnd::Shutdown => {
                     return self
                         .shutdown(epoch.map(|epoch| (link, epoch, window)))
                         .await;
                 }
-                SessionEnd::Revoked => return self.revoke().await,
+                SessionEnd::Revoked => return self.revoke(&control).await,
                 SessionEnd::Reconnect => {
                     drop(link);
                     if connected_at.elapsed() >= ACK_TIMEOUT {
                         backoff = INITIAL_BACKOFF;
                     }
                     if self.backoff(backoff, &mut stop).await {
-                        return self.shutdown(None).await;
+                        return self.stop_offline(&control).await;
                     }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
@@ -185,9 +200,9 @@ impl<'a> Runtime<'a> {
     async fn while_offline<T>(
         &mut self,
         op: impl Future<Output = T>,
-        stop: &mut watch::Receiver<bool>,
+        stop: &mut watch::Receiver<Stop>,
     ) -> Option<T> {
-        if *stop.borrow() {
+        if *stop.borrow() != Stop::Running {
             return None;
         }
         tokio::pin!(op);
@@ -195,14 +210,14 @@ impl<'a> Runtime<'a> {
             tokio::select! {
                 biased;
                 result = &mut op => return Some(result),
-                () = shutdown_requested(stop) => return None,
+                _ = control_end(stop) => return None,
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
                 _ = self.gc.tick() => self.collect().await,
             }
         }
     }
 
-    async fn backoff(&mut self, backoff: Duration, stop: &mut watch::Receiver<bool>) -> bool {
+    async fn backoff(&mut self, backoff: Duration, stop: &mut watch::Receiver<Stop>) -> bool {
         let max = backoff.as_millis() as u64;
         let mut random = [0; 8];
         let delay = if getrandom::fill(&mut random).is_ok() {
@@ -219,7 +234,7 @@ impl<'a> Runtime<'a> {
         &mut self,
         hub: &Hub,
         link: &mut Link,
-        stop: &mut watch::Receiver<bool>,
+        control: &watch::Sender<Stop>,
         epoch: &mut Option<u64>,
         window: &mut Window,
     ) -> SessionEnd {
@@ -230,7 +245,7 @@ impl<'a> Runtime<'a> {
                 end = Link::ended(&mut link_end) => Err(end),
                 frame = link.inbound.recv() => frame.map(|frame| frame.frame).ok_or(End::Reconnect),
             }
-        }), stop).await;
+        }), &mut control.subscribe()).await;
         let hello = match first {
             None if link.outcome() == Some(End::Revoked) => return SessionEnd::Revoked,
             None => return SessionEnd::Shutdown,
@@ -279,13 +294,13 @@ impl<'a> Runtime<'a> {
         }
         *epoch = Some(current);
         window.snapshot = Some(snapshot);
-        self.session(link, stop, current, window).await
+        self.session(link, control, current, window).await
     }
 
     async fn session(
         &mut self,
         link: &mut Link,
-        stop: &mut watch::Receiver<bool>,
+        control: &watch::Sender<Stop>,
         epoch: u64,
         window: &mut Window,
     ) -> SessionEnd {
@@ -293,9 +308,6 @@ impl<'a> Runtime<'a> {
         loop {
             if let Some(end) = link.outcome() {
                 return end.into();
-            }
-            if *stop.borrow() {
-                return SessionEnd::Shutdown;
             }
             if let Err(error) = self.pump(link, epoch, window, true).await {
                 eprintln!("Node receipt delivery failed: {error}");
@@ -305,7 +317,6 @@ impl<'a> Runtime<'a> {
             tokio::select! {
                 biased;
                 end = Link::ended(&mut end) => return end.into(),
-                () = shutdown_requested(stop) => return SessionEnd::Shutdown,
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
                         eprintln!("Node ReceiptAck timed out for execution {id}");
@@ -318,7 +329,7 @@ impl<'a> Runtime<'a> {
                         link.close(link::EPOCH_MISMATCH).await;
                         return SessionEnd::Reconnect;
                     }
-                    if let Err(error) = self.handle(link, epoch, window, received.frame.message, stop).await {
+                    if let Err(error) = self.handle(link, epoch, window, received.frame.message, control).await {
                         eprintln!("Node bridge input could not be applied: {error}");
                         return link.outcome().unwrap_or(End::Reconnect).into();
                     }
@@ -335,7 +346,7 @@ impl<'a> Runtime<'a> {
         epoch: u64,
         window: &mut Window,
         message: BridgeMessage,
-        shutdown: &watch::Receiver<bool>,
+        control: &watch::Sender<Stop>,
     ) -> Result<(), Error> {
         match message {
             BridgeMessage::ReceiptAck(ack) => self.acknowledge(window, ack).await,
@@ -346,7 +357,7 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             BridgeMessage::ExecuteReq(request) if window.snapshot.is_none() => {
-                self.execute(link, epoch, request, shutdown).await
+                self.execute(link, epoch, request, control).await
             }
             _ => Err(Error::Invalid("unexpected bridge message")),
         }
@@ -357,7 +368,7 @@ impl<'a> Runtime<'a> {
         link: &Link,
         epoch: u64,
         request: ExecuteReqPayload,
-        shutdown: &watch::Receiver<bool>,
+        control: &watch::Sender<Stop>,
     ) -> Result<(), Error> {
         let id = request.execution_id;
         if let Some(active) = self.active.get(&id) {
@@ -375,7 +386,7 @@ impl<'a> Runtime<'a> {
             Ok(false) => {}
             Err(_) => return self.reject(id, error_codes::NODE_STORAGE_ERROR),
         }
-        if *shutdown.borrow() || link.outcome().is_some() {
+        if *control.borrow() != Stop::Running || link.outcome().is_some() {
             return Ok(());
         }
         if let Err(code) = self.executor.validate(&request) {
@@ -410,14 +421,7 @@ impl<'a> Runtime<'a> {
             );
             return Err(error);
         }
-        let initial = if link.outcome() == Some(End::Revoked) {
-            Stop::Revoked
-        } else if *shutdown.borrow() {
-            Stop::Shutdown
-        } else {
-            Stop::Running
-        };
-        let (stop, receiver) = watch::channel(initial);
+        let (stop, receiver) = watch::channel(Stop::Running);
         self.active.insert(
             id,
             Active {
@@ -425,7 +429,7 @@ impl<'a> Runtime<'a> {
                 stop,
             },
         );
-        self.jobs.spawn(prepared.run(receiver));
+        self.jobs.spawn(prepared.run(receiver, control.subscribe()));
         Ok(())
     }
 
@@ -553,14 +557,22 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    async fn revoke(mut self) -> Result<(), Error> {
-        self.signal_jobs(Stop::Revoked);
+    async fn stop_offline(self, control: &watch::Sender<Stop>) -> Result<(), Error> {
+        let state = *control.borrow();
+        if state == Stop::Revoked {
+            self.revoke(control).await
+        } else {
+            self.shutdown(None).await
+        }
+    }
+
+    async fn revoke(mut self, control: &watch::Sender<Stop>) -> Result<(), Error> {
+        control.send_replace(Stop::Revoked);
         while self.jobs.join_next().await.is_some() {}
         Err(Error::Revoked)
     }
 
     async fn shutdown(mut self, connection: Option<(Link, u64, Window)>) -> Result<(), Error> {
-        self.signal_jobs(Stop::Shutdown);
         for (&id, active) in &self.active {
             self.pending.insert(
                 Completed::new(
@@ -610,16 +622,9 @@ impl<'a> Runtime<'a> {
             link.close(CloseCode::Away).await;
         }
         if link.outcome() == Some(End::Revoked) {
-            self.signal_jobs(Stop::Revoked);
             return Err(Error::Revoked);
         }
         Ok(())
-    }
-
-    fn signal_jobs(&self, stop: Stop) {
-        for active in self.active.values() {
-            active.stop.send_replace(stop);
-        }
     }
 
     async fn flush(
@@ -647,8 +652,13 @@ impl<'a> Runtime<'a> {
     }
 }
 
-async fn shutdown_requested(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stopping| *stopping).await;
+async fn control_end(stop: &mut watch::Receiver<Stop>) -> SessionEnd {
+    let state = stop.wait_for(|state| *state != Stop::Running).await;
+    if state.is_ok_and(|state| *state == Stop::Revoked) {
+        SessionEnd::Revoked
+    } else {
+        SessionEnd::Shutdown
+    }
 }
 
 fn ack_execute(link: &Link, epoch: u64, id: ExecutionId, started_at_ms: i64) -> Result<(), Error> {

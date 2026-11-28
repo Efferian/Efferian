@@ -112,10 +112,22 @@ impl Executor {
 }
 
 impl Prepared {
-    pub async fn run(self, stop: watch::Receiver<Stop>) -> Completed {
+    pub async fn run(
+        self,
+        stop: watch::Receiver<Stop>,
+        control: watch::Receiver<Stop>,
+    ) -> Completed {
         match self.operation {
             Operation::Process(process) => {
-                process::run(*process, self.id, self.runtime, self.output_limit, stop).await
+                process::run(
+                    *process,
+                    self.id,
+                    self.runtime,
+                    self.output_limit,
+                    stop,
+                    control,
+                )
+                .await
             }
             Operation::Http(client, request) => {
                 http::run(
@@ -125,6 +137,7 @@ impl Prepared {
                     self.runtime,
                     self.output_limit,
                     stop,
+                    control,
                 )
                 .await
             }
@@ -254,7 +267,15 @@ impl Capture {
     }
 }
 
-async fn stopped(stop: &mut watch::Receiver<Stop>) -> Stop {
+async fn stopped(stop: &mut watch::Receiver<Stop>, control: &mut watch::Receiver<Stop>) -> Stop {
+    tokio::select! {
+        biased;
+        state = stop_reason(control) => state,
+        state = stop_reason(stop) => state,
+    }
+}
+
+async fn stop_reason(stop: &mut watch::Receiver<Stop>) -> Stop {
     stop.wait_for(|signal| *signal != Stop::Running)
         .await
         .map_or(Stop::Shutdown, |signal| *signal)

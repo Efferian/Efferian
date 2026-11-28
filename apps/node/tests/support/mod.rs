@@ -650,7 +650,7 @@ impl Ssh {
             .local_addr()
             .unwrap()
             .port();
-        let known = dir.join("known");
+        let known = dir.join("known-é");
         let public = fs::read_to_string(host.with_extension("pub")).unwrap();
         fs::write(&known, format!("[127.0.0.1]:{port} {public}")).unwrap();
         let config = dir.join("sshd_config");

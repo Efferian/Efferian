@@ -684,7 +684,7 @@ async fn cancellation_backlog_from_larger_hub_cap_replays_before_ready() -> Test
 #[tokio::test]
 async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission() -> TestResult {
     let fixture = Fixture::start().await?;
-    let (_, token) = fixture.enrollment("limited").await?;
+    let (node, token) = fixture.enrollment("limited").await?;
     let (_, other) = fixture.enrollment("independent").await?;
     let permits = Arc::clone(&fixture.live.shared.handshakes)
         .acquire_many_owned(128)
@@ -692,6 +692,22 @@ async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission
     let unauthenticated =
         tokio::time::timeout(Duration::from_secs(1), fixture.upgrade("invalid")).await??;
     assert!(matches!(unauthenticated, Err(StatusCode::UNAUTHORIZED)));
+    assert!(fixture.live.shared.registry().reconnect.is_empty());
+    let epoch: u64 = fixture
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT session_epoch FROM nodes WHERE node_id=?1",
+                [node.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(epoch, 0);
+
     let before = Instant::now();
     assert!(matches!(
         fixture.upgrade(&token).await?,
@@ -715,5 +731,147 @@ async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission
     assert_eq!((upgraded, limited), (4, 1));
     let mut healthy = fixture.connect(&other).await?;
     assert!(hello(&mut healthy).await?.session_epoch > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_shutdown_closes_live_socket_without_a_disconnect_event() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (node, token) = fixture.enrollment("shutdown-live").await?;
+    let mut socket = fixture.connect(&token).await?;
+    let epoch = hello(&mut socket).await?.session_epoch;
+    roster(&mut socket, epoch, vec![]).await?;
+    send(
+        &mut socket,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, epoch).await?;
+
+    fixture.live.begin_shutdown();
+    let closing = fixture.live.shutdown_graceful(true);
+    let ((), code) = tokio::join!(closing, close_code(&mut socket));
+    assert_eq!(code?, CLOSE_AWAY);
+    assert!(fixture.live.shared.registry().sockets.is_empty());
+    assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Offline);
+    fixture.hub.state.storage.work_barrier().await?;
+    let disconnects: i64 = fixture
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM events WHERE kind='node.disconnected' AND node_id=?1",
+                [node.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(disconnects, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_overload_closes_the_socket_without_acknowledging_uncommitted_work() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (node, token) = fixture.enrollment("receipt-overload").await?;
+    fixture.tool(node).await?;
+    let mut socket = fixture.connect(&token).await?;
+    let epoch = hello(&mut socket).await?.session_epoch;
+    roster(&mut socket, epoch, vec![]).await?;
+    send(
+        &mut socket,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, epoch).await?;
+    let id: ExecutionId = serde_json::from_value(
+        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
+    )?;
+    assert!(
+        matches!(data(&mut socket).await?.message, BridgeMessage::ExecuteReq(req) if req.execution_id == id)
+    );
+
+    let storage = fixture.hub.state.storage.clone();
+    let (entered, started) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let writer = tokio::spawn(async move {
+        storage
+            .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
+                let _ = entered.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(4));
+                Ok(())
+            })
+            .await
+    });
+    started.await?;
+    let storage = &fixture.hub.state.storage;
+    let mut queued = Vec::new();
+    for _ in 0..256 {
+        let mut work = Box::pin(storage.execute_work(0, |_| Ok::<_, WriteTxError<Infallible>>(())));
+        assert!(poll!(work.as_mut()).is_pending());
+        queued.push(work);
+    }
+    let BridgeMessage::ExecuteRes(mut receipt) = terminal(id) else {
+        return Err("expected receipt fixture".into());
+    };
+    receipt.stdout_b64 = None;
+    send(&mut socket, epoch, BridgeMessage::ExecuteRes(receipt)).await?;
+    let code = close_code(&mut socket).await?;
+    release.send(())?;
+    writer.await??;
+    assert_eq!(code, CLOSE_OVERLOAD);
+    assert_eq!(fixture.state(id).await?["state"], "accepted");
+    drop(queued);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_for_a_settled_execution_survives_deletion_of_its_revision() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (node, token) = fixture.enrollment("retired-revision").await?;
+    fixture.tool(node).await?;
+    let mut old = fixture.connect(&token).await?;
+    let epoch = hello(&mut old).await?.session_epoch;
+    roster(&mut old, epoch, vec![]).await?;
+    send(
+        &mut old,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, epoch).await?;
+    let id: ExecutionId = serde_json::from_value(
+        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
+    )?;
+    assert!(
+        matches!(data(&mut old).await?.message, BridgeMessage::ExecuteReq(req) if req.execution_id == id)
+    );
+
+    let mut current = fixture.connect(&token).await?;
+    let next_epoch = hello(&mut current).await?.session_epoch;
+    roster(&mut current, next_epoch, vec![]).await?;
+    send(
+        &mut current,
+        next_epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, next_epoch).await?;
+    let settled = fixture.state(id).await?;
+    assert_eq!(settled["state"], "unknown");
+    let (status, _) = fixture
+        .hub
+        .request_admin(Method::DELETE, "/v1/tools/echo", None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    send(&mut current, next_epoch, terminal(id)).await?;
+    let ack = data(&mut current).await?;
+    assert!(matches!(ack.message, BridgeMessage::ReceiptAck(ack) if ack.execution_ids == [id]));
+    assert_eq!(fixture.state(id).await?, settled);
     Ok(())
 }
