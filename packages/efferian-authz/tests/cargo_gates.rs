@@ -374,24 +374,33 @@ fn gate_banned_crates() -> Result {
 
 #[test]
 fn gate_sqlite_hygiene() -> Result {
-    run_hub_gate("gate_sqlite_hygiene")
+    run_component_gate(HUB, "gate_sqlite_hygiene")?;
+    run_component_gate(NODE, "gate_sqlite_hygiene")
 }
 
 #[test]
 fn gate_openapi_drift() -> Result {
-    run_hub_gate("gate_openapi_drift")
+    run_component_gate(HUB, "gate_openapi_drift")
 }
 
-fn run_hub_gate(name: &str) -> Result {
+fn run_component_gate(component: &str, name: &str) -> Result {
     let output = Command::new(env!("CARGO"))
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(["test", "-p", HUB, "--test", name, "--locked", "--offline"])
+        .args([
+            "test",
+            "-p",
+            component,
+            "--test",
+            name,
+            "--locked",
+            "--offline",
+        ])
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(
-            "Hub {name} gate failed ({}):\n{stdout}\n{stderr}",
+            "{component} {name} gate failed ({}):\n{stdout}\n{stderr}",
             output.status
         )
         .into());
@@ -404,7 +413,9 @@ fn run_hub_gate(name: &str) -> Result {
         })
         .unwrap_or(0);
     if passed == 0 {
-        return Err(format!("Hub {name} gate executed zero tests:\n{stdout}\n{stderr}").into());
+        return Err(
+            format!("{component} {name} gate executed zero tests:\n{stdout}\n{stderr}").into(),
+        );
     }
     Ok(())
 }

@@ -205,6 +205,7 @@ fn invalid_urls_credentials_and_pem_are_redacted() -> TestResult {
         "http://127.0.0.1:0",
         "https://name:password@hub.test",
         "https://hub.test/a//",
+        "https://hub.test/a//b",
         "https://hub.test/#password",
         "https://hub.test/?q=password",
         "https://hub.test\\@other.test",

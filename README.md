@@ -14,7 +14,7 @@ make test
 make build
 ```
 
-The first setup needs network access to fetch the engine, container image and locked Cargo dependencies. After setup, checks, tests and builds run in gcc-only Rust containers with networking disabled. A disconnected runner needs the pinned engine, images and Cargo cache staged in advance. The checkout owns one root `Cargo.lock` and a shared `target/` directory.
+The first setup needs network access to fetch the engine, prepare the Rust and OpenSSH test images, and cache locked Cargo dependencies. After setup, checks, tests and builds run with networking disabled. A disconnected runner needs the engine, both images and the Cargo cache staged in advance. The checkout owns one root `Cargo.lock` and a shared `target/` directory.
 
 DevKit builds each application separately so Cargo resolves its production features in isolation. The binaries are named `efferian-hub`, `efferian-node` and `efferian`. To work on one component, use commands such as `make test app=hub` or `make check package=efferian-client`.
 
@@ -52,6 +52,12 @@ The Hub serves a versioned tool catalog, profile publishing, execution state, an
 ## Use the CLI or Rust SDK
 
 Use `efferian` to sign in to a Hub, manage contexts, apply a YAML catalog, invoke tools, and follow events. For Rust integrations, `efferian-client` provides typed access to the Hub API with an independent TLS configuration. [CLI and SDK guide](docs/client-cli.md)
+
+## Run a Node
+
+Mint a one-time enrollment ticket on the Hub and pass it to `efferian-node enroll` through stdin or an owner-only file. Run `efferian-node serve` with the same state directory. A Node in `ready` state executes Command, Script, HTTP and SSH tools over one WebSocket connection. The Node keeps execution output in bounded memory until the Hub acknowledges it. Its local SQLite stores identity and execution metadata. [Enrollment and Node settings](docs/hub-operations.md#enroll-and-run-a-node)
+
+The full `make test` runs the production Hub and Node through a loopback TLS proxy and localhost OpenSSH server inside the offline test image. `make test app=node` runs the Node's Rust checks without launching that image.
 
 ## Hub storage
 

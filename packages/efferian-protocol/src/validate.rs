@@ -9,9 +9,75 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    EgressPolicy, EgressUrlMode, ValidationError, profile::RESERVED_CONTROL_TOOL_NAMES,
-    validate_egress_url,
+    EgressPolicy, EgressUrlMode, ValidationError, canonicalize_ip,
+    profile::RESERVED_CONTROL_TOOL_NAMES, validate_egress_url,
 };
+
+/// Parse the origin and optional path prefix of a pinned Hub. A caller allowing
+/// plaintext localhost must also ensure that its DNS answers are loopback.
+pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, ValidationError> {
+    let invalid = ValidationError::InvalidField("Hub base URL");
+    let (scheme, location) = raw.split_once("://").ok_or(invalid)?;
+    let authority = location.split('/').next().ok_or(invalid)?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || authority.contains(['@', '%'])
+        || location.contains("//")
+        || raw.contains(['?', '#', '\\'])
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid);
+    }
+    let mut url = Url::parse(raw).map_err(|_| invalid)?;
+    if url.host().is_none() || url.port() == Some(0) {
+        return Err(invalid);
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http || hub_url_is_loopback(&url) => {}
+        _ => return Err(invalid),
+    }
+    if url.path().ends_with('/') {
+        url.path_segments_mut().map_err(|_| invalid)?.pop_if_empty();
+    }
+    Ok(url)
+}
+
+/// Count the certificate sections declared by a Hub trust bundle. Callers must
+/// decode and load exactly this many certificates, and require at least one.
+pub fn ca_certificate_count(pem: &[u8]) -> Result<usize, ValidationError> {
+    let mut in_certificate = false;
+    let mut boundaries = 0;
+    for line in pem.split(|byte| matches!(*byte, b'\n' | b'\r')) {
+        let line = line.trim_ascii();
+        if line.starts_with(b"-----BEGIN ") {
+            if in_certificate || line != b"-----BEGIN CERTIFICATE-----" {
+                return Err(ValidationError::InvalidField("CA PEM boundaries"));
+            }
+            in_certificate = true;
+        } else if line.starts_with(b"-----END ") {
+            if !in_certificate || line != b"-----END CERTIFICATE-----" {
+                return Err(ValidationError::InvalidField("CA PEM boundaries"));
+            }
+            in_certificate = false;
+            boundaries += 1;
+        }
+    }
+    if in_certificate {
+        return Err(ValidationError::InvalidField("CA PEM boundaries"));
+    }
+    Ok(boundaries)
+}
+
+/// Classify the Hub host without resolving DNS.
+pub fn hub_url_is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => canonicalize_ip(IpAddr::V6(ip)).is_loopback(),
+        None => false,
+    }
+}
 
 pub fn validate_http_base_url(
     raw: &str,
@@ -342,10 +408,13 @@ pub fn validate_ssh_user(user: &str) -> Result<(), ValidationError> {
 
 pub fn validate_ssh_path(path: &str) -> Result<(), ValidationError> {
     validate_absolute_path_syntax(path)?;
-    if path
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'%' | b'"'))
-    {
+    if path.chars().any(|ch| {
+        if ch.is_ascii() {
+            !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
+        } else {
+            ch.is_whitespace() || ch.is_control()
+        }
+    }) {
         return Err(ValidationError::InvalidField("SSH path"));
     }
     Ok(())

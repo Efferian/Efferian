@@ -173,7 +173,8 @@ impl ProcessHandle {
     ///
     /// A zero grace period escalates immediately. The deadline bounds the time
     /// until escalation. Collecting the leader may take longer. An interrupted
-    /// call resumes its recorded phase and deadline on the next cleanup call.
+    /// call resumes its recorded phase and deadline on the next cleanup call
+    /// unless zero grace explicitly requests immediate escalation.
     /// If reading the clock just after TERM fails, the call reports the error
     /// and a retry uses the timestamp taken immediately before the signal.
     ///
@@ -186,12 +187,10 @@ impl ProcessHandle {
         grace: Duration,
     ) -> Result<TerminateOutcome, PlatformError> {
         self.stdin.take();
-        if matches!(self.cleanup, Cleanup::Waiting) {
-            if grace.is_zero() {
-                self.cleanup = Cleanup::Escalating;
-            } else {
-                self.begin_grace(grace, MonotonicClock::now)?;
-            }
+        if grace.is_zero() && matches!(self.cleanup, Cleanup::Waiting | Cleanup::Grace { .. }) {
+            self.cleanup = Cleanup::Escalating;
+        } else if matches!(self.cleanup, Cleanup::Waiting) {
+            self.begin_grace(grace, MonotonicClock::now)?;
         }
         let (_, outcome) = self.finish_cleanup().await?;
         Ok(outcome)
@@ -410,6 +409,27 @@ mod tests {
             TerminateOutcome::LeaderExitedBeforeKill
         );
         assert_eq!(handle.wait_and_cleanup().await?.code(), Some(23));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_grace_escalates_an_existing_grace_period()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        let mut handle = ProcessHandle::spawn_isolated_group(&mut cmd)?;
+        let first = tokio::time::timeout(
+            Duration::from_millis(25),
+            handle.terminate_group(Duration::from_secs(5)),
+        )
+        .await;
+        assert!(first.is_err());
+        assert!(matches!(handle.cleanup, Cleanup::Grace { .. }));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.terminate_group(Duration::ZERO),
+        )
+        .await??;
         Ok(())
     }
 

@@ -38,7 +38,6 @@ struct InvalidResult;
 
 /// Typed errors for the in-process node bridge receipt seam (`#7`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[allow(dead_code, reason = "classified receipt errors for the node bridge")]
 pub(crate) enum NodeReceiptError {
     #[error("node receipt payload violates protocol limits or invariants")]
     InvalidPayload,
@@ -67,7 +66,6 @@ impl From<StorageError> for NodeReceiptError {
 
 /// Seal a managed result using its original revision and the writer's
 /// current-session fence.
-#[allow(dead_code, reason = "managed result seam for the node bridge")]
 pub(crate) async fn apply_node_result(
     storage: &StorageHandle,
     vault: &Arc<Vault>,
@@ -106,17 +104,14 @@ pub(crate) async fn apply_node_result(
     let Some((caller_principal_id, state_before, definition)) = target else {
         return Ok(ReceiptOutcome::NotOwnedOrNotFound);
     };
-    let max_output = if let Some(definition) = definition {
-        definition
-            .spec
-            .max_output_bytes()
-            .ok_or(NodeReceiptError::Internal)?
-    } else if state_before.is_terminal() {
+    let max_output = if state_before.is_terminal() {
         // Terminal rows do not pin revisions. A late receipt can record metadata
         // but can never replace the settled terminal payload.
         MAX_OUTPUT_BYTES
     } else {
-        return Err(NodeReceiptError::Internal);
+        definition
+            .and_then(|definition| definition.spec.max_output_bytes())
+            .ok_or(NodeReceiptError::Internal)?
     };
     let summary = payload
         .summary(None)

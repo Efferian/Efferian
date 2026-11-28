@@ -1,0 +1,413 @@
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use efferian_platform::PrivateFs;
+use efferian_protocol::{
+    EnrollmentId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails,
+    SecretString, canonicalize_ip, error_codes, parse_hub_base_url,
+};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::{
+    CertificateDer,
+    pem::{PemObject, SectionKind},
+};
+use serde::Deserialize;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::{Role, WebSocketConfig},
+    },
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::{
+    Error,
+    config::{Enroll, allow_plaintext},
+    parse_token_id, read_token,
+    storage::{self, DEFAULT_MAX_PAGE_COUNT, Identity, LockedState, MAX_PAGE_COUNT},
+};
+
+const RESPONSE_LIMIT: usize = 16 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HUB_HEADER: &str = "x-efferian-hub";
+
+pub(crate) type Socket = WebSocketStream<reqwest::Upgraded>;
+
+pub(crate) struct Hub {
+    client: reqwest::Client,
+    identity: Identity,
+    bearer: HeaderValue,
+}
+
+#[derive(Deserialize)]
+struct Exchanged {
+    hub_id: HubId,
+    node_id: NodeId,
+    node_token: SecretString,
+}
+
+pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
+    let allow_http = allow_plaintext(args.allow_insecure_http, None)?;
+    let url = parse_hub_base_url(&args.hub, allow_http)
+        .map_err(|_| Error::Invalid("invalid or insecure Hub URL"))?;
+    let state = LockedState::acquire(&args.state_dir, true)?;
+    let previous = if state.has_database()? && args.replace {
+        let identity = storage::inspect(&state, MAX_PAGE_COUNT)?;
+        state.verify_existing_token()?;
+        if identity.hub_id != args.hub_id {
+            return Err(Error::Invalid(
+                "replacement Hub ID does not match local state",
+            ));
+        }
+        if identity.hub_url != url && !args.allow_hub_url_change {
+            return Err(Error::Invalid(
+                "replacement Hub URL differs from local state",
+            ));
+        }
+        Some(identity)
+    } else {
+        state.ensure_unpublished()?;
+        None
+    };
+    if let Some(previous) = &previous
+        && previous.hub_url != url
+    {
+        PrivateFs::verify_private_file_writable(&state.path().join("node.sqlite3"))?;
+    }
+
+    let (_, enrollment) = read_token::<EnrollmentId>(args.token_file.as_deref())?;
+    let client = client(&url, allow_http, args.ca_cert.as_deref())?;
+    let endpoint = endpoint(&url, "enrollment/exchange")?;
+    let response = async {
+        let response = client
+            .post(endpoint)
+            .header(HUB_HEADER, args.hub_id.to_string())
+            .header(header::AUTHORIZATION, bearer(&enrollment)?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+            .map_err(|_| Error::HubConnection)?;
+        if !response.status().is_success() {
+            return Err(Error::HubStatus(response.status().as_u16()));
+        }
+        serde_json::from_slice::<Exchanged>(&read_response(response).await?)
+            .map_err(|_| Error::Invalid("invalid enrollment response"))
+    };
+    let exchanged = match timed(response).await {
+        Ok(exchanged) => exchanged,
+        Err(error) => {
+            if let Some(previous) = &previous {
+                diagnostic!(
+                    "Enrollment could not be confirmed for {} on {}",
+                    previous.node_id,
+                    args.hub_id
+                );
+            } else {
+                diagnostic!(
+                    "Enrollment could not be confirmed on {}. Check the target Node name before retrying.",
+                    args.hub_id
+                );
+            }
+            return Err(error);
+        }
+    };
+    let publish = || {
+        if exchanged.hub_id != args.hub_id
+            || previous
+                .as_ref()
+                .is_some_and(|identity| identity.node_id != exchanged.node_id)
+        {
+            return Err(Error::Invalid(
+                "enrollment returned a different Node or Hub ID",
+            ));
+        }
+        let token = exchanged.node_token.expose_secret().as_bytes();
+        if parse_token_id::<NodeId>(token)? != exchanged.node_id {
+            return Err(Error::Invalid(
+                "credential does not match the enrolled Node ID",
+            ));
+        }
+        if let Some(previous) = previous {
+            if previous.hub_url != url {
+                let conn = storage::open_validated_writer(&state, MAX_PAGE_COUNT)?;
+                conn.execute("UPDATE node_meta SET hub_url=?1 WHERE id=1", [url.as_str()])?;
+                storage::checkpoint(&conn)?;
+            }
+        } else {
+            let identity = Identity {
+                node_id: exchanged.node_id,
+                hub_id: exchanged.hub_id,
+                hub_url: url,
+            };
+            if let Err(error) = storage::create_staged(&state, &identity, DEFAULT_MAX_PAGE_COUNT) {
+                if let Ok(visible) = storage::inspect(&state, DEFAULT_MAX_PAGE_COUNT)
+                    && visible.node_id == identity.node_id
+                    && visible.hub_id == identity.hub_id
+                {
+                    diagnostic!("Node database is visible after a publication error");
+                }
+                return Err(error);
+            }
+        }
+        if let Err(error) = PrivateFs::write_private_file_atomic(state.path(), "node.token", token)
+        {
+            if let Ok((_, visible)) = read_token::<NodeId>(Some(&state.token()))
+                && visible.as_slice() == token
+            {
+                diagnostic!("Node credential is visible after a publication error");
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        diagnostic!(
+            "Could not save enrollment for {} on {}. Request a replacement ticket.",
+            exchanged.node_id,
+            exchanged.hub_id
+        );
+        return Err(error);
+    }
+    if let Err(error) = writeln!(
+        io::stdout().lock(),
+        "node_id={}\nhub_id={}",
+        exchanged.node_id,
+        exchanged.hub_id
+    ) {
+        diagnostic!(
+            "Enrollment saved for {} on {}, but writing the IDs failed",
+            exchanged.node_id,
+            exchanged.hub_id
+        );
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+impl Hub {
+    pub fn new(
+        identity: Identity,
+        token: &[u8],
+        allow_http: bool,
+        ca: Option<&Path>,
+    ) -> Result<Self, Error> {
+        parse_hub_base_url(identity.hub_url.as_str(), allow_http)
+            .map_err(|_| Error::Invalid("stored Hub URL requires TLS or --allow-insecure-http"))?;
+        let client = client(&identity.hub_url, allow_http, ca)?;
+        Ok(Self {
+            client,
+            identity,
+            bearer: bearer(token)?,
+        })
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub async fn connect(&self) -> Result<Socket, Error> {
+        timed(self.upgrade()).await
+    }
+
+    async fn upgrade(&self) -> Result<Socket, Error> {
+        let key = generate_key();
+        let response = self
+            .client
+            .request(
+                Method::GET,
+                endpoint(&self.identity.hub_url, "bridge/connect")?,
+            )
+            .header(HUB_HEADER, self.identity.hub_id.to_string())
+            .header(header::AUTHORIZATION, self.bearer.clone())
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key)
+            .send()
+            .await
+            .map_err(|_| Error::HubConnection)?;
+        let status = response.status();
+        if status != StatusCode::SWITCHING_PROTOCOLS {
+            let problem_json = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROBLEM_JSON_MEDIA_TYPE));
+            let bytes = read_response(response).await?;
+            if problem_json
+                && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes)
+                && permanent(status, &problem)
+            {
+                diagnostic!("Node bridge credential rejected (HTTP {})", status.as_u16());
+                return Err(Error::Revoked);
+            }
+            return Err(Error::HubStatus(status.as_u16()));
+        }
+        let headers = response.headers();
+        if !header_has(headers, header::UPGRADE, "websocket")
+            || !header_has(headers, header::CONNECTION, "upgrade")
+            || headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter().count() != 1
+            || headers
+                .get(header::SEC_WEBSOCKET_ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                != Some(derive_accept_key(key.as_bytes()).as_str())
+            || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+            || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+        {
+            return Err(Error::Invalid("invalid WebSocket upgrade response"));
+        }
+        let transport = response.upgrade().await.map_err(|_| Error::HubConnection)?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_BRIDGE_FRAME_BYTES))
+            .max_frame_size(Some(MAX_BRIDGE_FRAME_BYTES));
+        Ok(WebSocketStream::from_raw_socket(transport, Role::Client, Some(config)).await)
+    }
+}
+
+fn permanent(status: StatusCode, problem: &ProblemDetails) -> bool {
+    problem.status == status.as_u16()
+        && !problem.retryable
+        && problem.problem_type.strip_prefix("urn:efferian:problem:") == Some(problem.code.as_str())
+        && matches!(
+            (status, problem.code.as_str()),
+            (StatusCode::UNAUTHORIZED, error_codes::UNAUTHENTICATED)
+                | (StatusCode::FORBIDDEN, error_codes::MANAGED_BY_DISABLED)
+        )
+}
+
+fn header_has(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case(expected))
+}
+
+async fn timed<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    tokio::time::timeout(REQUEST_TIMEOUT, future)
+        .await
+        .map_err(|_| Error::HubConnection)?
+}
+
+fn endpoint(base: &Url, suffix: &str) -> Result<Url, Error> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::Invalid("invalid Hub base URL"))?
+        .pop_if_empty()
+        .push("v1")
+        .extend(suffix.split('/'));
+    Ok(url)
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::HubConnection)? {
+        if body.len() + chunk.len() > RESPONSE_LIMIT {
+            return Err(Error::Invalid("Hub response exceeds the byte limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn bearer(token: &[u8]) -> Result<HeaderValue, Error> {
+    let mut buffer = Zeroizing::new(b"Bearer ".to_vec());
+    buffer.extend_from_slice(token);
+    let mut value =
+        HeaderValue::from_bytes(&buffer).map_err(|_| Error::Invalid("invalid bearer token"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Client, Error> {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca {
+        const LIMIT: u64 = 1024 * 1024;
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::Invalid("CA certificate path must be a regular file"));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::Invalid("CA certificate path must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Error::Invalid("CA certificate file exceeds the byte limit"));
+        }
+        let boundaries = efferian_protocol::ca_certificate_count(&bytes)
+            .map_err(|_| Error::Invalid("invalid or non-certificate section in CA PEM"))?;
+        let mut count = 0;
+        for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(&bytes) {
+            let (kind, der) = section.map_err(|_| Error::Invalid("invalid CA PEM"))?;
+            if kind != SectionKind::Certificate {
+                return Err(Error::Invalid("CA PEM contains a non-certificate section"));
+            }
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|_| Error::Invalid("invalid CA certificate"))?;
+            count += 1;
+        }
+        if count != boundaries {
+            return Err(Error::Invalid("invalid CA PEM boundaries"));
+        }
+        if count == 0 {
+            return Err(Error::Invalid("empty CA PEM"));
+        }
+    }
+    let mut tls =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Invalid("invalid TLS configuration"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut builder = reqwest::Client::builder()
+        .http1_only()
+        .use_preconfigured_tls(tls)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10));
+    if !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost") {
+        builder = builder.dns_resolver(Arc::new(LoopbackDns));
+    }
+    builder
+        .build()
+        .map_err(|_| Error::Invalid("could not configure the Hub connection"))
+}
+
+struct LoopbackDns;
+
+impl Resolve for LoopbackDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addresses.is_empty()
+                || addresses
+                    .iter()
+                    .any(|address| !canonicalize_ip(address.ip()).is_loopback())
+            {
+                return Err(std::io::Error::other(
+                    "localhost did not resolve exclusively to loopback",
+                )
+                .into());
+            }
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}

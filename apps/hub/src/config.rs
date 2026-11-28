@@ -421,11 +421,14 @@ impl Config {
         self.storage_config()
             .validate()
             .map_err(|_| ConfigError::InvalidSetting("max_page_count"))?;
-        for (key, limit) in [
-            (
+        if !(1..=efferian_protocol::MAX_NODE_CONCURRENT_EXECUTIONS as usize)
+            .contains(&self.max_node_concurrent_executions)
+        {
+            return Err(ConfigError::InvalidSetting(
                 "max_node_concurrent_executions",
-                self.max_node_concurrent_executions,
-            ),
+            ));
+        }
+        for (key, limit) in [
             (
                 "max_concurrent_upstream_executions",
                 self.max_concurrent_upstream_executions,

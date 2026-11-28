@@ -513,12 +513,9 @@ async fn enrollment_and_revocation_preserve_node_identity() {
     assert_eq!(unauthorized["code"], "unauthenticated");
     let malformed = json(handshake(old_node_token, "12"), StatusCode::BAD_REQUEST).await;
     assert_eq!(malformed["code"], "invalid_input");
-    let unavailable = json(
-        handshake(old_node_token, "13"),
-        StatusCode::SERVICE_UNAVAILABLE,
-    )
-    .await;
-    assert_eq!(unavailable["code"], "overloaded");
+    let upgraded = handshake(old_node_token, "13").send().await.unwrap();
+    assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
+    drop(upgraded);
 
     let reenroll = || {
         client
