@@ -29,7 +29,6 @@ pub(super) use sse::ResumeRegistration;
 use sse::{ResumeRegistry, SseStream};
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const JSON: &str = "application/json";
 const EVENTS: &str = "text/event-stream";
 const SESSION: &str = "mcp-session-id";
@@ -438,10 +437,18 @@ impl Client {
         {
             // Only the version hint is relevant to the lifecycle. Drop arbitrary
             // diagnostics from the upstream before handing over the error.
-            let limit = limits.max_error_response_size.min(MAX_DIAGNOSTIC_BYTES);
-            let body = read_prefix(response, limit).await?;
+            let body = if json {
+                read_json(
+                    response,
+                    limits.max_json_response_size.min(MAX_RESPONSE_BYTES),
+                )
+                .await?
+            } else {
+                // The lifecycle needs only the status of a plain rejection.
+                Bytes::new()
+            };
             return Ok(Post::Json(
-                discovery_rejection(&body, json, request.id.clone())?,
+                discovery_rejection(&body, request.id.clone())?,
                 None,
             ));
         }
@@ -558,12 +565,8 @@ fn decode(raw: &[u8]) -> Result<ServerJsonRpcMessage> {
     serde_json::from_slice(raw).map_err(|_| invalid())
 }
 
-fn discovery_rejection(
-    raw: &[u8],
-    json: bool,
-    id: rmcp::model::RequestId,
-) -> Result<ServerJsonRpcMessage> {
-    let error = if json && let Ok(ServerJsonRpcMessage::Error(error)) = decode(raw) {
+fn discovery_rejection(raw: &[u8], id: rmcp::model::RequestId) -> Result<ServerJsonRpcMessage> {
+    let error = if let Ok(ServerJsonRpcMessage::Error(error)) = decode(raw) {
         match error.id.as_ref() {
             Some(actual) if actual == &id => safe_discovery_error(&error.error),
             Some(_) => return Err(invalid()),
@@ -612,18 +615,6 @@ async fn read_json(response: reqwest::Response, limit: usize) -> Result<Bytes> {
             return Err(HttpError::ResponseBodyTooLarge { max_size: limit });
         }
         body.extend_from_slice(&chunk);
-    }
-    Ok(body.freeze())
-}
-
-async fn read_prefix(response: reqwest::Response, limit: usize) -> Result<Bytes> {
-    let mut stream = response.bytes_stream();
-    let mut body = BytesMut::new();
-    while body.len() < limit
-        && let Some(chunk) = stream.next().await
-    {
-        let chunk = chunk.map_err(|_| failed(Failure::Disconnected))?;
-        body.extend_from_slice(&chunk[..chunk.len().min(limit - body.len())]);
     }
     Ok(body.freeze())
 }

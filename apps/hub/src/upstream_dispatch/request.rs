@@ -329,6 +329,8 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         let Some(tracker) = self.0.take() else { return };
+        // Fence a late SDK handoff before looking for its registered request.
+        tracker.stop_resume();
         if tracker.completed()
             || tracker.invoke.as_ref().is_some_and(|(_, cancellation)| {
                 cancellation.is_cancelled() && !cancellation.is_execution_cancelled()
@@ -338,7 +340,6 @@ impl Drop for RequestGuard {
         } else {
             tracker.in_flight.cancel_once(tracker.id);
         }
-        tracker.stop_resume();
     }
 }
 

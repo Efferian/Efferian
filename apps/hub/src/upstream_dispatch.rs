@@ -5,7 +5,7 @@ mod live;
 mod pool;
 mod request;
 
-pub(crate) use live::LiveUpstreamDispatcher;
+pub(crate) use live::{CONTROL_REQUEST_SLOTS, LiveUpstreamDispatcher, MAX_CONNECTIONS};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -49,10 +49,6 @@ pub(crate) fn validate_upstream_headers(
     validate_http_headers_no_auth_collision(headers, auth_name)
 }
 
-#[allow(
-    dead_code,
-    reason = "transport keys sessions by account and secret version"
-)]
 pub(crate) struct UpstreamCredential {
     pub account_id: AccountId,
     pub secret_version: u64,
@@ -80,10 +76,6 @@ impl UpstreamKey {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "transport consumes the request in a separate implementation"
-)]
 pub(crate) struct DiscoverUpstream {
     pub upstream_id: UpstreamId,
     pub config_version: u64,
@@ -95,10 +87,6 @@ pub(crate) struct DiscoverUpstream {
     pub token_expires_at_ms: Option<i64>,
 }
 
-#[allow(
-    dead_code,
-    reason = "transport consumes the request in a separate implementation"
-)]
 pub(crate) struct InvokeUpstream {
     pub execution_id: ExecutionId,
     pub upstream_id: UpstreamId,
@@ -125,10 +113,6 @@ pub(crate) struct InvokePermit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "transport reports typed failures after it connects"
-)]
 pub(crate) enum UpstreamDispatchError {
     Unavailable,
     TimedOut,

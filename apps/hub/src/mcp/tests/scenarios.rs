@@ -292,10 +292,63 @@ async fn wire_cancellation_closes_only_the_selected_request() -> TestResult {
 async fn route_scope_and_current_edition_republication() -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     let token = &fixture.hub.admin_token;
-    let fast = fixture.call_json(token, "remote", json!({})).await?;
+    let original =
+        json!({"name":"remote","arguments":{},"_meta":{"efferian/request_id": RequestId::new()}});
+    let direct =
+        |path, token: &str| fixture.rpc(path, token, "tools/call", original.clone(), LEGACY);
+    let fast: Value = direct(HUB_ROUTE, token).send().await?.json().await?;
     let id = &fast["result"]["_meta"]["efferian/execution_id"];
+    assert!(id.is_string(), "{fast}");
     fixture.publish("other", "full", "remote", true).await?;
     fixture.publish("demo", "search", "remote", true).await?;
+    let replay: Value = direct(HUB_ROUTE, token).send().await?.json().await?;
+    assert_eq!(&replay["result"]["_meta"]["efferian/execution_id"], id);
+    let conflict: Value = direct("/mcp/demo/v/2", token).send().await?.json().await?;
+    assert_eq!(
+        conflict["result"]["structuredContent"]["code"],
+        "request_id_conflict"
+    );
+    let (status, restricted) = fixture
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({
+                "principal_id": fixture.hub.admin_id, "label":"metadata", "withhold_sensitive":true
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{restricted}");
+    let restricted = restricted["token"].as_str().ok_or("missing token")?;
+    let denied: Value = direct(HUB_ROUTE, restricted).send().await?.json().await?;
+    let denied_get = fixture
+        .call_json(
+            restricted,
+            "efferian_execution_get",
+            json!({"execution_id":id}),
+        )
+        .await?;
+    for response in [denied, denied_get] {
+        assert_eq!(
+            response["result"]["structuredContent"]["result_access"], "denied",
+            "{response}"
+        );
+        assert_eq!(response["result"]["isError"], false);
+        assert!(!response.to_string().contains(PNG));
+    }
+    let stored_id = id.as_str().ok_or("missing execution id")?.to_owned();
+    fixture.hub.write(move |conn| {
+        conn.execute("UPDATE executions SET sealed_result_blob = NULL, result_bytes = 0, result_expired = 1 WHERE execution_id = ?1", [stored_id])?;
+        Ok(())
+    }).await?;
+    let expired: Value = direct(HUB_ROUTE, token).send().await?.json().await?;
+    assert_eq!(
+        expired["result"]["structuredContent"]["result_access"], "expired",
+        "{expired}"
+    );
+    assert_eq!(expired["result"]["isError"], false);
+    assert!(!expired.to_string().contains(PNG));
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
     let reader = member(&fixture.hub, "read-only", "discover").await?;
     for path in ["/mcp/other", "/mcp/demo/v/2"] {
         for tool in ["efferian_execution_get", "efferian_execution_cancel"] {
@@ -670,7 +723,8 @@ async fn oversized_catalog_tools_make_progress_and_cursors_remain_edition_bound(
             Some(json!({
                 "discovery_mode":"full","bindings":[
                     {"public_name":"z", "tool_id":fixture.tool_id, "tool_version":2},
-                    {"public_name":"a", "tool_id":fixture.tool_id, "tool_version":2}
+                    {"public_name":"a", "tool_id":fixture.tool_id, "tool_version":2,
+                        "description_override":format!("{}needle", "€".repeat(1024))}
                 ]
             })),
         )
@@ -682,6 +736,23 @@ async fn oversized_catalog_tools_make_progress_and_cursors_remain_edition_bound(
         .await?;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(published["edition"]["version"], 2);
+    let search = fixture
+        .call_json(token, "efferian_search", json!({"query":"needle"}))
+        .await?;
+    let item = &search["result"]["structuredContent"]["items"][0];
+    assert_eq!(item["handle"], "a");
+    let preview = item["description"]
+        .as_str()
+        .ok_or("missing description preview")?;
+    assert!(preview.len() <= 512 && preview.ends_with('…'));
+    let inspect = fixture
+        .call_json(token, "efferian_inspect", json!({"handle":"a"}))
+        .await?;
+    assert!(
+        inspect["result"]["structuredContent"]["description"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("needle"))
+    );
     let first: Value = fixture
         .rpc(HUB_ROUTE, token, "tools/list", json!({}), LEGACY)
         .send()

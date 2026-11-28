@@ -27,7 +27,8 @@ use super::{
     UpstreamDispatchError as Failure, UpstreamDispatcher, UpstreamInvalidation, UpstreamKey,
 };
 
-const MAX_CONNECTIONS: usize = 512;
+pub(crate) const MAX_CONNECTIONS: usize = 512;
+pub(crate) const CONTROL_REQUEST_SLOTS: usize = 4;
 const MAX_DISCOVERY_PAGES: usize = 64;
 const MAX_CURSOR_BYTES: usize = 4 * 1024;
 const SERIALIZE_OFFLOAD_BYTES: usize = 64 * 1024;
@@ -63,9 +64,8 @@ impl LiveUpstreamDispatcher {
         let pool = UpstreamPool::new(
             super::pool::PoolConfig {
                 max_connections,
-                max_requests: config
-                    .max_concurrent_upstream_executions_per_upstream
-                    .saturating_add(4),
+                max_requests: config.max_concurrent_upstream_executions_per_upstream
+                    + CONTROL_REQUEST_SLOTS,
             },
             Arc::clone(&policy),
             egress,
@@ -103,7 +103,11 @@ impl LiveUpstreamDispatcher {
                 .then_some(request.principal_id),
             authorization: BootstrapAuthorization::Invoke(Arc::clone(&permit)),
         })?;
-        let peer = lease.peer().await?;
+        // A bootstrap timeout precedes the first tool POST and has no tool effect.
+        let peer = lease.peer().await.map_err(|error| match error {
+            Failure::TimedOut => Failure::Unavailable,
+            other => other,
+        })?;
         let tracker = RequestTracker::new(
             request.execution_id,
             lease,
@@ -159,7 +163,10 @@ impl LiveUpstreamDispatcher {
             dependent: Some(request.principal_id),
             authorization: BootstrapAuthorization::Discover(permit),
         })?;
-        let peer = lease.peer().await?;
+        let peer = lease.peer().await;
+        // Invalidation can interrupt bootstrap before it returns a peer.
+        permit.check(&self.policy)?;
+        let peer = peer?;
         let mut tools = Vec::new();
         let mut names = HashSet::new();
         let mut cursors = HashSet::new();

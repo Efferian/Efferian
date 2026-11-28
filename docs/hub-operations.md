@@ -135,6 +135,10 @@ Point a Streamable HTTP MCP client at `/mcp/{profile_slug}` or `/mcp/{profile_sl
 
 The first page of `tools/list` includes `efferian_search`, `efferian_inspect`, `efferian_invoke`, `efferian_execution_get` and `efferian_execution_cancel`. Full editions also list every visible direct tool. Curated editions add featured tools. Search editions expose the control tools and use `efferian_search` for discovery. Restart listing without a cursor if the current edition changes between pages.
 
+Search matches the full tool description and returns a UTF-8 preview of up to 512 bytes per match. Use `efferian_inspect` to read the full description and schema.
+
+For a direct `tools/call`, SDK clients can set `efferian/target`, `efferian/request_id` and `efferian/wait_ms` in `params._meta`. To retry, reuse the same UUIDv7 request ID and invocation inputs. The `efferian_invoke` control tool accepts these options as `target`, `request_id` and `wait_ms` in its arguments.
+
 An automatic call waits up to 15 seconds by default. An asynchronous binding returns immediately by default. A running reply contains an `execution_id`. Call `efferian_execution_get` with that ID to wait for completion. It waits up to 20 seconds by default and includes the output when authorized. Use `sensitive: false` for metadata only. Both wait budgets accept up to 25 seconds. Requests with a progress token may switch to SSE to send progress every five seconds on the same `POST`. Configure proxies to pass that stream through without buffering. A dropped client connection ends the wait and the accepted execution can still finish. Use `efferian_execution_cancel` to request cancellation. Execution reads and cancels are scoped to the profile and to the edition on pinned routes.
 
 Fast upstream calls return the original MCP result. When retrieving an upstream execution, the first content block contains execution metadata and subsequent blocks preserve native text, image, audio, resource and resource-link content. Managed results show a combined preview of up to 64 KiB of stdout and stderr. The API bearer and its grants control result access, including on later polls.

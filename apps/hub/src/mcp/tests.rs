@@ -82,6 +82,7 @@ struct MockPeer {
     released: CancellationToken,
     stream_closed: CancellationToken,
     pause_bootstrap: AtomicBool,
+    hold_list: AtomicBool,
     bootstrap_resumed: CancellationToken,
     bootstrap_status: AtomicU16,
     resume_status: AtomicU16,
@@ -99,6 +100,7 @@ impl MockPeer {
             released: CancellationToken::new(),
             stream_closed: CancellationToken::new(),
             pause_bootstrap: AtomicBool::new(false),
+            hold_list: AtomicBool::new(false),
             bootstrap_resumed: CancellationToken::new(),
             bootstrap_status: AtomicU16::new(0),
             resume_status: AtomicU16::new(0),
@@ -196,7 +198,7 @@ async fn mock(
     {
         let error = if status == StatusCode::BAD_REQUEST {
             json!({"jsonrpc":"2.0", "id":"unrelated", "error":{
-                "code":-32022, "message":"fixture", "data":{"supported":[LEGACY]}
+                "code":-32022, "message":"x".repeat(80 * 1024), "data":{"supported":[LEGACY]}
             }})
         } else {
             json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"fixture"}})
@@ -211,7 +213,12 @@ async fn mock(
                 "cacheScope":"private", "ttlMs":0
             }),
         ),
-        "server/discover" => StatusCode::NOT_FOUND.into_response(),
+        // A plain legacy rejection can start fallback as soon as headers arrive.
+        "server/discover" => (
+            StatusCode::NOT_FOUND,
+            Body::from_stream(stream::pending::<Result<bytes::Bytes, Infallible>>()),
+        )
+            .into_response(),
         "initialize" => (
             [("mcp-session-id", format!("fixture-{count}"))],
             Json(response(
@@ -223,6 +230,10 @@ async fn mock(
             )),
         )
             .into_response(),
+        "tools/list" if peer.hold_list.load(Ordering::Acquire) => {
+            let response = Body::from_stream(stream::pending::<Result<bytes::Bytes, Infallible>>());
+            ([(header::CONTENT_TYPE, "text/event-stream")], response).into_response()
+        }
         "tools/list" => {
             let mut result = json!({
                 "tools":[{
@@ -690,4 +701,5 @@ async fn model_c_waits_once_and_delivers_the_image_after_inline_timeout() -> Tes
     Ok(())
 }
 
+mod deadlines;
 mod scenarios;

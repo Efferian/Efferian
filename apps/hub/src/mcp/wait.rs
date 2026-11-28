@@ -73,6 +73,7 @@ async fn wait_for_result(
     wait_ms: u64,
     admission: Option<AdmittedExecution>,
 ) -> Result<Watch, ToolFailure> {
+    let start = Instant::now();
     let (mut access, receiver) = match admission {
         Some(admitted) => (
             Watch {
@@ -99,57 +100,58 @@ async fn wait_for_result(
     let Some(_permit) = state.execution.reserve_waiter(route.caller.0.principal_id) else {
         return Ok(access);
     };
-    let mut receiver = match receiver {
-        Some(receiver) => receiver,
-        None => {
-            let watcher = tokio::select! {
-                biased;
-                () = ctx.ct.cancelled() => return Err(disconnected()),
-                receiver = state.storage.subscribe_waiter(id) => receiver,
-            };
-            match watcher {
-                Ok(Some(receiver)) => receiver,
-                Ok(None) | Err(StorageError::Overloaded) => return Ok(access),
-                Err(error) => return Err(ApiError::from(error).into()),
-            }
-        }
-    };
-    access.drain(state, route, &ctx.ct).await?;
-    let view = tokio::select! {
+    let wait_ms = access.expires_at_ms.map_or(wait_ms, |expiry| {
+        wait_ms.min(expiry.saturating_sub(state.clock.wall_now_ms()).max(0) as u64)
+    });
+    let mut shutdown = state.execution.shutdown_receiver();
+    // Registration, snapshots and progress delivery all spend the same budget.
+    tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
-        result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) => result,
+        _ = shutdown.wait_for(|&stopping| stopping) => {}
+        () = tokio::time::sleep_until(start + Duration::from_millis(wait_ms)) => {}
+        result = observe(state, route, ctx, id, receiver, &mut access, start) => result?,
+    }
+    Ok(access)
+}
+
+async fn observe(
+    state: &AppState,
+    route: &RouteContext,
+    ctx: &Context,
+    id: ExecutionId,
+    receiver: Option<watch::Receiver<ExecutionSnapshot>>,
+    access: &mut Watch,
+    start: Instant,
+) -> Result<(), ToolFailure> {
+    let mut receiver = match receiver {
+        Some(receiver) => receiver,
+        None => match state.storage.subscribe_waiter(id).await {
+            Ok(Some(receiver)) => receiver,
+            Ok(None) | Err(StorageError::Overloaded) => return Ok(()),
+            Err(error) => return Err(ApiError::from(error).into()),
+        },
     };
+    access.drain(state, route, &ctx.ct).await?;
+    let view = read_view(
+        state,
+        route.caller.clone(),
+        id,
+        Sensitive::Requested(false),
+        Some(route.target),
+    )
+    .await;
     // A revocation can commit after the waiter is registered but before the
     // first snapshot. Keep its protocol error distinct from a missing row.
     access.drain(state, route, &ctx.ct).await?;
     let (_, view) = view.map_err(view_failure)?;
     access.version = access.version.max(view.route_version.ok_or_else(internal)?);
-    if !view.is_terminal() {
-        park(state, route, ctx, &mut access, &mut receiver, id, wait_ms).await?;
+    if view.is_terminal() {
+        return Ok(());
     }
-    Ok(access)
-}
-
-async fn park(
-    state: &AppState,
-    route: &RouteContext,
-    ctx: &Context,
-    access: &mut Watch,
-    receiver: &mut watch::Receiver<ExecutionSnapshot>,
-    id: ExecutionId,
-    wait_ms: u64,
-) -> Result<(), ToolFailure> {
-    let mut shutdown = state.execution.shutdown_receiver();
-    let wait_ms = access.expires_at_ms.map_or(wait_ms, |expiry| {
-        wait_ms.min(expiry.saturating_sub(state.clock.wall_now_ms()).max(0) as u64)
-    });
-    let deadline = tokio::time::sleep(Duration::from_millis(wait_ms));
-    tokio::pin!(deadline);
     let token = ctx.meta.get_progress_token();
     let mut progress = token.as_ref().map(|_| {
-        let mut interval =
-            tokio::time::interval_at(Instant::now() + PROGRESS_PERIOD, PROGRESS_PERIOD);
+        let mut interval = tokio::time::interval_at(start + PROGRESS_PERIOD, PROGRESS_PERIOD);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval
     });
@@ -157,39 +159,26 @@ async fn park(
     loop {
         tokio::select! {
             biased;
-            () = async { let _ = shutdown.wait_for(|&stopping| stopping).await; } => return Ok(()),
-            () = ctx.ct.cancelled() => return Err(disconnected()),
             event = access.events.recv() => {
                 let event = event.map_err(|_| revoked())?;
                 access.event(state, route, &ctx.ct, &event).await?;
             }
             () = async { let _ = receiver.wait_for(|snapshot| snapshot.state.is_terminal()).await; } => return Ok(()),
-            () = &mut deadline => return Ok(()),
             () = async {
                 if let Some(interval) = &mut progress { interval.tick().await; } else { pending::<()>().await; }
             } => {
                 access.drain(state, route, &ctx.ct).await?;
-                let read = tokio::select! {
-                    biased;
-                    _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
-                    () = ctx.ct.cancelled() => return Err(disconnected()),
-                    result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) => result,
-                };
+                let read = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)).await;
                 access.drain(state, route, &ctx.ct).await?;
                 let (_, view) = read.map_err(view_failure)?;
                 access.version = access.version.max(view.route_version.ok_or_else(internal)?);
-                if view.is_terminal() || receiver.borrow().state.is_terminal() || deadline.is_elapsed() {
+                if view.is_terminal() || receiver.borrow().state.is_terminal() {
                     return Ok(());
                 }
                 if let Some(token) = &token {
                     tick += 1;
                     let progress = ProgressNotificationParam::new(token.clone(), f64::from(tick)).with_message("waiting");
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
-                        () = ctx.ct.cancelled() => return Err(disconnected()),
-                        sent = ctx.peer.notify_progress(progress) => sent.map_err(|_| disconnected())?,
-                    }
+                    ctx.peer.notify_progress(progress).await.map_err(|_| disconnected())?;
                 }
             }
         }

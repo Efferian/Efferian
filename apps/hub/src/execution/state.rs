@@ -123,37 +123,20 @@ async fn get_execution(
     ApiPath(id): ApiPath<ExecutionId>,
     ApiQuery(query): ApiQuery<ExecutionReadQuery>,
 ) -> ApiResult<Response> {
-    let detail =
-        read_execution_detail(&state, caller, id, query.wait_ms, query.sensitive, None).await?;
-    detail_json_response(detail).await
-}
-
-/// Typed read seam for REST and in-process gateways (`#8`).
-pub(crate) async fn read_execution_detail(
-    state: &AppState,
-    caller: ApiCaller,
-    id: ExecutionId,
-    wait_ms: Option<u32>,
-    sensitive: bool,
-    route: Option<McpRouteTarget>,
-) -> ApiResult<ExecutionDetail> {
-    let wait_ms = checked_wait_ms(wait_ms.unwrap_or_default())?;
+    let wait_ms = checked_wait_ms(query.wait_ms.unwrap_or_default())?;
     if wait_ms != 0 {
         let revocations = state.storage.subscribe_revocations()?;
-        if route.is_some() {
-            read_view(
-                state,
-                caller.clone(),
-                id,
-                Sensitive::Requested(false),
-                route,
-            )
-            .await?;
-        }
-        wait_if_active(state, &caller, id, None, wait_ms, revocations, None).await?;
+        wait_if_active(&state, &caller, id, None, wait_ms, revocations, None).await?;
     }
-    let (_, view) = read_view(state, caller, id, Sensitive::Requested(sensitive), route).await?;
-    render_detail(state, view).await
+    let (_, view) = read_view(
+        &state,
+        caller,
+        id,
+        Sensitive::Requested(query.sensitive),
+        None,
+    )
+    .await?;
+    detail_json_response(render_detail(&state, view).await?).await
 }
 
 #[utoipa::path(

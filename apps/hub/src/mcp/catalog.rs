@@ -16,6 +16,7 @@ use crate::http::{ApiError, ApiResult, AppState};
 use super::RouteContext;
 
 const PAGE_BYTES: usize = 256 * 1024;
+const SEARCH_DESCRIPTION_BYTES: usize = 512;
 
 pub(super) async fn list(
     state: &AppState,
@@ -143,7 +144,14 @@ pub(super) async fn search(
                 |summary, _| {
                     items.push(SearchItem {
                         handle: summary.public_name,
-                        description: summary.description,
+                        description: summary.description.map(|description| {
+                            if description.len() <= SEARCH_DESCRIPTION_BYTES {
+                                return description;
+                            }
+                            let end = description
+                                .floor_char_boundary(SEARCH_DESCRIPTION_BYTES - "…".len());
+                            format!("{}…", &description[..end])
+                        }),
                         execution_mode: summary.execution_mode,
                     });
                     Ok(if items.len() == limit {

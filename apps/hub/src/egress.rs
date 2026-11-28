@@ -45,7 +45,6 @@ impl EgressClient {
         Ok(Self { client, policy })
     }
 
-    #[allow(dead_code, reason = "egress policy validation seam for #6")]
     pub fn policy(&self) -> &EgressPolicy {
         &self.policy
     }
@@ -63,7 +62,6 @@ impl EgressClient {
 
     /// Send to an upstream selected by URL. The URL supplies the HTTP authority
     /// and the TLS identity for the same connection.
-    #[allow(dead_code, reason = "upstream HTTP transport seam for #6/#8")]
     pub async fn send(
         &self,
         method: Method,
