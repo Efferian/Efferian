@@ -395,7 +395,10 @@ impl UpstreamPool {
         self.0.stop();
         async move {
             let delete_deadline = deadline.min(tokio::time::Instant::now() + CONTROL_TIMEOUT);
-            if tokio::time::timeout_at(delete_deadline, self.wait_closed()).await.is_err() {
+            if tokio::time::timeout_at(delete_deadline, self.wait_closed())
+                .await
+                .is_err()
+            {
                 for physical in lock(&self.0.state).physical.values() {
                     physical.control.delete_ct.cancel();
                 }

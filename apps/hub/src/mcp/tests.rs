@@ -560,7 +560,11 @@ impl Fixture {
     }
 
     async fn close(self) {
-        self.hub.state.upstream.shutdown(tokio::time::Instant::now() + Duration::from_secs(2)).await;
+        self.hub
+            .state
+            .upstream
+            .shutdown(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
         drop(self.hub_listener);
         drop(self.peer_listener);
         self.hub.shutdown().await;
