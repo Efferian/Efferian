@@ -778,3 +778,76 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn hub_base_url_and_ssh_paths_use_the_same_literal_policy_on_both_sides() -> Result {
+    use efferian_protocol::{parse_hub_base_url, validate_ssh_path};
+
+    assert_eq!(
+        parse_hub_base_url("https://HUB.example:443/efferian/", false)?.as_str(),
+        "https://hub.example/efferian"
+    );
+    for url in ["http://localhost:8080", "http://127.0.0.1", "http://[::1]"] {
+        assert!(parse_hub_base_url(url, false).is_ok(), "{url}");
+    }
+    assert!(parse_hub_base_url("http://hub.example/subpath", true).is_ok());
+    for url in [
+        "http://hub.example",
+        "https://user@hub.example",
+        "https://@hub.example",
+        "https:///hub.example",
+        "https://hub.example//a",
+        "https://hub.example/a?q=1",
+        "https://hub.example/a#fragment",
+        "ws://hub.example",
+        "https://hub.example\\@other",
+    ] {
+        assert!(parse_hub_base_url(url, false).is_err(), "{url}");
+    }
+    for path in ["/srv/a_b-1+2,3:4@key=foo", "/srv/ключ"] {
+        assert!(validate_ssh_path(path).is_ok(), "{path}");
+    }
+    for extra in [
+        "'", "\"", "\\", "$", "%", "~", "#", "*", "?", "[", " ", "\u{2003}", "\n",
+    ] {
+        assert!(
+            validate_ssh_path(&format!("/srv/a{extra}b")).is_err(),
+            "{extra:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn roster_limits_bound_architecture_roots_and_concurrency() {
+    use efferian_protocol::{MAX_NODE_CONCURRENT_EXECUTIONS, PlatformOs, RosterSyncPayload};
+    let fixture = || RosterSyncPayload {
+        platform_os: PlatformOs::Linux,
+        platform_arch: "x86_64".into(),
+        allowed_cwd_roots: vec!["/srv/test".into()],
+        max_concurrent_executions: MAX_NODE_CONCURRENT_EXECUTIONS,
+        active_execution_ids: vec![],
+        pending_receipt_count: 0,
+    };
+    assert!(fixture().validate_wire().is_ok());
+    for roster in [
+        RosterSyncPayload {
+            max_concurrent_executions: MAX_NODE_CONCURRENT_EXECUTIONS + 1,
+            ..fixture()
+        },
+        RosterSyncPayload {
+            platform_arch: "a".repeat(65),
+            ..fixture()
+        },
+        RosterSyncPayload {
+            platform_arch: "a\0b".into(),
+            ..fixture()
+        },
+        RosterSyncPayload {
+            allowed_cwd_roots: vec!["/control\u{007f}".into()],
+            ..fixture()
+        },
+    ] {
+        assert!(roster.validate_wire().is_err());
+    }
+}

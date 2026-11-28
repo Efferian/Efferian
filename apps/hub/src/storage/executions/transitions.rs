@@ -1,9 +1,9 @@
-use std::convert::Infallible;
+use std::{collections::HashSet, convert::Infallible};
 
 use efferian_protocol::{
     ActorId, Event, ExecuteAckPayload, ExecutionEventPayload, ExecutionId, ExecutionState,
-    ExecutionSummary, ExecutorKind, NodeId, PrincipalId, ProfileId, TerminalExecutionState, ToolId,
-    error_codes as code, validate_terminal_summary,
+    ExecutionSummary, ExecutorKind, NodeId, PrincipalId, ProfileId, RosterSyncPayload,
+    TerminalExecutionState, ToolId, error_codes as code, validate_terminal_summary,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -123,7 +123,6 @@ impl TransitionRow {
 
 impl super::super::StorageHandle {
     /// Acknowledgments use the same epoch and ownership fences as terminal receipts.
-    #[allow(dead_code, reason = "managed acknowledgment seam for the node bridge")]
     pub(crate) async fn apply_execute_ack(
         &self,
         node_id: NodeId,
@@ -187,9 +186,14 @@ impl WriteTx<'_> {
         else {
             return Ok(false);
         };
+        self.start_accepted(&row, node_id)?;
+        Ok(true)
+    }
+
+    fn start_accepted(&mut self, row: &TransitionRow, node_id: NodeId) -> Result<(), StorageError> {
         self.conn().prepare_cached(
             "UPDATE executions SET state = 'running', started_at_ms = ?1 WHERE execution_id = ?2",
-        )?.execute(params![self.now_ms(), execution_id.to_string()])?;
+        )?.execute(params![self.now_ms(), row.id.to_string()])?;
         self.append_event(
             ActorId::Node(node_id),
             Event::ExecutionStarted(
@@ -197,13 +201,67 @@ impl WriteTx<'_> {
             ),
         )?;
         self.stage_waiter_update(
-            execution_id,
+            row.id,
             ExecutionSnapshot {
                 state: ExecutionState::Running,
                 finished_at_ms: None,
             },
         );
-        Ok(true)
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_node(
+        &mut self,
+        node_id: NodeId,
+        epoch: u64,
+        effective_cap: usize,
+        roster: RosterSyncPayload,
+    ) -> Result<Option<Vec<ExecutionId>>, StorageError> {
+        if self.active_node_epoch(node_id)? != Some(epoch) {
+            return Ok(None);
+        }
+        self.conn().execute(
+            "UPDATE nodes SET platform_os=?1, platform_arch=?2, allowed_cwd_roots_json=?3,
+                 max_concurrent_executions=?4, updated_at_ms=?5 WHERE node_id=?6",
+            params![
+                scalar_text(roster.platform_os)?,
+                roster.platform_arch,
+                serde_json::to_string(&roster.allowed_cwd_roots).map_err(json_write_error)?,
+                effective_cap,
+                self.now_ms(),
+                node_id.to_string()
+            ],
+        )?;
+        let active: HashSet<_> = roster.active_execution_ids.into_iter().collect();
+        let sql = format!(
+            "SELECT {TRANSITION_FIELDS} FROM executions
+            WHERE node_id=?1 AND state IN ('accepted','running') AND node_session_epoch<?2"
+        );
+        let rows = self
+            .conn()
+            .prepare_cached(&sql)?
+            .query_map(params![node_id.to_string(), epoch], TransitionRow::read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in rows {
+            if !active.contains(&row.id) {
+                self.finish_active(
+                    &row,
+                    ActorId::Node(node_id),
+                    TerminalExecutionState::Unknown,
+                    &closure_summary(code::NODE_EXECUTION_LOST, true),
+                    None,
+                    false,
+                )?;
+            } else if row.state == ExecutionState::Accepted {
+                self.start_accepted(&row, node_id)?;
+            }
+        }
+        let cancels = self.conn().prepare_cached(
+            "SELECT execution_id FROM executions WHERE node_id=?1 AND state IN ('accepted','running')
+                AND cancel_requested_at_ms IS NOT NULL",
+        )?.query_map([node_id.to_string()], |row| id(row, 0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(cancels))
     }
 
     pub(crate) fn apply_receipt(

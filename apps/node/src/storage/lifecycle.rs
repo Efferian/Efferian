@@ -1,0 +1,285 @@
+use std::{
+    fs::{self, File, OpenOptions, Permissions},
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+use efferian_platform::{FileLock, PrivateFs};
+use rusqlite::{Connection, OpenFlags, config::DbConfig, params};
+
+use super::{Identity, now_ms};
+use crate::Error;
+
+const DATABASE: &str = "node.sqlite3";
+const SIDECARS: [&str; 3] = [
+    "node.sqlite3-wal",
+    "node.sqlite3-shm",
+    "node.sqlite3-journal",
+];
+const STAGING: &str = ".node-sqlite-stage";
+const SCHEMA_VERSION: i64 = 1;
+const RW: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+const RO: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+
+pub struct LockedState {
+    path: PathBuf,
+    _lock: FileLock,
+}
+
+impl LockedState {
+    pub fn acquire(path: &Path, create: bool) -> Result<Self, Error> {
+        if !create {
+            fs::symlink_metadata(path)?;
+        }
+        let path = PrivateFs::ensure_private_dir(path)?;
+        let lock = FileLock::acquire_exclusive(&path.join("node.lock"))?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn token(&self) -> PathBuf {
+        self.path.join("node.token")
+    }
+
+    pub(crate) fn verify_existing_token(&self) -> Result<(), Error> {
+        let path = self.token();
+        if exists(&path)? {
+            PrivateFs::verify_private_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn has_database(&self) -> Result<bool, Error> {
+        recover_staging(&self.path)?;
+        exists(&self.path.join(DATABASE))
+    }
+
+    pub fn ensure_unpublished(&self) -> Result<(), Error> {
+        for name in [DATABASE, "node.token"].into_iter().chain(SIDECARS) {
+            if exists(&self.path.join(name))? {
+                return Err(Error::Invalid("Node state already exists"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn recover_staging(parent: &Path) -> Result<(), Error> {
+    let stage = parent.join(STAGING);
+    if !exists(&stage)? {
+        return Ok(());
+    }
+    // A crash between link and unlink can leave both names for the same inode.
+    // Only remove files in the private staging directory.
+    let stage = PrivateFs::ensure_private_dir(&stage)?;
+    if let (Ok(source), Ok(published)) = (
+        fs::symlink_metadata(stage.join(DATABASE)),
+        fs::symlink_metadata(parent.join(DATABASE)),
+    ) && source.is_file()
+        && source.ino() == published.ino()
+        && source.dev() == published.dev()
+    {
+        fs::remove_file(stage.join(DATABASE))?;
+        File::open(parent)?.sync_all()?;
+    }
+    PrivateFs::wipe_private_dir_contents(&stage)?;
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
+pub fn create_staged(
+    state: &LockedState,
+    identity: &Identity,
+    max_pages: u32,
+) -> Result<(), Error> {
+    recover_staging(state.path())?;
+    state.ensure_unpublished()?;
+    let stage = PrivateFs::create_ephemeral_dir(state.path(), STAGING)?;
+    let source = stage.path().join(DATABASE);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&source)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    let mut conn = Connection::open_with_flags(&source, RW)?;
+    conn.pragma_update(None, "page_size", 4096)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    configure(&conn, max_pages)?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(include_str!("v1.sql"))?;
+    tx.execute(
+        "INSERT INTO node_meta(id,node_id,hub_url,hub_id,enrolled_at_ms) VALUES(1,?1,?2,?3,?4)",
+        params![
+            identity.node_id.to_string(),
+            identity.hub_url.as_str(),
+            identity.hub_id.to_string(),
+            now_ms()
+        ],
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    checkpoint(&conn)?;
+    conn.close().map_err(|(_, error)| error)?;
+    file.sync_all()?;
+    state.ensure_unpublished()?;
+    fs::hard_link(&source, state.path().join(DATABASE))?;
+    fs::remove_file(&source)?;
+    File::open(state.path())?.sync_all()?;
+    Ok(())
+}
+
+pub fn inspect(state: &LockedState, max_pages: u32) -> Result<Identity, Error> {
+    recover_staging(state.path())?;
+    let path = state.path().join(DATABASE);
+    let mut header = [0; 100];
+    PrivateFs::read_private_file_header(&path, &mut header)?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(Error::Invalid("invalid Node SQLite header"));
+    }
+    let wal_format = header[18..20] == [2, 2];
+    let mut present = Vec::new();
+    for name in SIDECARS {
+        let sidecar = state.path().join(name);
+        if exists(&sidecar)? {
+            if !wal_format && name != SIDECARS[2] {
+                return Err(Error::Invalid(
+                    "Node SQLite sidecar conflicts with database header",
+                ));
+            }
+            PrivateFs::verify_private_file_writable(&sidecar)?;
+            present.push(name);
+        }
+    }
+    if present.is_empty() && !wal_format {
+        return validate(&Connection::open_with_flags(&path, RO)?, max_pages);
+    }
+    // A read can recover a hot journal or create WAL sidecars. Inspect a
+    // private copy when recovery data exists so rejection leaves it intact.
+    let wal_has_data =
+        present.contains(&SIDECARS[0]) && fs::metadata(state.path().join(SIDECARS[0]))?.len() != 0;
+    if present.contains(&SIDECARS[2]) || wal_has_data {
+        let stage = PrivateFs::create_ephemeral_dir(state.path(), STAGING)?;
+        for name in [DATABASE, SIDECARS[0], SIDECARS[2]] {
+            if name == DATABASE || present.contains(&name) {
+                let dest = stage.path().join(name);
+                fs::copy(state.path().join(name), &dest)?;
+                fs::set_permissions(&dest, Permissions::from_mode(0o600))?;
+            }
+        }
+        return validate(
+            &Connection::open_with_flags(stage.path().join(DATABASE), RW)?,
+            max_pages,
+        );
+    }
+    // A clean WAL database needs no recovery. A private copy also avoids
+    // creating new sidecars when a clean database is rejected.
+    let version = i64::from(u32::from_be_bytes([
+        header[60], header[61], header[62], header[63],
+    ]));
+    if version != SCHEMA_VERSION {
+        return Err(Error::Invalid("unsupported Node SQLite schema version"));
+    }
+    let mut uri =
+        url::Url::from_file_path(&path).map_err(|()| Error::Invalid("invalid database path"))?;
+    uri.set_query(Some("immutable=1"));
+    let conn = Connection::open_with_flags(uri.as_str(), RO | OpenFlags::SQLITE_OPEN_URI)?;
+    validate(&conn, max_pages)
+}
+
+fn validate(conn: &Connection, max_pages: u32) -> Result<Identity, Error> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.pragma_update(None, "query_only", true)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(Error::Invalid("unsupported Node SQLite schema version"));
+    }
+    check_pragma(conn, "page_size", 4096)?;
+    check_pragma(conn, "auto_vacuum", 2)?;
+    let pages: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    if pages > max_pages {
+        return Err(Error::Invalid(
+            "Node database exceeds the configured page limit",
+        ));
+    }
+    let (node_id, hub_url, hub_id): (String, String, String) = conn.query_row(
+        "SELECT node_id,hub_url,hub_id FROM node_meta WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let invalid = Error::Invalid("invalid Node identity on disk");
+    Ok(Identity {
+        node_id: node_id.parse().map_err(|_| invalid)?,
+        hub_id: hub_id
+            .parse()
+            .map_err(|_| Error::Invalid("invalid Hub ID on disk"))?,
+        hub_url: efferian_protocol::parse_hub_base_url(&hub_url, true)
+            .map_err(|_| Error::Invalid("invalid Hub URL on disk"))?,
+    })
+}
+
+pub fn open_existing(state: &LockedState, max_pages: u32) -> Result<(Connection, Identity), Error> {
+    let identity = inspect(state, max_pages)?;
+    let path = state.path().join(DATABASE);
+    PrivateFs::verify_private_file_writable(&path)?;
+    let conn = Connection::open_with_flags(path, RW)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    if conn.is_readonly("main")? {
+        return Err(Error::Invalid("Node database is read-only"));
+    }
+    configure(&conn, max_pages)?;
+    Ok((conn, identity))
+}
+
+fn configure(conn: &Connection, max_pages: u32) -> Result<(), Error> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let journal: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if journal != "wal" {
+        return Err(Error::Invalid("could not enable SQLite WAL"));
+    }
+    for (key, value) in [
+        ("synchronous", 2),
+        ("secure_delete", 1),
+        ("wal_autocheckpoint", 1000),
+        ("journal_size_limit", 67_108_864),
+        ("max_page_count", i64::from(max_pages)),
+        ("temp_store", 2),
+        ("cache_size", -4000),
+    ] {
+        conn.pragma_update(None, key, value)?;
+        check_pragma(conn, key, value)?;
+    }
+    for (key, value) in [("foreign_keys", 1), ("busy_timeout", 5000)] {
+        check_pragma(conn, key, value)?;
+    }
+    Ok(())
+}
+
+fn check_pragma(conn: &Connection, key: &'static str, expected: i64) -> Result<(), Error> {
+    let actual: i64 = conn.pragma_query_value(None, key, |row| row.get(0))?;
+    if actual != expected {
+        return Err(Error::Invalid(key));
+    }
+    Ok(())
+}
+
+pub(crate) fn checkpoint(conn: &Connection) -> Result<(), Error> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(Error::Invalid("could not truncate Node SQLite WAL"));
+    }
+    Ok(())
+}

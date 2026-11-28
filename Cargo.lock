@@ -569,14 +569,28 @@ dependencies = [
 name = "efferian-node"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "clap",
  "efferian-platform",
  "efferian-protocol",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
  "reqwest",
  "rusqlite",
  "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml",
+ "url",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

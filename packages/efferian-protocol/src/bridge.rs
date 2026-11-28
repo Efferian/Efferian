@@ -14,6 +14,7 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BRIDGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ROSTER_CWD_ROOTS: usize = 64;
 pub const MAX_ROSTER_CWD_ROOT_BYTES: usize = 8 * 1024;
+pub const MAX_NODE_CONCURRENT_EXECUTIONS: u32 = 1024;
 
 pub const BRIDGE_CLOSE_SUPERSEDED: u16 = 4001;
 pub const BRIDGE_CLOSE_EPOCH_MISMATCH: u16 = 4002;
@@ -114,7 +115,7 @@ strict_struct! {
 }
 
 impl RosterSyncPayload {
-    fn validate_wire(&self) -> Result<(), BridgeCodecError> {
+    pub fn validate_wire(&self) -> Result<(), BridgeCodecError> {
         if self.allowed_cwd_roots.len() > MAX_ROSTER_CWD_ROOTS
             || self
                 .allowed_cwd_roots
@@ -122,7 +123,16 @@ impl RosterSyncPayload {
                 .map(String::len)
                 .sum::<usize>()
                 > MAX_ROSTER_CWD_ROOT_BYTES
-            || self.max_concurrent_executions == 0
+            || self
+                .allowed_cwd_roots
+                .iter()
+                .any(|path| path.chars().any(char::is_control))
+            || !(1..=MAX_NODE_CONCURRENT_EXECUTIONS).contains(&self.max_concurrent_executions)
+            || !(1..=64).contains(&self.platform_arch.len())
+            || !self
+                .platform_arch
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             || self.active_execution_ids.len()
                 > (self.max_concurrent_executions as usize).saturating_mul(2)
         {

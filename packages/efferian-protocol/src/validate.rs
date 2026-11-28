@@ -13,6 +13,42 @@ use crate::{
     validate_egress_url,
 };
 
+/// Parse the origin and optional path prefix of a pinned Hub. A caller allowing
+/// plaintext localhost must also ensure that its DNS answers are loopback.
+pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, ValidationError> {
+    let invalid = ValidationError::InvalidField("Hub base URL");
+    let (_, location) = raw.split_once("://").ok_or(invalid)?;
+    let authority = location.split('/').next().ok_or(invalid)?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || location.contains("//")
+        || raw.contains('\\')
+        || raw
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch.is_ascii_whitespace())
+    {
+        return Err(invalid);
+    }
+    let mut url = Url::parse(raw).map_err(|_| invalid)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid);
+    }
+    let loopback = match url.host().ok_or(invalid)? {
+        url::Host::Domain(name) => name == "localhost",
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http || loopback => {}
+        _ => return Err(invalid),
+    }
+    if url.path().ends_with('/') {
+        url.path_segments_mut().map_err(|_| invalid)?.pop_if_empty();
+    }
+    Ok(url)
+}
+
 pub fn validate_http_base_url(
     raw: &str,
     policy: &EgressPolicy,
@@ -342,10 +378,13 @@ pub fn validate_ssh_user(user: &str) -> Result<(), ValidationError> {
 
 pub fn validate_ssh_path(path: &str) -> Result<(), ValidationError> {
     validate_absolute_path_syntax(path)?;
-    if path
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'%' | b'"'))
-    {
+    if path.chars().any(|ch| {
+        if ch.is_ascii() {
+            !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
+        } else {
+            ch.is_whitespace() || ch.is_control()
+        }
+    }) {
         return Err(ValidationError::InvalidField("SSH path"));
     }
     Ok(())

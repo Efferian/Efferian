@@ -13,7 +13,7 @@ use crate::egress::EgressClient;
 use crate::execution::state::{finish_upstreams_for_shutdown, recover_upstreams, sweep_deadlines};
 use crate::http::{self, AppState};
 use crate::http_transport;
-use crate::node_bridge::OfflineNodeBridge;
+use crate::node_bridge::LiveNodeBridge;
 use crate::operations;
 use crate::storage::{OpenMode, ShutdownReport, StorageClock, StorageRuntime, SystemStorageClock};
 
@@ -225,14 +225,12 @@ async fn serve(config: Config) -> CommandResult {
     .await??;
     let (storage, runtime) =
         tokio::task::spawn_blocking(move || opened.migrate_and_start_runtime()).await??;
-    let app = AppState::new(
-        storage,
-        vault,
-        clock,
-        Arc::new(config),
-        Arc::new(OfflineNodeBridge),
-        egress,
-    );
+    let bridge = Arc::new(LiveNodeBridge::new(
+        storage.clone(),
+        Arc::clone(&vault),
+        config.max_node_concurrent_executions,
+    ));
+    let app = AppState::new(storage, vault, clock, Arc::new(config), bridge, egress);
     let server_result = serve_running(app, &runtime, interrupt, terminate).await;
     match runtime.shutdown().await {
         ShutdownReport::Complete => {}
@@ -276,6 +274,7 @@ async fn serve_running(
         result = &mut server => (true, Some(result)),
     };
     app.execution.stop();
+    app.bridge.begin_shutdown();
     let _ = stop_http.send(());
 
     let (server_result, cleanup_result) = tokio::join!(

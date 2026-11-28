@@ -38,7 +38,7 @@ Serve accepts an optional `--config PATH` to read a flat TOML file. Offline toke
 | `max_runtime_ms` | `300000` | |
 | `upstream_hard_timeout_ms` | `300000` | |
 | `deadline_grace_ms` | `30000` (min `30000`) | |
-| `max_node_concurrent_executions` | `64` | |
+| `max_node_concurrent_executions` | `64` (range `1..=1024`) | |
 | `max_concurrent_waiters` | `512` | |
 | `max_concurrent_waiters_per_principal` | `32` | |
 | `max_event_streams` | `256` | |
@@ -57,17 +57,77 @@ The Hub serves HTTP/1. Terminate external TLS at a trusted reverse proxy and for
 
 Administrators can manage principals, grants and API tokens at `/v1/principals`, `/v1/grants` and `/v1/tokens`. Grants are allow-only. Tokens can narrow their principal's access (up to 256 entries each in `allowed_profiles` and `allowed_nodes`; up to 64 entries in `allowed_node_tags` and enrollment `tags`). Token labels are trimmed and must be 1 to 128 bytes without ASCII control characters. In `GET /v1/me`, `owned_agents` follows `GET /v1/principals` visibility (populated for unrestricted global Administrators and Members). Member and orchestrator delegation stays within managed resources and token scope. Promoting a service to orchestrator returns `409 quota_exceeded` when its existing managed agents exceed the configured limit. Disabled agents count until they are deleted or claimed by garbage collection. A mutation that would remove the last active human Admin with a global admin grant returns `409 last_admin`.
 
-In a node credential incident, revoke the node with `POST /v1/nodes/{id}/revoke`. This revokes unconsumed tickets targeting that node and marks its active executions unknown. After restoring the node host, an unrestricted global Admin can mint a fresh ticket at `POST /v1/nodes/{id}/reenroll-tokens`. Exchange it at `POST /v1/enrollment/exchange` to rotate the node credential and preserve its ID and tags. Use the credential class specified for each operation.
+## Enroll and run a Node
+
+Build the Node with `make build app=node` and put `efferian-node` on the execution host. The Hub URL may include a reverse-proxy prefix. Forward HTTP/1.1 upgrades to `/v1/bridge/connect` and allow the `Authorization` and `X-Efferian-Hub` headers. For private PKI, pass the PEM CA bundle to both Node commands with `--ca-cert`. Plain HTTP is allowed by default for loopback IP literals and `localhost` when all its addresses are loopback. `--allow-insecure-http` explicitly enables HTTP at other addresses.
+
+On an administrator host, create a private curl header file and mint a one-time ticket. This example uses `jq` to extract the ticket and Hub ID.
+
+```sh
+umask 077
+hub=https://tools.example.org/efferian
+hub_id=$(curl --fail --silent --show-error "$hub/v1/info" | jq -er .hub_id)
+printf 'Authorization: Bearer %s\n' "$(cat ./hub-admin.token)" > ./hub-admin.header
+curl --fail --silent --show-error --header @./hub-admin.header \
+  --json '{"target_node_name":"runner","tags":["linux"]}' \
+  "$hub/v1/enrollment/tokens" | jq -er .enrollment_token > ./enrollment.token
+```
+
+Transfer the ticket securely to the Node host. The command prints the Node and Hub IDs. Keep `node.token` and `node.sqlite3` under the private state directory.
+
+```sh
+efferian-node enroll --state-dir ./node-state --hub "$hub" --hub-id "$hub_id" \
+  --token-stdin < ./enrollment.token
+efferian-node serve --state-dir ./node-state \
+  --allowed-cwd-root /srv/work \
+  --allowed-ssh-root /srv/ssh
+```
+
+`--token-file` also accepts an owner-only regular file with mode `0400` or `0600`. Once the ticket has been exchanged, remove the ticket file. A Node holds `node.lock` through shutdown, including process cleanup and SQLite checkpointing. Use `GET /v1/nodes/{id}` to check `live_status`. `syncing` means it is reconciling local work and receipts. `ready` admits new invocations. The effective execution limit is the smaller of the Hub and Node limits.
+
+Serve accepts a flat TOML file via `--config`. Flags take precedence over `EFFERIAN_NODE_*` variables, then TOML, then defaults. Use the uppercase key after the environment prefix. Path lists in environment variables use the OS path separator. Repeat root flags to replace the configured list. CWD and SSH roots must already exist and are canonicalized at startup.
+
+| Setting | Default | Flag where available |
+| --- | --- | --- |
+| `state_dir` | Required | `--state-dir` |
+| `ephemeral_dir` | `<state_dir>/ephemeral` | `--ephemeral-dir` |
+| `ca_cert` | System-independent WebPKI roots | `--ca-cert` |
+| `allow_insecure_http` | `false` | `--allow-insecure-http` |
+| `allowed_cwd_roots` | `[]` | `--allowed-cwd-root` |
+| `allowed_ssh_roots` | `[]` | `--allowed-ssh-root` |
+| `forbidden_roots` | `[]` | `--forbidden-root` |
+| `max_concurrent_executions` | `4` (range `1..=1024`) | |
+| `max_runtime_ms` | `300000` | |
+| `max_page_count` | `65536` | |
+| `allow_identity_file` | `false` | |
+| `allowed_egress_cidrs` | `[]` | |
+| `allow_insecure_http_egress` | `false` | |
+
+Command and Script need an allowed working directory. SSH needs a trusted `known_hosts` file under an allowed SSH root and a passphrase-free key supplied by an account or by an explicitly enabled identity file. HTTP egress checks literal and resolved IPs, uses its own TLS policy and rejects redirects. Run Node under a dedicated OS user or in a container for isolation. Working-directory checks and process groups provide path validation and process cleanup. Include any mount aliases for the state and ephemeral directories in `forbidden_roots`.
+
+After a link interruption the Node keeps running local actions and replays their receipts when it reconnects. Stopping Node normally terminates its process groups and gives it time to deliver pending receipts. If the daemon crashes, a locally unacknowledged `running` receipt recovers as `unknown`. The Hub keeps any result it already committed. Under RAM pressure the Node can discard old receipt output and report `output_discarded_reason` as `ram_cap`.
+
+To rotate a credential, stop Node and mint a new ticket with `POST /v1/nodes/{id}/reenroll-tokens` as an unrestricted global Admin. Run `enroll --replace` with the new ticket. It preserves the Node ID and its SQLite receipts. If the same Hub moved, supply its new `--hub` URL and add `--allow-hub-url-change` with the original `--hub-id`. Recovery also works with an existing SQLite database and a missing token file. In a credential incident, `POST /v1/nodes/{id}/revoke` removes access and settles active Hub executions as `unknown`. The Node stops when the Hub authenticates the revocation.
 
 ## Publish and invoke tools
 
-The current `efferian-hub serve` uses offline Node and upstream dispatchers. The catalog and execution API are available with this setup. Live calls require the corresponding Node bridge or upstream HTTP adapter.
+Managed tools execute on an enrolled Node. An authorized new invocation targeting an offline or syncing Node returns retryable `503 node_offline`. A replay with the same `request_id` can still retrieve the original execution.
 
 An unrestricted Admin registers upstreams at `/v1/upstreams`, defines tools at `/v1/tools`, and sets profile bindings at `/v1/profiles`. An effective tool update creates an immutable revision. For upstream tools, the tool detail includes the effective annotations of that revision. The Hub takes the input schema from the discovery cache on each tool update. A profile binds public names to specific revisions and serves them after `POST /v1/profiles/{slug}/publish` creates an edition. Use `GET /v1/profiles/{slug}/tools` to list tools and `GET /v1/profiles/{slug}/tools/{public_name}` for the input schema and available targets. Profile, edition, tool and upstream disable routes take effect for new invocations. Resource deletion returns `409 resource_in_use` while active references exist.
 
 Members can store private accounts through `/v1/accounts` and bind them through `/v1/account-bindings/me/{upstream_slug}` where they can access a published caller-bound tool. An Admin can manage shared accounts and refresh an upstream's discovery cache explicitly. Replacing a binding requires permission to remove its current account and assign its replacement. If a member loses visibility of an upstream with a bound private account, an Admin can remove the binding using `DELETE /v1/account-bindings/{principal_id}/{upstream_slug}`. The member can then delete the account once all other references have cleared. Account reads return metadata. Changing an upstream URL to a different origin requires removing its HTTP authentication accounts or creating a separate upstream.
 
 Use `POST /v1/profiles/{slug}/invoke` with a UUIDv7 `request_id` if the request may need to be repeated. Keep the same invocation inputs on retry. An authorized replay returns the original execution even after a catalog update or target disconnect. A change to the invocation inputs returns `409 request_id_conflict`. A pending invocation returns `202` and an execution ID. Use `GET /v1/executions/{id}` to read its state and add `wait_ms` up to `25000` to wait for a terminal state. Use `sensitive=true` to request the result where permitted. Cancel with `POST /v1/executions/{id}/cancel`.
+
+For a published profile named `demo` with a tool named `echo`, invoke it after the target is ready and read the result with the returned execution ID.
+
+```sh
+curl --fail --silent --show-error --header @./hub-admin.header \
+  --json '{"public_name":"echo","arguments":{"text":"hello"},"wait_ms":0}' \
+  "$hub/v1/profiles/demo/invoke"
+curl --fail --silent --show-error --header @./hub-admin.header \
+  "$hub/v1/executions/$execution_id?wait_ms=5000&sensitive=true"
+```
 
 ## Resume events and stop the Hub
 

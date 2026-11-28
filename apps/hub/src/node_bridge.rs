@@ -1,5 +1,9 @@
 //! The Hub's control and dispatch boundary for the node bridge.
 
+mod live;
+
+pub(crate) use live::LiveNodeBridge;
+
 use axum::extract::{
     State,
     ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
@@ -23,10 +27,6 @@ use crate::vault::auth::VerifiedCredential;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[allow(
-    dead_code,
-    reason = "Syncing and Ready variants are constructed by #7 bridge"
-)]
 pub enum NodeLiveStatus {
     Offline,
     Syncing,
@@ -40,7 +40,6 @@ pub enum BridgeCloseReason {
 }
 
 impl BridgeCloseReason {
-    #[allow(dead_code, reason = "WebSocket close code seam for #7")]
     pub const fn code(self) -> u16 {
         match self {
             Self::Superseded => BRIDGE_CLOSE_SUPERSEDED,
@@ -56,7 +55,6 @@ pub(crate) struct ReadyNode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "a connected transport can report a full queue")]
 pub(crate) enum NodeSendError {
     Full,
     Closed,
@@ -99,14 +97,18 @@ pub(crate) trait NodeDispatcher: Send + Sync {
         Box::pin(async { Err(ApiError::overloaded()) })
     }
 
-    /// Signal shutdown immediately. A failed writer precludes waiting for receipt flush.
+    fn begin_shutdown(&self) {}
+
+    /// A failed writer precludes waiting for receipt flush.
     fn shutdown_graceful(&self, _writer_healthy: bool) -> DispatchFuture<'_, ()> {
         Box::pin(async {})
     }
 }
 
+#[cfg(test)]
 pub struct OfflineNodeBridge;
 
+#[cfg(test)]
 impl NodeDispatcher for OfflineNodeBridge {
     fn live_status(&self, _: NodeId) -> NodeLiveStatus {
         NodeLiveStatus::Offline
@@ -149,6 +151,9 @@ async fn connect(
     NodeCaller(credential): NodeCaller,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
+    if !state.execution.is_accepting() {
+        return Err(ApiError::overloaded());
+    }
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => {
