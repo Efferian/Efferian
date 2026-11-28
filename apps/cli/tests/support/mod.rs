@@ -154,6 +154,16 @@ impl Harness {
         replies: Vec<Reply>,
         input: &[u8],
     ) -> TestResult<(Output, Vec<Request>)> {
+        self.run_with_io(args, replies, input, Stdio::piped())
+    }
+
+    pub fn run_with_io(
+        &self,
+        args: &[&str],
+        replies: Vec<Reply>,
+        input: &[u8],
+        stdout: Stdio,
+    ) -> TestResult<(Output, Vec<Request>)> {
         let listener = self.listener.try_clone()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
@@ -188,7 +198,7 @@ impl Harness {
                 .arg(&self.directory)
                 .args(args)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(stdout)
                 .stderr(Stdio::piped())
                 .spawn()?;
             if let Some(mut stdin) = child.stdin.take()

@@ -283,6 +283,7 @@ fn ambiguous_invocation_reports_its_request_id_without_posting_again() -> TestRe
         interrupted,
         Reply::json("200 OK", &json!({}))?,
         Reply::problem("500 Internal Server Error", &problem)?,
+        Reply::problem("201 Created", &problem)?,
     ] {
         let (output, requests) =
             hub.run(&["call", "demo", "--request-id", &request_id], vec![reply])?;
@@ -291,6 +292,43 @@ fn ambiguous_invocation_reports_its_request_id_without_posting_again() -> TestRe
         assert_eq!(requests[0].json()?["request_id"], request_id);
         assert!(stderr(&output).contains(&request_id));
         assert!(stderr(&output).contains("outcome is unknown"));
+    }
+    Ok(())
+}
+
+#[test]
+fn confirmed_invocation_reports_both_ids_when_the_output_pipe_closes() -> TestResult {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::process::Stdio;
+
+    let hub = Harness::new()?;
+    let id = ExecutionId::new();
+    let mut finished = execution(id, "succeeded");
+    finished["result_access"] = json!("unavailable");
+    for (command, reply) in [
+        (
+            vec!["call", "demo", "-o", "json"],
+            Reply::json("202 Accepted", &execution(id, "running"))?,
+        ),
+        (
+            vec!["tool", "test", "demo"],
+            Reply::json("200 OK", &finished)?,
+        ),
+    ] {
+        let (writer, reader) = UnixStream::pair()?;
+        drop(reader);
+        let stdout = Stdio::from(OwnedFd::from(writer));
+        let (output, requests) = hub.run_with_io(&command, vec![reply], &[], stdout)?;
+        assert!(!output.status.success());
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].json()?;
+        let request_id = body["request_id"].as_str().ok_or("missing request ID")?;
+        assert!(stderr(&output).contains(request_id), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains(&id.to_string()),
+            "{}",
+            stderr(&output)
+        );
     }
     Ok(())
 }

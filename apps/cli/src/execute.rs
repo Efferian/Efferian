@@ -197,10 +197,21 @@ fn show_invocation(
             error.into()
         }
     })?;
+    let output_error = |id: ExecutionId, error: CliError| {
+        CliError::message(format!(
+            "Could not write the Hub response for execution {id} (request_id {request_id}). {error}"
+        ))
+    };
     match execution {
-        Invocation::Accepted(metadata) => runtime.output.print(&metadata),
+        Invocation::Accepted(metadata) => runtime
+            .output
+            .print(&metadata)
+            .map_err(|error| output_error(metadata.fields.execution_id, error)),
         Invocation::Finished(detail) => {
-            runtime.output.print(&detail)?;
+            runtime
+                .output
+                .print(&detail)
+                .map_err(|error| output_error(detail.fields.execution_id, error))?;
             if detail.fields.state == ExecutionState::Succeeded {
                 Ok(())
             } else {

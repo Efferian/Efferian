@@ -21,7 +21,7 @@ pub(crate) fn mutation_outcome_unknown(error: &ClientError) -> bool {
     error.is_transport()
         || error
             .status()
-            .is_some_and(|status| status.is_server_error())
+            .is_some_and(|status| status.is_success() || status.is_server_error())
         || matches!(
             error,
             ClientError::InvalidJson { .. }

@@ -6,9 +6,10 @@ include .devkit/runtime/devkit.mk
 ifeq ($(strip $(value app)$(value package)),)
 check: gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift report_loc_stats
 test: e2e_cli_hub
+endif
+
 # The Hub's CLI integration test launches the separately built executable.
 test-hub: build-cli
-endif
 
 e2e_cli_hub: build-hub build-cli
 	+@$(MAKE) exec toolchain=rust command='sh scripts/e2e_cli_hub.sh'
