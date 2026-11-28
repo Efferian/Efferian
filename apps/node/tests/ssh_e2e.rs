@@ -99,13 +99,32 @@ async fn production_bridge_actions_and_recovery() {
     )
     .await;
     assert!(!invalid_pem.status.success());
+    let ca = fs::read_to_string(&proxy.ca).unwrap();
+    let ca_bundle = fixture.path("bundle.pem");
+    fs::write(
+        &ca_bundle,
+        format!("{ca}# comment\r-----BEGIN OTHER-----\rYQ==\r-----END OTHER-----\r"),
+    )
+    .unwrap();
+    let mixed = support::enroll(
+        &node_state,
+        &ticket,
+        &proxy.url,
+        hub.id,
+        Some(&ca_bundle),
+        &[],
+    )
+    .await;
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("non-certificate section"));
+    fs::write(&ca_bundle, ca.replace('\n', "\r")).unwrap();
     let node_id = support::enrolled(
         support::enroll(
             &node_state,
             &ticket,
             &proxy.url,
             hub.id,
-            Some(&proxy.ca),
+            Some(&ca_bundle),
             &[],
         )
         .await,

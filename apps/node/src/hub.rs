@@ -328,7 +328,7 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
             return Err(Error::Invalid("CA certificate file exceeds the byte limit"));
         }
         if bytes
-            .split(|&byte| byte == b'\n')
+            .split(|byte| matches!(byte, b'\r' | b'\n'))
             .map(<[u8]>::trim_ascii)
             .any(|line| line.starts_with(b"-----BEGIN ") && line != b"-----BEGIN CERTIFICATE-----")
         {
