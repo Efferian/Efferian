@@ -195,6 +195,9 @@ fn show_invocation(
                 if status.as_u16() == 503
                     && problem.status == 503
                     && problem.code == error_codes::NODE_OFFLINE
+                    && problem.retryable
+                    && problem.problem_type.strip_prefix("urn:efferian:problem:")
+                        == Some(problem.code.as_str())
         );
         if !node_offline && mutation_outcome_unknown(&error) {
             CliError::message(format!(

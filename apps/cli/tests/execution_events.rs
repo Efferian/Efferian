@@ -313,7 +313,20 @@ fn node_offline_reports_rejected_admission() -> TestResult {
         true,
         TraceId::new(),
     );
-    for (problem, outcome_unknown) in [(&offline, false), (&unknown, true)] {
+    let foreign_type = ProblemDetails {
+        problem_type: "urn:example:problem:backend_unavailable".to_owned(),
+        ..offline.clone()
+    };
+    let nonretryable = ProblemDetails {
+        retryable: false,
+        ..offline.clone()
+    };
+    for (problem, outcome_unknown) in [
+        (&offline, false),
+        (&unknown, true),
+        (&foreign_type, true),
+        (&nonretryable, true),
+    ] {
         let (output, requests) = hub.run(
             &["call", "demo"],
             vec![Reply::problem("503 Service Unavailable", problem)?],
@@ -323,6 +336,11 @@ fn node_offline_reports_rejected_admission() -> TestResult {
         let message = stderr(&output);
         assert!(message.contains(&problem.code));
         assert_eq!(message.contains("outcome is unknown"), outcome_unknown);
+        if outcome_unknown {
+            let request = requests[0].json()?;
+            let id = request["request_id"].as_str().ok_or("missing request ID")?;
+            assert!(message.contains(id));
+        }
     }
     Ok(())
 }
