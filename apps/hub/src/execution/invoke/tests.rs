@@ -2,6 +2,7 @@
 
 mod editions;
 mod scopes;
+mod sdk;
 mod writer;
 
 use std::collections::BTreeMap;

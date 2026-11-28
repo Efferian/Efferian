@@ -232,7 +232,17 @@ pub(crate) fn validate_runtime_limits(
     max_runtime_ms: u64,
     max_output_bytes: u32,
 ) -> Result<(), ValidationError> {
-    if !(1..=max_runtime_ms).contains(&runtime_ms) {
+    if runtime_ms > max_runtime_ms {
+        return Err(ValidationError::RuntimeLimit);
+    }
+    validate_runtime_structure(runtime_ms, max_output_bytes)
+}
+
+pub(crate) fn validate_runtime_structure(
+    runtime_ms: u64,
+    max_output_bytes: u32,
+) -> Result<(), ValidationError> {
+    if runtime_ms == 0 {
         return Err(ValidationError::RuntimeLimit);
     }
     if max_output_bytes > MAX_OUTPUT_BYTES {
