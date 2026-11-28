@@ -1,6 +1,5 @@
 use std::{future::pending, time::Duration};
 
-use efferian_authz::AuthContext;
 use efferian_protocol::ExecutionId;
 use http::StatusCode;
 use rmcp::model::ProgressNotificationParam;
@@ -67,18 +66,26 @@ async fn wait_for_result(
     wait_ms: u64,
     admission: Option<AdmittedExecution>,
 ) -> Result<Option<Watch>, ToolFailure> {
-    let (events, receiver, admitted_version) = match admission {
+    let (mut access, receiver) = match admission {
         Some(admitted) => (
-            admitted.revocations,
+            Watch {
+                events: admitted.revocations,
+                expires_at_ms: admitted.caller_context.token.expires_at_ms,
+                version: admitted
+                    .route_edition
+                    .map_or(route.version, |(_, version)| version),
+            },
             admitted.outcome.waiter,
-            admitted.route_edition.map(|(_, version)| version),
         ),
         None => (
-            state
-                .storage
-                .subscribe_revocations()
-                .map_err(ApiError::from)?,
-            None,
+            Watch {
+                events: state
+                    .storage
+                    .subscribe_revocations()
+                    .map_err(ApiError::from)?,
+                expires_at_ms: route.expires_at_ms,
+                version: route.version,
+            },
             None,
         ),
     };
@@ -100,20 +107,17 @@ async fn wait_for_result(
             }
         }
     };
-    let (auth, view) = tokio::select! {
+    access.drain(state, route, &ctx.ct).await?;
+    let view = tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
-        result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) => result?,
+        result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) => result,
     };
-    let version = admitted_version
-        .or(view.route_version)
-        .ok_or_else(internal)?;
-    let mut access = Watch {
-        events,
-        auth,
-        version,
-    };
+    // A revocation can commit after the waiter is registered but before the
+    // first snapshot. Keep its protocol error distinct from a missing row.
     access.drain(state, route, &ctx.ct).await?;
+    let (_, view) = view?;
+    access.version = access.version.max(view.route_version.ok_or_else(internal)?);
     if !view.is_terminal() {
         park(state, route, ctx, &mut access, &mut receiver, id, wait_ms).await?;
     }
@@ -130,7 +134,7 @@ async fn park(
     wait_ms: u64,
 ) -> Result<(), ToolFailure> {
     let mut shutdown = state.execution.shutdown_receiver();
-    let wait_ms = access.auth.token.expires_at_ms.map_or(wait_ms, |expiry| {
+    let wait_ms = access.expires_at_ms.map_or(wait_ms, |expiry| {
         wait_ms.min(expiry.saturating_sub(state.clock.wall_now_ms()).max(0) as u64)
     });
     let deadline = tokio::time::sleep(Duration::from_millis(wait_ms));
@@ -158,14 +162,13 @@ async fn park(
                 if let Some(interval) = &mut progress { interval.tick().await; } else { pending::<()>().await; }
             } => {
                 access.drain(state, route, &ctx.ct).await?;
-                let (auth, view) = tokio::select! {
+                let (_, view) = tokio::select! {
                     biased;
                     _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
                     () = ctx.ct.cancelled() => return Err(disconnected()),
                     result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) =>
                         result.map_err(|error| read_failure(error, true))?,
                 };
-                access.auth = auth;
                 access.version = view.route_version.ok_or_else(internal)?;
                 access.drain(state, route, &ctx.ct).await?;
                 if view.is_terminal() || receiver.borrow().state.is_terminal() || deadline.is_elapsed() {
@@ -188,7 +191,7 @@ async fn park(
 
 struct Watch {
     events: RevocationWatch,
-    auth: AuthContext,
+    expires_at_ms: Option<i64>,
     version: u64,
 }
 
@@ -204,8 +207,6 @@ impl Watch {
                 return Err(disconnected());
             }
             if self
-                .auth
-                .token
                 .expires_at_ms
                 .is_some_and(|expiry| state.clock.wall_now_ms() >= expiry)
             {
@@ -226,7 +227,7 @@ impl Watch {
         ct: &CancellationToken,
         event: &RevocationSignal,
     ) -> Result<(), ToolFailure> {
-        if event.affects_caller(&self.auth) {
+        if event.affects_identity(route.caller.0.principal_id, route.caller.0.credential.id()) {
             return Err(revoked().into());
         }
         match event.reason {

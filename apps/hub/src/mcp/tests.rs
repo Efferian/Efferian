@@ -194,11 +194,14 @@ async fn mock(
     if rpc == "server/discover"
         && let Ok(status) = StatusCode::from_u16(peer.bootstrap_status.load(Ordering::Acquire))
     {
-        return (
-            status,
-            Json(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"fixture"}})),
-        )
-            .into_response();
+        let error = if status == StatusCode::BAD_REQUEST {
+            json!({"jsonrpc":"2.0", "id":"unrelated", "error":{
+                "code":-32022, "message":"fixture", "data":{"supported":[LEGACY]}
+            }})
+        } else {
+            json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"fixture"}})
+        };
+        return (status, Json(error)).into_response();
     }
     match rpc {
         "server/discover" if peer.modern => success(
@@ -254,6 +257,21 @@ async fn mock(
                             let _guard = guard;
                             pending().await
                         }));
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
+                Some("resuming-stream") => (
+                    [("content-type", "text/event-stream")],
+                    "id: awaiting\nretry: 5000\n\n",
+                )
+                    .into_response(),
+                Some("terminal-cr-open") => {
+                    let frame = format!("data: {}\r\r", response(id, result));
+                    let stream = stream::once(async move { Ok::<_, Infallible>(frame) })
+                        .chain(stream::pending());
                     (
                         [("content-type", "text/event-stream")],
                         Body::from_stream(stream),

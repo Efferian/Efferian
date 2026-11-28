@@ -73,6 +73,8 @@ struct RouteContext {
     caller: ApiCaller,
     slug: String,
     target: McpRouteTarget,
+    version: u64,
+    expires_at_ms: Option<i64>,
 }
 
 impl RouteContext {
@@ -145,7 +147,7 @@ async fn resolve_route(
     let clock = Arc::clone(&state.clock);
     let proof = caller.0.credential.clone();
     let slug = params.slug.clone();
-    let target = state
+    let (target, version, expires_at_ms) = state
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &proof, clock.wall_now_ms())?;
@@ -157,14 +159,16 @@ async fn resolve_route(
                 profile_id,
                 pinned_version,
             };
-            target.active_version(conn, &ctx)?;
-            Ok(target)
+            let version = target.active_version(conn, &ctx)?;
+            Ok((target, version, ctx.token.expires_at_ms))
         })
         .await?;
     Ok(RouteContext {
         caller,
         slug: params.slug,
         target,
+        version,
+        expires_at_ms,
     })
 }
 
@@ -321,6 +325,11 @@ impl Gateway {
         direct_call: bool,
     ) -> Result<CallToolResult, ToolFailure> {
         validate_public_tool_name(&handle).map_err(|_| invalid_params("Invalid tool handle"))?;
+        if options.target.as_deref().is_some_and(|target| {
+            NodeId::parse(target).is_err() && validate_resource_name(target).is_err()
+        }) {
+            return Err(invalid_params("Invalid node name or ID").into());
+        }
         let request = ProfileInvokeRequest {
             public_name: handle.clone(),
             arguments,
@@ -431,10 +440,6 @@ impl InvocationOptions {
                     options.target = Some(
                         value
                             .as_str()
-                            .filter(|target| {
-                                NodeId::parse(target).is_ok()
-                                    || validate_resource_name(target).is_ok()
-                            })
                             .ok_or_else(|| invalid_params("Invalid efferian/target"))?
                             .to_owned(),
                     )

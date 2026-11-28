@@ -182,6 +182,9 @@ impl RequestTracker {
     }
 
     pub fn reject_stream(&self) {
+        if self.completed() {
+            return;
+        }
         self.record(Failure::InvalidResponse);
         self.stop_resume();
         self.stream_rejected.cancel();

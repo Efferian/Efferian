@@ -441,7 +441,7 @@ impl Client {
             let limit = limits.max_error_response_size.min(MAX_DIAGNOSTIC_BYTES);
             let body = read_prefix(response, limit).await?;
             return Ok(Post::Json(
-                discovery_rejection(&body, json, request.id.clone()),
+                discovery_rejection(&body, json, request.id.clone())?,
                 None,
             ));
         }
@@ -558,13 +558,21 @@ fn decode(raw: &[u8]) -> Result<ServerJsonRpcMessage> {
     serde_json::from_slice(raw).map_err(|_| invalid())
 }
 
-fn discovery_rejection(raw: &[u8], json: bool, id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
+fn discovery_rejection(
+    raw: &[u8],
+    json: bool,
+    id: rmcp::model::RequestId,
+) -> Result<ServerJsonRpcMessage> {
     let error = if json && let Ok(ServerJsonRpcMessage::Error(error)) = decode(raw) {
-        safe_discovery_error(&error.error)
+        match error.id.as_ref() {
+            Some(actual) if actual == &id => safe_discovery_error(&error.error),
+            Some(_) => return Err(invalid()),
+            None => ErrorData::invalid_request("upstream rejected discovery", None),
+        }
     } else {
         ErrorData::invalid_request("upstream rejected discovery", None)
     };
-    ServerJsonRpcMessage::error(error, Some(id))
+    Ok(ServerJsonRpcMessage::error(error, Some(id)))
 }
 
 fn safe_discovery_error(error: &ErrorData) -> ErrorData {

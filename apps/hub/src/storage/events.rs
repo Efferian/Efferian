@@ -31,13 +31,17 @@ pub struct RevocationSignal {
 impl RevocationSignal {
     /// Match reductions that invalidate a request's cached authorization.
     pub(crate) fn affects_caller(&self, ctx: &AuthContext) -> bool {
+        self.affects_identity(ctx.caller.principal_id, ctx.token.token_id)
+    }
+
+    pub(crate) fn affects_identity(&self, principal_id: PrincipalId, token_id: TokenId) -> bool {
         match self.reason {
-            RevocationReason::TokenRevoked(token_id) => token_id == ctx.token.token_id,
+            RevocationReason::TokenRevoked(revoked) => revoked == token_id,
             RevocationReason::PrincipalDisabled(_)
             | RevocationReason::GrantRevoked(_)
             | RevocationReason::PrincipalPermissionsReduced(_)
             | RevocationReason::ProfileDeleted(_) => {
-                self.affected_principals.contains(&ctx.caller.principal_id)
+                self.affected_principals.contains(&principal_id)
             }
             RevocationReason::EditionDisabled { .. } | RevocationReason::ProfileDisabled(_) => {
                 false

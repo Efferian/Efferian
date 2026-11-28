@@ -548,6 +548,14 @@ async fn terminal_frame_survives_trailing_bytes_and_get_reports_upstream_error()
         .json()
         .await?;
     assert_eq!(bad_meta["error"]["code"], -32602, "{bad_meta}");
+    let bad_control = fixture
+        .call_json(
+            token,
+            "efferian_invoke",
+            json!({"handle":"remote","target":"node name"}),
+        )
+        .await?;
+    assert_eq!(bad_control["error"]["code"], -32602, "{bad_control}");
     assert_eq!(fixture.peer.requests("tools/call").len(), 2);
     fixture.close().await;
     Ok(())
@@ -585,7 +593,7 @@ async fn colliding_event_ids_fail_both_requests_without_cross_resume() -> TestRe
 }
 
 #[tokio::test]
-async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_5xx_does_not_fallback()
+async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_rejects_bad_errors()
 -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     let token = &fixture.hub.admin_token;
@@ -606,16 +614,22 @@ async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_5xx_does_no
         assert_eq!(fixture.peer.requests("GET").len(), index + 1);
     }
     assert_eq!(fixture.peer.requests("server/discover").len(), 4);
-    fixture.peer.bootstrap_status.store(503, Ordering::Release);
-    let failed = fixture.call_json(token, "remote", json!({})).await?;
-    assert_eq!(
-        failed["result"]["structuredContent"]["state"], "failed",
-        "{failed}"
-    );
-    assert_eq!(
-        failed["result"]["structuredContent"]["effect_may_have_occurred"],
-        false
-    );
+    for (index, status) in [503, 400].into_iter().enumerate() {
+        fixture
+            .peer
+            .bootstrap_status
+            .store(status, Ordering::Release);
+        let failed = fixture.call_json(token, "remote", json!({})).await?;
+        assert_eq!(
+            failed["result"]["structuredContent"]["state"], "failed",
+            "{failed}"
+        );
+        assert_eq!(
+            failed["result"]["structuredContent"]["effect_may_have_occurred"],
+            false
+        );
+        assert_eq!(fixture.peer.requests("server/discover").len(), index + 5);
+    }
     assert_eq!(fixture.peer.requests("tools/call").len(), 3);
     assert!(fixture.peer.requests("initialize").is_empty());
     fixture.close().await;
@@ -932,6 +946,52 @@ async fn unrelated_revocation_rechecks_authority_without_discarding_bootstrap() 
     assert_eq!(response["result"]["content"][1]["data"], PNG, "{response}");
     assert_eq!(fixture.peer.requests("server/discover").len(), 2);
     assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bare_cr_terminal_returns_while_the_upstream_body_remains_open() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let call = fixture.call_json(
+        &fixture.hub.admin_token,
+        "remote",
+        json!({"case":"terminal-cr-open"}),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), call).await??;
+    assert_eq!(result["result"]["content"][1]["data"], PNG, "{result}");
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_id_collision_interrupts_a_pending_sse_retry() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let first = tokio::spawn(
+        fixture
+            .call(token, "remote", json!({"case":"resuming-stream"}))
+            .send(),
+    );
+    fixture.peer.seen("tools/call", 1).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = fixture.call_json(token, "remote", json!({"case":"pending-stream"}));
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            async {
+                Ok::<Value, Box<dyn std::error::Error + Send + Sync>>(first.await??.json().await?)
+            },
+            second
+        )
+    })
+    .await??;
+    for result in [first, second] {
+        assert_eq!(
+            result["result"]["structuredContent"]["error_code"], "upstream_invalid_response",
+            "{result}"
+        );
+    }
+    assert!(fixture.peer.requests("GET").is_empty());
     fixture.close().await;
     Ok(())
 }

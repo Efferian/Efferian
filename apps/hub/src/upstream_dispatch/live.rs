@@ -229,7 +229,11 @@ impl LiveUpstreamDispatcher {
             .send_cancellable_request(request, PeerRequestOptions::no_options())
             .await
             .map_err(|_| tracker.failure())?;
-        let response = handle.await_response().await;
+        let response = tokio::select! {
+            biased;
+            () = tracker.stream_rejection().cancelled() => return Err(tracker.failure()),
+            response = handle.await_response() => response,
+        };
         guard.finish();
         if let Some(failure) = tracker.recorded_failure() {
             return Err(failure);
