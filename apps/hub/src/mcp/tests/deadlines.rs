@@ -109,17 +109,24 @@ async fn abandoned_discovery_releases_the_only_slot_on_either_side_of_handoff() 
     fixture.peer.pause_bootstrap.store(false, Ordering::Release);
     fixture.peer.bootstrap_resumed.cancel();
     fixture.peer.hold_list.store(true, Ordering::Release);
-    {
+    let deletes_before_cancel = {
         let mut pending = Box::pin(discover());
         tokio::select! {
             result = &mut pending => return Err(format!("unexpected discovery result {result:?}").into()),
             seen = fixture.peer.seen("tools/list", 2) => seen?,
         }
-    }
+        fixture.peer.requests("DELETE").len()
+    };
     fixture.peer.seen("notifications/cancelled", 1).await?;
     fixture.peer.hold_list.store(false, Ordering::Release);
-    let (status, _) = discover().await?;
-    assert_eq!(status, StatusCode::OK);
+    // The cancel POST can still own the only slot when it reaches the peer.
+    // The legacy session's DELETE proves that its last lease is draining.
+    fixture
+        .peer
+        .seen("DELETE", deletes_before_cancel + 1)
+        .await?;
+    let (status, body) = discover().await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fixture.peer.requests("tools/list").len(), 3);
     assert_eq!(fixture.peer.requests("notifications/cancelled").len(), 1);
     fixture.close().await;
