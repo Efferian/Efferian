@@ -25,7 +25,8 @@ use crate::http::{
     checked_page_limit,
 };
 use crate::storage::{
-    ExecutionSnapshot, InvokeOutcome, PriorityKind, RevocationWatch, WriteTxError, json,
+    ExecutionSnapshot, InvokeOutcome, PriorityKind, RevocationWatch, StorageError, WriteTxError,
+    json,
 };
 use crate::vault::{ExecutionAad, auth::refresh_api};
 
@@ -365,21 +366,60 @@ impl ExecutionView {
     }
 }
 
+pub(crate) enum ReadViewError {
+    Route(ApiError),
+    Other(ApiError),
+}
+
+impl From<ApiError> for ReadViewError {
+    fn from(error: ApiError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<StorageError> for ReadViewError {
+    fn from(error: StorageError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<rusqlite::Error> for ReadViewError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<ReadViewError> for ApiError {
+    fn from(error: ReadViewError) -> Self {
+        match error {
+            ReadViewError::Route(error) | ReadViewError::Other(error) => error,
+        }
+    }
+}
+
 pub(crate) async fn read_view(
     state: &AppState,
     caller: ApiCaller,
     id: ExecutionId,
     sensitive: Sensitive,
     route: Option<McpRouteTarget>,
-) -> ApiResult<(AuthContext, ExecutionView)> {
+) -> Result<(AuthContext, ExecutionView), ReadViewError> {
     let clock = Arc::clone(&state.clock);
     state
         .storage
         .read_snapshot(move |conn| {
-            let ctx = refresh_api(conn, &caller.0.credential, clock.wall_now_ms())?;
+            let ctx =
+                refresh_api(conn, &caller.0.credential, clock.wall_now_ms()).map_err(|error| {
+                    if route.is_some() {
+                        ReadViewError::Route(error.into())
+                    } else {
+                        ReadViewError::Other(error.into())
+                    }
+                })?;
             let route_version = route
                 .map(|route| route.active_version(conn, &ctx))
-                .transpose()?;
+                .transpose()
+                .map_err(ReadViewError::Route)?;
             let row = authorized_row(conn, &ctx, id, ExecutionAccess::ReadMetadata, route)?;
             let requested = match sensitive {
                 Sensitive::Requested(requested) => requested,

@@ -995,3 +995,87 @@ async fn an_event_id_collision_interrupts_a_pending_sse_retry() -> TestResult {
     fixture.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_poll_classifies_route_revocation_before_or_after_publication() -> TestResult {
+    use crate::storage::{PriorityKind, RevocationReason, RevocationSignal, WriteTxError};
+
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let terminal = fixture.call_json(token, "remote", json!({})).await?;
+    let id = terminal["result"]["_meta"]["efferian/execution_id"].clone();
+    assert!(id.is_string(), "{terminal}");
+    let unknown = fixture
+        .call_json(
+            token,
+            "efferian_execution_get",
+            json!({
+                "execution_id": efferian_protocol::ExecutionId::new()
+            }),
+        )
+        .await?;
+    assert_eq!(
+        unknown["result"]["structuredContent"]["code"], "not_found",
+        "{unknown}"
+    );
+
+    for publish_signal in [true, false] {
+        let storage = fixture.hub.state.storage.clone();
+        let (entered, before_commit) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let disable = tokio::spawn(async move {
+            storage
+                .execute_priority(PriorityKind::DisableProfile, move |tx| {
+                    let profile = tx.conn().query_row(
+                        "SELECT profile_id FROM profiles WHERE slug = 'demo'",
+                        [],
+                        |row| crate::storage::id(row, 0),
+                    )?;
+                    tx.conn().execute(
+                        "UPDATE profiles SET disabled_at_ms = ?1 WHERE slug = 'demo'",
+                        [tx.now_ms()],
+                    )?;
+                    // Omitting the signal in the second pass lets the snapshot
+                    // deterministically observe COMMIT before revocation delivery.
+                    if publish_signal {
+                        tx.stage_revocation(RevocationSignal {
+                            reason: RevocationReason::ProfileDisabled(profile),
+                            affected_principals: Vec::new(),
+                            affected_nodes: Vec::new(),
+                        });
+                    }
+                    let _ = entered.send(());
+                    let _ = blocked.blocking_recv();
+                    Ok::<_, WriteTxError<Infallible>>(())
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), before_commit).await??;
+        let poll = tokio::spawn(
+            fixture
+                .call(token, "efferian_execution_get", json!({"execution_id":id}))
+                .send(),
+        );
+        wait_for_execution_waiters(&fixture, 1).await?;
+        release
+            .send(())
+            .map_err(|_| "writer exited before the barrier")?;
+        disable.await??;
+        let response = tokio::time::timeout(Duration::from_secs(2), poll).await???;
+        assert_eq!(response.status(), StatusCode::OK);
+        let error: Value = response.json().await?;
+        assert_eq!(
+            error["error"]["code"], -32001,
+            "published={publish_signal}: {error}"
+        );
+        assert!(error.get("result").is_none());
+
+        let (status, _) = fixture
+            .hub
+            .request_admin(Method::POST, "/v1/profiles/demo/enable", None)
+            .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    fixture.close().await;
+    Ok(())
+}
