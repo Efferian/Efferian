@@ -133,6 +133,13 @@ async fn production_bridge_actions_and_recovery() {
         "secret":{"kind":"ssh_key","private_key_pem":ssh.key.trim_end().replace('\n', "\r\n")}
     })), StatusCode::CREATED).await;
     let secret_marker = "node-secret-fixture-1998";
+    let markers = [
+        secret_marker,
+        "command-output",
+        "command-stderr",
+        "receipt-after-link-loss",
+        "discarded-crash-marker",
+    ];
     let env_account = hub
         .request(
             Method::PUT,
@@ -239,7 +246,7 @@ async fn production_bridge_actions_and_recovery() {
             "crash",
             shell(
                 &work,
-                "touch crash-started; sleep 1; printf 'discarded-crash-marker'",
+                "printf 'discarded-crash-marker'; touch crash-started; sleep 1",
             ),
         ),
     ] {
@@ -388,7 +395,9 @@ async fn production_bridge_actions_and_recovery() {
     fs::write(work.join("complete"), []).unwrap();
     let committed = hub.result(&crash_after_commit).await;
     assert_eq!(committed["result"]["stdout"], "receipt-after-link-loss");
+    assert_metadata_only(&node_state, &markers, true);
     assert!(!support::stop(&mut node, "KILL").await.success());
+    assert_metadata_only(&node_state, &markers, true);
     hub.live(node_id, "offline").await;
     proxy.pause_replies(false);
     node = support::start_node(&fixture, &work, &ssh_root, Some(&proxy.ca));
@@ -431,6 +440,7 @@ async fn production_bridge_actions_and_recovery() {
     let crash = start(&hub, invocation("crash")).await;
     support::wait_for(|| work.join("crash-started").is_file()).await;
     assert!(!support::stop(&mut node, "KILL").await.success());
+    assert_metadata_only(&node_state, &markers, true);
     hub.live(node_id, "offline").await;
     assert_eq!(
         support::check_ack(&node_state, &crash),
@@ -491,14 +501,6 @@ async fn production_bridge_actions_and_recovery() {
     proxy.set(Mode::Pass);
     hub.live(node_id, "ready").await;
 
-    let markers = [
-        secret_marker,
-        "command-output",
-        "receipt-after-link-loss",
-        "discarded-crash-marker",
-    ];
-    assert_metadata_only(&node_state, &markers, true);
-
     fs::remove_file(work.join("long-started")).unwrap();
     let interrupted = start(&hub, invocation("run-long")).await;
     support::wait_for(|| work.join("long-started").is_file()).await;
@@ -533,12 +535,12 @@ async fn production_bridge_actions_and_recovery() {
     assert!(logs.contains("revoked or rotated"), "{logs}");
 }
 
-fn assert_metadata_only(state: &Path, markers: &[&str], running: bool) {
+fn assert_metadata_only(state: &Path, markers: &[&str], require_sidecars: bool) {
     for file in ["node.sqlite3", "node.sqlite3-wal", "node.sqlite3-shm"] {
         let bytes = match fs::read(state.join(file)) {
             Ok(bytes) => bytes,
             Err(error)
-                if !running
+                if !require_sidecars
                     && file != "node.sqlite3"
                     && error.kind() == std::io::ErrorKind::NotFound =>
             {
