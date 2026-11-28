@@ -491,6 +491,14 @@ async fn production_bridge_actions_and_recovery() {
     proxy.set(Mode::Pass);
     hub.live(node_id, "ready").await;
 
+    let markers = [
+        secret_marker,
+        "command-output",
+        "receipt-after-link-loss",
+        "discarded-crash-marker",
+    ];
+    assert_metadata_only(&node_state, &markers, true);
+
     fs::remove_file(work.join("long-started")).unwrap();
     let interrupted = start(&hub, invocation("run-long")).await;
     support::wait_for(|| work.join("long-started").is_file()).await;
@@ -519,26 +527,34 @@ async fn production_bridge_actions_and_recovery() {
         stalled_http,
     )
     .await;
+    assert_metadata_only(&node_state, &markers, false);
+    let logs = fs::read_to_string(fixture.path("node.log")).unwrap();
+    assert!(markers.iter().all(|marker| !logs.contains(marker)));
+    assert!(logs.contains("revoked or rotated"), "{logs}");
+}
+
+fn assert_metadata_only(state: &Path, markers: &[&str], running: bool) {
     for file in ["node.sqlite3", "node.sqlite3-wal", "node.sqlite3-shm"] {
-        if let Ok(bytes) = fs::read(node_state.join(file)) {
-            for marker in [
-                secret_marker,
-                "command-output",
-                "receipt-after-link-loss",
-                "discarded-crash-marker",
-            ] {
-                assert!(
-                    !bytes
-                        .windows(marker.len())
-                        .any(|window| window == marker.as_bytes()),
-                    "{file}: {marker}"
-                );
+        let bytes = match fs::read(state.join(file)) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if !running
+                    && file != "node.sqlite3"
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
             }
+            Err(error) => panic!("{file}: {error}"),
+        };
+        for marker in markers {
+            assert!(
+                !bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes()),
+                "{file}: {marker}"
+            );
         }
     }
-    let logs = fs::read_to_string(fixture.path("node.log")).unwrap();
-    assert!(!logs.contains(secret_marker) && !logs.contains("command-output"));
-    assert!(logs.contains("revoked or rotated"), "{logs}");
 }
 
 #[tokio::test]

@@ -119,23 +119,31 @@ pub(crate) fn reserve(
     Ok(Reservation::Reserved)
 }
 
-pub(crate) fn acknowledge(conn: &mut Connection, result: ExecuteResPayload) -> Result<(), Error> {
+pub(crate) fn acknowledge(
+    conn: &mut Connection,
+    receipts: &[ExecuteResPayload],
+) -> Result<(), Error> {
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE execution_receipts SET state=?2, exit_code=?3, error_code=?4, error_message=?5,
-             truncated=?6, acked_by_hub=1, finished_at_ms=?7, expires_at_ms=min(expires_at_ms,?8)
-         WHERE execution_id=?1 AND acked_by_hub=0",
-        params![
-            result.execution_id.to_string(),
-            terminal_name(result.state),
-            result.exit_code,
-            result.error_code,
-            result.error_message,
-            result.truncated,
-            result.finished_at_ms,
-            now_ms().saturating_add(ACKED_TTL_MS)
-        ],
-    )?;
+    {
+        let mut update = tx.prepare(
+            "UPDATE execution_receipts SET state=?2, exit_code=?3, error_code=?4, error_message=?5,
+                 truncated=?6, acked_by_hub=1, finished_at_ms=?7, expires_at_ms=min(expires_at_ms,?8)
+             WHERE execution_id=?1 AND acked_by_hub=0",
+        )?;
+        let expiry = now_ms().saturating_add(ACKED_TTL_MS);
+        for result in receipts {
+            update.execute(params![
+                result.execution_id.to_string(),
+                terminal_name(result.state),
+                result.exit_code,
+                result.error_code,
+                result.error_message,
+                result.truncated,
+                result.finished_at_ms,
+                expiry
+            ])?;
+        }
+    }
     tx.commit()?;
     maintain_after_commit(conn);
     Ok(())
@@ -278,6 +286,11 @@ mod tests {
             reserve(&mut conn, running, 0)?,
             Reservation::Reserved
         ));
+        let finished = ExecutionId::new();
+        assert!(matches!(
+            reserve(&mut conn, finished, now_ms())?,
+            Reservation::Reserved
+        ));
         let deadline = now_ms().saturating_add(UNACKED_TTL_MS);
         while !pressure(&conn, 85)? {
             conn.execute(
@@ -295,8 +308,10 @@ mod tests {
             "UPDATE execution_receipts SET acked_by_hub=1 WHERE state='unknown'",
             [],
         )?;
-        collect(&conn)?;
+        let acked = crate::executor::Completed::with_fixture_stdout(finished, 0).metadata;
+        acknowledge(&mut conn, &[acked])?;
         assert!(contains(&conn, running)?);
+        assert!(!contains(&conn, finished)?);
         assert!(!pressure(&conn, 75)?);
         assert!(matches!(
             reserve(&mut conn, ExecutionId::new(), now_ms())?,

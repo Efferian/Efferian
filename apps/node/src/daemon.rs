@@ -309,7 +309,7 @@ impl<'a> Runtime<'a> {
             if let Some(end) = link.outcome() {
                 return end.into();
             }
-            if let Err(error) = self.pump(link, epoch, window, true).await {
+            if let Err(error) = self.pump(link, epoch, window).await {
                 eprintln!("Node receipt delivery failed: {error}");
                 return link.outcome().unwrap_or(End::Reconnect).into();
             }
@@ -349,7 +349,10 @@ impl<'a> Runtime<'a> {
         control: &watch::Sender<Stop>,
     ) -> Result<(), Error> {
         match message {
-            BridgeMessage::ReceiptAck(ack) => self.acknowledge(window, ack).await,
+            BridgeMessage::ReceiptAck(ack) => {
+                self.stage_acks(window, ack);
+                self.persist_acks(window).await
+            }
             BridgeMessage::CancelReq(cancel) if window.snapshot.is_none() => {
                 if let Some(active) = self.active.get(&cancel.execution_id) {
                     active.stop.send_replace(Stop::Cancel);
@@ -487,34 +490,34 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    async fn acknowledge(
-        &mut self,
-        window: &mut Window,
-        ack: ReceiptAckPayload,
-    ) -> Result<(), Error> {
+    fn stage_acks(&mut self, window: &mut Window, ack: ReceiptAckPayload) {
         for id in ack.execution_ids {
-            let Some(sent) = window.in_flight.get(&id) else {
+            let Some(sent) = window.in_flight.remove(&id) else {
                 continue;
             };
             if sent.durable {
-                let metadata = sent.metadata.clone();
-                self.store
-                    .call(move |conn| storage::acknowledge(conn, metadata))
-                    .await?;
+                window.acknowledged.insert(id, sent.metadata);
+            } else {
+                self.pending.remove(id);
             }
-            window.in_flight.remove(&id);
+        }
+    }
+
+    async fn persist_acks(&mut self, window: &mut Window) -> Result<(), Error> {
+        if window.acknowledged.is_empty() {
+            return Ok(());
+        }
+        let receipts: Vec<_> = window.acknowledged.values().cloned().collect();
+        self.store
+            .call(move |conn| storage::acknowledge(conn, &receipts))
+            .await?;
+        for (id, _) in window.acknowledged.drain() {
             self.pending.remove(id);
         }
         Ok(())
     }
 
-    async fn pump(
-        &self,
-        link: &Link,
-        epoch: u64,
-        window: &mut Window,
-        can_become_ready: bool,
-    ) -> Result<(), Error> {
+    async fn pump(&self, link: &Link, epoch: u64, window: &mut Window) -> Result<(), Error> {
         while window.in_flight.len() < RECEIPT_WINDOW {
             if let Some(snapshot) = window.snapshot.as_mut() {
                 if let Some(id) = snapshot.memory.pop_front() {
@@ -539,16 +542,13 @@ impl<'a> Runtime<'a> {
                 if !window.in_flight.is_empty() {
                     break;
                 }
-                if can_become_ready {
-                    link.send(epoch, BridgeMessage::SyncComplete(SyncCompletePayload {}))?;
-                }
+                link.send(epoch, BridgeMessage::SyncComplete(SyncCompletePayload {}))?;
                 window.snapshot = None;
                 continue;
             }
-            let next = self
-                .pending
-                .ids()
-                .find(|id| !window.in_flight.contains_key(id));
+            let next = self.pending.ids().find(|id| {
+                !window.in_flight.contains_key(id) && !window.acknowledged.contains_key(id)
+            });
             let Some(receipt) = next.and_then(|id| self.pending.get(id)) else {
                 break;
             };
@@ -609,6 +609,9 @@ impl<'a> Runtime<'a> {
         epoch: u64,
         mut window: Window,
     ) -> Result<(), Error> {
+        // Recovered receipts still on disk can be replayed on the next start.
+        // The shutdown window sends the in-memory receipts independently of SQLite.
+        window.snapshot = None;
         let mut end = link.end_signal();
         let flushed = tokio::select! {
             biased;
@@ -621,7 +624,12 @@ impl<'a> Runtime<'a> {
         if link.outcome().is_none() {
             link.close(CloseCode::Away).await;
         }
-        if link.outcome() == Some(End::Revoked) {
+        let outcome = link.outcome();
+        drop(link);
+        if let Err(error) = self.persist_acks(&mut window).await {
+            eprintln!("Node shutdown receipt metadata could not be saved: {error}");
+        }
+        if outcome == Some(End::Revoked) {
             return Err(Error::Revoked);
         }
         Ok(())
@@ -634,7 +642,7 @@ impl<'a> Runtime<'a> {
         window: &mut Window,
     ) -> Result<(), Error> {
         while link.outcome().is_none() {
-            self.pump(link, epoch, window, false).await?;
+            self.pump(link, epoch, window).await?;
             if window.in_flight.is_empty() {
                 return Ok(());
             }
@@ -645,7 +653,7 @@ impl<'a> Runtime<'a> {
                 return Ok(());
             }
             if let BridgeMessage::ReceiptAck(ack) = received.frame.message {
-                self.acknowledge(window, ack).await?;
+                self.stage_acks(window, ack);
             }
         }
         Ok(())
@@ -693,6 +701,8 @@ struct Flight {
 struct Window {
     snapshot: Option<Snapshot>,
     in_flight: HashMap<ExecutionId, Flight>,
+    // The Hub returned wire credit. Durable results remain replayable until SQLite commits.
+    acknowledged: HashMap<ExecutionId, ExecuteResPayload>,
 }
 
 impl Window {

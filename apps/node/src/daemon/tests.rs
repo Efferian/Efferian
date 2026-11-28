@@ -243,6 +243,81 @@ async fn roster_recovers_automatically_after_durable_and_volatile_orphans_expire
 }
 
 #[tokio::test]
+async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let orphan = ExecutionId::new();
+    let expiry = now_ms() + 15_000;
+    store
+        .call(move |conn| {
+            assert!(
+                storage::reserve(conn, orphan, expiry - storage::UNACKED_TTL_MS)?
+                    == Reservation::Reserved
+            );
+            Ok(())
+        })
+        .await?;
+    let mut runtime = Runtime::new(&store, executor, 4);
+    assert!(
+        runtime
+            .pending
+            .insert(Completed::with_fixture_stdout(orphan, 0), true, expiry,)
+    );
+    let task = tokio::spawn(async move {
+        let mut first = enter(&peer, identity.clone()).await?;
+        assert!(
+            matches!(pull(&mut first).await?, BridgeMessage::RosterSync(roster) if roster.pending_receipt_count == 1)
+        );
+        let sent = Instant::now();
+        assert!(
+            matches!(pull(&mut first).await?, BridgeMessage::ExecuteRes(receipt) if receipt.execution_id == orphan)
+        );
+        // Keep the WebSocket read deadline alive while withholding the receipt ACK.
+        let mut pings = tokio::time::interval(Duration::from_secs(4));
+        loop {
+            tokio::select! {
+                _ = pings.tick() => first.send(Message::Ping(Vec::new().into())).await?,
+                message = first.next() => match message {
+                    Some(Ok(Message::Pong(_))) => {},
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => return Err("the orphan allowed SyncComplete without an ACK".into()),
+                }
+            }
+        }
+        assert!(sent.elapsed() >= ACK_TIMEOUT.saturating_sub(Duration::from_secs(1)));
+
+        let mut second = enter(&peer, identity).await?;
+        ready(&mut second).await?;
+        revoke(&mut second).await
+    });
+    let (control, _) = watch::channel(Stop::Running);
+    assert!(matches!(
+        tokio::time::timeout(
+            ACK_TIMEOUT + Duration::from_secs(8),
+            runtime.run(&hub, control)
+        )
+        .await?,
+        Err(Error::Revoked)
+    ));
+    task.await??;
+    assert!(
+        !store
+            .call(move |conn| storage::contains(conn, orphan))
+            .await?
+    );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_duplicate_is_acknowledged_after_its_working_directory_disappears() -> TestResult {
     let Fixture {
         temp,
@@ -408,9 +483,10 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
         &marker,
         "printf '%s' \"$$\" > {path}; exec /bin/sleep 30",
     )?;
-    let request_short = request(&cwd, &marker, "true")?;
+    let requests = (0..RECEIPT_WINDOW)
+        .map(|_| request(&cwd, &marker, "true"))
+        .collect::<Result<Vec<_>, _>>()?;
     let long = request_long.execution_id;
-    let short = request_short.execution_id;
     let db = state.path().join("node.sqlite3");
     let (control, _) = watch::channel(Stop::Running);
     let signal = control.clone();
@@ -419,19 +495,24 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
         ready(&mut peer).await?;
         started(&mut peer, request_long, &marker).await?;
         let pid = fs::read_to_string(&marker)?;
-        send(&mut peer, BridgeMessage::ExecuteReq(request_short)).await?;
-        assert!(
-            matches!(pull(&mut peer).await?, BridgeMessage::ExecuteAck(ack) if ack.execution_id == short)
-        );
-        assert!(
-            matches!(pull(&mut peer).await?, BridgeMessage::ExecuteRes(res) if res.execution_id == short)
-        );
+        let mut short = Vec::new();
+        for request in requests {
+            let id = request.execution_id;
+            send(&mut peer, BridgeMessage::ExecuteReq(request)).await?;
+            assert!(
+                matches!(pull(&mut peer).await?, BridgeMessage::ExecuteAck(ack) if ack.execution_id == id)
+            );
+            assert!(
+                matches!(pull(&mut peer).await?, BridgeMessage::ExecuteRes(res) if res.execution_id == id)
+            );
+            short.push(id);
+        }
         let blocker = rusqlite::Connection::open(db)?;
         blocker.execute_batch("BEGIN IMMEDIATE")?;
         send(
             &mut peer,
             BridgeMessage::ReceiptAck(ReceiptAckPayload {
-                execution_ids: vec![short],
+                execution_ids: vec![short[0]],
             }),
         )
         .await?;
@@ -458,17 +539,23 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
                 matches!(message, BridgeMessage::ExecuteRes(res) if res.execution_id == long
                 && res.error_code.as_deref() == Some(error_codes::NODE_SHUTTING_DOWN))
             );
-        }
-        blocker.execute_batch("ROLLBACK")?;
-        if stop == Stop::Shutdown {
             send(
                 &mut peer,
                 BridgeMessage::ReceiptAck(ReceiptAckPayload {
-                    execution_ids: vec![long],
+                    execution_ids: short.into_iter().skip(1).chain([long]).collect(),
                 }),
             )
             .await?;
+            let close = tokio::time::timeout(Duration::from_secs(2), peer.next()).await?;
+            assert!(matches!(
+                close,
+                Some(Ok(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    ..
+                }))))
+            ));
         }
+        blocker.execute_batch("ROLLBACK")?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     });
     let outcome = tokio::time::timeout(
@@ -481,10 +568,130 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
         assert!(matches!(outcome, Err(Error::Revoked)));
     } else {
         outcome?;
+        let saved = store
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT acked_by_hub, state, error_code FROM execution_receipts WHERE execution_id=?1",
+                    [long.to_string()],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+                )?)
+            })
+            .await?;
+        assert_eq!(
+            saved,
+            (
+                true,
+                "unknown".into(),
+                error_codes::NODE_SHUTTING_DOWN.into()
+            )
+        );
     }
     store.close().await?;
     drop((state, temp));
     Ok(())
+}
+
+#[tokio::test]
+async fn durable_zero_byte_results_exhaust_admission_until_the_hub_acknowledges_one() -> TestResult
+{
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let cwd = temp.0.join("work/cwd");
+    let marker = temp.0.join("work/unused");
+    let runtime = Runtime::new(&store, executor, 64);
+    let total = runtime.pending_limit;
+    assert_eq!(total, 256);
+    let rejected = request(&cwd, &marker, "true")?;
+    let rejected_id = rejected.execution_id;
+    let task = tokio::spawn(async move {
+        let mut peer = enter(&peer, identity).await?;
+        ready(&mut peer).await?;
+        let mut received = VecDeque::new();
+        for _ in 0..total {
+            let req = request(&cwd, &marker, "true")?;
+            let id = req.execution_id;
+            send(&mut peer, BridgeMessage::ExecuteReq(req)).await?;
+            wait_for_execute_ack(&mut peer, id, &mut received).await?;
+        }
+        while received.len() < RECEIPT_WINDOW {
+            let BridgeMessage::ExecuteRes(receipt) = pull(&mut peer).await? else {
+                return Err("expected an unacknowledged result".into());
+            };
+            received.push_back(receipt);
+        }
+        assert_eq!(received.len(), RECEIPT_WINDOW);
+        send(&mut peer, BridgeMessage::ExecuteReq(rejected)).await?;
+        let oldest = received.pop_front().ok_or("missing first receipt")?;
+        send(
+            &mut peer,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: vec![oldest.execution_id],
+            }),
+        )
+        .await?;
+        let next = request(&cwd, &marker, "true")?;
+        let next_id = next.execution_id;
+        send(&mut peer, BridgeMessage::ExecuteReq(next)).await?;
+        wait_for_execute_ack(&mut peer, next_id, &mut received).await?;
+        loop {
+            let receipt = match received.pop_front() {
+                Some(receipt) => receipt,
+                None => match pull(&mut peer).await? {
+                    BridgeMessage::ExecuteRes(receipt) => receipt,
+                    _ => return Err("expected a result after returning credit".into()),
+                },
+            };
+            assert!(receipt.stdout_b64.is_none() && receipt.stderr_b64.is_none());
+            if receipt.execution_id == rejected_id {
+                assert_eq!(receipt.error_code.as_deref(), Some(error_codes::NODE_BUSY));
+                assert!(!receipt.effect_may_have_occurred);
+                break;
+            }
+            send(
+                &mut peer,
+                BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                    execution_ids: vec![receipt.execution_id],
+                }),
+            )
+            .await?;
+        }
+        revoke(&mut peer).await
+    });
+    let (control, _) = watch::channel(Stop::Running);
+    assert!(matches!(
+        tokio::time::timeout(ACK_TIMEOUT, runtime.run(&hub, control)).await?,
+        Err(Error::Revoked)
+    ));
+    task.await??;
+    assert!(
+        !store
+            .call(move |conn| storage::contains(conn, rejected_id))
+            .await?
+    );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+async fn wait_for_execute_ack(
+    peer: &mut Peer,
+    id: ExecutionId,
+    receipts: &mut VecDeque<ExecuteResPayload>,
+) -> TestResult {
+    loop {
+        match pull(peer).await? {
+            BridgeMessage::ExecuteAck(ack) if ack.execution_id == id => return Ok(()),
+            BridgeMessage::ExecuteRes(receipt) => receipts.push_back(receipt),
+            _ => return Err("expected the current execution ACK or a terminal receipt".into()),
+        }
+    }
 }
 
 #[tokio::test]
