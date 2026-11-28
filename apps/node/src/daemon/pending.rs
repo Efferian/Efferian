@@ -18,10 +18,11 @@ pub(super) struct PendingAckMap {
 pub(super) struct Receipt {
     pub result: Completed,
     pub durable: bool,
+    expires_at_ms: i64,
 }
 
 impl PendingAckMap {
-    pub fn insert(&mut self, result: Completed, durable: bool) -> bool {
+    pub fn insert(&mut self, result: Completed, durable: bool, expires_at_ms: i64) -> bool {
         let id = result.metadata.execution_id;
         if self.entries.contains_key(&id)
             || (!durable && self.entries.len() - self.durable >= VOLATILE_LIMIT)
@@ -30,7 +31,14 @@ impl PendingAckMap {
         }
         self.raw_output_bytes += result.output_size();
         self.durable += usize::from(durable);
-        self.entries.insert(id, Receipt { result, durable });
+        self.entries.insert(
+            id,
+            Receipt {
+                result,
+                durable,
+                expires_at_ms,
+            },
+        );
         self.order.push_back(id);
         if self.raw_output_bytes > MAX_OUTPUT_BYTES {
             for id in &self.order {
@@ -65,6 +73,15 @@ impl PendingAckMap {
         self.order.iter().copied()
     }
 
+    pub fn expired(&self, now: i64) -> Vec<(ExecutionId, bool)> {
+        self.entries
+            .iter()
+            .filter_map(|(&id, receipt)| {
+                (receipt.expires_at_ms <= now).then_some((id, receipt.durable))
+            })
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -85,12 +102,17 @@ mod tests {
         let mut pending = PendingAckMap::default();
         let empty = ExecutionId::new();
         let oldest = ExecutionId::new();
-        assert!(pending.insert(Completed::with_fixture_stdout(empty, 0), true));
-        assert!(pending.insert(Completed::with_fixture_stdout(oldest, 1024 * 1024), true));
+        assert!(pending.insert(Completed::with_fixture_stdout(empty, 0), true, i64::MAX));
+        assert!(pending.insert(
+            Completed::with_fixture_stdout(oldest, 1024 * 1024),
+            true,
+            i64::MAX
+        ));
         for _ in 0..30 {
             assert!(pending.insert(
                 Completed::with_fixture_stdout(ExecutionId::new(), 1024 * 1024),
-                true
+                true,
+                i64::MAX
             ));
         }
         assert_eq!(pending.raw_output_bytes, MAX_OUTPUT_BYTES);
@@ -115,14 +137,30 @@ mod tests {
     fn volatile_rejections_have_separate_credit() {
         let mut pending = PendingAckMap::default();
         let first = ExecutionId::new();
-        assert!(pending.insert(Completed::with_fixture_stdout(first, 0), false));
+        assert!(pending.insert(Completed::with_fixture_stdout(first, 0), false, i64::MAX));
         for _ in 1..VOLATILE_LIMIT {
-            assert!(pending.insert(Completed::with_fixture_stdout(ExecutionId::new(), 0), false));
+            assert!(pending.insert(
+                Completed::with_fixture_stdout(ExecutionId::new(), 0),
+                false,
+                i64::MAX
+            ));
         }
-        assert!(!pending.insert(Completed::with_fixture_stdout(ExecutionId::new(), 0), false));
-        assert!(pending.insert(Completed::with_fixture_stdout(ExecutionId::new(), 0), true));
+        assert!(!pending.insert(
+            Completed::with_fixture_stdout(ExecutionId::new(), 0),
+            false,
+            i64::MAX
+        ));
+        assert!(pending.insert(
+            Completed::with_fixture_stdout(ExecutionId::new(), 0),
+            true,
+            i64::MAX
+        ));
         pending.remove(first);
-        assert!(pending.insert(Completed::with_fixture_stdout(ExecutionId::new(), 0), false));
+        assert!(pending.insert(
+            Completed::with_fixture_stdout(ExecutionId::new(), 0),
+            false,
+            i64::MAX
+        ));
         assert_eq!(pending.durable_len(), 1);
         assert_eq!(pending.len(), VOLATILE_LIMIT + 1);
     }

@@ -143,6 +143,9 @@ async fn read(
                 let revoked = frame
                     .as_ref()
                     .is_some_and(|frame| u16::from(frame.code) == BRIDGE_CLOSE_NODE_REVOKED);
+                if revoked {
+                    eprintln!("Node bridge received Close 4003");
+                }
                 return (
                     if revoked {
                         End::Revoked

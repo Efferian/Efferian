@@ -1,4 +1,4 @@
-use std::{error::Error as _, sync::Arc, time::Duration};
+use std::{error::Error as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use efferian_protocol::{
     EgressPolicy, ExecuteReqPayload, ExecutionId, HttpMethod, ResolvedAction,
@@ -39,15 +39,40 @@ impl Resolve for ValidatingDnsResolver {
         let policy = Arc::clone(&self.0);
         Box::pin(async move {
             let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addresses.is_empty()
-                || addresses
-                    .iter()
-                    .any(|addr| !is_allowed_egress_ip(addr.ip(), &policy))
-            {
-                return Err(ResolutionRejected.into());
-            }
+            validate_answers(&addresses, &policy)?;
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
+    }
+}
+
+fn validate_answers(
+    addresses: &[SocketAddr],
+    policy: &EgressPolicy,
+) -> Result<(), ResolutionRejected> {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|addr| !is_allowed_egress_ip(addr.ip(), policy))
+    {
+        return Err(ResolutionRejected);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_and_empty_dns_answers_are_rejected_as_a_whole()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?;
+        let permitted = "127.0.0.1:0".parse()?;
+        let denied = "127.0.0.2:0".parse()?;
+        assert!(validate_answers(&[permitted], &policy).is_ok());
+        assert!(validate_answers(&[], &policy).is_err());
+        assert!(validate_answers(&[permitted, denied], &policy).is_err());
+        Ok(())
     }
 }
 

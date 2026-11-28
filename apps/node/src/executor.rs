@@ -7,7 +7,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use efferian_platform::{MonotonicClock, PrivateFs};
+use efferian_platform::{FileLock, MonotonicClock, PrivateFs};
 use efferian_protocol::{
     ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputDiscardedReason, ResolvedAction,
     TerminalExecutionState, ValidationError, error_codes,
@@ -22,6 +22,7 @@ pub(crate) struct Executor {
     client: reqwest::Client,
     scripts: PathBuf,
     ssh: PathBuf,
+    _ephemeral_lock: FileLock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,7 @@ impl Executor {
                 "Node ephemeral directory must not contain the state directory",
             ));
         }
+        let ephemeral_lock = FileLock::acquire_exclusive(&ephemeral.join("node.lock"))?;
         let scripts = PrivateFs::ensure_private_dir(&ephemeral.join("scripts"))?;
         let ssh = PrivateFs::ensure_private_dir(&ephemeral.join("ssh"))?;
         settings
@@ -72,6 +74,7 @@ impl Executor {
             client,
             scripts,
             ssh,
+            _ephemeral_lock: ephemeral_lock,
         })
     }
 

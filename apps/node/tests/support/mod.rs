@@ -19,7 +19,7 @@ use reqwest::{Client, Method, StatusCode};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
     sync::watch,
@@ -115,9 +115,14 @@ impl Hub {
     }
 
     pub async fn restart(&mut self, fixture: &Fixture) {
+        self.restart_with(fixture, |_| {}).await;
+    }
+
+    pub async fn restart_with(&mut self, fixture: &Fixture, offline: impl FnOnce(&Path)) {
         assert!(stop(&mut self._child, "TERM").await.success());
-        let (address, child) =
-            start_hub_listener(&fixture.path("hub"), &self.address.to_string()).await;
+        let state = fixture.path("hub");
+        offline(&state);
+        let (address, child) = start_hub_listener(&state, &self.address.to_string()).await;
         assert_eq!(address, self.address);
         self._child = child;
     }
@@ -308,26 +313,33 @@ pub fn enrolled(output: std::process::Output) -> NodeId {
         .unwrap()
 }
 
-pub fn start_node(fixture: &Fixture, work: &Path, ssh: &Path, ca: &Path) -> Child {
+pub fn start_node(fixture: &Fixture, work: &Path, ssh: &Path, ca: Option<&Path>) -> Child {
+    node_command(fixture, work, ssh, ca).spawn().unwrap()
+}
+
+pub fn node_command(fixture: &Fixture, work: &Path, ssh: &Path, ca: Option<&Path>) -> Command {
     let diagnostics = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(fixture.path("node.log"))
         .unwrap();
-    binary("EFFERIAN_NODE_BIN")
+    let mut command = binary("EFFERIAN_NODE_BIN");
+    command
         .args(["serve", "--state-dir"])
         .arg(fixture.path("node"))
         .arg("--allowed-cwd-root")
         .arg(work)
         .arg("--allowed-ssh-root")
         .arg(ssh)
-        .arg("--ca-cert")
-        .arg(ca)
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("EFFERIAN_NODE_ALLOWED_EGRESS_CIDRS", "127.0.0.1/32")
         .env("EFFERIAN_NODE_MAX_CONCURRENT_EXECUTIONS", "8")
-        .stderr(diagnostics)
-        .spawn()
-        .unwrap()
+        .stderr(diagnostics);
+    if let Some(ca) = ca {
+        command.arg("--ca-cert").arg(ca);
+    }
+    command
 }
 
 pub async fn stop(child: &mut Child, signal: &str) -> std::process::ExitStatus {
@@ -384,6 +396,7 @@ pub struct TlsProxy {
     pub ca: PathBuf,
     pub url: String,
     mode: watch::Sender<Mode>,
+    pause_reply: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -392,6 +405,7 @@ pub enum Mode {
     Pass,
     Offline,
     Forbidden,
+    PinMismatch,
 }
 
 impl TlsProxy {
@@ -480,13 +494,14 @@ impl TlsProxy {
             listener.local_addr().unwrap().port()
         );
         let (mode, modes) = watch::channel(Mode::Pass);
+        let (pause_reply, replies) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     stream = listener.accept() => {
                         let (stream, _) = stream.unwrap();
-                        connections.spawn(proxy(stream, tls.clone(), upstream, modes.clone()));
+                        connections.spawn(proxy(stream, tls.clone(), upstream, modes.clone(), replies.clone()));
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
                 }
@@ -496,12 +511,17 @@ impl TlsProxy {
             ca,
             url,
             mode,
+            pause_reply,
             task,
         }
     }
 
     pub fn set(&self, mode: Mode) {
         self.mode.send_replace(mode);
+    }
+
+    pub fn pause_replies(&self, pause: bool) {
+        self.pause_reply.send_replace(pause);
     }
 }
 
@@ -516,12 +536,24 @@ async fn proxy(
     tls: TlsAcceptor,
     upstream: SocketAddr,
     mut modes: watch::Receiver<Mode>,
+    replies: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut tls = tls.accept(stream).await?;
     let mut request = read_headers(&mut tls).await?;
     let mode = *modes.borrow_and_update();
+    let prefixed = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .is_some_and(|path| path.starts_with("/efferian/v1/"));
+    let pinned = request.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("x-efferian-hub"))
+    });
     let status = match mode {
-        Mode::Pass => None,
+        _ if !prefixed => Some("404 Not Found"),
+        _ if !pinned => Some("400 Bad Request"),
+        Mode::Pass | Mode::PinMismatch => None,
         Mode::Offline => Some("503 Service Unavailable"),
         Mode::Forbidden => Some("403 Forbidden"),
     };
@@ -536,19 +568,49 @@ async fn proxy(
     request = request.replacen(" /efferian/v1/", " /v1/", 1);
     let mut clear = TcpStream::connect(upstream).await?;
     for line in request.split_inclusive("\r\n") {
-        if line.to_ascii_lowercase().starts_with("host:") {
+        let name = line
+            .split_once(':')
+            .map(|(name, _)| name)
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("host") {
             clear
                 .write_all(format!("Host: {upstream}\r\n").as_bytes())
+                .await?;
+        } else if matches!(mode, Mode::PinMismatch) && name.eq_ignore_ascii_case("x-efferian-hub") {
+            clear
+                .write_all(format!("X-Efferian-Hub: {}\r\n", HubId::new()).as_bytes())
                 .await?;
         } else {
             clear.write_all(line.as_bytes()).await?;
         }
     }
+    let (mut incoming, outgoing) = tokio::io::split(tls);
+    let (clear_read, mut clear_write) = clear.into_split();
     tokio::select! {
         _ = modes.changed() => {}
-        result = tokio::io::copy_bidirectional(&mut tls, &mut clear) => { result?; }
+        result = tokio::io::copy(&mut incoming, &mut clear_write) => { result?; }
+        result = relay_replies(clear_read, outgoing, replies) => { result?; }
     }
     Ok(())
+}
+
+async fn relay_replies(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    mut replies: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let read = input.read(&mut buf).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        if replies.wait_for(|pause| !*pause).await.is_err() {
+            return Ok(());
+        }
+        output.write_all(&buf[..read]).await?;
+        output.flush().await?;
+    }
 }
 
 pub async fn read_headers(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {

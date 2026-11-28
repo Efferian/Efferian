@@ -83,7 +83,7 @@ efferian-node serve --state-dir ./node-state \
   --allowed-ssh-root /srv/ssh
 ```
 
-`--token-file` also accepts an owner-only regular file with mode `0400` or `0600`. Once the ticket has been exchanged, remove the ticket file. A Node holds `node.lock` through shutdown, including process cleanup and SQLite checkpointing. Use `GET /v1/nodes/{id}` to check `live_status`. `syncing` means it is reconciling local work and receipts. `ready` admits new invocations. The effective execution limit is the smaller of the Hub and Node limits.
+`--token-file` also accepts an owner-only regular file with mode `0400` or `0600`. Once the ticket has been exchanged, remove the ticket file. A Node holds `node.lock` through shutdown, including process cleanup and SQLite checkpointing. Use a dedicated ephemeral directory per Node. Serve takes an exclusive lock on that directory before wiping its script and SSH subdirectories. Use `GET /v1/nodes/{id}` to check `live_status`. `syncing` means it is reconciling local work and receipts. `ready` admits new invocations. The effective execution limit is the smaller of the Hub and Node limits.
 
 Serve accepts a flat TOML file via `--config`. Flags take precedence over `EFFERIAN_NODE_*` variables, then TOML, then defaults. Use the uppercase key after the environment prefix. Path lists in environment variables use the OS path separator. Repeat root flags to replace the configured list. CWD and SSH roots must already exist and are canonicalized at startup.
 
@@ -105,7 +105,7 @@ Serve accepts a flat TOML file via `--config`. Flags take precedence over `EFFER
 
 Command and Script need an allowed working directory. SSH needs a trusted `known_hosts` file under an allowed SSH root and a passphrase-free key supplied by an account or by an explicitly enabled identity file. HTTP egress checks literal and resolved IPs, uses its own TLS policy and rejects redirects. Run Node under a dedicated OS user or in a container for isolation. Working-directory checks and process groups provide path validation and process cleanup. Include any mount aliases for the state and ephemeral directories in `forbidden_roots`.
 
-After a link interruption the Node keeps running local actions and replays their receipts when it reconnects. Stopping Node normally terminates its process groups and gives it time to deliver pending receipts. If the daemon crashes, a locally unacknowledged `running` receipt recovers as `unknown`. The Hub keeps any result it already committed. Under RAM pressure the Node can discard old receipt output and report `output_discarded_reason` as `ram_cap`.
+After a link interruption the Node keeps running local actions and replays their receipts when it reconnects. An unacknowledged completion can be replayed for up to 24 hours from its local reservation or pre-start rejection. Stopping Node normally terminates its process groups and gives it time to deliver pending receipts. If the daemon crashes, a locally unacknowledged `running` receipt recovers as `unknown`. The Hub keeps any result it already committed. Under RAM pressure the Node can discard old receipt output and report `output_discarded_reason` as `ram_cap`.
 
 To rotate a credential, stop Node and mint a new ticket with `POST /v1/nodes/{id}/reenroll-tokens` as an unrestricted global Admin. Run `enroll --replace` with the new ticket. It preserves the Node ID and its SQLite receipts. If the same Hub moved, supply its new `--hub` URL and add `--allow-hub-url-change` with the original `--hub-id`. Recovery also works with an existing SQLite database and a missing token file. In a credential incident, `POST /v1/nodes/{id}/revoke` removes access and settles active Hub executions as `unknown`. The Node stops when the Hub authenticates the revocation.
 
@@ -113,7 +113,7 @@ To rotate a credential, stop Node and mint a new ticket with `POST /v1/nodes/{id
 
 Managed tools execute on an enrolled Node. An authorized new invocation targeting an offline or syncing Node returns retryable `503 node_offline`. A replay with the same `request_id` can still retrieve the original execution.
 
-An unrestricted Admin registers upstreams at `/v1/upstreams`, defines tools at `/v1/tools`, and sets profile bindings at `/v1/profiles`. An effective tool update creates an immutable revision. For upstream tools, the tool detail includes the effective annotations of that revision. The Hub takes the input schema from the discovery cache on each tool update. A profile binds public names to specific revisions and serves them after `POST /v1/profiles/{slug}/publish` creates an edition. Use `GET /v1/profiles/{slug}/tools` to list tools and `GET /v1/profiles/{slug}/tools/{public_name}` for the input schema and available targets. Profile, edition, tool and upstream disable routes take effect for new invocations. Resource deletion returns `409 resource_in_use` while active references exist.
+An unrestricted Admin registers upstreams at `/v1/upstreams`, defines tools at `/v1/tools`, and sets profile bindings at `/v1/profiles`. The current `serve` command uses an offline upstream dispatcher. An effective tool update creates an immutable revision. For upstream tools, the tool detail includes the effective annotations of that revision. The Hub takes the input schema from the discovery cache on each tool update. A profile binds public names to specific revisions and serves them after `POST /v1/profiles/{slug}/publish` creates an edition. Use `GET /v1/profiles/{slug}/tools` to list tools and `GET /v1/profiles/{slug}/tools/{public_name}` for the input schema and available targets. Profile, edition, tool and upstream disable routes take effect for new invocations. Resource deletion returns `409 resource_in_use` while active references exist.
 
 Members can store private accounts through `/v1/accounts` and bind them through `/v1/account-bindings/me/{upstream_slug}` where they can access a published caller-bound tool. An Admin can manage shared accounts and refresh an upstream's discovery cache explicitly. Replacing a binding requires permission to remove its current account and assign its replacement. If a member loses visibility of an upstream with a bound private account, an Admin can remove the binding using `DELETE /v1/account-bindings/{principal_id}/{upstream_slug}`. The member can then delete the account once all other references have cleared. Account reads return metadata. Changing an upstream URL to a different origin requires removing its HTTP authentication accounts or creating a separate upstream.
 
@@ -122,9 +122,9 @@ Use `POST /v1/profiles/{slug}/invoke` with a UUIDv7 `request_id` if the request 
 For a published profile named `demo` with a tool named `echo`, invoke it after the target is ready and read the result with the returned execution ID.
 
 ```sh
-curl --fail --silent --show-error --header @./hub-admin.header \
+execution_id=$(curl --fail --silent --show-error --header @./hub-admin.header \
   --json '{"public_name":"echo","arguments":{"text":"hello"},"wait_ms":0}' \
-  "$hub/v1/profiles/demo/invoke"
+  "$hub/v1/profiles/demo/invoke" | jq -er .execution_id)
 curl --fail --silent --show-error --header @./hub-admin.header \
   "$hub/v1/executions/$execution_id?wait_ms=5000&sensitive=true"
 ```

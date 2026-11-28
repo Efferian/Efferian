@@ -66,7 +66,7 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
     drop(token);
     let concurrency = settings.max_concurrent as usize;
     let max_pages = settings.max_page_count;
-    let (conn, _) = storage::open_existing(&state, max_pages)?;
+    let conn = storage::open_validated_writer(&state, max_pages)?;
     let executor = Executor::new(settings, state.path())?;
     let store = Store::start(conn)?;
     let outcome = if let Err(error) = store.call(|conn| storage::recovered_count(conn)).await {
@@ -187,12 +187,15 @@ impl<'a> Runtime<'a> {
         op: impl Future<Output = T>,
         stop: &mut watch::Receiver<bool>,
     ) -> Option<T> {
+        if *stop.borrow() {
+            return None;
+        }
         tokio::pin!(op);
         loop {
             tokio::select! {
                 biased;
-                () = shutdown_requested(stop) => return None,
                 result = &mut op => return Some(result),
+                () = shutdown_requested(stop) => return None,
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
                 _ = self.gc.tick() => self.collect().await,
             }
@@ -229,6 +232,7 @@ impl<'a> Runtime<'a> {
             }
         }), stop).await;
         let hello = match first {
+            None if link.outcome() == Some(End::Revoked) => return SessionEnd::Revoked,
             None => return SessionEnd::Shutdown,
             Some(Ok(Err(end))) => return end.into(),
             Some(Ok(Ok(frame))) => frame,
@@ -245,6 +249,10 @@ impl<'a> Runtime<'a> {
             return SessionEnd::Reconnect;
         }
         let current = hello.session_epoch;
+        if let Err(error) = self.expire_pending(now_ms()).await {
+            eprintln!("Node receipt expiry failed: {error}");
+            return link.outcome().unwrap_or(End::Reconnect).into();
+        }
         // Only this loop mutates active and pending. The jobs can finish
         // independently and will be collected after this snapshot.
         let mut roster = self.executor.roster().clone();
@@ -283,11 +291,11 @@ impl<'a> Runtime<'a> {
     ) -> SessionEnd {
         let mut end = link.end_signal();
         loop {
-            if *stop.borrow() {
-                return SessionEnd::Shutdown;
-            }
             if let Some(end) = link.outcome() {
                 return end.into();
+            }
+            if *stop.borrow() {
+                return SessionEnd::Shutdown;
             }
             if let Err(error) = self.pump(link, epoch, window, true).await {
                 eprintln!("Node receipt delivery failed: {error}");
@@ -296,8 +304,8 @@ impl<'a> Runtime<'a> {
             let until = window.next_deadline();
             tokio::select! {
                 biased;
-                () = shutdown_requested(stop) => return SessionEnd::Shutdown,
                 end = Link::ended(&mut end) => return end.into(),
+                () = shutdown_requested(stop) => return SessionEnd::Shutdown,
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
                         eprintln!("Node ReceiptAck timed out for execution {id}");
@@ -310,7 +318,8 @@ impl<'a> Runtime<'a> {
                         link.close(link::EPOCH_MISMATCH).await;
                         return SessionEnd::Reconnect;
                     }
-                    if self.handle(link, epoch, window, received.frame.message, stop).await.is_err() {
+                    if let Err(error) = self.handle(link, epoch, window, received.frame.message, stop).await {
+                        eprintln!("Node bridge input could not be applied: {error}");
                         return link.outcome().unwrap_or(End::Reconnect).into();
                     }
                 }
@@ -397,6 +406,7 @@ impl<'a> Runtime<'a> {
             self.pending.insert(
                 Completed::failure(id, error_codes::NODE_WS_BACKPRESSURE, false),
                 true,
+                started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
             );
             return Err(error);
         }
@@ -420,10 +430,11 @@ impl<'a> Runtime<'a> {
     }
 
     fn reject(&mut self, id: ExecutionId, code: &str) -> Result<(), Error> {
-        if self
-            .pending
-            .insert(Completed::failure(id, code, false), false)
-        {
+        if self.pending.insert(
+            Completed::failure(id, code, false),
+            false,
+            now_ms().saturating_add(storage::UNACKED_TTL_MS),
+        ) {
             Ok(())
         } else {
             Err(Error::Invalid("Node volatile receipts exceeded the limit"))
@@ -434,18 +445,42 @@ impl<'a> Runtime<'a> {
         match result {
             Ok(result) => {
                 let id = result.metadata.execution_id;
-                if self.active.remove(&id).is_some() {
-                    self.pending.insert(result, true);
+                if let Some(active) = self.active.remove(&id) {
+                    self.pending.insert(
+                        result,
+                        true,
+                        active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                    );
                 }
             }
             Err(error) => eprintln!("Node action task stopped: {error}"),
         }
     }
 
-    async fn collect(&self) {
+    async fn collect(&mut self) {
+        if let Err(error) = self.expire_pending(now_ms()).await {
+            eprintln!("Node receipt expiry failed: {error}");
+        }
         if let Err(error) = self.store.call(|conn| storage::collect(conn)).await {
             eprintln!("Node receipt GC failed: {error}");
         }
+    }
+
+    async fn expire_pending(&mut self, now: i64) -> Result<(), Error> {
+        let expired = self.pending.expired(now);
+        let durable: Vec<_> = expired
+            .iter()
+            .filter_map(|&(id, durable)| durable.then_some(id))
+            .collect();
+        if !durable.is_empty() {
+            self.store
+                .call(move |conn| storage::expire_completed(conn, &durable, now))
+                .await?;
+        }
+        for (id, _) in expired {
+            self.pending.remove(id);
+        }
+        Ok(())
     }
 
     async fn acknowledge(
@@ -526,7 +561,7 @@ impl<'a> Runtime<'a> {
 
     async fn shutdown(mut self, connection: Option<(Link, u64, Window)>) -> Result<(), Error> {
         self.signal_jobs(Stop::Shutdown);
-        for id in self.active.keys().copied() {
+        for (&id, active) in &self.active {
             self.pending.insert(
                 Completed::new(
                     id,
@@ -535,21 +570,16 @@ impl<'a> Runtime<'a> {
                     Some(error_codes::NODE_SHUTTING_DOWN),
                 ),
                 true,
+                active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
             );
         }
         let mut jobs = std::mem::take(&mut self.jobs);
-        tokio::join!(
+        let (outcome, ()) = tokio::join!(
             async {
-                if let Some((mut link, epoch, mut window)) = connection {
-                    let result = tokio::time::timeout(
-                        SHUTDOWN_FLUSH,
-                        self.flush(&mut link, epoch, &mut window),
-                    )
-                    .await;
-                    link.close(CloseCode::Away).await;
-                    if let Ok(Err(error)) = result {
-                        eprintln!("Node shutdown receipt flush stopped: {error}");
-                    }
+                if let Some((link, epoch, window)) = connection {
+                    self.finish_connection(link, epoch, window).await
+                } else {
+                    Ok(())
                 }
             },
             async {
@@ -558,6 +588,31 @@ impl<'a> Runtime<'a> {
                 while jobs.join_next().await.is_some() {}
             },
         );
+        outcome
+    }
+
+    async fn finish_connection(
+        &mut self,
+        mut link: Link,
+        epoch: u64,
+        mut window: Window,
+    ) -> Result<(), Error> {
+        let mut end = link.end_signal();
+        let flushed = tokio::select! {
+            biased;
+            _ = Link::ended(&mut end) => None,
+            result = tokio::time::timeout(SHUTDOWN_FLUSH, self.flush(&mut link, epoch, &mut window)) => Some(result),
+        };
+        if let Some(Ok(Err(error))) = flushed {
+            eprintln!("Node shutdown receipt flush stopped: {error}");
+        }
+        if link.outcome().is_none() {
+            link.close(CloseCode::Away).await;
+        }
+        if link.outcome() == Some(End::Revoked) {
+            self.signal_jobs(Stop::Revoked);
+            return Err(Error::Revoked);
+        }
         Ok(())
     }
 
@@ -658,3 +713,6 @@ impl Window {
             .min_by_key(|&(_, until)| until)
     }
 }
+
+#[cfg(test)]
+mod tests;

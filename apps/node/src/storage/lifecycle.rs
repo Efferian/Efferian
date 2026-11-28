@@ -166,11 +166,11 @@ pub fn inspect(state: &LockedState, max_pages: u32) -> Result<Identity, Error> {
     if present.is_empty() && !wal_format {
         return validate(&Connection::open_with_flags(&path, RO)?, max_pages);
     }
-    // A read can recover a hot journal or create WAL sidecars. Inspect a
-    // private copy when recovery data exists so rejection leaves it intact.
     let wal_has_data =
         present.contains(&SIDECARS[0]) && fs::metadata(state.path().join(SIDECARS[0]))?.len() != 0;
-    if present.contains(&SIDECARS[2]) || wal_has_data {
+    if present.contains(&SIDECARS[2]) {
+        // Recovery can write into a database with a hot rollback journal.
+        // Validate a separate copy before allowing writes to the original.
         let stage = PrivateFs::create_ephemeral_dir(state.path(), STAGING)?;
         for name in [DATABASE, SIDECARS[0], SIDECARS[2]] {
             if name == DATABASE || present.contains(&name) {
@@ -184,8 +184,21 @@ pub fn inspect(state: &LockedState, max_pages: u32) -> Result<Identity, Error> {
             max_pages,
         );
     }
-    // A clean WAL database needs no recovery. A private copy also avoids
-    // creating new sidecars when a clean database is rejected.
+    if wal_has_data {
+        // Under node.lock the data files are stable. Read their existing pages
+        // through aliases while SQLite builds its WAL index in private staging.
+        let stage = PrivateFs::create_ephemeral_dir(state.path(), STAGING)?;
+        for name in [DATABASE, SIDECARS[0]] {
+            fs::hard_link(state.path().join(name), stage.path().join(name))?;
+        }
+        let identity = validate(
+            &Connection::open_with_flags(stage.path().join(DATABASE), RO)?,
+            max_pages,
+        );
+        stage.remove()?;
+        return identity;
+    }
+    // Immutable reads avoid creating sidecars for a clean WAL database.
     let version = i64::from(u32::from_be_bytes([
         header[60], header[61], header[62], header[63],
     ]));
@@ -232,6 +245,13 @@ fn validate(conn: &Connection, max_pages: u32) -> Result<Identity, Error> {
 
 pub fn open_existing(state: &LockedState, max_pages: u32) -> Result<(Connection, Identity), Error> {
     let identity = inspect(state, max_pages)?;
+    Ok((open_validated_writer(state, max_pages)?, identity))
+}
+
+pub(crate) fn open_validated_writer(
+    state: &LockedState,
+    max_pages: u32,
+) -> Result<Connection, Error> {
     let path = state.path().join(DATABASE);
     PrivateFs::verify_private_file_writable(&path)?;
     let conn = Connection::open_with_flags(path, RW)?;
@@ -240,7 +260,7 @@ pub fn open_existing(state: &LockedState, max_pages: u32) -> Result<(Connection,
         return Err(Error::Invalid("Node database is read-only"));
     }
     configure(&conn, max_pages)?;
-    Ok((conn, identity))
+    Ok(conn)
 }
 
 fn configure(conn: &Connection, max_pages: u32) -> Result<(), Error> {

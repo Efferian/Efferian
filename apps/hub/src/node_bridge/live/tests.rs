@@ -43,25 +43,42 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> TestResult<Self> {
-        let mut hub = TestHub::start("live-bridge", Config::default(), 10_000).await?;
-        let live = LiveNodeBridge::new(hub.state.storage.clone(), Arc::clone(&hub.state.vault), 64);
+        Self::with_cap(64).await
+    }
+
+    async fn with_cap(cap: usize) -> TestResult<Self> {
+        let mut config = Config::default();
+        config.max_node_concurrent_executions = cap;
+        let mut hub = TestHub::start("live-bridge", config, 10_000).await?;
+        let (live, url, server) = Self::bind(&mut hub, cap).await?;
+        Ok(Self {
+            hub,
+            live,
+            url,
+            server,
+        })
+    }
+
+    async fn bind(
+        hub: &mut TestHub,
+        cap: usize,
+    ) -> TestResult<(LiveNodeBridge, String, JoinHandle<std::io::Result<()>>)> {
+        let live =
+            LiveNodeBridge::new(hub.state.storage.clone(), Arc::clone(&hub.state.vault), cap);
         hub.state.bridge = Arc::new(live.clone());
         hub.router = hub_http::router(hub.state.clone(), 8080)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let socket_router = hub_http::router(hub.state.clone(), address.port())?;
-        let server = tokio::spawn(http_transport::serve(
-            listener,
-            socket_router,
-            512,
-            pending(),
-        ));
-        Ok(Self {
-            hub,
-            live,
-            url: format!("ws://{address}/v1/bridge/connect"),
-            server,
-        })
+        let router = hub_http::router(hub.state.clone(), address.port())?;
+        let server = tokio::spawn(http_transport::serve(listener, router, 512, pending()));
+        Ok((live, format!("ws://{address}/v1/bridge/connect"), server))
+    }
+
+    async fn restart_bridge(&mut self, cap: usize) -> TestResult {
+        self.live.shutdown_graceful(false).await;
+        self.server.abort();
+        (self.live, self.url, self.server) = Self::bind(&mut self.hub, cap).await?;
+        Ok(())
     }
 
     async fn enrollment(&self, name: &str) -> TestResult<(NodeId, String)> {
@@ -95,15 +112,27 @@ impl Fixture {
         ))
     }
 
-    async fn connect(&self, token: &str) -> TestResult<Socket> {
+    async fn upgrade(&self, token: &str) -> TestResult<Result<Socket, StatusCode>> {
         let mut request = self.url.as_str().into_client_request()?;
         request
             .headers_mut()
             .insert(AUTHORIZATION, format!("Bearer {token}").parse()?);
-        let (socket, response) =
-            tokio::time::timeout(Duration::from_secs(6), connect_async(request)).await??;
-        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-        Ok(socket)
+        match tokio::time::timeout(Duration::from_secs(7), connect_async(request)).await? {
+            Ok((socket, response)) => {
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+                Ok(Ok(socket))
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Ok(Err(response.status()))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn connect(&self, token: &str) -> TestResult<Socket> {
+        self.upgrade(token)
+            .await?
+            .map_err(|status| format!("unexpected HTTP {status}").into())
     }
 
     async fn tool(&self, node: NodeId) -> TestResult {
@@ -186,6 +215,15 @@ async fn hello(socket: &mut Socket) -> TestResult<HelloAckPayload> {
 }
 
 async fn roster(socket: &mut Socket, epoch: u64, active: Vec<ExecutionId>) -> TestResult {
+    roster_with_cap(socket, epoch, active, 4).await
+}
+
+async fn roster_with_cap(
+    socket: &mut Socket,
+    epoch: u64,
+    active: Vec<ExecutionId>,
+    cap: u32,
+) -> TestResult {
     send(
         socket,
         epoch,
@@ -193,7 +231,7 @@ async fn roster(socket: &mut Socket, epoch: u64, active: Vec<ExecutionId>) -> Te
             platform_os: PlatformOs::Linux,
             platform_arch: "x86_64".into(),
             allowed_cwd_roots: vec!["/work".into()],
-            max_concurrent_executions: 4,
+            max_concurrent_executions: cap,
             active_execution_ids: active,
             pending_receipt_count: 0,
         }),
@@ -518,5 +556,164 @@ async fn blocked_result_worker_keeps_pong_live_and_bounds_heavy_frames() -> Test
     release.send(())?;
     writer.await??;
     assert_eq!(closed, CLOSE_OVERLOAD);
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_close_before_registration_preserves_the_live_epoch() -> TestResult {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let fixture = Fixture::start().await?;
+    let (node, token) = fixture.enrollment("disconnect-before-register").await?;
+    let mut healthy = fixture.connect(&token).await?;
+    let epoch = hello(&mut healthy).await?.session_epoch;
+    roster(&mut healthy, epoch, vec![]).await?;
+    send(
+        &mut healthy,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, epoch).await?;
+
+    let storage = fixture.hub.state.storage.clone();
+    let (entered, started) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let writer = tokio::spawn(async move {
+        storage
+            .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
+                let _ = entered.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(4));
+                Ok(())
+            })
+            .await
+    });
+    started.await?;
+    let mut peer = fixture.connect(&token).await?;
+    let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "peer closed".into(),
+    }));
+    peer.send(close.clone()).await?;
+    let echoed = receive(&mut peer).await?;
+    release.send(())?;
+    writer.await??;
+    assert_eq!(echoed, close);
+    fixture.hub.state.storage.work_barrier().await?;
+    assert_eq!(
+        fixture.live.ready_node(node).map(|ready| ready.epoch),
+        Some(epoch)
+    );
+    let connects: i64 = fixture
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM events WHERE kind='node.connected' AND node_id=?1",
+                [node.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(connects, 1);
+    healthy.send(close.clone()).await?;
+    assert_eq!(receive(&mut healthy).await?, close);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_backlog_from_larger_hub_cap_replays_before_ready() -> TestResult {
+    let mut fixture = Fixture::with_cap(80).await?;
+    let (node, token) = fixture.enrollment("smaller-cap").await?;
+    fixture.tool(node).await?;
+    let mut previous = fixture.connect(&token).await?;
+    let epoch = hello(&mut previous).await?.session_epoch;
+    roster_with_cap(&mut previous, epoch, vec![], 80).await?;
+    send(
+        &mut previous,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, epoch).await?;
+    let mut active = Vec::new();
+    for _ in 0..70 {
+        let id: ExecutionId = serde_json::from_value(
+            fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
+        )?;
+        active.push(id);
+        assert!(
+            matches!(data(&mut previous).await?.message, BridgeMessage::ExecuteReq(request) if request.execution_id == id)
+        );
+    }
+    fixture.restart_bridge(1).await?;
+    for id in &active {
+        let (status, _) = fixture
+            .hub
+            .request_admin(Method::POST, &format!("/v1/executions/{id}/cancel"), None)
+            .await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    let mut current = fixture.connect(&token).await?;
+    let next_epoch = hello(&mut current).await?.session_epoch;
+    assert_eq!(next_epoch, epoch + 1);
+    roster_with_cap(&mut current, next_epoch, active.clone(), 80).await?;
+    send(
+        &mut current,
+        next_epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await?;
+    fixture.ready(node, next_epoch).await?;
+    let mut expected: std::collections::HashSet<_> = active.into_iter().collect();
+    for _ in 0..70 {
+        let frame = data(&mut current).await?;
+        assert_eq!(frame.epoch, next_epoch);
+        let BridgeMessage::CancelReq(cancel) = frame.message else {
+            return Err("expected a replayed cancellation".into());
+        };
+        assert!(expected.remove(&cancel.execution_id));
+    }
+    assert!(expected.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (_, token) = fixture.enrollment("limited").await?;
+    let (_, other) = fixture.enrollment("independent").await?;
+    let permits = Arc::clone(&fixture.live.shared.handshakes)
+        .acquire_many_owned(128)
+        .await?;
+    let unauthenticated =
+        tokio::time::timeout(Duration::from_secs(1), fixture.upgrade("invalid")).await??;
+    assert!(matches!(unauthenticated, Err(StatusCode::UNAUTHORIZED)));
+    let before = Instant::now();
+    assert!(matches!(
+        fixture.upgrade(&token).await?,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
+    assert!(before.elapsed() >= HANDSHAKE_TIMEOUT);
+    drop(permits);
+
+    // Send the burst concurrently so time spent elsewhere in the suite
+    // cannot replenish this Node's bucket between attempts.
+    let burst = futures_util::future::join_all((0..5).map(|_| fixture.upgrade(&token))).await;
+    let mut upgraded = 0;
+    let mut limited = 0;
+    for attempt in burst {
+        match attempt? {
+            Ok(_) => upgraded += 1,
+            Err(StatusCode::TOO_MANY_REQUESTS) => limited += 1,
+            Err(_) => return Err("unexpected reconnect response".into()),
+        }
+    }
+    assert_eq!((upgraded, limited), (4, 1));
+    let mut healthy = fixture.connect(&other).await?;
+    assert!(hello(&mut healthy).await?.session_epoch > 0);
     Ok(())
 }

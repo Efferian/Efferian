@@ -139,7 +139,7 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
         }
         if let Some(previous) = previous {
             if previous.hub_url != url {
-                let (conn, _) = storage::open_existing(&state, MAX_PAGE_COUNT)?;
+                let conn = storage::open_validated_writer(&state, MAX_PAGE_COUNT)?;
                 conn.execute("UPDATE node_meta SET hub_url=?1 WHERE id=1", [url.as_str()])?;
                 storage::checkpoint(&conn)?;
             }
@@ -236,6 +236,7 @@ impl Hub {
                 && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes)
                 && permanent(status, &problem)
             {
+                eprintln!("Node bridge credential rejected (HTTP {})", status.as_u16());
                 return Err(Error::Revoked);
             }
             return Err(Error::HubStatus(status.as_u16()));

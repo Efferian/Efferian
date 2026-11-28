@@ -9,11 +9,11 @@ use bytes::Bytes;
 use efferian_protocol::{
     ActorId, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
     BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event, ExecuteAckPayload,
-    ExecuteResPayload, HelloAckPayload, NodeId, ReceiptAckPayload, RosterSyncPayload,
-    decode_bridge_frame, encode_bridge_frame,
+    ExecuteResPayload, HelloAckPayload, MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, ReceiptAckPayload,
+    RosterSyncPayload, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{
-    SinkExt, StreamExt,
+    Sink, SinkExt, StreamExt,
     future::{AbortHandle, Abortable},
     stream::{SplitSink, SplitStream},
 };
@@ -89,7 +89,10 @@ async fn run_socket(
     mut stop: watch::Receiver<Option<u16>>,
 ) {
     let node_id = credential.id();
-    let (outgoing, outbox) = mpsc::channel(shared.hub_cap * 4 + 64);
+    // A reconnect may inherit a full roster from a Hub with a larger cap.
+    // Reserve room for its cancellation replay before advertising Ready.
+    let replay_slots = 2 * MAX_NODE_CONCURRENT_EXECUTIONS as usize;
+    let (outgoing, outbox) = mpsc::channel(shared.hub_cap * 4 + replay_slots + 64);
     let io = SessionIo {
         outgoing,
         close,
@@ -107,6 +110,7 @@ async fn run_socket(
     let epoch = tokio::select! {
         biased;
         code = stopped(&mut stop) => Err(code),
+        code = before_hello(&mut socket) => Err(code),
         epoch = tokio::time::timeout_at(deadline, register(&shared, credential, slot, io.clone())) => {
             epoch.unwrap_or(Err(CLOSE_OVERLOAD))
         }
@@ -170,6 +174,16 @@ async fn stopped(rx: &mut watch::Receiver<Option<u16>>) -> u16 {
         .ok()
         .and_then(|item| *item)
         .unwrap_or(CLOSE_AWAY)
+}
+
+async fn before_hello(socket: &mut WebSocket) -> u16 {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Text(_) | Message::Binary(_))) => return CLOSE_PROTOCOL,
+            _ => return CLOSE_AWAY,
+        }
+    }
 }
 
 async fn register(
@@ -299,8 +313,14 @@ fn text_frame(raw: &[u8]) -> Result<Message, u16> {
         .map_err(|_| CLOSE_INTERNAL)
 }
 
-async fn close_socket(socket: &mut WebSocket, code: u16) {
-    let _ = tokio::time::timeout(Duration::from_millis(500), socket.send(close_frame(code))).await;
+async fn close_socket(socket: &mut (impl Sink<Message> + Unpin), code: u16) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        if socket.send(close_frame(code)).await.is_err() {
+            // A received Close already queued the protocol's echo in the sink.
+            let _ = socket.flush().await;
+        }
+    })
+    .await;
 }
 
 fn close_frame(code: u16) -> Message {
@@ -570,5 +590,5 @@ async fn write(
         }
         drop(send.1);
     };
-    let _ = tokio::time::timeout(Duration::from_millis(500), sink.send(close_frame(code))).await;
+    close_socket(&mut sink, code).await;
 }

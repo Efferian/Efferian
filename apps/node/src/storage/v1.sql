@@ -6,7 +6,7 @@ CREATE TABLE node_meta (
     enrolled_at_ms INTEGER NOT NULL
 );
 
--- 2. Квитанции запусков (СТРОГО метаданные! 0 входящих секретов и 0 stdout_blob/stderr_blob на диске!)
+-- Execution receipts contain metadata only. Tool output and secrets stay out of SQLite.
 CREATE TABLE execution_receipts (
     execution_id   TEXT    PRIMARY KEY,
     state          TEXT    NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'cancelled', 'timed_out', 'unknown')),

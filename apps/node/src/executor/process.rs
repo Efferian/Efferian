@@ -364,3 +364,127 @@ async fn read(
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    use efferian_protocol::{EgressPolicy, NodeId, PlatformOs, RosterSyncPayload};
+
+    use super::*;
+    use crate::config::Settings;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let path =
+                std::env::temp_dir().join(format!("efferian-process-test-{}", NodeId::new()));
+            Ok(Self(PrivateFs::ensure_private_dir(&path)?))
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn settings(state: &Path, ephemeral: &Path, root: &Path) -> Settings {
+        Settings {
+            state_dir: state.to_path_buf(),
+            ephemeral_dir: ephemeral.to_path_buf(),
+            ca_cert: None,
+            allow_insecure_http: false,
+            allowed_cwd_roots: vec![],
+            allowed_ssh_roots: vec![root.to_path_buf()],
+            forbidden_roots: vec![],
+            max_concurrent: 4,
+            max_runtime_ms: 30_000,
+            max_page_count: 64,
+            allow_identity_file: true,
+            egress: EgressPolicy::default(),
+            roster: RosterSyncPayload {
+                platform_os: PlatformOs::Linux,
+                platform_arch: std::env::consts::ARCH.into(),
+                allowed_cwd_roots: vec![],
+                max_concurrent_executions: 4,
+                active_execution_ids: vec![],
+                pending_receipt_count: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn ssh_exec_options_use_literal_identity_without_default_key_fallback() -> TestResult {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = Directory::new()?;
+        let state = PrivateFs::ensure_private_dir(&fixture.0.join("state"))?;
+        let ssh = PrivateFs::ensure_private_dir(&fixture.0.join("ssh"))?;
+        let known = ssh.join("known-hosts");
+        let key = ssh.join("é-key=known");
+        fs::write(&known, b"test public host identity")?;
+        fs::write(&key, b"test key file")?;
+        for file in [&known, &key] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        }
+        let executor = Executor::new(settings(&state, &state.join("ephemeral"), &ssh), &state)?;
+        let req = ExecuteReqPayload {
+            execution_id: ExecutionId::new(),
+            action: ResolvedAction::Ssh {
+                host: "localhost".into(),
+                port: 2222,
+                user: "runner".into(),
+                command: "/bin/printf".into(),
+                args: vec!["a b's".into()],
+                known_hosts_file: known.to_str().ok_or("invalid fixture path")?.into(),
+                identity_file: Some(key.to_str().ok_or("invalid fixture path")?.into()),
+            },
+            env_secrets: BTreeMap::new(),
+            http_auth_headers: vec![],
+            ssh_key_pem: None,
+            runtime_ms: 3000,
+            max_output_bytes: 1024,
+        };
+        executor.validate(&req)?;
+        let command = prepare(&executor, req)?.command;
+        fs::remove_file(&key)?;
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let identity = format!("IdentityFile={}", key.display());
+        let known_hosts = format!("UserKnownHostsFile={}", known.display());
+        for required in [
+            &*identity,
+            &*known_hosts,
+            "IdentityAgent=none",
+            "IdentitiesOnly=yes",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == required),
+                "missing {required}"
+            );
+        }
+        assert!(!args.contains(&std::ffi::OsStr::new("-i")));
+        Ok(())
+    }
+
+    #[test]
+    fn another_node_cannot_wipe_ephemeral_files_under_the_first_nodes_lock() -> TestResult {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = Directory::new()?;
+        let a = PrivateFs::ensure_private_dir(&fixture.0.join("state-a"))?;
+        let b = PrivateFs::ensure_private_dir(&fixture.0.join("state-b"))?;
+        let shared = fixture.0.join("ephemeral");
+        let one = Executor::new(settings(&a, &shared, &fixture.0), &a)?;
+        let path = shared.join("scripts/active");
+        fs::write(&path, b"active fixture script")?;
+        assert!(Executor::new(settings(&b, &shared, &fixture.0), &b).is_err());
+        assert!(path.exists());
+        drop(one);
+        let _two = Executor::new(settings(&b, &shared, &fixture.0), &b)?;
+        assert!(!path.exists());
+        Ok(())
+    }
+}

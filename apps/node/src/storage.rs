@@ -12,9 +12,10 @@ use url::Url;
 use crate::{Error, now_ms};
 
 pub(crate) use lifecycle::checkpoint;
+pub(crate) use lifecycle::open_validated_writer;
 pub use lifecycle::{LockedState, create_staged, inspect, open_existing};
 
-const UNACKED_TTL_MS: i64 = 86_400_000;
+pub(crate) const UNACKED_TTL_MS: i64 = 86_400_000;
 const ACKED_TTL_MS: i64 = 3_600_000;
 pub const DEFAULT_MAX_PAGE_COUNT: u32 = 65_536;
 pub(crate) const MAX_PAGE_COUNT: u32 = 1_073_741_822;
@@ -142,8 +143,8 @@ pub(crate) fn acknowledge(conn: &mut Connection, result: ExecuteResPayload) -> R
 
 pub(crate) fn recovered_count(conn: &Connection) -> Result<u32, Error> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM execution_receipts WHERE acked_by_hub=0 AND state!='running'",
-        [],
+        "SELECT count(*) FROM execution_receipts WHERE acked_by_hub=0 AND state!='running' AND expires_at_ms>?1",
+        [now_ms()],
         |row| row.get(0),
     )?)
 }
@@ -154,8 +155,9 @@ pub(crate) fn recovered_after(
 ) -> Result<Option<(i64, ExecuteResPayload)>, Error> {
     conn.query_row(
         "SELECT rowid,execution_id,state,exit_code,error_code,error_message,truncated,finished_at_ms
-         FROM execution_receipts WHERE acked_by_hub=0 AND state!='running' AND rowid>?1 ORDER BY rowid LIMIT 1",
-        [cursor], |row| Ok((
+         FROM execution_receipts WHERE acked_by_hub=0 AND state!='running' AND rowid>?1
+             AND expires_at_ms>?2 ORDER BY rowid LIMIT 1",
+        params![cursor, now_ms()], |row| Ok((
             row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
         )),
@@ -168,6 +170,32 @@ pub(crate) fn recovered_after(
             http_status: None, stdout_b64: None, stderr_b64: None, output_discarded_reason: None,
         }))
     }).transpose()
+}
+
+pub(crate) fn expire_completed(
+    conn: &mut Connection,
+    ids: &[ExecutionId],
+    now: i64,
+) -> Result<(), Error> {
+    let tx = conn.transaction()?;
+    {
+        let mut settle = tx.prepare_cached(
+            "UPDATE execution_receipts SET state='unknown', finished_at_ms=?2
+             WHERE execution_id=?1 AND expires_at_ms<=?2 AND state='running' AND acked_by_hub=0",
+        )?;
+        let mut delete = tx.prepare_cached(
+            "DELETE FROM execution_receipts WHERE execution_id=?1 AND expires_at_ms<=?2 AND state!='running'",
+        )?;
+        // Only IDs in the runtime's completed set may leave running here.
+        // Ordinary GC never removes a running reservation.
+        for id in ids {
+            let id = id.to_string();
+            settle.execute(params![id, now])?;
+            delete.execute(params![id, now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn pressure(conn: &Connection, percent: u64) -> Result<bool, Error> {

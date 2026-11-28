@@ -160,3 +160,24 @@ fn conflicting_sidecar_does_not_change_the_database() -> TestResult {
 fn path_mode(path: &Path) -> std::io::Result<u32> {
     Ok(fs::metadata(path)?.permissions().mode() & 0o777)
 }
+
+#[test]
+fn future_version_beside_a_rollback_journal_leaves_original_files_intact() -> TestResult {
+    let directory = StateDir::new();
+    let state = directory.initialize()?;
+    let path = state.path().join("node.sqlite3");
+    let conn = Connection::open(&path)?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    conn.pragma_update(None, "user_version", 99)?;
+    drop(conn);
+
+    let journal = state.path().join("node.sqlite3-journal");
+    fs::write(&journal, [0; 512])?;
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600))?;
+    let original = fs::read(&path)?;
+    let original_journal = fs::read(&journal)?;
+    assert!(open_existing(&state, DEFAULT_MAX_PAGE_COUNT).is_err());
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(fs::read(journal)?, original_journal);
+    Ok(())
+}

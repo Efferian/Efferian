@@ -8,10 +8,15 @@ mod support;
 
 use std::{fs, path::Path, process::Stdio, time::Duration};
 
-use efferian_protocol::{HubId, RequestId};
+use efferian_protocol::{HubId, NodeId, PrincipalId, RequestId};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::Instant};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    time::Instant,
+};
 
 use support::{Fixture, Hub, Mode, Ssh, TlsProxy};
 
@@ -62,7 +67,7 @@ async fn assert_result(hub: &Hub, name: &str, stdout: &str) -> Value {
 async fn production_bridge_actions_and_recovery() {
     let fixture = Fixture::new();
     let mut hub = Hub::start(&fixture).await;
-    let proxy = TlsProxy::start(&fixture, hub.address).await;
+    let mut proxy = TlsProxy::start(&fixture, hub.address).await;
     let ssh_root = fixture.dir("ssh");
     let ssh = Ssh::start(&ssh_root).await;
     let work = fixture.dir("work");
@@ -105,7 +110,23 @@ async fn production_bridge_actions_and_recovery() {
         )
         .await,
     );
-    let mut node = support::start_node(&fixture, &work, &ssh_root, &proxy.ca);
+    let mut untrusted = support::start_node(&fixture, &work, &ssh_root, None);
+    wait_for_node_log(&fixture, "Node bridge connection: Hub connection failed").await;
+    hub.live(node_id, "offline").await;
+    assert!(support::stop(&mut untrusted, "TERM").await.success());
+    let mut empty = support::start_node(&fixture, &work, &ssh_root, Some(&empty_ca));
+    let empty_exit = tokio::time::timeout(Duration::from_secs(3), empty.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!empty_exit.success());
+    wait_for_node_log(&fixture, "empty CA PEM").await;
+
+    proxy.set(Mode::PinMismatch);
+    let mut node = support::start_node(&fixture, &work, &ssh_root, Some(&proxy.ca));
+    wait_for_node_log(&fixture, "HTTP 409").await;
+    hub.live(node_id, "offline").await;
+    proxy.set(Mode::Pass);
     hub.live(node_id, "ready").await;
 
     let account = hub.request(Method::PUT, "accounts/key?visibility=shared", Some(json!({
@@ -140,24 +161,41 @@ async fn production_bridge_actions_and_recovery() {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_url = format!("http://{}/resource", http.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        for _ in 0..3 {
+        for status in [
+            "404 Not Found",
+            "200 OK",
+            "503 Service Unavailable",
+            "302 Found",
+        ] {
             let (mut stream, _) = http.accept().await.unwrap();
             let request = support::read_headers(&mut stream).await.unwrap();
             assert!(request.starts_with("GET /resource HTTP/1.1"));
-            stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
-                )
-                .await
-                .unwrap();
+            assert!(request.contains("\u{0085}"));
+            stream.write_all(format!(
+                "HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:1/redirected\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+            ).as_bytes()).await.unwrap();
         }
     });
     let http_spec = |base_url: &str, bytes: u32| {
         json!({
-            "kind":"http","method":"GET","base_url":base_url,"headers":{},"path_segments":[],"query":{},"max_output_bytes":bytes
+            "kind":"http","method":"GET","base_url":base_url,"headers":{"X-Fixture":literal("\u{0085}")},"path_segments":[],"query":{},"max_output_bytes":bytes
         })
     };
 
+    let mut forbidden_ssh = remote.clone();
+    forbidden_ssh["known_hosts_file"] = json!(ssh_root.join("bad%known"));
+    forbidden_ssh["target_selector"] = json!({"kind":"fixed","node_ids":[node_id]});
+    forbidden_ssh["runtime_ms"] = json!(5000);
+    forbidden_ssh["max_output_bytes"] = json!(1024);
+    let forbidden = hub.request(Method::PUT, "tools/forbidden-ssh", Some(json!({
+        "description":"Reject unsafe literal path", "input_schema":{"type":"object"}, "spec":forbidden_ssh,
+    })), StatusCode::BAD_REQUEST).await;
+    assert_eq!(forbidden["code"], "invalid_input");
+
+    let stalled_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}/resource", stalled_http.local_addr().unwrap());
+    let mut slow_http = http_spec(&stalled_url, 4);
+    slow_http["runtime_ms"] = json!(400);
     let mut bindings = Vec::new();
     for (name, spec) in [
         ("command", command),
@@ -173,6 +211,10 @@ async fn production_bridge_actions_and_recovery() {
         ("http", http_spec(&http_url, 4)),
         ("http-short", http_spec(&http_url, 3)),
         ("http-zero", http_spec(&http_url, 0)),
+        ("http-redirect", http_spec(&http_url, 4)),
+        ("http-stalled", http_spec(&stalled_url, 4)),
+        ("http-timeout", slow_http),
+        ("http-connect", http_spec("http://127.0.0.1:1/", 4)),
         ("ssrf", http_spec("http://127.0.0.2:80/", 4)),
         (
             "finish-offline",
@@ -183,7 +225,10 @@ async fn production_bridge_actions_and_recovery() {
         ),
         (
             "run-long",
-            shell(&work, "touch long-started; exec sleep 30"),
+            shell(
+                &work,
+                "printf '%s' \"$$\" > long-pid; touch long-started; exec sleep 30",
+            ),
         ),
         (
             "crash",
@@ -249,10 +294,14 @@ async fn production_bridge_actions_and_recovery() {
     assert_eq!(full["result_truncated"], false, "{full}");
     let short = assert_result(&hub, "http-short", "bod").await;
     assert_eq!(short["result_truncated"], true, "{short}");
+    assert_eq!(short["summary"]["http_status"], 200);
     let zero = start(&hub, invocation("http-zero")).await;
     let zero = hub.result(&zero).await;
     assert_eq!(zero["result"]["stdout"], "");
     assert_eq!(zero["result_truncated"], true, "{zero}");
+    assert_eq!(zero["summary"]["http_status"], 503);
+    let redirected = assert_result(&hub, "http-redirect", "body").await;
+    assert_eq!(redirected["summary"]["http_status"], 302);
     server.await.unwrap();
     let denied = start(&hub, invocation("ssrf")).await;
     let denied = hub.result(&denied).await;
@@ -261,6 +310,25 @@ async fn production_bridge_actions_and_recovery() {
         "{denied}"
     );
     assert_eq!(denied["summary"]["effect_may_have_occurred"], false);
+
+    let refused = start(&hub, invocation("http-connect")).await;
+    let refused = hub.result(&refused).await;
+    assert_eq!(
+        refused["summary"]["error_code"], "node_http_connect_failed",
+        "{refused}"
+    );
+    assert_eq!(refused["summary"]["effect_may_have_occurred"], false);
+    let timed = start(&hub, invocation("http-timeout")).await;
+    let (mut unfinished, _) = tokio::time::timeout(Duration::from_secs(2), stalled_http.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    support::read_headers(&mut unfinished).await.unwrap();
+    let timed = hub.result(&timed).await;
+    assert_eq!(timed["state"], "timed_out", "{timed}");
+    assert_eq!(timed["summary"]["error_code"], "deadline_exceeded");
+    assert_eq!(timed["summary"]["effect_may_have_occurred"], true);
+    drop(unfinished);
 
     let body = invocation("finish-offline");
     let running = start(&hub, body.clone()).await;
@@ -291,6 +359,26 @@ async fn production_bridge_actions_and_recovery() {
         support::check_ack(&node_state, &running) == Some(("succeeded".into(), true))
     })
     .await;
+
+    verify_receipt_retries(&hub, &proxy, node_id, &node_state, &work, &fixture).await;
+
+    clear_work_flags(&work);
+    let crash_after_commit = start(&hub, invocation("finish-offline")).await;
+    support::wait_for(|| work.join("started").is_file()).await;
+    proxy.pause_replies(true);
+    fs::write(work.join("complete"), []).unwrap();
+    let committed = hub.result(&crash_after_commit).await;
+    assert_eq!(committed["result"]["stdout"], "receipt-after-link-loss");
+    assert!(!support::stop(&mut node, "KILL").await.success());
+    hub.live(node_id, "offline").await;
+    proxy.pause_replies(false);
+    node = support::start_node(&fixture, &work, &ssh_root, Some(&proxy.ca));
+    hub.live(node_id, "ready").await;
+    support::wait_for(|| {
+        support::check_ack(&node_state, &crash_after_commit) == Some(("unknown".into(), true))
+    })
+    .await;
+    assert_eq!(hub.result(&crash_after_commit).await, committed);
 
     fs::remove_file(work.join("started")).unwrap();
     fs::remove_file(work.join("complete")).unwrap();
@@ -344,8 +432,10 @@ async fn production_bridge_actions_and_recovery() {
         .status
         .success()
     );
-    // Change the URL to the same Hub behind the same proxy authority.
-    let alternate = proxy.url.replace("/efferian", "");
+    // Change the URL to a second TLS listener for the same Hub.
+    let moved_tls = Fixture::new();
+    proxy = TlsProxy::start(&moved_tls, hub.address).await;
+    let alternate = proxy.url.clone();
     let new = support::enrolled(
         support::enroll(
             &node_state,
@@ -363,7 +453,7 @@ async fn production_bridge_actions_and_recovery() {
         support::check_ack(&node_state, &crash),
         Some(("running".into(), false))
     );
-    node = support::start_node(&fixture, &work, &ssh_root, &proxy.ca);
+    node = support::start_node(&fixture, &work, &ssh_root, Some(&proxy.ca));
     hub.live(node_id, "ready").await;
     let result = hub.result(&crash).await;
     assert_eq!(result["state"], "unknown", "{result}");
@@ -381,65 +471,31 @@ async fn production_bridge_actions_and_recovery() {
     fs::remove_file(work.join("long-started")).unwrap();
     let interrupted = start(&hub, invocation("run-long")).await;
     support::wait_for(|| work.join("long-started").is_file()).await;
-    let before = Instant::now();
-    let (status, result) = tokio::join!(support::stop(&mut node, "TERM"), hub.result(&interrupted));
-    assert!(status.success());
-    assert!(before.elapsed() < Duration::from_secs(7));
+    let stop = support::stop(&mut node, "TERM");
+    tokio::pin!(stop);
+    let result = tokio::select! {
+        _ = &mut stop => panic!("Node unlocked before flushing the active receipt"),
+        result = tokio::time::timeout(Duration::from_secs(2), hub.result(&interrupted)) => result.unwrap(),
+    };
     assert_eq!(result["state"], "unknown", "{result}");
     assert_eq!(result["summary"]["error_code"], "node_shutting_down");
+    assert!(efferian_node::storage::LockedState::acquire(&node_state, false).is_err());
+    assert!(stop.await.success());
     assert_eq!(
         support::check_ack(&node_state, &interrupted),
         Some(("unknown".into(), true))
     );
 
-    node = support::start_node(&fixture, &work, &ssh_root, &proxy.ca);
-    hub.live(node_id, "ready").await;
-    hub.request(
-        Method::POST,
-        &format!("nodes/{node_id}/revoke"),
-        None,
-        StatusCode::NO_CONTENT,
+    verify_active_revocation(
+        &mut hub,
+        &fixture,
+        &proxy,
+        node_id,
+        &work,
+        &ssh_root,
+        stalled_http,
     )
     .await;
-    let status = tokio::time::timeout(Duration::from_secs(5), node.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!status.success());
-    let ticket = hub.ticket(Some(node_id)).await;
-    assert_eq!(
-        support::enrolled(
-            support::enroll(
-                &node_state,
-                &ticket,
-                &alternate,
-                hub.id,
-                Some(&proxy.ca),
-                &["--replace"]
-            )
-            .await
-        ),
-        node_id
-    );
-    node = support::start_node(&fixture, &work, &ssh_root, &proxy.ca);
-    hub.live(node_id, "ready").await;
-    proxy.set(Mode::Offline);
-    hub.live(node_id, "offline").await;
-    hub.request(
-        Method::POST,
-        &format!("nodes/{node_id}/revoke"),
-        None,
-        StatusCode::NO_CONTENT,
-    )
-    .await;
-    proxy.set(Mode::Pass);
-    // With no old socket left, the authenticated pre-upgrade 401 carries
-    // the permanent revocation signal through the TLS proxy.
-    let exit = tokio::time::timeout(Duration::from_secs(10), node.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!exit.success());
     for file in ["node.sqlite3", "node.sqlite3-wal", "node.sqlite3-shm"] {
         if let Ok(bytes) = fs::read(node_state.join(file)) {
             for marker in [
@@ -488,4 +544,278 @@ async fn plaintext_localhost_ignores_proxy_and_replacement_recovers_missing_toke
         .await,
     );
     assert_eq!(restored, node);
+    let work = fixture.dir("work");
+    let ssh = fixture.dir("ssh");
+    let mut child = support::start_node(&fixture, &work, &ssh, None);
+    hub.live(node, "ready").await;
+    assert!(support::stop(&mut child, "TERM").await.success());
+}
+
+async fn wait_for_node_log(fixture: &Fixture, text: &str) {
+    support::wait_for(|| {
+        fs::read_to_string(fixture.path("node.log")).is_ok_and(|log| log.contains(text))
+    })
+    .await;
+}
+
+fn clear_work_flags(work: &Path) {
+    fs::remove_file(work.join("started")).unwrap();
+    fs::remove_file(work.join("complete")).unwrap();
+}
+
+async fn verify_receipt_retries(
+    hub: &Hub,
+    proxy: &TlsProxy,
+    node: NodeId,
+    state: &Path,
+    work: &Path,
+    fixture: &Fixture,
+) {
+    clear_work_flags(work);
+    let id = start(hub, invocation("finish-offline")).await;
+    support::wait_for(|| work.join("started").is_file()).await;
+    proxy.pause_replies(true);
+    fs::write(work.join("complete"), []).unwrap();
+    let committed = hub.result(&id).await;
+    assert_eq!(committed["result"]["stdout"], "receipt-after-link-loss");
+    assert_eq!(
+        support::check_ack(state, &id),
+        Some(("running".into(), false))
+    );
+    proxy.set(Mode::Offline);
+    hub.live(node, "offline").await;
+    proxy.pause_replies(false);
+    proxy.set(Mode::Pass);
+    hub.live(node, "ready").await;
+    support::wait_for(|| support::check_ack(state, &id) == Some(("succeeded".into(), true))).await;
+    assert_eq!(hub.result(&id).await, committed);
+
+    clear_work_flags(work);
+    let id = start(hub, invocation("finish-offline")).await;
+    support::wait_for(|| work.join("started").is_file()).await;
+    let blocker = rusqlite::Connection::open(state.join("node.sqlite3")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    fs::write(work.join("complete"), []).unwrap();
+    let committed = hub.result(&id).await;
+    assert_eq!(committed["result"]["stdout"], "receipt-after-link-loss");
+    wait_for_node_log(
+        fixture,
+        "Node bridge input could not be applied: database is locked",
+    )
+    .await;
+    proxy.set(Mode::Offline);
+    hub.live(node, "offline").await;
+    assert_eq!(
+        support::check_ack(state, &id),
+        Some(("running".into(), false))
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    proxy.set(Mode::Pass);
+    hub.live(node, "ready").await;
+    support::wait_for(|| support::check_ack(state, &id) == Some(("succeeded".into(), true))).await;
+    assert_eq!(hub.result(&id).await, committed);
+}
+
+#[derive(Clone, Copy)]
+enum RevocationRoute {
+    WebSocket,
+    HttpUnauthorized,
+    HttpManagerDisabled,
+}
+
+async fn verify_active_revocation(
+    hub: &mut Hub,
+    fixture: &Fixture,
+    proxy: &TlsProxy,
+    node_id: NodeId,
+    work: &Path,
+    ssh_root: &Path,
+    stalled_http: TcpListener,
+) {
+    let state = fixture.path("node");
+    for route in [
+        RevocationRoute::WebSocket,
+        RevocationRoute::HttpUnauthorized,
+        RevocationRoute::HttpManagerDisabled,
+    ] {
+        let ticket = hub.ticket(Some(node_id)).await;
+        assert_eq!(
+            support::enrolled(
+                support::enroll(
+                    &state,
+                    &ticket,
+                    &proxy.url,
+                    hub.id,
+                    Some(&proxy.ca),
+                    &["--replace"]
+                )
+                .await
+            ),
+            node_id
+        );
+        let mut node = support::start_node(fixture, work, ssh_root, Some(&proxy.ca));
+        hub.live(node_id, "ready").await;
+        fs::remove_file(work.join("long-started")).unwrap();
+        start(hub, invocation("run-long")).await;
+        support::wait_for(|| work.join("long-started").is_file()).await;
+        let pid = fs::read_to_string(work.join("long-pid")).unwrap();
+        start(hub, invocation("http-stalled")).await;
+        let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(2), stalled_http.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            support::read_headers(&mut stalled)
+                .await
+                .unwrap()
+                .starts_with("GET /resource")
+        );
+
+        if !matches!(route, RevocationRoute::WebSocket) {
+            proxy.set(Mode::Offline);
+            hub.live(node_id, "offline").await;
+            assert!(node.try_wait().unwrap().is_none());
+            assert!(
+                Command::new("kill")
+                    .args(["-0", &pid])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        match route {
+            RevocationRoute::HttpManagerDisabled => {
+                // This fixture isolates the 403 path with a disabled manager
+                // and a Node that has no revocation timestamp.
+                hub.restart_with(fixture, |state| {
+                    let conn = rusqlite::Connection::open(state.join("hub.sqlite3")).unwrap();
+                    let principal = PrincipalId::new_service().to_string();
+                    conn.execute(
+                        "INSERT INTO principals(principal_id, kind, name, is_orchestrator, disabled_at_ms, created_at_ms, updated_at_ms)
+                          VALUES(?1,'service','disabled-manager',1,1,1,1)",
+                        [&principal],
+                    ).unwrap();
+                    conn.execute(
+                        "UPDATE nodes SET managed_by_principal_id=?1 WHERE node_id=?2 AND revoked_at_ms IS NULL",
+                        [&principal, &node_id.to_string()],
+                    ).unwrap();
+                }).await;
+                let token = fs::read_to_string(state.join("node.token")).unwrap();
+                let response = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .get(format!("http://{}/v1/bridge/connect", hub.address))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let problem: Value = response.json().await.unwrap();
+                assert_eq!(problem["code"], "managed_by_disabled");
+            }
+            _ => {
+                hub.request(
+                    Method::POST,
+                    &format!("nodes/{node_id}/revoke"),
+                    None,
+                    StatusCode::NO_CONTENT,
+                )
+                .await;
+            }
+        }
+        if !matches!(route, RevocationRoute::WebSocket) {
+            proxy.set(Mode::Pass);
+        }
+        let exit = tokio::time::timeout(Duration::from_secs(4), node.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!exit.success());
+        let diagnostic = match route {
+            RevocationRoute::WebSocket => "Node bridge received Close 4003",
+            RevocationRoute::HttpUnauthorized => "Node bridge credential rejected (HTTP 401)",
+            RevocationRoute::HttpManagerDisabled => "Node bridge credential rejected (HTTP 403)",
+        };
+        wait_for_node_log(fixture, diagnostic).await;
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let mut next = [0];
+        let read = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut next))
+            .await
+            .unwrap();
+        assert!(
+            matches!(read, Ok(0))
+                || read.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert!(efferian_node::storage::LockedState::acquire(&state, false).is_ok());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires both production binaries in the offline test container"]
+async fn node_storage_pressure_reports_volatile_failures_without_persisting_receipts() {
+    let fixture = Fixture::new();
+    let hub = Hub::start(&fixture).await;
+    let work = fixture.dir("work");
+    let ssh = fixture.dir("ssh");
+    let state = fixture.path("node");
+    let url = format!("http://{}", hub.address);
+    let ticket = hub.ticket(None).await;
+    let node = support::enrolled(support::enroll(&state, &ticket, &url, hub.id, None, &[]).await);
+    let mut child = support::node_command(&fixture, &work, &ssh, None)
+        .env("EFFERIAN_NODE_MAX_PAGE_COUNT", "64")
+        .spawn()
+        .unwrap();
+    hub.live(node, "ready").await;
+    hub.publish(vec![
+        hub.tool("echo", node, shell(&work, "printf 'after-pressure'"))
+            .await,
+    ])
+    .await;
+    let conn = rusqlite::Connection::open(state.join("node.sqlite3")).unwrap();
+    conn.pragma_update(None, "max_page_count", 64).unwrap();
+    loop {
+        let pages: i64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        let free: i64 = conn
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap();
+        if pages - free >= 55 {
+            break;
+        }
+        conn.execute(
+            "INSERT INTO execution_receipts(execution_id,state,error_message,started_at_ms,expires_at_ms)
+             VALUES (?1,'running',?2,0,86400000)",
+            rusqlite::params![format!("fixture-pressure-{}", efferian_protocol::ExecutionId::new()), "x".repeat(512)],
+        ).unwrap();
+    }
+    for _ in 0..9 {
+        let id = start(&hub, invocation("echo")).await;
+        let failed = hub.result(&id).await;
+        assert_eq!(
+            failed["summary"]["error_code"], "node_storage_pressure",
+            "{failed}"
+        );
+        assert_eq!(failed["summary"]["effect_may_have_occurred"], false);
+        assert_eq!(support::check_ack(&state, &id), None);
+    }
+    conn.execute(
+        "DELETE FROM execution_receipts WHERE execution_id LIKE 'fixture-pressure-%'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert_result(&hub, "echo", "after-pressure").await;
+    assert!(support::stop(&mut child, "TERM").await.success());
 }
