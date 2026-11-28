@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::future::pending;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,6 +83,11 @@ struct MockPeer {
     stream_closed: CancellationToken,
     pause_bootstrap: AtomicBool,
     bootstrap_resumed: CancellationToken,
+    bootstrap_status: AtomicU16,
+    resume_status: AtomicU16,
+    large_schema: AtomicBool,
+    pause_delete: AtomicBool,
+    delete_resumed: CancellationToken,
 }
 
 impl MockPeer {
@@ -95,6 +100,11 @@ impl MockPeer {
             stream_closed: CancellationToken::new(),
             pause_bootstrap: AtomicBool::new(false),
             bootstrap_resumed: CancellationToken::new(),
+            bootstrap_status: AtomicU16::new(0),
+            resume_status: AtomicU16::new(0),
+            large_schema: AtomicBool::new(false),
+            pause_delete: AtomicBool::new(false),
+            delete_resumed: CancellationToken::new(),
         })
     }
 
@@ -181,6 +191,15 @@ async fn mock(
         peer.bootstrap_resumed.cancelled().await;
     }
     let id = &payload["id"];
+    if rpc == "server/discover"
+        && let Ok(status) = StatusCode::from_u16(peer.bootstrap_status.load(Ordering::Acquire))
+    {
+        return (
+            status,
+            Json(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"fixture"}})),
+        )
+            .into_response();
+    }
     match rpc {
         "server/discover" if peer.modern => success(
             id,
@@ -201,9 +220,8 @@ async fn mock(
             )),
         )
             .into_response(),
-        "tools/list" => success(
-            id,
-            json!({
+        "tools/list" => {
+            let mut result = json!({
                 "tools":[{
                     "name":"echo", "description":"Return a fixture result",
                     "inputSchema":{"type":"object", "properties":{
@@ -211,10 +229,15 @@ async fn mock(
                     }},
                     "annotations":{"readOnlyHint":true,"idempotentHint":true}
                 }]
-            }),
-        ),
+            });
+            if peer.large_schema.load(Ordering::Acquire) {
+                result["tools"][0]["inputSchema"]["description"] =
+                    "a".repeat(256 * 1024 - 512).into();
+            }
+            success(id, result)
+        }
         "tools/call" => {
-            let result = tool_result(header("authorization").as_deref());
+            let mut result = tool_result(header("authorization").as_deref());
             match payload["params"]["arguments"]["case"].as_str() {
                 Some("slow") => {
                     tokio::time::sleep(Duration::from_secs(22)).await;
@@ -242,6 +265,15 @@ async fn mock(
                     let frame = format!("id: {id}\n\n");
                     ([("content-type", "text/event-stream")], frame).into_response()
                 }
+                Some("app-error") => {
+                    result["isError"] = true.into();
+                    success(id, result)
+                }
+                Some("terminal-before-malformed") => (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {}\n\ninvalid-line\n\n", response(id, result)),
+                )
+                    .into_response(),
                 Some("bad-sse") => (
                     [("content-type", "text/event-stream")],
                     "id: before\n\ndata: malformed\n\n",
@@ -253,6 +285,9 @@ async fn mock(
             }
         }
         "GET" => {
+            if let Ok(status) = StatusCode::from_u16(peer.resume_status.load(Ordering::Acquire)) {
+                return status.into_response();
+            }
             let id = header("last-event-id")
                 .and_then(|value| serde_json::from_str::<Value>(&value).ok())
                 .unwrap_or_default();
@@ -262,7 +297,12 @@ async fn mock(
             )
                 .into_response()
         }
-        "DELETE" => StatusCode::NO_CONTENT.into_response(),
+        "DELETE" => {
+            if peer.pause_delete.load(Ordering::Acquire) {
+                peer.delete_resumed.cancelled().await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         "notifications/initialized" | "notifications/cancelled" => {
             StatusCode::ACCEPTED.into_response()
         }
@@ -313,6 +353,14 @@ struct Fixture {
 
 impl Fixture {
     async fn start(modern: bool, account_mode: &str) -> TestResult<Self> {
+        Self::start_with_capacity(modern, account_mode, None).await
+    }
+
+    async fn start_with_capacity(
+        modern: bool,
+        account_mode: &str,
+        capacity: Option<usize>,
+    ) -> TestResult<Self> {
         let peer = MockPeer::new(modern);
         let peer_listener = Listener::upstream(peer.clone()).await?;
         let config: Config = toml::from_str(
@@ -321,7 +369,21 @@ impl Fixture {
             allow_insecure_http_egress = true
         "#,
         )?;
-        let hub = TestHub::start_live("mcp-wire", config, RequestId::new().timestamp_ms()).await?;
+        let mut hub =
+            TestHub::start_live("mcp-wire", config, RequestId::new().timestamp_ms()).await?;
+        if let Some(capacity) = capacity {
+            let state = &mut hub.state;
+            state.upstream = Arc::new(
+                crate::upstream_dispatch::LiveUpstreamDispatcher::with_max_connections(
+                    state.storage.clone(),
+                    Arc::clone(&state.clock),
+                    &state.config,
+                    state.egress.clone(),
+                    capacity,
+                ),
+            );
+            hub.router = http::router(state.clone(), 8080)?;
+        }
         let hub_listener = Listener::hub(&hub).await?;
         let client = reqwest::Client::builder()
             .no_proxy()

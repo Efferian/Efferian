@@ -14,7 +14,8 @@ use axum::{
 };
 use efferian_authz::{AuthContext, authorize_profile_discover};
 use efferian_protocol::{
-    ExecutionId, MAX_WAIT_MS, RequestId, validate_public_tool_name, validate_slug,
+    ExecutionId, MAX_WAIT_MS, NodeId, RequestId, validate_public_tool_name, validate_resource_name,
+    validate_slug,
 };
 use http::{Method, StatusCode, header::AUTHORIZATION, request::Parts};
 use rmcp::service::RequestContext;
@@ -430,7 +431,10 @@ impl InvocationOptions {
                     options.target = Some(
                         value
                             .as_str()
-                            .filter(|target| !target.is_empty())
+                            .filter(|target| {
+                                NodeId::parse(target).is_ok()
+                                    || validate_resource_name(target).is_ok()
+                            })
                             .ok_or_else(|| invalid_params("Invalid efferian/target"))?
                             .to_owned(),
                     )

@@ -164,8 +164,8 @@ fn upstream(
             Ok(output)
         }
         Operation::Get => {
-            content.insert(0, ContentBlock::text(payload.to_string()));
             payload["upstream_is_error"] = result.is_error.unwrap_or_default().into();
+            content.insert(0, ContentBlock::text(payload.to_string()));
             if let Some(value) = result.structured_content {
                 payload["upstream_structured_content"] = value;
             }

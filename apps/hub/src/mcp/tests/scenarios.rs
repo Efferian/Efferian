@@ -487,6 +487,451 @@ async fn committed_disable_during_bootstrap_prevents_the_tool_post() -> TestResu
         .send()
         .await?;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hub.state.upstream.pool_connections_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let (status, _) = fixture
+        .hub
+        .request_admin(Method::POST, "/v1/profiles/demo/enable", None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let fresh = fixture.call_json(token, "remote", json!({})).await?;
+    assert_eq!(fresh["result"]["content"][1]["data"], PNG, "{fresh}");
+    assert_eq!(fixture.peer.requests("server/discover").len(), 3);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_frame_survives_trailing_bytes_and_get_reports_upstream_error() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let terminal = fixture
+        .call_json(token, "remote", json!({"case":"terminal-before-malformed"}))
+        .await?;
+    assert_eq!(terminal["result"]["content"][1]["data"], PNG, "{terminal}");
+    let failed = fixture
+        .call_json(token, "remote", json!({"case":"app-error"}))
+        .await?;
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let id = &failed["result"]["_meta"]["efferian/execution_id"];
+    let result = fixture
+        .call_json(token, "efferian_execution_get", json!({"execution_id":id}))
+        .await?;
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let metadata: Value = serde_json::from_str(
+        result["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing result header")?,
+    )?;
+    assert_eq!(metadata["upstream_is_error"], true);
+    assert_eq!(
+        result["result"]["structuredContent"]["upstream_is_error"],
+        true
+    );
+    assert_eq!(result["result"]["content"][1]["data"], PNG);
+    let bad_meta: Value = fixture
+        .rpc(
+            HUB_ROUTE,
+            token,
+            "tools/call",
+            json!({
+                "name":"remote","_meta":{"efferian/target":"node name"}
+            }),
+            LEGACY,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(bad_meta["error"]["code"], -32602, "{bad_meta}");
+    assert_eq!(fixture.peer.requests("tools/call").len(), 2);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn colliding_event_ids_fail_both_requests_without_cross_resume() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let call = json!({"case":"pending-stream"});
+    let (a, b) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::try_join!(
+            fixture.call_json(token, "remote", call.clone()),
+            fixture.call_json(token, "remote", call),
+        )
+    })
+    .await??;
+    for response in [a, b] {
+        assert_eq!(
+            response["result"]["structuredContent"]["error_code"], "upstream_invalid_response",
+            "{response}"
+        );
+    }
+    assert!(fixture.peer.requests("GET").is_empty());
+    let follow_up = fixture
+        .call_json(token, "remote", json!({"case":"resume"}))
+        .await?;
+    assert_eq!(
+        follow_up["result"]["content"][1]["data"], PNG,
+        "{follow_up}"
+    );
+    assert_eq!(fixture.peer.requests("GET").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_5xx_does_not_fallback()
+-> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    for (index, status) in [401, 403, 404].into_iter().enumerate() {
+        fixture.peer.resume_status.store(status, Ordering::Release);
+        let failure = fixture
+            .call_json(token, "remote", json!({"case":"resume"}))
+            .await?;
+        assert_eq!(
+            failure["result"]["structuredContent"]["state"], "unknown",
+            "{failure}"
+        );
+        assert_eq!(
+            failure["result"]["structuredContent"]["effect_may_have_occurred"],
+            true
+        );
+        assert_eq!(fixture.peer.requests("tools/call").len(), index + 1);
+        assert_eq!(fixture.peer.requests("GET").len(), index + 1);
+    }
+    assert_eq!(fixture.peer.requests("server/discover").len(), 4);
+    fixture.peer.bootstrap_status.store(503, Ordering::Release);
+    let failed = fixture.call_json(token, "remote", json!({})).await?;
+    assert_eq!(
+        failed["result"]["structuredContent"]["state"], "failed",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["result"]["structuredContent"]["effect_may_have_occurred"],
+        false
+    );
+    assert_eq!(fixture.peer.requests("tools/call").len(), 3);
+    assert!(fixture.peer.requests("initialize").is_empty());
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_catalog_tools_make_progress_and_cursors_remain_edition_bound() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    fixture.peer.large_schema.store(true, Ordering::Release);
+    let (status, discover) = fixture
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/upstreams/fixture/discover",
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{}", discover["code"]);
+    let (status, tool) = fixture
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/tools/example",
+            Some(json!({
+                "spec": {"kind":"upstream_ref", "upstream_id":fixture.upstream_id,
+                    "upstream_tool_name":"echo", "account_mode":"none", "runtime_ms":60000}
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{}", tool["code"]);
+    let (status, draft) = fixture
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/profiles/demo",
+            Some(json!({
+                "discovery_mode":"full","bindings":[
+                    {"public_name":"z", "tool_id":fixture.tool_id, "tool_version":2},
+                    {"public_name":"a", "tool_id":fixture.tool_id, "tool_version":2}
+                ]
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{}", draft["code"]);
+    let (status, published) = fixture
+        .hub
+        .request_admin(Method::POST, "/v1/profiles/demo/publish", None)
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(published["edition"]["version"], 2);
+    let first: Value = fixture
+        .rpc(HUB_ROUTE, token, "tools/list", json!({}), LEGACY)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(first["result"]["tools"].as_array().map(Vec::len), Some(5));
+    let cursor = first["result"]["nextCursor"]
+        .as_str()
+        .ok_or("missing continuation")?;
+    let second: Value = fixture
+        .rpc(
+            HUB_ROUTE,
+            token,
+            "tools/list",
+            json!({"cursor":cursor}),
+            LEGACY,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(second["result"]["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second["result"]["tools"][0]["name"], "a");
+    let after_a = second["result"]["nextCursor"]
+        .as_str()
+        .ok_or("missing final cursor")?;
+    let third: Value = fixture
+        .rpc(
+            HUB_ROUTE,
+            token,
+            "tools/list",
+            json!({"cursor":after_a}),
+            LEGACY,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(third["result"]["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(third["result"]["tools"][0]["name"], "z");
+    assert!(third["result"].get("nextCursor").is_none());
+
+    fixture.publish("demo", "full", "replacement", true).await?;
+    let stale: Value = fixture
+        .rpc(
+            HUB_ROUTE,
+            token,
+            "tools/list",
+            json!({"cursor":cursor}),
+            LEGACY,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    let pinned: Value = fixture
+        .rpc(
+            "/mcp/demo/v/2",
+            token,
+            "tools/list",
+            json!({"cursor":cursor}),
+            LEGACY,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pinned["result"]["tools"][0]["name"], "a");
+    fixture.close().await;
+    Ok(())
+}
+
+async fn wait_for_execution_waiters(fixture: &Fixture, count: usize) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.hub.state.execution.active_waiter_permits() != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inbound_disconnect_releases_waiter_and_profile_disable_revokes_an_active_poll()
+-> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let started = fixture
+        .call_json(
+            token,
+            "efferian_invoke",
+            json!({
+                "handle":"remote", "arguments":{"case":"hold"}, "wait_ms":0
+            }),
+        )
+        .await?;
+    let id = &started["result"]["structuredContent"]["execution_id"];
+    fixture.peer.seen("tools/call", 1).await?;
+
+    let authority = fixture
+        .hub_listener
+        .base
+        .strip_prefix("http://")
+        .ok_or("fixture must use HTTP")?;
+    let mut socket = tokio::net::TcpStream::connect(authority).await?;
+    let body = json!({
+        "jsonrpc":"2.0", "id":9, "method":"tools/call",
+        "params":{"name":"efferian_execution_get","arguments":{"execution_id":id}}
+    })
+    .to_string();
+    let headers = format!(
+        "POST {HUB_ROUTE} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(headers.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    wait_for_execution_waiters(&fixture, 1).await?;
+    drop(socket);
+    wait_for_execution_waiters(&fixture, 0).await?;
+    assert!(fixture.peer.requests("notifications/cancelled").is_empty());
+
+    let poll = tokio::spawn(
+        fixture
+            .call(token, "efferian_execution_get", json!({"execution_id":id}))
+            .send(),
+    );
+    wait_for_execution_waiters(&fixture, 1).await?;
+    let (status, _) = fixture
+        .hub
+        .request_admin(Method::POST, "/v1/profiles/demo/disable", None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let response = tokio::time::timeout(Duration::from_secs(2), poll).await???;
+    assert_eq!(response.status(), StatusCode::OK);
+    let error: Value = response.json().await?;
+    assert_eq!(error["error"]["code"], -32001, "{error}");
+    assert!(error.get("result").is_none());
+    let rest_path = format!(
+        "/v1/executions/{}",
+        id.as_str().ok_or("missing execution ID")?
+    );
+    let (_, active) = fixture
+        .hub
+        .request_admin(Method::GET, &rest_path, None)
+        .await?;
+    assert_eq!(active["state"], "running", "{active}");
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_single_physical_slot_waits_for_delete_and_reaps_idle_generations() -> TestResult {
+    let fixture = Fixture::start_with_capacity(false, "none", Some(1)).await?;
+    let token = &fixture.hub.admin_token;
+    let first = fixture.call_json(token, "remote", json!({})).await?;
+    assert_eq!(first["result"]["content"][1]["data"], PNG, "{first}");
+    assert_eq!(fixture.hub.state.upstream.pool_connections_count(), 1);
+    fixture.peer.pause_delete.store(true, Ordering::Release);
+    let (status, update) = fixture.hub.request_admin(Method::PUT, "/v1/upstreams/fixture", Some(json!({
+        "url":format!("{}/mcp", fixture.peer_listener.base), "headers":{"x-fixture-revision":"two"}
+    }))).await?;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    fixture.peer.seen("DELETE", 2).await?;
+    let second = tokio::spawn(fixture.call(token, "remote", json!({})).send());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fixture.hub.state.upstream.pool_connections_count(), 1);
+    assert_eq!(fixture.peer.requests("initialize").len(), 2);
+    fixture.peer.delete_resumed.cancel();
+    let second: Value = second.await??.json().await?;
+    assert_eq!(second["result"]["content"][1]["data"], PNG, "{second}");
+    assert_eq!(fixture.peer.requests("initialize").len(), 3);
+
+    fixture.hub.clock.set_monotonic(Duration::from_secs(601));
+    let after_ttl = fixture.call_json(token, "remote", json!({})).await?;
+    assert_eq!(
+        after_ttl["result"]["content"][1]["data"], PNG,
+        "{after_ttl}"
+    );
+    assert_eq!(fixture.peer.requests("initialize").len(), 4);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_the_first_consumer_preserves_single_flight_for_a_second_consumer() -> TestResult
+{
+    let fixture = Fixture::start_with_capacity(true, "none", Some(1)).await?;
+    fixture.peer.pause_bootstrap.store(true, Ordering::Release);
+    let token = &fixture.hub.admin_token;
+    let start = json!({"handle":"remote","wait_ms":0});
+    let first = fixture
+        .call_json(token, "efferian_invoke", start.clone())
+        .await?;
+    fixture.peer.seen("server/discover", 2).await?;
+    let second = fixture.call_json(token, "efferian_invoke", start).await?;
+    let first_id = &first["result"]["structuredContent"]["execution_id"];
+    let second_id = &second["result"]["structuredContent"]["execution_id"];
+    // Independently observe the second execution admitted while the sole
+    // physical session is still bootstrapping.
+    assert_eq!(
+        second["result"]["structuredContent"]["state"], "running",
+        "{second}"
+    );
+    let cancelled = fixture
+        .call_json(
+            token,
+            "efferian_execution_cancel",
+            json!({"execution_id":first_id}),
+        )
+        .await?;
+    assert_eq!(
+        cancelled["result"]["structuredContent"]["state"], "cancelled",
+        "{cancelled}"
+    );
+    fixture.peer.bootstrap_resumed.cancel();
+    let finished = fixture
+        .call_json(
+            token,
+            "efferian_execution_get",
+            json!({"execution_id":second_id}),
+        )
+        .await?;
+    assert_eq!(
+        finished["result"]["structuredContent"]["state"], "succeeded",
+        "{finished}"
+    );
+    assert_eq!(fixture.peer.requests("server/discover").len(), 2);
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_revocation_rechecks_authority_without_discarding_bootstrap() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let (status, unrelated) = fixture
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/principals/unrelated",
+            Some(json!({"kind":"member"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = unrelated["principal"]["principal_id"]
+        .as_str()
+        .ok_or("missing principal ID")?;
+    fixture.peer.pause_bootstrap.store(true, Ordering::Release);
+    let tool = tokio::spawn(fixture.call(token, "remote", json!({})).send());
+    fixture.peer.seen("server/discover", 2).await?;
+    let (status, _) = fixture
+        .hub
+        .request_admin(Method::POST, &format!("/v1/principals/{id}/disable"), None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    fixture.peer.bootstrap_resumed.cancel();
+    let response: Value = tool.await??.json().await?;
+    assert_eq!(response["result"]["content"][1]["data"], PNG, "{response}");
+    assert_eq!(fixture.peer.requests("server/discover").len(), 2);
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
     fixture.close().await;
     Ok(())
 }

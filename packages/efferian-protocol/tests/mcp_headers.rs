@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use efferian_protocol::{
     mcp_headers, validate_http_tool_header_name, validate_upstream_mcp_auth_header_name,
     validate_upstream_mcp_header_name,
@@ -24,14 +26,13 @@ fn projects_only_present_primitives_from_nested_properties()
         "nested":{"tenant":"π ","attempt":2,"reuse":false},
         "text":"=?base64?not-an-encoding?="
     }))?;
-    let headers = mcp_headers::project(&schema, &arguments)?;
-    assert_eq!(headers[0], ("Mcp-Param-Attempt".into(), "2".into()));
-    assert_eq!(headers[1], ("Mcp-Param-Reuse".into(), "false".into()));
-    assert_eq!(
-        headers[2],
-        ("Mcp-Param-Tenant".into(), "=?base64?z4Ag?=".into())
-    );
-    assert!(headers[3].1.starts_with("=?base64?PT9iYXNlNjQ"));
+    let headers: BTreeMap<_, _> = mcp_headers::project(&schema, &arguments)?
+        .into_iter()
+        .collect();
+    assert_eq!(headers["Mcp-Param-Attempt"], "2");
+    assert_eq!(headers["Mcp-Param-Reuse"], "false");
+    assert_eq!(headers["Mcp-Param-Tenant"], "=?base64?z4Ag?=");
+    assert!(headers["Mcp-Param-Text"].starts_with("=?base64?PT9iYXNlNjQ"));
     assert_eq!(headers.len(), 4);
     Ok(())
 }

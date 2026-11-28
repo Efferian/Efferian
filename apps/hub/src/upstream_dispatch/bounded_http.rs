@@ -119,7 +119,7 @@ impl BoundedHttpClient {
             policy,
             generation,
             key: spec.key,
-            discover: spec.discover,
+            discover: spec.authorization.discovery(),
             config_headers,
             auth: spec.auth.map(|auth| auth.secret),
             resumes: Arc::new(ResumeRegistry::new(max_requests)),
@@ -242,9 +242,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         max_sse: usize,
     ) -> Result<SseStream> {
         let client = &self.0;
-        let Some((event_id, resume)) =
-            event_id.and_then(|id| client.resumes.lookup(&id).map(|entry| (id, entry)))
-        else {
+        let Some((event_id, resume)) = event_id.and_then(|id| client.resumes.lookup(&id)) else {
             return Err(HttpError::ServerDoesNotSupportSse);
         };
         if !resume.tracker.try_resume() {
@@ -253,7 +251,11 @@ impl StreamableHttpClient for BoundedHttpClient {
         let result = tokio::select! {
             biased;
             () = client.generation.io_ct.cancelled() => Err(HttpError::ServerDoesNotSupportSse),
+            () = resume.tracker.stream_rejection().cancelled() => Err(HttpError::ServerDoesNotSupportSse),
             result = async {
+                if let Some(discover) = client.discover {
+                    discover.check(&client.policy).map_err(failed)?;
+                }
                 let mut headers = client.headers(headers, session.as_deref(), EVENTS)?;
                 headers.insert("last-event-id", HeaderValue::from_str(&event_id).map_err(|_| invalid())?);
                 let response = client.send(Method::GET, &uri, headers, None).await?;
@@ -272,6 +274,10 @@ impl StreamableHttpClient for BoundedHttpClient {
             } => result,
         };
         match result {
+            Err(error) if classify(&error) == Failure::PolicyChanged => {
+                resume.tracker.record(Failure::PolicyChanged);
+                Err(HttpError::ServerDoesNotSupportSse)
+            }
             Err(
                 error @ (HttpError::AuthRequired(_)
                 | HttpError::InsufficientScope(_)

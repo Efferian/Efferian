@@ -1,15 +1,19 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::HashMap,
+    future::pending,
+    pin::Pin,
+    task::{Poll, ready},
+};
 
 use bytes::{Bytes, BytesMut};
-use futures_util::{StreamExt, stream};
-use rmcp::model::{RequestId, ServerJsonRpcMessage};
+use efferian_protocol::ExecutionId;
+use futures_util::{Stream, StreamExt, stream};
+use rmcp::model::{RequestId, ServerJsonRpcMessage, ServerResult};
 use sse_stream::{Error as SseError, Sse, SseStream as Parser};
 
 use super::{Client, MAX_RESPONSE_BYTES, decode};
-use crate::upstream_dispatch::{
-    UpstreamDispatchError as Failure, pool::lock, request::RequestTracker,
-};
+use crate::upstream_dispatch::{pool::lock, request::RequestTracker};
 
 pub(super) type SseStream = stream::BoxStream<'static, Result<Sse, SseError>>;
 
@@ -20,19 +24,18 @@ pub(super) struct Resume {
 }
 
 pub(super) struct ResumeRegistry {
-    entries: Mutex<HashMap<Arc<str>, Registration>>,
+    entries: Mutex<HashMap<ExecutionId, Registration>>,
     capacity: usize,
 }
 
 struct Registration {
     tracker: Weak<RequestTracker>,
     id: RequestId,
+    upstream_id: Arc<str>,
 }
 
-type CurrentRegistration = (Weak<ResumeRegistry>, Arc<str>);
-
 #[derive(Default)]
-pub(in crate::upstream_dispatch) struct ResumeRegistration(Mutex<Option<CurrentRegistration>>);
+pub(in crate::upstream_dispatch) struct ResumeRegistration(Mutex<Option<Weak<ResumeRegistry>>>);
 
 impl ResumeRegistry {
     pub fn new(capacity: usize) -> Self {
@@ -42,63 +45,73 @@ impl ResumeRegistry {
         }
     }
 
-    pub fn lookup(&self, event_id: &str) -> Option<Resume> {
-        let (tracker, id) = {
+    pub fn lookup(&self, key: &str) -> Option<(Arc<str>, Resume)> {
+        let key = ExecutionId::parse(key).ok()?;
+        let (tracker, id, upstream_id) = {
             let entries = lock(&self.entries);
-            let entry = entries.get(event_id)?;
-            (entry.tracker.upgrade()?, entry.id.clone())
+            let entry = entries.get(&key)?;
+            (
+                entry.tracker.upgrade()?,
+                entry.id.clone(),
+                Arc::clone(&entry.upstream_id),
+            )
         };
-        tracker.can_resume().then_some(Resume { tracker, id })
+        tracker
+            .can_resume()
+            .then_some((upstream_id, Resume { tracker, id }))
     }
 
-    fn bind(self: &Arc<Self>, event_id: &str, request: &Resume) -> Result<(), HubSseByteError> {
-        request.tracker.resume.clear(&request.tracker);
-        if event_id.is_empty() {
-            return Ok(());
+    fn bind(self: &Arc<Self>, id: &str, request: &Resume) -> Result<String, HubSseByteError> {
+        if id.is_empty() {
+            request.tracker.resume.clear(&request.tracker);
+            return Ok(String::new());
         }
-        let event_id: Arc<str> = Arc::from(event_id);
+        let key = request.tracker.resume_key();
         let mut current = lock(&request.tracker.resume.0);
         let mut entries = lock(&self.entries);
         if let Some(previous) = entries
-            .get(&event_id)
-            .and_then(|entry| entry.tracker.upgrade())
+            .iter()
+            .find(|(other, entry)| {
+                **other != key
+                    && entry.upstream_id.as_ref() == id
+                    && entry.tracker.strong_count() > 0
+            })
+            .and_then(|(_, entry)| entry.tracker.upgrade())
         {
             drop(entries);
             drop(current);
-            previous.record(Failure::InvalidResponse);
-            previous.stop_resume();
+            previous.reject_stream();
             return Err(HubSseByteError::InvalidEvent);
         }
-        if entries.len() >= self.capacity {
-            entries.retain(|_, entry| entry.tracker.strong_count() > 0);
-            if entries.len() >= self.capacity {
-                return Err(HubSseByteError::InvalidEvent);
-            }
+        if !entries.contains_key(&key) && entries.len() >= self.capacity {
+            return Err(HubSseByteError::InvalidEvent);
         }
         entries.insert(
-            Arc::clone(&event_id),
+            key,
             Registration {
                 tracker: Arc::downgrade(&request.tracker),
                 id: request.id.clone(),
+                upstream_id: Arc::from(id),
             },
         );
-        *current = Some((Arc::downgrade(self), event_id));
-        Ok(())
+        *current = Some(Arc::downgrade(self));
+        // The SDK's reconnect callback supplies only the last ID, so give
+        // it a request-local key. The wire header uses the untouched peer ID.
+        Ok(key.to_string())
     }
 }
 
 impl ResumeRegistration {
     pub(in crate::upstream_dispatch) fn clear(&self, owner: &RequestTracker) {
         let current = lock(&self.0).take();
-        if let Some((registry, id)) = current
-            && let Some(registry) = registry.upgrade()
-        {
+        if let Some(registry) = current.and_then(|registry| registry.upgrade()) {
             let mut entries = lock(&registry.entries);
+            let key = owner.resume_key();
             if entries
-                .get(&id)
+                .get(&key)
                 .is_some_and(|entry| std::ptr::eq(entry.tracker.as_ptr(), owner))
             {
-                entries.remove(&id);
+                entries.remove(&key);
             }
         }
     }
@@ -122,86 +135,118 @@ pub(super) fn bounded(
     resume: Option<Resume>,
     limit: usize,
 ) -> SseStream {
-    let bytes = Box::pin(response.bytes_stream());
-    let ct = client.generation.io_ct.clone();
+    let source = Box::pin(response.bytes_stream());
+    let generation = client.generation.io_ct.clone();
+    let rejection = resume
+        .as_ref()
+        .map(|item| item.tracker.stream_rejection().clone());
     let wire = stream::unfold(
-        Some((
-            bytes,
-            ct,
-            EventBudget::new(limit.min(MAX_RESPONSE_BYTES)),
-            false,
-        )),
-        |state| async move {
-            let (mut bytes, ct, mut budget, mut trailing_cr) = state?;
-            let chunk = loop {
+        Some((source, WireBytes::new(limit.min(MAX_RESPONSE_BYTES)))),
+        move |state| {
+            let generation = generation.clone();
+            let rejection = rejection.clone();
+            async move {
+                let (mut source, mut wire) = state?;
                 let next = tokio::select! {
                     biased;
-                    () = ct.cancelled() => return Some((Err(HubSseByteError::Cancelled), None)),
-                    next = bytes.next() => next,
-                };
-                let mut chunk = match next {
-                    Some(Ok(chunk)) if chunk.is_empty() => continue,
-                    Some(Ok(chunk)) => chunk,
-                    Some(Err(_)) => return Some((Err(HubSseByteError::Transport), None)),
-                    None if trailing_cr => {
-                        let end = budget.accept(b"\r").then(|| Bytes::from_static(b"\r"));
-                        return Some((end.ok_or(HubSseByteError::EventTooLarge), None));
-                    }
-                    None => return None,
-                };
-                // The parser recognizes bare CR immediately. Hold a trailing
-                // CR until its optional LF has been counted in the same event.
-                if trailing_cr {
-                    let mut joined = BytesMut::with_capacity(chunk.len() + 1);
-                    joined.extend_from_slice(b"\r");
-                    joined.extend_from_slice(&chunk);
-                    chunk = joined.freeze();
-                }
-                trailing_cr = chunk.last() == Some(&b'\r');
-                if trailing_cr {
-                    chunk.truncate(chunk.len() - 1);
-                }
-                if !chunk.is_empty() {
-                    break chunk;
-                }
-            };
-            if !budget.accept(&chunk) {
-                return Some((Err(HubSseByteError::EventTooLarge), None));
+                    () = generation.cancelled() => Some(Err(HubSseByteError::Cancelled)),
+                    () = async {
+                        if let Some(rejection) = rejection { rejection.cancelled().await } else { pending().await }
+                    } => Some(Err(HubSseByteError::InvalidEvent)),
+                    next = wire.next_piece(&mut source) => next,
+                }?;
+                let state = next.is_ok().then_some((source, wire));
+                Some((next, state))
             }
-            Some((Ok(chunk), Some((bytes, ct, budget, trailing_cr))))
         },
-    )
-    .boxed();
-    let parser = Parser::from_bytes_stream(wire);
-    parser
-        .map(move |frame| {
-            // Holding the transport through the returned stream also holds its slot.
-            let outcome = match frame {
-                Ok(frame) => filter_frame(&client, resume.as_ref(), frame),
-                Err(SseError::Body(source)) => {
-                    let error = match source.downcast::<HubSseByteError>() {
-                        Ok(error) => *error,
-                        Err(_) => HubSseByteError::InvalidEvent,
-                    };
-                    Err(error)
-                }
-                Err(_) => Err(HubSseByteError::InvalidEvent),
-            };
-            outcome.map_err(|error| {
-                if let Some(resume) = &resume {
-                    match error {
-                        HubSseByteError::EventTooLarge | HubSseByteError::InvalidEvent => {
-                            resume.tracker.record(Failure::InvalidResponse);
-                            resume.tracker.stop_resume();
-                        }
-                        HubSseByteError::Cancelled => resume.tracker.stop_resume(),
-                        HubSseByteError::Transport => {}
+    ).boxed();
+    let mut parser = Parser::from_bytes_stream(wire);
+    stream::poll_fn(move |cx| {
+        // Drop trailing bytes once the terminal response has been delivered.
+        // The returned stream retains the client and its physical slot.
+        if resume
+            .as_ref()
+            .is_some_and(|resume| resume.tracker.completed())
+        {
+            return Poll::Ready(None);
+        }
+        let Some(frame) = ready!(Pin::new(&mut parser).poll_next(cx)) else {
+            return Poll::Ready(None);
+        };
+        let outcome = match frame {
+            Ok(frame) => filter_frame(&client, resume.as_ref(), frame),
+            Err(SseError::Body(error)) => Err(error
+                .downcast::<HubSseByteError>()
+                .map_or(HubSseByteError::InvalidEvent, |error| *error)),
+            Err(_) => Err(HubSseByteError::InvalidEvent),
+        };
+        Poll::Ready(Some(outcome.map_err(|error| {
+            if let Some(resume) = &resume {
+                match error {
+                    HubSseByteError::EventTooLarge | HubSseByteError::InvalidEvent => {
+                        resume.tracker.reject_stream()
                     }
+                    HubSseByteError::Cancelled => resume.tracker.stop_resume(),
+                    HubSseByteError::Transport => {}
                 }
-                SseError::Body(Box::new(error))
-            })
-        })
-        .boxed()
+            }
+            SseError::Body(Box::new(error))
+        })))
+    })
+    .boxed()
+}
+
+struct WireBytes {
+    remaining: Bytes,
+    trailing_cr: bool,
+    budget: EventBudget,
+}
+
+impl WireBytes {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: Bytes::new(),
+            trailing_cr: false,
+            budget: EventBudget::new(limit),
+        }
+    }
+
+    async fn next_piece(
+        &mut self,
+        source: &mut (impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+    ) -> Option<Result<Bytes, HubSseByteError>> {
+        while self.remaining.is_empty() {
+            match source.next().await {
+                Some(Ok(chunk)) if chunk.is_empty() => {}
+                Some(Ok(chunk)) => self.push(chunk),
+                Some(Err(_)) => return Some(Err(HubSseByteError::Transport)),
+                None if std::mem::take(&mut self.trailing_cr) => {
+                    self.remaining = Bytes::from_static(b"\r");
+                }
+                None => return None,
+            }
+        }
+        Some(
+            self.budget
+                .prefix(&self.remaining)
+                .map(|end| self.remaining.split_to(end)),
+        )
+    }
+
+    fn push(&mut self, mut chunk: Bytes) {
+        // Do not pass CR to the parser before an optional LF has been counted.
+        if self.trailing_cr {
+            let mut joined = BytesMut::with_capacity(chunk.len() + 1);
+            joined.extend_from_slice(b"\r");
+            joined.extend_from_slice(&chunk);
+            chunk = joined.freeze();
+        }
+        self.trailing_cr = chunk.last() == Some(&b'\r');
+        if self.trailing_cr {
+            chunk.truncate(chunk.len() - 1);
+        }
+        self.remaining = chunk;
+    }
 }
 
 fn filter_frame(
@@ -229,7 +274,7 @@ fn filter_frame(
         if let Some(id) = &frame.id
             && (terminal || resume.tracker.can_resume())
         {
-            client.resumes.bind(id, resume)?;
+            frame.id = Some(client.resumes.bind(id, resume)?);
         }
         if terminal {
             resume
@@ -237,10 +282,7 @@ fn filter_frame(
                 .received(frame.data.as_ref().map_or(0, String::len));
         }
     } else if let Some(ServerJsonRpcMessage::Response(response)) = &message
-        && matches!(
-            response.result,
-            rmcp::model::ServerResult::ListToolsResult(_)
-        )
+        && matches!(response.result, ServerResult::ListToolsResult(_))
     {
         return Err(HubSseByteError::InvalidEvent);
     }
@@ -252,7 +294,6 @@ struct EventBudget {
     limit: usize,
     size: usize,
     line_is_empty: bool,
-    cr: Option<bool>,
 }
 
 impl EventBudget {
@@ -261,45 +302,32 @@ impl EventBudget {
             limit,
             size: 0,
             line_is_empty: true,
-            cr: None,
         }
     }
 
-    fn accept(&mut self, bytes: &[u8]) -> bool {
-        for &byte in bytes {
-            if let Some(was_boundary) = self.cr.take() {
-                if byte == b'\n' {
-                    self.size += 1;
-                    if self.size > self.limit {
-                        return false;
-                    }
-                    if was_boundary {
-                        self.size = 0;
-                    }
-                    continue;
-                }
-                if was_boundary {
-                    self.size = 0;
-                }
-            }
-            self.size += 1;
+    fn prefix(&mut self, bytes: &[u8]) -> Result<usize, HubSseByteError> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let byte = bytes[offset];
+            let line_end = matches!(byte, b'\r' | b'\n');
+            let width = if byte == b'\r' && bytes.get(offset + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            self.size += width;
             if self.size > self.limit {
-                return false;
+                return Err(HubSseByteError::EventTooLarge);
             }
-            match byte {
-                b'\r' => {
-                    self.cr = Some(self.line_is_empty);
-                    self.line_is_empty = true;
-                }
-                b'\n' => {
-                    if self.line_is_empty {
-                        self.size = 0;
-                    }
-                    self.line_is_empty = true;
-                }
-                _ => self.line_is_empty = false,
+            offset += width;
+            if line_end && self.line_is_empty {
+                self.size = 0;
+                // The parser buffers all frames from one chunk before yielding
+                // any. Keep parsing each completed event independently.
+                return Ok(offset);
             }
+            self.line_is_empty = line_end;
         }
-        true
+        Ok(offset)
     }
 }

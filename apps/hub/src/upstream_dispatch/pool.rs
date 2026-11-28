@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::egress::EgressClient;
 
 use super::bounded_http::{BootstrapError, BoundedHttpClient};
-use super::request::{ConnectionSpec, PolicyWatch};
-use super::{UpstreamDispatchError as Failure, UpstreamInvalidation, UpstreamKey};
+use super::request::{BootstrapAuthorization, ConnectionSpec, PolicyWatch};
+use super::{PolicyEpoch, UpstreamDispatchError as Failure, UpstreamInvalidation, UpstreamKey};
 
 const IDLE_TTL: Duration = Duration::from_secs(600);
 const REAP_PERIOD: Duration = Duration::from_secs(30);
@@ -315,7 +315,7 @@ impl UpstreamPool {
             .monotonic_now()
             .map_err(|_| Failure::Unavailable)?;
         state.reap(now);
-        let pooled = spec.discover.is_none();
+        let pooled = spec.authorization.discovery().is_none();
         if pooled
             && let Some(id) = state.keyed.get(&spec.key).copied()
             && let Some(entry) = state.generations.get_mut(&id)
@@ -493,27 +493,7 @@ async fn open_generation(generation: Arc<Generation>, spec: ConnectionSpec, slot
     };
     match result {
         Ok(mut service) => {
-            let mut published = false;
-            if let Some(pool) = generation.pool.upgrade() {
-                let mut state = lock(&pool.state);
-                if state.physical.contains_key(&generation.id)
-                    && let Some(entry) = state.generations.get_mut(&generation.id)
-                    && !generation.is_retired()
-                {
-                    entry.ready = true;
-                    generation
-                        .result
-                        .send_replace(Some(Ok(service.peer().clone())));
-                    published = true;
-                }
-            }
-            if published {
-                generation.io_ct.cancelled().await;
-            } else {
-                generation
-                    .result
-                    .send_replace(Some(Err(Failure::Unavailable)));
-            }
+            generation.io_ct.cancelled().await;
             let _ = service.close().await;
         }
         Err(error) => {
@@ -534,6 +514,14 @@ async fn start(
     let pool = generation.pool.upgrade().ok_or(Failure::Unavailable)?;
     let max_requests = pool.config.max_requests;
     let policy = Arc::clone(&pool.policy);
+    let authorization = spec.authorization.clone();
+    let mut checked = authorization.epoch();
+    if !authorization.is_current(&policy, checked) {
+        checked = authorization.recheck(&policy, spec.key).await?;
+    }
+    if !authorization.is_current(&policy, checked) || generation.is_retired() {
+        return Err(authorization.changed());
+    }
     let egress = pool
         .egress
         .for_upstream_generation()
@@ -551,7 +539,7 @@ async fn start(
     config.retry_config = Arc::new(retry);
     let client = BoundedHttpClient::new(
         egress,
-        policy,
+        Arc::clone(&policy),
         spec,
         Arc::clone(generation),
         slot,
@@ -568,5 +556,36 @@ async fn start(
     service
         .set_response_cache_config(ClientCacheConfig::disabled())
         .await;
+    publish_ready(generation, &authorization, checked, service.peer()).await?;
     Ok(service)
+}
+
+async fn publish_ready(
+    generation: &Generation,
+    authorization: &BootstrapAuthorization,
+    mut checked: PolicyEpoch,
+    peer: &ClientPeer,
+) -> Result<(), Failure> {
+    let pool = generation.pool.upgrade().ok_or(Failure::Unavailable)?;
+    for attempt in 0..=2 {
+        {
+            let mut state = lock(&pool.state);
+            if generation.is_retired() || !state.physical.contains_key(&generation.id) {
+                return Err(authorization.changed());
+            }
+            if authorization.is_current(&pool.policy, checked) {
+                let entry = state
+                    .generations
+                    .get_mut(&generation.id)
+                    .ok_or(Failure::Unavailable)?;
+                entry.ready = true;
+                generation.result.send_replace(Some(Ok(peer.clone())));
+                return Ok(());
+            }
+        }
+        if attempt < 2 {
+            checked = authorization.recheck(&pool.policy, generation.key).await?;
+        }
+    }
+    Err(authorization.changed())
 }

@@ -37,6 +37,18 @@ impl PolicyWatch {
     fn live(&self, expires_at: Option<i64>) -> bool {
         expires_at.is_none_or(|expiry| self.clock.wall_now_ms() < expiry)
     }
+
+    async fn revalidate_invoke(
+        &self,
+        permit: Arc<InvokePermit>,
+        key: UpstreamKey,
+    ) -> Result<(), Failure> {
+        let clock = Arc::clone(&self.clock);
+        self.storage
+            .read_snapshot(move |conn| recheck_upstream(conn, &permit, key, clock.wall_now_ms()))
+            .await
+            .map_err(|_| Failure::Unavailable)
+    }
 }
 
 pub(super) struct ConnectionSpec {
@@ -45,7 +57,57 @@ pub(super) struct ConnectionSpec {
     pub headers: BTreeMap<String, String>,
     pub auth: Option<UpstreamCredential>,
     pub dependent: Option<PrincipalId>,
-    pub discover: Option<DiscoveryPermit>,
+    pub authorization: BootstrapAuthorization,
+}
+
+#[derive(Clone)]
+pub(super) enum BootstrapAuthorization {
+    Invoke(Arc<InvokePermit>),
+    Discover(DiscoveryPermit),
+}
+
+impl BootstrapAuthorization {
+    pub fn discovery(&self) -> Option<DiscoveryPermit> {
+        match self {
+            Self::Invoke(_) => None,
+            Self::Discover(permit) => Some(*permit),
+        }
+    }
+
+    pub fn epoch(&self) -> PolicyEpoch {
+        match self {
+            Self::Invoke(permit) => permit.epoch,
+            Self::Discover(permit) => permit.epoch,
+        }
+    }
+
+    pub fn is_current(&self, policy: &PolicyWatch, checked: PolicyEpoch) -> bool {
+        let expiry = match self {
+            Self::Invoke(permit) => permit.token_expires_at_ms,
+            Self::Discover(permit) => permit.token_expires_at_ms,
+        };
+        policy.epoch() == checked && policy.live(expiry)
+    }
+
+    pub async fn recheck(
+        &self,
+        policy: &PolicyWatch,
+        key: UpstreamKey,
+    ) -> Result<PolicyEpoch, Failure> {
+        let epoch = policy.epoch();
+        match self {
+            Self::Invoke(permit) => policy.revalidate_invoke(Arc::clone(permit), key).await?,
+            Self::Discover(permit) => permit.check(policy)?,
+        }
+        Ok(epoch)
+    }
+
+    pub fn changed(&self) -> Failure {
+        match self {
+            Self::Invoke(_) => Failure::Unavailable,
+            Self::Discover(_) => Failure::PolicyChanged,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +139,7 @@ pub(super) struct RequestTracker {
     response_bytes: AtomicUsize,
     resumes: AtomicUsize,
     failure: Mutex<Option<Failure>>,
+    stream_rejected: CancellationToken,
 }
 
 impl RequestTracker {
@@ -102,11 +165,26 @@ impl RequestTracker {
             response_bytes: AtomicUsize::new(0),
             resumes: AtomicUsize::new(0),
             failure: Mutex::new(None),
+            stream_rejected: CancellationToken::new(),
         })
     }
 
     pub fn record(&self, failure: Failure) {
         lock(&self.failure).get_or_insert(failure);
+    }
+
+    pub fn resume_key(&self) -> ExecutionId {
+        self.id
+    }
+
+    pub fn stream_rejection(&self) -> &CancellationToken {
+        &self.stream_rejected
+    }
+
+    pub fn reject_stream(&self) {
+        self.record(Failure::InvalidResponse);
+        self.stop_resume();
+        self.stream_rejected.cancel();
     }
 
     pub fn stop_resume(&self) {
@@ -174,15 +252,7 @@ impl RequestTracker {
                 if attempt == 2 {
                     return Err(Failure::Unavailable);
                 }
-                let permit = Arc::clone(permit);
-                let clock = Arc::clone(&policy.clock);
-                policy
-                    .storage
-                    .read_snapshot(move |conn| {
-                        recheck_upstream(conn, &permit, key, clock.wall_now_ms())
-                    })
-                    .await
-                    .map_err(|_| Failure::Unavailable)?;
+                policy.revalidate_invoke(Arc::clone(permit), key).await?;
                 checked_epoch = epoch;
             }
             if self.register(id, || {

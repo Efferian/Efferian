@@ -19,7 +19,9 @@ use crate::storage::{StorageClock, StorageHandle};
 
 use super::bounded_http::MAX_RESPONSE_BYTES;
 use super::pool::UpstreamPool;
-use super::request::{ConnectionSpec, DiscoveryPermit, InFlight, PolicyWatch, RequestTracker};
+use super::request::{
+    BootstrapAuthorization, ConnectionSpec, DiscoveryPermit, InFlight, PolicyWatch, RequestTracker,
+};
 use super::{
     DiscoverUpstream, DispatchFuture, InvokeUpstream, UpstreamCancellation,
     UpstreamDispatchError as Failure, UpstreamDispatcher, UpstreamInvalidation, UpstreamKey,
@@ -43,6 +45,16 @@ impl LiveUpstreamDispatcher {
         config: &Config,
         egress: EgressClient,
     ) -> Self {
+        Self::with_max_connections(storage, clock, config, egress, MAX_CONNECTIONS)
+    }
+
+    pub(crate) fn with_max_connections(
+        storage: StorageHandle,
+        clock: Arc<dyn StorageClock>,
+        config: &Config,
+        egress: EgressClient,
+        max_connections: usize,
+    ) -> Self {
         let policy = Arc::new(PolicyWatch {
             storage,
             clock,
@@ -50,7 +62,7 @@ impl LiveUpstreamDispatcher {
         });
         let pool = UpstreamPool::new(
             super::pool::PoolConfig {
-                max_connections: MAX_CONNECTIONS,
+                max_connections,
                 max_requests: config
                     .max_concurrent_upstream_executions_per_upstream
                     .saturating_add(4),
@@ -64,7 +76,7 @@ impl LiveUpstreamDispatcher {
             in_flight: InFlight::new(
                 config
                     .max_concurrent_upstream_executions
-                    .saturating_add(MAX_CONNECTIONS),
+                    .saturating_add(max_connections),
             ),
         }
     }
@@ -77,7 +89,7 @@ impl LiveUpstreamDispatcher {
         if cancellation.is_cancelled() {
             return Err(Failure::Unavailable);
         }
-        let permit = request.permit.ok_or(Failure::Unavailable)?;
+        let permit = Arc::new(request.permit.ok_or(Failure::Unavailable)?);
         let lease = self.pool.lease(ConnectionSpec {
             key: UpstreamKey::new(
                 request.upstream_id,
@@ -89,7 +101,7 @@ impl LiveUpstreamDispatcher {
             auth: request.auth,
             dependent: (permit.account_mode == UpstreamAccountMode::CallerBound)
                 .then_some(request.principal_id),
-            discover: None,
+            authorization: BootstrapAuthorization::Invoke(Arc::clone(&permit)),
         })?;
         let peer = lease.peer().await?;
         let tracker = RequestTracker::new(
@@ -97,7 +109,7 @@ impl LiveUpstreamDispatcher {
             lease,
             peer.clone(),
             Arc::clone(&self.in_flight),
-            Some((Arc::new(permit), cancellation)),
+            Some((permit, cancellation)),
             request.mcp_headers,
         );
         let mut call = CallToolRequest::new(
@@ -145,7 +157,7 @@ impl LiveUpstreamDispatcher {
             headers: request.headers,
             auth: request.auth,
             dependent: Some(request.principal_id),
-            discover: Some(permit),
+            authorization: BootstrapAuthorization::Discover(permit),
         })?;
         let peer = lease.peer().await?;
         let mut tools = Vec::new();
