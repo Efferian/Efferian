@@ -84,6 +84,8 @@ async fn prepare_worker(hub: &TestHub, deadline: i64) -> TestResult<PendingUpstr
             auth: None,
             tool_name: "echo".to_owned(),
             arguments: Default::default(),
+            mcp_headers: Vec::new(),
+            permit: None,
         },
         reservation,
         waiter: outcome.waiter.ok_or("fixture active waiter missing")?,

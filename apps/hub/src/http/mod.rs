@@ -30,7 +30,7 @@ use crate::{
     execution::state::ExecutionControl,
     node_bridge::NodeDispatcher,
     storage::{StorageClock, StorageHandle},
-    upstream_dispatch::{OfflineUpstreamDispatcher, UpstreamDispatcher},
+    upstream_dispatch::{LiveUpstreamDispatcher, UpstreamDispatcher},
     vault::Vault,
 };
 
@@ -39,7 +39,6 @@ use extract::BodyTier;
 use headers::{HeaderPolicy, single_header};
 
 pub use error::{ApiError, ApiResult};
-#[cfg(test)]
 pub use extract::MCP_LIMIT;
 pub use extract::{
     API_LIMIT, ApiCaller, ApiJson, ApiPath, ApiQuery, ENROLLMENT_LIMIT, EmptyBody,
@@ -70,13 +69,19 @@ impl AppState {
         egress: EgressClient,
     ) -> Self {
         let execution = Arc::new(ExecutionControl::new(&config));
+        let upstream = Arc::new(LiveUpstreamDispatcher::new(
+            storage.clone(),
+            Arc::clone(&clock),
+            &config,
+            egress.clone(),
+        ));
         Self {
             storage,
             vault,
             clock,
             config,
             bridge,
-            upstream: Arc::new(OfflineUpstreamDispatcher),
+            upstream,
             execution,
             schemas: Arc::new(SchemaCache::default()),
             egress,
@@ -291,12 +296,9 @@ fn production_openapi() -> Result<Arc<system::OpenApiArtifact>, serde_json::Erro
 }
 
 pub(crate) fn router(state: AppState, bound_port: u16) -> Result<Router, serde_json::Error> {
-    assemble_routes(
-        state,
-        bound_port,
-        production_routes(),
-        Some(production_openapi()?),
-    )
+    let mut routes = production_routes();
+    routes.mcp = crate::mcp::routes(state.clone());
+    assemble_routes(state, bound_port, routes, Some(production_openapi()?))
 }
 
 #[cfg(test)]

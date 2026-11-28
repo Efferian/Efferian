@@ -350,7 +350,7 @@ fn upstream_failure(
     error: UpstreamDispatchError,
 ) -> Result<PreparedOutcome, crate::storage::InvalidReceipt> {
     let (state, code, possible_effect) = match error {
-        UpstreamDispatchError::Unavailable => (
+        UpstreamDispatchError::Unavailable | UpstreamDispatchError::PolicyChanged => (
             TerminalExecutionState::Failed,
             error_codes::UPSTREAM_UNAVAILABLE,
             false,

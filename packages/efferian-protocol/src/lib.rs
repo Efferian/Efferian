@@ -29,6 +29,7 @@ pub mod action;
 pub mod binding;
 pub mod bridge;
 pub mod event;
+pub mod mcp_headers;
 pub mod profile;
 pub mod result;
 pub mod secret;

@@ -1,0 +1,306 @@
+use std::collections::HashSet;
+use std::sync::{Arc, atomic::Ordering};
+
+use bytes::Bytes;
+use efferian_protocol::{
+    DiscoveredUpstreamTool, ExecutionId, ToolAnnotations, UpstreamAccountMode,
+};
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, ClientRequest, ListToolsRequest,
+    PaginatedRequestParams, ServerResult, Tool,
+};
+use rmcp::service::PeerRequestOptions;
+use serde_json::Value;
+
+use crate::catalog::upstreams::{DiscoveredToolSummary, DiscoveryBudget};
+use crate::config::Config;
+use crate::egress::EgressClient;
+use crate::storage::{StorageClock, StorageHandle};
+
+use super::bounded_http::MAX_RESPONSE_BYTES;
+use super::pool::UpstreamPool;
+use super::request::{ConnectionSpec, DiscoveryPermit, InFlight, PolicyWatch, RequestTracker};
+use super::{
+    DiscoverUpstream, DispatchFuture, InvokeUpstream, UpstreamCancellation,
+    UpstreamDispatchError as Failure, UpstreamDispatcher, UpstreamInvalidation, UpstreamKey,
+};
+
+const MAX_CONNECTIONS: usize = 512;
+const MAX_DISCOVERY_PAGES: usize = 64;
+const MAX_CURSOR_BYTES: usize = 4 * 1024;
+const SERIALIZE_OFFLOAD_BYTES: usize = 64 * 1024;
+
+pub(crate) struct LiveUpstreamDispatcher {
+    pool: UpstreamPool,
+    policy: Arc<PolicyWatch>,
+    in_flight: Arc<InFlight>,
+}
+
+impl LiveUpstreamDispatcher {
+    pub fn new(
+        storage: StorageHandle,
+        clock: Arc<dyn StorageClock>,
+        config: &Config,
+        egress: EgressClient,
+    ) -> Self {
+        let policy = Arc::new(PolicyWatch {
+            storage,
+            clock,
+            invalidations: Default::default(),
+        });
+        let pool = UpstreamPool::new(
+            super::pool::PoolConfig {
+                max_connections: MAX_CONNECTIONS,
+                max_requests: config
+                    .max_concurrent_upstream_executions_per_upstream
+                    .saturating_add(4),
+            },
+            Arc::clone(&policy),
+            egress,
+        );
+        Self {
+            pool,
+            policy,
+            in_flight: InFlight::new(
+                config
+                    .max_concurrent_upstream_executions
+                    .saturating_add(MAX_CONNECTIONS),
+            ),
+        }
+    }
+
+    async fn invoke_call(
+        &self,
+        request: InvokeUpstream,
+        cancellation: UpstreamCancellation,
+    ) -> Result<Bytes, Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::Unavailable);
+        }
+        let permit = request.permit.ok_or(Failure::Unavailable)?;
+        let lease = self.pool.lease(ConnectionSpec {
+            key: UpstreamKey::new(
+                request.upstream_id,
+                request.config_version,
+                request.auth.as_ref(),
+            ),
+            url: request.url,
+            headers: request.headers,
+            auth: request.auth,
+            dependent: (permit.account_mode == UpstreamAccountMode::CallerBound)
+                .then_some(request.principal_id),
+            discover: None,
+        })?;
+        let peer = lease.peer().await?;
+        let tracker = RequestTracker::new(
+            request.execution_id,
+            lease,
+            peer.clone(),
+            Arc::clone(&self.in_flight),
+            Some((Arc::new(permit), cancellation)),
+            request.mcp_headers,
+        );
+        let mut call = CallToolRequest::new(
+            CallToolRequestParams::new(request.tool_name).with_arguments(request.arguments),
+        );
+        call.extensions.insert(Arc::clone(&tracker));
+        let response = self
+            .request(&tracker, &peer, ClientRequest::CallToolRequest(call))
+            .await?;
+        let ServerResult::CallToolResult(result) = response else {
+            return Err(Failure::InvalidResponse);
+        };
+        let serialize = move || {
+            let bytes = serde_json::to_vec(&result).map_err(|_| Failure::InvalidResponse)?;
+            if bytes.len() > MAX_RESPONSE_BYTES {
+                return Err(Failure::InvalidResponse);
+            }
+            Ok(Bytes::from(bytes))
+        };
+        if tracker.response_bytes() >= SERIALIZE_OFFLOAD_BYTES {
+            tokio::task::spawn_blocking(serialize)
+                .await
+                .map_err(|_| Failure::InvalidResponse)?
+        } else {
+            serialize()
+        }
+    }
+
+    async fn discover_tools(
+        &self,
+        request: DiscoverUpstream,
+    ) -> Result<Vec<DiscoveredUpstreamTool>, Failure> {
+        let permit = DiscoveryPermit {
+            epoch: request.epoch,
+            token_expires_at_ms: request.token_expires_at_ms,
+        };
+        permit.check(&self.policy)?;
+        let lease = self.pool.lease(ConnectionSpec {
+            key: UpstreamKey::new(
+                request.upstream_id,
+                request.config_version,
+                request.auth.as_ref(),
+            ),
+            url: request.url,
+            headers: request.headers,
+            auth: request.auth,
+            dependent: Some(request.principal_id),
+            discover: Some(permit),
+        })?;
+        let peer = lease.peer().await?;
+        let mut tools = Vec::new();
+        let mut names = HashSet::new();
+        let mut cursors = HashSet::new();
+        let mut cursor = None;
+        let mut budget = DiscoveryBudget::default();
+        let mut previous_empty = false;
+        for _ in 0..MAX_DISCOVERY_PAGES {
+            permit.check(&self.policy)?;
+            let tracker = RequestTracker::new(
+                ExecutionId::new(),
+                Arc::clone(&lease),
+                peer.clone(),
+                Arc::clone(&self.in_flight),
+                None,
+                Vec::new(),
+            );
+            let mut call = ListToolsRequest::with_param(
+                PaginatedRequestParams::default().with_cursor(cursor.take()),
+            );
+            call.extensions.insert(Arc::clone(&tracker));
+            let response = self
+                .request(&tracker, &peer, ClientRequest::ListToolsRequest(call))
+                .await?;
+            let ServerResult::ListToolsResult(page) = response else {
+                return Err(Failure::InvalidResponse);
+            };
+            let empty = page.tools.is_empty();
+            for tool in page.tools {
+                let summary = discovery_summary(tool);
+                if summary.tool_name.trim().is_empty()
+                    || summary
+                        .tool_name
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                {
+                    return Err(Failure::InvalidResponse);
+                }
+                budget.add(&summary)?;
+                if !names.insert(summary.tool_name.clone()) {
+                    return Err(Failure::InvalidResponse);
+                }
+                tools.push(summary.into_discovered(request.upstream_id));
+            }
+            let Some(next) = page.next_cursor else {
+                return Ok(tools);
+            };
+            if next.len() > MAX_CURSOR_BYTES
+                || (empty && previous_empty)
+                || !cursors.insert(next.clone())
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            previous_empty = empty;
+            cursor = Some(next);
+        }
+        Err(Failure::InvalidResponse)
+    }
+
+    async fn request(
+        &self,
+        tracker: &Arc<RequestTracker>,
+        peer: &super::pool::ClientPeer,
+        request: ClientRequest,
+    ) -> Result<ServerResult, Failure> {
+        let guard = tracker.guard();
+        let handle = peer
+            .send_cancellable_request(request, PeerRequestOptions::no_options())
+            .await
+            .map_err(|_| tracker.failure())?;
+        let response = handle.await_response().await;
+        guard.finish();
+        if let Some(failure) = tracker.recorded_failure() {
+            return Err(failure);
+        }
+        response.map_err(|_| tracker.failure())
+    }
+}
+
+impl UpstreamDispatcher for LiveUpstreamDispatcher {
+    fn discover(
+        &self,
+        request: DiscoverUpstream,
+    ) -> DispatchFuture<'_, Result<Vec<DiscoveredUpstreamTool>, Failure>> {
+        Box::pin(self.discover_tools(request))
+    }
+
+    fn invoke(
+        &self,
+        request: InvokeUpstream,
+        mut cancellation: UpstreamCancellation,
+    ) -> DispatchFuture<'_, Result<Bytes, Failure>> {
+        Box::pin(async move {
+            let id = request.execution_id;
+            let dispatch_cancellation = cancellation.clone();
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    if cancellation.is_execution_cancelled() {
+                        self.in_flight.cancel_once(id);
+                    }
+                    Err(Failure::Unavailable)
+                }
+                result = self.invoke_call(request, dispatch_cancellation) => result,
+            }
+        })
+    }
+
+    fn cancel(&self, execution_id: ExecutionId) {
+        self.in_flight.cancel_once(execution_id);
+    }
+
+    fn pool_connections_count(&self) -> usize {
+        self.pool.connections()
+    }
+
+    fn invalidate(&self, invalidation: UpstreamInvalidation) {
+        self.invalidate_policy();
+        self.pool.invalidate(invalidation);
+    }
+
+    fn invalidation_epoch(&self) -> u64 {
+        self.policy.invalidations.load(Ordering::Acquire)
+    }
+
+    fn invalidate_policy(&self) {
+        self.policy.invalidations.fetch_add(1, Ordering::Release);
+    }
+
+    fn shutdown(&self) -> DispatchFuture<'_, ()> {
+        Box::pin(async {
+            self.in_flight.stop();
+            self.pool.shutdown().await;
+        })
+    }
+}
+
+impl Drop for LiveUpstreamDispatcher {
+    fn drop(&mut self) {
+        self.in_flight.stop();
+    }
+}
+
+fn discovery_summary(tool: Tool) -> DiscoveredToolSummary {
+    DiscoveredToolSummary {
+        tool_name: tool.name.into_owned(),
+        description: tool.description.map(std::borrow::Cow::into_owned),
+        input_schema: Value::Object(Arc::unwrap_or_clone(tool.input_schema)),
+        annotations: tool.annotations.map(|annotations| ToolAnnotations {
+            title: annotations.title,
+            read_only_hint: annotations.read_only_hint,
+            destructive_hint: annotations.destructive_hint,
+            idempotent_hint: annotations.idempotent_hint,
+            open_world_hint: annotations.open_world_hint,
+        }),
+    }
+}

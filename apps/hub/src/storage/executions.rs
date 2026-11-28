@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use efferian_protocol::{
-    AccountId, ActorId, Event, ExecutionEventPayload, ExecutionId, ExecutionState,
+    AccountId, ActorId, DiscoveryMode, Event, ExecutionEventPayload, ExecutionId, ExecutionState,
     ExecutionSummary, InvokeKind, NodeId, PreparedArgumentsDigest, PrincipalId, ProfileId,
     ProfileToolBinding, RequestDigestMetadata, RequestId, TerminalExecutionState, TokenId, ToolId,
     UpstreamId, validate_profile_bindings, validate_terminal_summary,
@@ -105,7 +105,7 @@ pub(crate) struct InvokeOutcome {
     pub snapshot: ExecutionSnapshot,
     pub replayed: bool,
     pub waiter: Option<watch::Receiver<ExecutionSnapshot>>,
-    pub replayed_binding: Option<ProfileToolBinding>,
+    pub replayed_binding: Option<(DiscoveryMode, ProfileToolBinding)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -299,11 +299,11 @@ impl WriteTx<'_> {
                     ))?;
                 let original =
                     load_binding(self, profile_id, version, &recorded.public_name, false)?
-                        .filter(|binding| binding.tool_id == recorded.tool_id)
+                        .filter(|(_, binding)| binding.tool_id == recorded.tool_id)
                         .ok_or(WriteTxError::InvalidDatabase(
                             "missing recorded profile binding",
                         ))?;
-                (original.fixed_node_id, None, Some(original))
+                (original.1.fixed_node_id, None, Some(original))
             }
             InvokeResource::ToolTest {
                 tool_id,
@@ -392,6 +392,7 @@ impl WriteTx<'_> {
                         binding
                     } else {
                         load_binding(self, profile_id, version.get(), &request.public_name, true)?
+                            .map(|(_, binding)| binding)
                             .ok_or(WriteTxError::Domain(InvokeWriteError::BindingUnavailable))?
                     };
                     let tool_version_i64 = i64::try_from(binding.tool_version)
@@ -573,30 +574,33 @@ fn load_binding(
     version: u64,
     name: &str,
     require_active: bool,
-) -> Result<Option<ProfileToolBinding>, StorageError> {
+) -> Result<Option<(DiscoveryMode, ProfileToolBinding)>, StorageError> {
     let Ok(version) = i64::try_from(version) else {
         return Ok(None);
     };
     let sql = if require_active {
-        "SELECT pe.bindings_json FROM profile_editions pe
+        "SELECT pe.discovery_mode, pe.bindings_json FROM profile_editions pe
          JOIN profiles p ON p.profile_id = pe.profile_id
          WHERE pe.profile_id = ?1 AND pe.version = ?2
            AND p.disabled_at_ms IS NULL AND pe.disabled_at_ms IS NULL"
     } else {
-        "SELECT bindings_json FROM profile_editions WHERE profile_id = ?1 AND version = ?2"
+        "SELECT discovery_mode, bindings_json FROM profile_editions WHERE profile_id = ?1 AND version = ?2"
     };
     let mut stmt = tx.conn().prepare_cached(sql)?;
-    let bindings: Option<Vec<ProfileToolBinding>> = stmt
-        .query_row(params![profile_id.to_string(), version], |row| json(row, 0))
+    let edition: Option<(DiscoveryMode, Vec<ProfileToolBinding>)> = stmt
+        .query_row(params![profile_id.to_string(), version], |row| {
+            Ok((scalar(row, 0)?, json(row, 1)?))
+        })
         .optional()?;
-    let Some(bindings) = bindings else {
+    let Some((mode, bindings)) = edition else {
         return Ok(None);
     };
     validate_profile_bindings(&bindings)
         .map_err(|_| StorageError::InvalidDatabase("invalid profile edition bindings"))?;
     Ok(bindings
         .into_iter()
-        .find(|binding| binding.public_name == name))
+        .find(|binding| binding.public_name == name)
+        .map(|binding| (mode, binding)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -111,9 +111,9 @@ To rotate a credential, stop Node and mint a new ticket with `POST /v1/nodes/{id
 
 ## Publish and invoke tools
 
-Managed tools execute on an enrolled Node. An authorized new invocation targeting an offline or syncing Node returns retryable `503 node_offline`. A replay with the same `request_id` can still retrieve the original execution.
+The Hub executes external Streamable HTTP MCP tools. Managed tools execute on an enrolled Node. An authorized new invocation targeting an offline or syncing Node returns retryable `503 node_offline`. A replay with the same `request_id` can still retrieve the original execution.
 
-An unrestricted Admin registers upstreams at `/v1/upstreams`, defines tools at `/v1/tools`, and sets profile bindings at `/v1/profiles`. The current `serve` command uses an offline upstream dispatcher. An effective tool update creates an immutable revision. For upstream tools, the tool detail includes the effective annotations of that revision. The Hub takes the input schema from the discovery cache on each tool update. A profile binds public names to specific revisions and serves them after `POST /v1/profiles/{slug}/publish` creates an edition. Use `GET /v1/profiles/{slug}/tools` to list tools and `GET /v1/profiles/{slug}/tools/{public_name}` for the input schema and available targets. Profile, edition, tool and upstream disable routes take effect for new invocations. Resource deletion returns `409 resource_in_use` while active references exist.
+An unrestricted Admin registers upstreams at `/v1/upstreams`, defines tools at `/v1/tools`, and sets profile bindings at `/v1/profiles`. An effective tool update creates an immutable revision. For upstream tools, the tool detail includes the effective annotations of that revision. The Hub takes the input schema from the discovery cache on each tool update. A profile binds public names to specific revisions and serves them after `POST /v1/profiles/{slug}/publish` creates an edition. Use `GET /v1/profiles/{slug}/tools` to list tools and `GET /v1/profiles/{slug}/tools/{public_name}` for the input schema and available targets. Profile, edition, tool and upstream disable routes take effect for new invocations. Resource deletion returns `409 resource_in_use` while active references exist.
 
 Members can store private accounts through `/v1/accounts` and bind them through `/v1/account-bindings/me/{upstream_slug}` where they can access a published caller-bound tool. An Admin can manage shared accounts and refresh an upstream's discovery cache explicitly. Replacing a binding requires permission to remove its current account and assign its replacement. If a member loses visibility of an upstream with a bound private account, an Admin can remove the binding using `DELETE /v1/account-bindings/{principal_id}/{upstream_slug}`. The member can then delete the account once all other references have cleared. Account reads return metadata. Changing an upstream URL to a different origin requires removing its HTTP authentication accounts or creating a separate upstream.
 
@@ -128,6 +128,18 @@ execution_id=$(curl --fail --silent --show-error --header @./hub-admin.header \
 curl --fail --silent --show-error --header @./hub-admin.header \
   "$hub/v1/executions/$execution_id?wait_ms=5000&sensitive=true"
 ```
+
+## MCP gateway
+
+Point a Streamable HTTP MCP client at `/mcp/{profile_slug}` or `/mcp/{profile_slug}/v/{version}` and send `Authorization: Bearer <token>` on every request. Send JSON with `Content-Type: application/json` and accept both `application/json` and `text/event-stream`. The Hub applies its Host and Origin policy before dispatch. The gateway is stateless and supports authenticated `POST`. Authenticated `GET` and `DELETE` return `405` with `Allow: POST`.
+
+`tools/list` always includes `efferian_search`, `efferian_inspect`, `efferian_invoke`, `efferian_execution_get` and `efferian_execution_cancel`. Full editions also list every visible direct tool. Curated editions add featured tools. Search editions expose the control tools and use `efferian_search` for discovery. Restart listing without a cursor if the current edition changes between pages.
+
+An automatic call waits up to 15 seconds by default. An asynchronous binding returns immediately by default. A running reply contains an `execution_id`. Call `efferian_execution_get` with that ID to wait for completion. It waits up to 20 seconds by default and includes the output when authorized. Use `sensitive: false` for metadata only. Both wait budgets accept up to 25 seconds. Requests with a progress token may switch to SSE to send progress every five seconds on the same `POST`. Configure proxies to pass that stream through without buffering. A dropped client connection ends the wait and the accepted execution can still finish. Use `efferian_execution_cancel` to request cancellation. Execution reads and cancels are scoped to the profile and to the edition on pinned routes.
+
+Fast upstream calls return the original MCP result. When retrieving an upstream execution, the first content block contains execution metadata and subsequent blocks preserve native text, image, audio, resource and resource-link content. Managed results show a combined preview of up to 64 KiB of stdout and stderr. The API bearer and its grants control result access, including on later polls.
+
+An Admin refreshes an external MCP catalog explicitly with `POST /v1/upstreams/{slug}/discover`. Configure HTTPS upstream URLs and narrowly scoped account credentials. Caller-bound invocations require the caller's authorized binding. The Hub reuses upstream sessions by upstream configuration and credential version, caps JSON responses and individual SSE events at 2 MiB, and disables redirects and transparent HTTP retries. If an upstream session expires during a call, the execution can become `unknown` with `effect_may_have_occurred: true`. The next new invocation can open a new session. An idempotent replay returns the recorded execution.
 
 ## Resume events and stop the Hub
 

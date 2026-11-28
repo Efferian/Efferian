@@ -225,6 +225,20 @@ impl TestHub {
         node: Option<Arc<dyn NodeDispatcher>>,
         upstream: Arc<dyn UpstreamDispatcher>,
     ) -> TestResult<Self> {
+        Self::start_inner(prefix, config, start_ms, node, Some(upstream)).await
+    }
+
+    pub async fn start_live(prefix: &str, config: Config, start_ms: i64) -> TestResult<Self> {
+        Self::start_inner(prefix, config, start_ms, None, None).await
+    }
+
+    async fn start_inner(
+        prefix: &str,
+        config: Config,
+        start_ms: i64,
+        node: Option<Arc<dyn NodeDispatcher>>,
+        upstream: Option<Arc<dyn UpstreamDispatcher>>,
+    ) -> TestResult<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = TestDir::new(prefix)?;
         let state_dir = dir.join("state");
@@ -260,7 +274,9 @@ impl TestHub {
             node.unwrap_or_else(|| Arc::clone(&bridge) as Arc<dyn NodeDispatcher>),
             egress,
         );
-        state.upstream = upstream;
+        if let Some(upstream) = upstream {
+            state.upstream = upstream;
+        }
         let router = http::router(state.clone(), 8080)?;
         Ok(Self {
             router,

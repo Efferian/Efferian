@@ -20,7 +20,8 @@ use crate::http::{
     Page, PageQuery, RouteGroups,
 };
 use crate::storage::{
-    PriorityKind, WriteTx, WriteTxError, id, invalid_text_msg, json, scalar, scalar_text,
+    PriorityKind, RevocationReason, RevocationSignal, WriteTx, WriteTxError, id, invalid_text_msg,
+    json, scalar, scalar_text,
 };
 use crate::vault::auth::{AuthenticatedApi, refresh_api};
 
@@ -359,6 +360,13 @@ async fn set_disabled(
             tx.conn().prepare_cached(
                 "UPDATE profiles SET disabled_at_ms = ?1, updated_at_ms = ?2 WHERE profile_id = ?3",
             )?.execute(params![disabled.then_some(tx.now_ms()), tx.now_ms(), profile.to_string()])?;
+            if disabled {
+                tx.stage_revocation(RevocationSignal {
+                    reason: RevocationReason::ProfileDisabled(profile),
+                    affected_principals: Vec::new(),
+                    affected_nodes: Vec::new(),
+                });
+            }
         }
         Ok(())
     };

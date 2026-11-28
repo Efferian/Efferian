@@ -409,6 +409,12 @@ fn prepare_secret(
     current: CheckedAccount,
     request: &AccountPut,
 ) -> ApiResult<(Option<AccountMetadata>, SealedSecret)> {
+    if let AccountSecretPayload::HttpAuth { auth } = &request.secret
+        && request.upstream_id.is_some()
+    {
+        efferian_protocol::validate_upstream_mcp_auth_header_name(auth.header_name())
+            .map_err(|_| ApiError::bad_input())?;
+    }
     let (before, aad) = match current {
         Some((account, blob)) => {
             let previous = open_account(vault, &account, &blob)?;

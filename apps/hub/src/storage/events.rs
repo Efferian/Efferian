@@ -39,7 +39,9 @@ impl RevocationSignal {
             | RevocationReason::ProfileDeleted(_) => {
                 self.affected_principals.contains(&ctx.caller.principal_id)
             }
-            RevocationReason::EditionDisabled { .. } => false,
+            RevocationReason::EditionDisabled { .. } | RevocationReason::ProfileDisabled(_) => {
+                false
+            }
         }
     }
 }
@@ -50,6 +52,7 @@ pub enum RevocationReason {
     PrincipalDisabled(PrincipalId),
     GrantRevoked(GrantId),
     EditionDisabled { profile_id: ProfileId, version: u64 },
+    ProfileDisabled(ProfileId),
     PrincipalPermissionsReduced(PrincipalId),
     ProfileDeleted(ProfileId),
 }

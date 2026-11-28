@@ -1,6 +1,6 @@
 //! Admission and authorized discovery for exact tool revisions.
 
-mod discovery;
+pub(crate) mod discovery;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -18,8 +18,9 @@ use efferian_authz::{
 };
 use efferian_protocol::{
     DEFAULT_INLINE_WAIT_MS, DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS,
-    ExecutionId, ExecutionMode, MAX_WAIT_MS, PreparedArgumentsDigest, ProblemDetails,
-    ProfileToolBinding, RequestId, error_codes as code, validate_public_tool_name, validate_slug,
+    DiscoveryMode, ExecutionId, ExecutionMode, MAX_WAIT_MS, PreparedArgumentsDigest,
+    ProblemDetails, ProfileId, ProfileToolBinding, RequestId, error_codes as code,
+    validate_public_tool_name, validate_slug,
 };
 use http::{StatusCode, request::Parts};
 use rusqlite::{Connection, OptionalExtension};
@@ -28,6 +29,7 @@ use serde_json::{Map, Value};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use super::McpRouteTarget;
 use super::state::{
     ExecutionDetail, ExecutionMetadata, execution_auth_target, invocation_response,
 };
@@ -41,6 +43,7 @@ use crate::storage::{
 };
 use crate::vault::auth::{AuthenticatedApi, refresh_invoke};
 
+pub(crate) use selection::recheck_upstream;
 use selection::{Candidate, Dispatch, Prepared, resolve_candidate};
 
 const DIGEST_OFFLOAD_BYTES: usize = 64 * 1024;
@@ -114,18 +117,18 @@ async fn profile_invoke(
     invoke_profile_edition(&state, caller, slug, None, request).await
 }
 
-/// Typed admission output for in-process callers (`#8` MCP gateway) that need
-/// direct access to the execution waiter and revocation watch without HTTP
-/// serialization.
-#[allow(
-    dead_code,
-    reason = "typed admission seam for the in-process MCP gateway"
-)]
 pub(crate) struct AdmittedExecution {
     pub outcome: InvokeOutcome,
     pub wait_ms: u64,
     pub revocations: RevocationWatch,
     pub caller_context: AuthContext,
+    pub route_edition: Option<(ProfileId, u64)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct McpInvokeOptions {
+    pub route: McpRouteTarget,
+    pub direct_call: bool,
 }
 
 /// Shared typed admission for the current REST edition and an edition selected
@@ -136,12 +139,13 @@ pub(crate) async fn admit_profile_edition(
     slug: String,
     edition: Option<NonZeroU64>,
     request: ProfileInvokeRequest,
+    mcp: Option<McpInvokeOptions>,
 ) -> ApiResult<AdmittedExecution> {
     if !state.execution.is_accepting() {
         return Err(ApiError::overloaded());
     }
     validate_public_tool_name(&request.public_name).map_err(|_| ApiError::bad_input())?;
-    let input = InvokeInput::new(
+    let mut input = InvokeInput::new(
         Resource::Profile { slug, edition },
         request.public_name,
         request.arguments,
@@ -150,6 +154,7 @@ pub(crate) async fn admit_profile_edition(
         request.wait_ms,
     )
     .await?;
+    input.mcp = mcp;
     admit_input(state, caller, input).await
 }
 
@@ -162,7 +167,7 @@ pub(crate) async fn invoke_profile_edition(
     edition: Option<NonZeroU64>,
     request: ProfileInvokeRequest,
 ) -> ApiResult<Response> {
-    let admitted = admit_profile_edition(state, &caller.0, slug, edition, request).await?;
+    let admitted = admit_profile_edition(state, &caller.0, slug, edition, request, None).await?;
     invocation_response(
         state,
         caller,
@@ -267,6 +272,7 @@ struct InvokeInput {
     request_id: RequestId,
     supplied_request_id: bool,
     wait_ms: Option<u32>,
+    mcp: Option<McpInvokeOptions>,
 }
 
 fn estimate_arguments_bytes(arguments: &Map<String, Value>) -> usize {
@@ -341,6 +347,7 @@ impl InvokeInput {
             request_id: request_id.unwrap_or_else(RequestId::new),
             supplied_request_id: request_id.is_some(),
             wait_ms,
+            mcp: None,
         })
     }
 
@@ -396,12 +403,19 @@ async fn admit_input(
                 admit(tx, writer, &proof, &input, preparation, runtime)
             })
             .await?;
-        if let Admission::Execution(outcome, wait_ms, caller_context) = admitted {
+        if let Admission::Execution(admitted) = admitted {
+            let AdmittedWrite {
+                outcome,
+                wait_ms,
+                caller_context,
+                route_edition,
+            } = *admitted;
             return Ok(AdmittedExecution {
                 outcome,
                 wait_ms,
                 revocations,
-                caller_context: *caller_context,
+                caller_context,
+                route_edition,
             });
         }
     }
@@ -516,7 +530,14 @@ async fn preflight(
 
 enum Admission {
     Reprepare,
-    Execution(InvokeOutcome, u64, Box<AuthContext>),
+    Execution(Box<AdmittedWrite>),
+}
+
+struct AdmittedWrite {
+    outcome: InvokeOutcome,
+    wait_ms: u64,
+    caller_context: AuthContext,
+    route_edition: Option<(ProfileId, u64)>,
 }
 
 fn admit(
@@ -529,10 +550,27 @@ fn admit(
 ) -> Result<Admission, WriteTxError<ApiError>> {
     let ctx = refresh_invoke(tx.conn(), &caller.credential, tx.now_ms())?;
     let resource = identify_resource(tx.conn(), &ctx, &input.resource)?;
+    let route_edition = if let Some(options) = input.mcp {
+        let InvokeResource::Profile {
+            profile_id,
+            version,
+        } = resource
+        else {
+            return Err(ApiError::internal().into());
+        };
+        if options.route.profile_id != profile_id
+            || options.route.active_version(tx.conn(), &ctx)? != version.get()
+        {
+            return Err(ApiError::not_found().into());
+        }
+        Some((profile_id, version.get()))
+    } else {
+        None
+    };
     if let Some(recorded) =
         tx.lookup_invocation_replay(ctx.caller.principal_id, input.request_id)?
     {
-        return replay(tx, ctx, resource, &recorded, input);
+        return replay(tx, ctx, resource, &recorded, input, route_edition);
     }
     let current = resolve_candidate(tx.conn(), &ctx, &state, resource, input)?;
     let Some((previous, prepared)) = preparation else {
@@ -551,7 +589,7 @@ fn admit(
         Dispatch::Node(request) => {
             current.send_to_node(tx, state.bridge, *request);
         }
-        Dispatch::Upstream(request) => {
+        Dispatch::Upstream(mut request) => {
             let Some(reservation) = reservation else {
                 return Err(WriteTxError::InvalidDatabase(
                     "upstream reservation missing",
@@ -561,6 +599,7 @@ fn admit(
                 state.config.upstream_hard_timeout_ms,
             ));
             let principal_id = ctx.caller.principal_id;
+            request.permit = Some(current.upstream_permit(&state, caller, &ctx, input)?);
             tx.on_commit(move || {
                 runtime.spawn(super::results::run_upstream(
                     state,
@@ -573,7 +612,12 @@ fn admit(
             });
         }
     }
-    Ok(Admission::Execution(outcome, wait_ms, Box::new(ctx)))
+    Ok(Admission::Execution(Box::new(AdmittedWrite {
+        outcome,
+        wait_ms,
+        caller_context: ctx,
+        route_edition,
+    })))
 }
 
 fn replay(
@@ -582,6 +626,7 @@ fn replay(
     resource: InvokeResource,
     recorded: &RecordedInvocation,
     input: &InvokeInput,
+    route_edition: Option<(ProfileId, u64)>,
 ) -> Result<Admission, WriteTxError<ApiError>> {
     let target = execution_auth_target(
         tx.conn(),
@@ -617,12 +662,39 @@ fn replay(
             },
         )
         .map_err(write_error)?;
+    if input.mcp.is_some_and(|options| options.direct_call) {
+        let available = outcome
+            .replayed_binding
+            .as_ref()
+            .is_some_and(|(mode, binding)| allows_direct(*mode, binding));
+        if !available {
+            return Err(ApiError::not_found().into());
+        }
+    }
     let wait_ms = if outcome.snapshot.state.is_terminal() {
         0
     } else {
-        input.wait_for(outcome.replayed_binding.as_ref())
+        input.wait_for(
+            outcome
+                .replayed_binding
+                .as_ref()
+                .map(|(_, binding)| binding),
+        )
     };
-    Ok(Admission::Execution(outcome, wait_ms, Box::new(ctx)))
+    Ok(Admission::Execution(Box::new(AdmittedWrite {
+        outcome,
+        wait_ms,
+        caller_context: ctx,
+        route_edition,
+    })))
+}
+
+pub(super) fn allows_direct(mode: DiscoveryMode, binding: &ProfileToolBinding) -> bool {
+    match mode {
+        DiscoveryMode::Full => true,
+        DiscoveryMode::Curated => binding.curated_featured,
+        DiscoveryMode::Search => false,
+    }
 }
 
 fn identify_resource(
@@ -658,7 +730,7 @@ fn identify_resource(
     }
 }
 
-fn published_profile(
+pub(crate) fn published_profile(
     conn: &Connection,
     slug: &str,
 ) -> ApiResult<Option<(efferian_protocol::ProfileId, NonZeroU64)>> {

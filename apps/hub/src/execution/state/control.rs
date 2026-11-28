@@ -64,7 +64,7 @@ impl ExecutionControl {
         self.shutdown.subscribe()
     }
 
-    pub(super) fn reserve_waiter(self: &Arc<Self>, principal: PrincipalId) -> Option<WaiterPermit> {
+    pub(crate) fn reserve_waiter(self: &Arc<Self>, principal: PrincipalId) -> Option<WaiterPermit> {
         let global = Arc::clone(&self.waiters).try_acquire_owned().ok()?;
         let mut counts = lock(&self.waiters_per_principal);
         if count(&counts, principal) >= self.waiter_principal_limit {
@@ -124,7 +124,7 @@ impl ExecutionControl {
     }
 }
 
-pub(super) struct WaiterPermit {
+pub(crate) struct WaiterPermit {
     control: Arc<ExecutionControl>,
     principal: PrincipalId,
     _global: OwnedSemaphorePermit,

@@ -1,6 +1,7 @@
 //! Upstream configuration and atomic refresh of its discovery cache.
 
 mod discover;
+pub(crate) use discover::{DiscoveredToolSummary, DiscoveryBudget};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use efferian_authz::authorize_admin;
 use efferian_protocol::{
     EgressUrlMode, ProblemDetails, UpstreamId, egress_url_origin_eq, error_codes as code,
     validate_egress_url, validate_http_header_value, validate_http_headers_no_auth_collision,
-    validate_http_tool_header_name, validate_slug,
+    validate_slug, validate_upstream_mcp_header_name,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -25,8 +26,6 @@ use crate::http::{
 use crate::storage::{PriorityKind, WriteTx, WriteTxError, id, json};
 use crate::upstream_dispatch::{UpstreamDispatcher, UpstreamInvalidation};
 use crate::vault::auth::refresh_api;
-
-pub(crate) use discover::DiscoveredToolSummary;
 
 use super::{
     Outcome,
@@ -113,7 +112,7 @@ where
                         "upstream headers exceed their limit",
                     ));
                 }
-                validate_http_tool_header_name(&name).map_err(serde::de::Error::custom)?;
+                validate_upstream_mcp_header_name(&name).map_err(serde::de::Error::custom)?;
                 validate_http_header_value(&value).map_err(serde::de::Error::custom)?;
                 if headers.insert(name.to_ascii_lowercase(), value).is_some() {
                     return Err(serde::de::Error::custom("duplicate upstream header"));

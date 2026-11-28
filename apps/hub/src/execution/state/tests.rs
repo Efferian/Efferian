@@ -806,6 +806,8 @@ async fn upstream_completion_retries_writes_and_cannot_replace_a_committed_cance
                 auth: None,
                 tool_name: "echo".to_owned(),
                 arguments: Default::default(),
+                mcp_headers: Vec::new(),
+                permit: None,
             },
             reservation,
             caller,

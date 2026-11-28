@@ -1,0 +1,277 @@
+use std::{future::pending, time::Duration};
+
+use efferian_authz::AuthContext;
+use efferian_protocol::ExecutionId;
+use http::StatusCode;
+use rmcp::model::ProgressNotificationParam;
+use tokio::{
+    sync::{broadcast::error::TryRecvError, watch},
+    time::{Instant, MissedTickBehavior},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::execution::{
+    invoke::AdmittedExecution,
+    state::{ExecutionDetail, Sensitive, read_view, render_detail},
+};
+use crate::http::{ApiError, AppState};
+use crate::storage::{
+    ExecutionSnapshot, RevocationReason, RevocationSignal, RevocationWatch, StorageError,
+};
+
+use super::{Context, RouteContext, ToolFailure, internal, revoked};
+
+const PROGRESS_PERIOD: Duration = Duration::from_secs(5);
+
+pub(super) async fn execution_detail(
+    state: &AppState,
+    route: &RouteContext,
+    ctx: &Context,
+    id: ExecutionId,
+    wait_ms: u64,
+    sensitive: Sensitive,
+    admission: Option<AdmittedExecution>,
+) -> Result<ExecutionDetail, ToolFailure> {
+    let mut access = if wait_ms == 0 {
+        None
+    } else {
+        wait_for_result(state, route, ctx, id, wait_ms, admission).await?
+    };
+    if let Some(access) = access.as_mut() {
+        access.drain(state, route, &ctx.ct).await?;
+    }
+    let result = tokio::select! {
+        biased;
+        () = ctx.ct.cancelled() => return Err(disconnected()),
+        result = read_view(state, route.caller.clone(), id, sensitive, Some(route.target)) => result,
+    }.map_err(|error| read_failure(error, access.is_some()))?;
+    if let Some(access) = access.as_mut() {
+        access.drain(state, route, &ctx.ct).await?;
+    }
+    let detail = tokio::select! {
+        biased;
+        () = ctx.ct.cancelled() => return Err(disconnected()),
+        result = render_detail(state, result.1) => result?,
+    };
+    if let Some(access) = access.as_mut() {
+        access.drain(state, route, &ctx.ct).await?;
+    }
+    Ok(detail)
+}
+
+async fn wait_for_result(
+    state: &AppState,
+    route: &RouteContext,
+    ctx: &Context,
+    id: ExecutionId,
+    wait_ms: u64,
+    admission: Option<AdmittedExecution>,
+) -> Result<Option<Watch>, ToolFailure> {
+    let (events, receiver, admitted_version) = match admission {
+        Some(admitted) => (
+            admitted.revocations,
+            admitted.outcome.waiter,
+            admitted.route_edition.map(|(_, version)| version),
+        ),
+        None => (
+            state
+                .storage
+                .subscribe_revocations()
+                .map_err(ApiError::from)?,
+            None,
+            None,
+        ),
+    };
+    let Some(_permit) = state.execution.reserve_waiter(route.caller.0.principal_id) else {
+        return Ok(None);
+    };
+    let mut receiver = match receiver {
+        Some(receiver) => receiver,
+        None => {
+            let watcher = tokio::select! {
+                biased;
+                () = ctx.ct.cancelled() => return Err(disconnected()),
+                receiver = state.storage.subscribe_waiter(id) => receiver,
+            };
+            match watcher {
+                Ok(Some(receiver)) => receiver,
+                Ok(None) | Err(StorageError::Overloaded) => return Ok(None),
+                Err(error) => return Err(ApiError::from(error).into()),
+            }
+        }
+    };
+    let (auth, view) = tokio::select! {
+        biased;
+        () = ctx.ct.cancelled() => return Err(disconnected()),
+        result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) => result?,
+    };
+    let version = admitted_version
+        .or(view.route_version)
+        .ok_or_else(internal)?;
+    let mut access = Watch {
+        events,
+        auth,
+        version,
+    };
+    access.drain(state, route, &ctx.ct).await?;
+    if !view.is_terminal() {
+        park(state, route, ctx, &mut access, &mut receiver, id, wait_ms).await?;
+    }
+    Ok(Some(access))
+}
+
+async fn park(
+    state: &AppState,
+    route: &RouteContext,
+    ctx: &Context,
+    access: &mut Watch,
+    receiver: &mut watch::Receiver<ExecutionSnapshot>,
+    id: ExecutionId,
+    wait_ms: u64,
+) -> Result<(), ToolFailure> {
+    let mut shutdown = state.execution.shutdown_receiver();
+    let wait_ms = access.auth.token.expires_at_ms.map_or(wait_ms, |expiry| {
+        wait_ms.min(expiry.saturating_sub(state.clock.wall_now_ms()).max(0) as u64)
+    });
+    let deadline = tokio::time::sleep(Duration::from_millis(wait_ms));
+    tokio::pin!(deadline);
+    let token = ctx.meta.get_progress_token();
+    let mut progress = token.as_ref().map(|_| {
+        let mut interval =
+            tokio::time::interval_at(Instant::now() + PROGRESS_PERIOD, PROGRESS_PERIOD);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        interval
+    });
+    let mut tick = 0;
+    loop {
+        tokio::select! {
+            biased;
+            () = async { let _ = shutdown.wait_for(|&stopping| stopping).await; } => return Ok(()),
+            () = ctx.ct.cancelled() => return Err(disconnected()),
+            event = access.events.recv() => {
+                let event = event.map_err(|_| revoked())?;
+                access.event(state, route, &ctx.ct, &event).await?;
+            }
+            () = async { let _ = receiver.wait_for(|snapshot| snapshot.state.is_terminal()).await; } => return Ok(()),
+            () = &mut deadline => return Ok(()),
+            () = async {
+                if let Some(interval) = &mut progress { interval.tick().await; } else { pending::<()>().await; }
+            } => {
+                access.drain(state, route, &ctx.ct).await?;
+                let (auth, view) = tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
+                    () = ctx.ct.cancelled() => return Err(disconnected()),
+                    result = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)) =>
+                        result.map_err(|error| read_failure(error, true))?,
+                };
+                access.auth = auth;
+                access.version = view.route_version.ok_or_else(internal)?;
+                access.drain(state, route, &ctx.ct).await?;
+                if view.is_terminal() || receiver.borrow().state.is_terminal() || deadline.is_elapsed() {
+                    return Ok(());
+                }
+                if let Some(token) = &token {
+                    tick += 1;
+                    let progress = ProgressNotificationParam::new(token.clone(), f64::from(tick)).with_message("waiting");
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|&stopping| stopping) => return Ok(()),
+                        () = ctx.ct.cancelled() => return Err(disconnected()),
+                        sent = ctx.peer.notify_progress(progress) => sent.map_err(|_| disconnected())?,
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Watch {
+    events: RevocationWatch,
+    auth: AuthContext,
+    version: u64,
+}
+
+impl Watch {
+    async fn drain(
+        &mut self,
+        state: &AppState,
+        route: &RouteContext,
+        ct: &CancellationToken,
+    ) -> Result<(), ToolFailure> {
+        loop {
+            if ct.is_cancelled() {
+                return Err(disconnected());
+            }
+            if self
+                .auth
+                .token
+                .expires_at_ms
+                .is_some_and(|expiry| state.clock.wall_now_ms() >= expiry)
+            {
+                return Err(revoked().into());
+            }
+            match self.events.try_recv() {
+                Ok(event) => self.event(state, route, ct, &event).await?,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Lagged(_) | TryRecvError::Closed) => return Err(revoked().into()),
+            }
+        }
+    }
+
+    async fn event(
+        &mut self,
+        state: &AppState,
+        route: &RouteContext,
+        ct: &CancellationToken,
+        event: &RevocationSignal,
+    ) -> Result<(), ToolFailure> {
+        if event.affects_caller(&self.auth) {
+            return Err(revoked().into());
+        }
+        match event.reason {
+            RevocationReason::ProfileDisabled(profile)
+            | RevocationReason::ProfileDeleted(profile)
+                if profile == route.target.profile_id =>
+            {
+                Err(revoked().into())
+            }
+            RevocationReason::EditionDisabled {
+                profile_id,
+                version,
+            } if profile_id == route.target.profile_id => {
+                if let Some(pinned) = route.target.pinned_version {
+                    if pinned.get() == version {
+                        return Err(revoked().into());
+                    }
+                } else if version >= self.version {
+                    self.version = tokio::select! {
+                        biased;
+                        () = ct.cancelled() => return Err(disconnected()),
+                        result = route.snapshot(state, |_, _, version| Ok(version)) => result
+                            .map_err(|error| read_failure(error, true))?,
+                    };
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn read_failure(error: ApiError, waiting: bool) -> ToolFailure {
+    if waiting
+        && matches!(
+            error.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        )
+    {
+        revoked().into()
+    } else {
+        error.into()
+    }
+}
+
+fn disconnected() -> ToolFailure {
+    rmcp::ErrorData::internal_error("MCP request disconnected", None).into()
+}

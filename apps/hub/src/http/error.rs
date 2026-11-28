@@ -28,6 +28,21 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    pub(crate) const fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) const fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn into_tool_fields(self) -> BTreeMap<String, serde_json::Value> {
+        let mut fields = self.extensions;
+        fields.insert("code".into(), self.code.into());
+        fields.insert("retryable".into(), self.retryable.into());
+        fields
+    }
+
     pub const fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
             status,
