@@ -23,11 +23,11 @@ Use `-o json` for scripts. Node enrollment, reenrollment, and `token create` wri
 (umask 077; efferian node enroll lab-node --tag lab --ttl 15m > ./node.ticket)
 ```
 
-The Hub can exchange a ticket for a node credential. The current Node binary only initializes TLS, and registered nodes appear offline. `node reenroll NAME_OR_ID` issues a replacement ticket and requires a human administrator's unrestricted token.
+On the Node host, feed the ticket to the command printed on stderr using `--token-stdin`. `node reenroll NAME_OR_ID` issues a replacement ticket and requires a human administrator's unrestricted token.
 
 ## Apply a catalog
 
-Save this manifest as `efferian.yaml` to publish a managed command targeting a Node tagged `lab`. Calling it requires a ready Node. To execute a tool on the current Hub, publish an `upstream_ref` backed by a reachable MCP server.
+Save this manifest as `efferian.yaml`. The command runs on a Node tagged `lab` when the published tool is invoked.
 
 ```yaml
 accounts:

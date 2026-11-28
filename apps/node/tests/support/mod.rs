@@ -221,6 +221,18 @@ impl Hub {
             .await
     }
 
+    pub async fn mcp_call(&self, name: &str, arguments: Value) -> Value {
+        let response = self.client.post(format!("http://{}/mcp/demo/v/1", self.address))
+            .bearer_auth(&self.admin)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-11-25")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let reply: Value = response.json().await.unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"].clone()
+    }
+
     pub async fn result(&self, id: &Value) -> Value {
         self.request(
             Method::GET,
