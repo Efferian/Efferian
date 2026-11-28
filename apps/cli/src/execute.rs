@@ -189,7 +189,14 @@ fn show_invocation(
     request_id: RequestId,
 ) -> Result<()> {
     let execution = result.map_err(|error| {
-        if mutation_outcome_unknown(&error) {
+        let node_offline = matches!(
+            &error,
+            ClientError::Problem { status, problem }
+                if status.as_u16() == 503
+                    && problem.status == 503
+                    && problem.code == error_codes::NODE_OFFLINE
+        );
+        if !node_offline && mutation_outcome_unknown(&error) {
             CliError::message(format!(
                 "Invocation outcome is unknown for request_id {request_id}. {error}"
             ))

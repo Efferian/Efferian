@@ -59,7 +59,7 @@ Administrators can manage principals, grants and API tokens at `/v1/principals`,
 
 ## Enroll and run a Node
 
-Build the Node with `make build app=node` and put `efferian-node` on the execution host. The Hub URL may include a reverse-proxy prefix. Forward HTTP/1.1 upgrades to `/v1/bridge/connect` and allow the `Authorization` and `X-Efferian-Hub` headers. For private PKI, pass the PEM CA bundle to both Node commands with `--ca-cert`. Plain HTTP is allowed by default for loopback IP literals and `localhost` when all its addresses are loopback. `--allow-insecure-http` explicitly enables HTTP at other addresses.
+Build the Node with `make build app=node` and put `efferian-node` on the execution host. The Hub URL may include a reverse-proxy prefix with a single slash between segments. Forward HTTP/1.1 upgrades to `/v1/bridge/connect` and allow the `Authorization` and `X-Efferian-Hub` headers. For private PKI, pass the PEM CA bundle to both Node commands with `--ca-cert`. Plain HTTP is allowed by default for loopback IP literals, including IPv4-mapped IPv6 loopback, and for `localhost` when all its addresses are loopback. `--allow-insecure-http` explicitly enables HTTP at other addresses.
 
 On an administrator host, create a private curl header file and mint a one-time ticket. This example uses `jq` to extract the ticket and Hub ID.
 

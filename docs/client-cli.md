@@ -15,7 +15,7 @@ The configuration directory comes from `--config-dir`, `EFFERIAN_CONFIG_DIR`, an
 
 A successful login makes its context active and pins the Hub ID. Use `context use NAME` to change the active context, `--context NAME` to select one for a single command, and `context rm NAME` to remove a saved context. A context's name can be reassigned to another Hub after removing the old context.
 
-For HTTPS with a private CA, pass `--ca-cert PATH` to login. The context stores a copy of the PEM bundle alongside its Hub ID and continues to trust the public WebPKI roots. Provide an updated bundle on the next login to rotate the CA, or use `--clear-ca-cert` to return to public roots only. Use `--allow-insecure-http` for intentional plaintext beyond loopback or when moving an existing context from HTTPS to HTTP.
+For HTTPS with a private CA, pass `--ca-cert PATH` to login. The context stores a copy of the PEM bundle alongside its Hub ID and continues to trust the public WebPKI roots. Provide an updated bundle on the next login to rotate the CA, or use `--clear-ca-cert` to return to public roots only. The CLI, SDK and Node accept the same reverse-proxy path prefixes, such as `/efferian`, with a single slash between segments. Use `--allow-insecure-http` for intentional plaintext beyond loopback or when moving an existing context from HTTPS to HTTP.
 
 Use `-o json` for scripts. Node enrollment, reenrollment, and `token create` write one credential and one newline to stdout, with instructions or IDs on stderr. Save their stdout to a private file. If writing a newly issued API token fails, stderr includes the token ID and its revocation command.
 
@@ -98,7 +98,7 @@ Use `efferian --help` and `efferian <command> --help` for command-specific flags
 
 `tools` lists visible published tools. It accepts `--profile`, `--search`, and page flags. Most lists return one page by default. Pass the cursor as `--cursor` for the next page, or use `--all` to collect all remaining pages.
 
-`call` and administrator `tool test` take either one `--json` object or repeated string-valued `--arg key=value` flags. They accept `--async` or `--wait-ms` with a value from 0 to 25000. If both are omitted, the Hub chooses the default wait. A pending invocation prints its execution ID and exits successfully. A terminal invocation exits successfully for `succeeded`, with result availability and upstream error flags reported in the output. If a response is lost, the CLI reports the request ID. If the Hub confirms the invocation and the CLI cannot write the response to stdout, stderr includes both the execution ID and the request ID. Reuse `--request-id UUIDv7` with the same inputs to reconcile the invocation.
+`call` and administrator `tool test` take either one `--json` object or repeated string-valued `--arg key=value` flags. They accept `--async` or `--wait-ms` with a value from 0 to 25000. If both are omitted, the Hub chooses the default wait. A pending invocation prints its execution ID and exits successfully. A terminal invocation exits successfully for `succeeded`, with result availability and upstream error flags reported in the output. A `503 node_offline` response confirms that the Hub did not admit the invocation. If a response is lost, the CLI reports the request ID. If the Hub confirms the invocation and the CLI cannot write the response to stdout, stderr includes both the execution ID and the request ID. Reuse `--request-id UUIDv7` with the same inputs to reconcile the invocation.
 
 ```sh
 efferian execution list --state running

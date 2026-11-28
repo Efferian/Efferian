@@ -1,7 +1,8 @@
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use efferian_protocol::{
     HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip,
+    hub_url_is_loopback, parse_hub_base_url,
 };
 use reqwest::{
     Method, RequestBuilder, Response, StatusCode,
@@ -14,7 +15,7 @@ use rustls_pki_types::{
     pem::{PemObject, SectionKind},
 };
 use serde::de::DeserializeOwned;
-use url::{Host, Url};
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::ClientError;
@@ -167,8 +168,10 @@ impl HubClientBuilder {
         self,
         resolver: impl Resolve + 'static,
     ) -> Result<HubClient, ClientError> {
-        let (base_url, loopback) = hub_url(&self.base_url)?;
+        let base_url =
+            parse_hub_base_url(&self.base_url, true).map_err(|_| ClientError::InvalidHubUrl)?;
         let plaintext = base_url.scheme() == "http";
+        let loopback = hub_url_is_loopback(&base_url);
         if plaintext && !loopback && !self.allow_insecure_http {
             return Err(ClientError::InsecureHttp);
         }
@@ -341,33 +344,6 @@ fn validate_segment(segment: &str) -> Result<&str, ClientError> {
     } else {
         Ok(segment)
     }
-}
-
-fn hub_url(input: &str) -> Result<(Url, bool), ClientError> {
-    let (scheme, rest) = input.split_once("://").ok_or(ClientError::InvalidHubUrl)?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(ClientError::InvalidHubUrl);
-    }
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty()
-        || authority.contains(['@', '%'])
-        || input.contains(['?', '#', '\\'])
-        || input
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace())
-    {
-        return Err(ClientError::InvalidHubUrl);
-    }
-    let url = Url::parse(input).map_err(|_| ClientError::InvalidHubUrl)?;
-    if url.port() == Some(0) || url.path().ends_with("//") {
-        return Err(ClientError::InvalidHubUrl);
-    }
-    let loopback = match url.host().ok_or(ClientError::InvalidHubUrl)? {
-        Host::Domain(host) => host == "localhost",
-        Host::Ipv4(ip) => ip.is_loopback(),
-        Host::Ipv6(ip) => canonicalize_ip(IpAddr::V6(ip)).is_loopback(),
-    };
-    Ok((url, loopback))
 }
 
 struct TokioResolver;

@@ -9,8 +9,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    EgressPolicy, EgressUrlMode, ValidationError, profile::RESERVED_CONTROL_TOOL_NAMES,
-    validate_egress_url,
+    EgressPolicy, EgressUrlMode, ValidationError, canonicalize_ip,
+    profile::RESERVED_CONTROL_TOOL_NAMES, validate_egress_url,
 };
 
 /// Parse the origin and optional path prefix of a pinned Hub. A caller allowing
@@ -20,33 +20,36 @@ pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, V
     let (_, location) = raw.split_once("://").ok_or(invalid)?;
     let authority = location.split('/').next().ok_or(invalid)?;
     if authority.is_empty()
-        || authority.contains('@')
+        || authority.contains(['@', '%'])
         || location.contains("//")
-        || raw.contains('\\')
-        || raw
-            .chars()
-            .any(|ch| ch.is_ascii_control() || ch.is_ascii_whitespace())
+        || raw.contains(['?', '#', '\\'])
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return Err(invalid);
     }
     let mut url = Url::parse(raw).map_err(|_| invalid)?;
-    if url.query().is_some() || url.fragment().is_some() {
+    if url.host().is_none() || url.port() == Some(0) {
         return Err(invalid);
     }
-    let loopback = match url.host().ok_or(invalid)? {
-        url::Host::Domain(name) => name == "localhost",
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
     match url.scheme() {
         "https" => {}
-        "http" if allow_insecure_http || loopback => {}
+        "http" if allow_insecure_http || hub_url_is_loopback(&url) => {}
         _ => return Err(invalid),
     }
     if url.path().ends_with('/') {
         url.path_segments_mut().map_err(|_| invalid)?.pop_if_empty();
     }
     Ok(url)
+}
+
+/// Classify the Hub host without resolving DNS.
+pub fn hub_url_is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => canonicalize_ip(IpAddr::V6(ip)).is_loopback(),
+        None => false,
+    }
 }
 
 pub fn validate_http_base_url(

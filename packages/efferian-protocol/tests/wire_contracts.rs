@@ -787,12 +787,20 @@ fn hub_base_url_and_ssh_paths_use_the_same_literal_policy_on_both_sides() -> Res
         parse_hub_base_url("https://HUB.example:443/efferian/", false)?.as_str(),
         "https://hub.example/efferian"
     );
-    for url in ["http://localhost:8080", "http://127.0.0.1", "http://[::1]"] {
+    for url in [
+        "http://localhost:8080",
+        "http://127.0.0.1",
+        "http://[::1]",
+        "http://[::ffff:127.0.0.1]:8080",
+    ] {
         assert!(parse_hub_base_url(url, false).is_ok(), "{url}");
     }
     assert!(parse_hub_base_url("http://hub.example/subpath", true).is_ok());
     for url in [
         "http://hub.example",
+        "http://[::ffff:192.0.2.1]:8080",
+        "http://127.0.0.1:0",
+        "https://%65xample.com",
         "https://user@hub.example",
         "https://@hub.example",
         "https:///hub.example",

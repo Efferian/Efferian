@@ -297,6 +297,37 @@ fn ambiguous_invocation_reports_its_request_id_without_posting_again() -> TestRe
 }
 
 #[test]
+fn node_offline_reports_rejected_admission() -> TestResult {
+    let hub = Harness::new()?;
+    let offline = ProblemDetails::new(
+        503,
+        "node_offline",
+        "Service Unavailable",
+        true,
+        TraceId::new(),
+    );
+    let unknown = ProblemDetails::new(
+        503,
+        "internal_error",
+        "Service Unavailable",
+        true,
+        TraceId::new(),
+    );
+    for (problem, outcome_unknown) in [(&offline, false), (&unknown, true)] {
+        let (output, requests) = hub.run(
+            &["call", "demo"],
+            vec![Reply::problem("503 Service Unavailable", problem)?],
+        )?;
+        assert!(!output.status.success());
+        assert_eq!(requests.len(), 1);
+        let message = stderr(&output);
+        assert!(message.contains(&problem.code));
+        assert_eq!(message.contains("outcome is unknown"), outcome_unknown);
+    }
+    Ok(())
+}
+
+#[test]
 fn confirmed_invocation_reports_both_ids_when_the_output_pipe_closes() -> TestResult {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::Stdio;

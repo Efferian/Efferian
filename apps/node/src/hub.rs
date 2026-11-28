@@ -1,16 +1,9 @@
-use std::{
-    fs::File,
-    io::Read,
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs::File, io::Read, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use efferian_platform::PrivateFs;
 use efferian_protocol::{
     EnrollmentId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails,
-    SecretString, error_codes, parse_hub_base_url,
+    SecretString, canonicalize_ip, error_codes, parse_hub_base_url,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -388,8 +381,7 @@ impl Resolve for LoopbackDns {
             if addresses.is_empty()
                 || addresses
                     .iter()
-                    .map(SocketAddr::ip)
-                    .any(|ip: IpAddr| !ip.is_loopback())
+                    .any(|address| !canonicalize_ip(address.ip()).is_loopback())
             {
                 return Err(std::io::Error::other(
                     "localhost did not resolve exclusively to loopback",
