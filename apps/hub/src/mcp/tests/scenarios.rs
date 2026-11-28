@@ -289,6 +289,55 @@ async fn wire_cancellation_closes_only_the_selected_request() -> TestResult {
 }
 
 #[tokio::test]
+async fn sdk_and_mcp_replay_the_same_upstream_execution() -> TestResult {
+    use efferian_client::{ApiToken, HubClient, Invocation, ProfileInvokeRequest};
+    use efferian_protocol::StoredResult;
+
+    let fixture = Fixture::start(true, "none").await?;
+    let token = &fixture.hub.admin_token;
+    let client = HubClient::builder(&fixture.hub_listener.base)
+        .hub_id(*fixture.hub.state.storage.hub_id())
+        .build()?
+        .with_api_token(ApiToken::new(token.clone())?);
+    let request_id = RequestId::new();
+    let reply: Value = fixture
+        .rpc(
+            "/mcp/demo/v/1",
+            token,
+            "tools/call",
+            json!({
+                "name":"remote", "arguments":{}, "_meta":{"efferian/request_id":request_id}
+            }),
+            MODERN,
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    let request = ProfileInvokeRequest {
+        public_name: "remote".into(),
+        arguments: Some(Default::default()),
+        target: None,
+        request_id: Some(request_id),
+        wait_ms: Some(0),
+    };
+    let Invocation::Finished(replay) = client.invoke_profile("demo", &request).await? else {
+        return Err("expected a terminal replay".into());
+    };
+    assert_eq!(
+        reply["result"]["_meta"]["efferian/execution_id"],
+        replay.fields.execution_id.to_string()
+    );
+    let Some(StoredResult::UpstreamMcp { result }) = replay.result else {
+        return Err("expected the stored upstream result".into());
+    };
+    assert_eq!(reply["result"]["content"], json!(result.content));
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn route_scope_and_current_edition_republication() -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     let token = &fixture.hub.admin_token;

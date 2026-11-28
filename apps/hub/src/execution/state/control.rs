@@ -1,5 +1,6 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::convert::Infallible;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -112,7 +113,11 @@ impl ExecutionControl {
         Some(UpstreamReservation {
             control: Arc::clone(self),
             execution_id,
-            receiver,
+            cancellation: UpstreamCancellation {
+                cancelled: receiver,
+                shutdown: self.shutdown_receiver(),
+                handed_off: Arc::default(),
+            },
         })
     }
 
@@ -142,15 +147,12 @@ impl Drop for WaiterPermit {
 pub(crate) struct UpstreamReservation {
     control: Arc<ExecutionControl>,
     execution_id: ExecutionId,
-    receiver: watch::Receiver<bool>,
+    cancellation: UpstreamCancellation,
 }
 
 impl UpstreamReservation {
     pub(crate) fn cancellation(&self) -> UpstreamCancellation {
-        UpstreamCancellation {
-            cancelled: self.receiver.clone(),
-            shutdown: self.control.shutdown_receiver(),
-        }
+        self.cancellation.clone()
     }
 }
 
@@ -158,6 +160,8 @@ impl UpstreamReservation {
 pub(crate) struct UpstreamCancellation {
     cancelled: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
+    /// Set at the transport handoff immediately before the tool POST.
+    pub(crate) handed_off: Arc<AtomicBool>,
 }
 
 impl UpstreamCancellation {

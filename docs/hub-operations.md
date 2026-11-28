@@ -145,6 +145,8 @@ Fast upstream calls return the original MCP result. When retrieving an upstream 
 
 An Admin refreshes an external MCP catalog explicitly with `POST /v1/upstreams/{slug}/discover`. Configure HTTPS upstream URLs and narrowly scoped account credentials. Caller-bound invocations require the caller's authorized binding. The Hub reuses upstream sessions by upstream configuration and credential version, caps JSON responses and individual SSE events at 2 MiB, and disables redirects and transparent HTTP retries. If an upstream session expires during a call, the execution can become `unknown` with `effect_may_have_occurred: true`. The next new invocation can open a new session. An idempotent replay returns the recorded execution.
 
+If the tool's runtime budget or the Hub's upstream timeout expires while the Hub is still opening the connection, the execution reports `upstream_unavailable` with `effect_may_have_occurred: false`. If the timer expires after the Hub hands off the tool POST, it reports `upstream_timeout` with `effect_may_have_occurred: true`.
+
 ## Resume events and stop the Hub
 
 `GET /v1/events` returns a JSON page. `GET /v1/events/stream` returns newline-delimited events and sends a ping every 15 seconds. Both accept `after` and a comma-separated `kinds` filter. Save the latest processed sequence for reconnects. A cursor outside the retained range requires resynchronization. Rebuild state from the REST resources before connecting again. The stream response disables buffering in proxies that honor `X-Accel-Buffering`.

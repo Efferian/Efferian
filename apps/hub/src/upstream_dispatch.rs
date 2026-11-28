@@ -144,10 +144,9 @@ pub(crate) trait UpstreamDispatcher: Send + Sync {
 
     /// Returns the bounded JSON value of the corresponding MCP result.
     ///
-    /// Check `cancellation.is_cancelled()` before submitting the first wire
-    /// request and observe `cancellation.cancelled().await` while awaiting I/O
-    /// so this execution stops promptly without interrupting unrelated pooled
-    /// requests.
+    /// Check cancellation before I/O and set `cancellation.handed_off` when
+    /// committing to the tool POST. The runtime timeout uses that marker to
+    /// report whether the tool could have run. Cancellation is per execution.
     fn invoke(
         &self,
         _request: InvokeUpstream,

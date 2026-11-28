@@ -134,7 +134,7 @@ pub(super) struct RequestTracker {
     pub params: Vec<(HeaderName, HeaderValue)>,
     pub(super) resume: super::bounded_http::ResumeRegistration,
     stopped: Arc<AtomicBool>,
-    handed_off: AtomicBool,
+    handed_off: Arc<AtomicBool>,
     terminal: AtomicBool,
     response_bytes: AtomicUsize,
     resumes: AtomicUsize,
@@ -151,6 +151,11 @@ impl RequestTracker {
         invoke: Option<(Arc<InvokePermit>, UpstreamCancellation)>,
         params: Vec<(HeaderName, HeaderValue)>,
     ) -> Arc<Self> {
+        let handed_off = invoke
+            .as_ref()
+            .map_or_else(Arc::default, |(_, cancellation)| {
+                Arc::clone(&cancellation.handed_off)
+            });
         Arc::new(Self {
             id,
             lease,
@@ -160,7 +165,7 @@ impl RequestTracker {
             params,
             resume: Default::default(),
             stopped: Arc::default(),
-            handed_off: AtomicBool::new(false),
+            handed_off,
             terminal: AtomicBool::new(false),
             response_bytes: AtomicUsize::new(0),
             resumes: AtomicUsize::new(0),

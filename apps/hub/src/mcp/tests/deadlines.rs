@@ -179,6 +179,51 @@ async fn bootstrap_timeout_precedes_any_tool_effect() -> TestResult {
 }
 
 #[tokio::test]
+async fn short_tool_budget_distinguishes_bootstrap_from_an_in_flight_call() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let (status, _) = fixture
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/tools/example",
+            Some(json!({
+                "spec": {"kind":"upstream_ref", "upstream_id":fixture.upstream_id,
+                    "upstream_tool_name":"echo", "account_mode":"none", "runtime_ms":1000}
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let invoke = || {
+        fixture.hub.request_admin(
+            Method::POST,
+            "/v1/tools/example/test",
+            Some(json!({"wait_ms":5000, "arguments":{"case":"hold"}})),
+        )
+    };
+
+    fixture.peer.pause_bootstrap.store(true, Ordering::Release);
+    let (status, before) = invoke().await?;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["state"], "failed", "{before}");
+    assert_eq!(before["summary"]["error_code"], "upstream_unavailable");
+    assert_eq!(before["summary"]["effect_may_have_occurred"], false);
+    assert!(fixture.peer.requests("server/discover").len() >= 2);
+    assert!(fixture.peer.requests("tools/call").is_empty());
+
+    fixture.peer.pause_bootstrap.store(false, Ordering::Release);
+    fixture.peer.bootstrap_resumed.cancel();
+    let (status, after) = invoke().await?;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["state"], "timed_out", "{after}");
+    assert_eq!(after["summary"]["error_code"], "upstream_timeout");
+    assert_eq!(after["summary"]["effect_may_have_occurred"], true);
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.peer.released.cancel();
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn changing_discovery_dependencies_during_bootstrap_returns_conflict() -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     fixture.peer.pause_bootstrap.store(true, Ordering::Release);

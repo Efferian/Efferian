@@ -659,6 +659,54 @@ fn orchestrator_account_sections_fail_before_creating_an_agent() -> TestResult {
 }
 
 #[test]
+fn reserved_mcp_headers_fail_preflight_only_for_upstream_resources() -> TestResult {
+    let harness = Harness::new()?;
+    let manifest = harness.directory.join("apply.yaml");
+    efferian_platform::PrivateFs::write_private_file_atomic(
+        &harness.directory,
+        "auth",
+        b"example",
+    )?;
+    let account = "accounts:\n  - slug: auth\n    visibility: shared\n    secret: {kind: http_auth, auth: {kind: header, name: Accept, value: 'file:auth'}}\n";
+    let upstream = "upstreams:\n  - slug: remote\n    url: 'https://example.org/mcp'\n";
+    for (resource, input) in [
+        (
+            "remote",
+            format!("{upstream}    headers: {{Accept: application/json}}"),
+        ),
+        ("auth", format!("{upstream}{account}    upstream: remote")),
+    ] {
+        fs::write(
+            &manifest,
+            format!("principals: [{{name: teammate, kind: member}}]\n{input}"),
+        )?;
+        for dry_run in [true, false] {
+            let mut args = vec!["apply", "-f", path_str(&manifest)?];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let (output, requests) = harness.run(&args, vec![Reply::json("200 OK", &admin())?])?;
+            let error = stderr(&output);
+            assert!(!output.status.success());
+            assert!(
+                error.contains(resource) && error.contains("reserved MCP header"),
+                "{error}"
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].url.path(), "/v1/me");
+        }
+    }
+    fs::write(&manifest, account)?;
+    let (output, _) = harness.run(
+        &["apply", "-f", path_str(&manifest)?, "--dry-run"],
+        vec![Reply::json("200 OK", &admin())?],
+    )?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    Ok(())
+}
+
+#[test]
 fn shared_invocation_account_checks_upstream_headers_before_writes() -> TestResult {
     let harness = Harness::new()?;
     let manifest = harness.directory.join("apply.yaml");
