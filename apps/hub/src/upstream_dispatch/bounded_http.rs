@@ -8,8 +8,8 @@ use http::{
     header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
 };
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientRequest, ErrorCode, ErrorData, GetExtensions, ServerJsonRpcMessage,
-    ServerResult,
+    ClientJsonRpcMessage, ClientRequest, ErrorCode, ErrorData, GetExtensions, RequestId,
+    ServerJsonRpcMessage, ServerResult,
 };
 use rmcp::service::ClientInitializeError;
 use rmcp::transport::streamable_http_client::{
@@ -269,7 +269,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                 if !response.status().is_success() {
                     return Err(HttpStatusError::new(response.status().as_u16(), None).into());
                 }
-                Ok(sse::bounded(Arc::clone(client), response, Some(resume.clone()), max_sse))
+                Ok(sse::bounded(Arc::clone(client), response, sse::StreamRequest::Tracked(resume.clone()), max_sse))
             } => result,
         };
         match result {
@@ -412,26 +412,21 @@ impl Client {
     ) -> Result<Post> {
         let status = response.status();
         self.check_status(status, had_session)?;
+        let ClientJsonRpcMessage::Request(request) = message else {
+            // A one-way POST has no RPC response. Its HTTP body must never
+            // enter the SDK's shared handler for outstanding requests.
+            return if status.is_success() {
+                Ok(Post::Accepted)
+            } else {
+                Err(HttpStatusError::new(status.as_u16(), None).into())
+            };
+        };
         let (encoding, media) = media_type(&response);
-        if !encoding {
+        if !encoding || matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Err(invalid());
         }
-        let request = match message {
-            ClientJsonRpcMessage::Request(request) => Some(request),
-            _ => None,
-        };
-        if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
-            || status.is_success() && request.is_none() && response.content_length() == Some(0)
-        {
-            return if request.is_some() {
-                Err(invalid())
-            } else {
-                Ok(Post::Accepted)
-            };
-        }
         let json = media.is_some_and(|media| media.eq_ignore_ascii_case(JSON));
-        if let Some(request) = request
-            && matches!(request.request, ClientRequest::DiscoverRequest(_))
+        if matches!(request.request, ClientRequest::DiscoverRequest(_))
             && !had_session
             && status.is_client_error()
         {
@@ -464,19 +459,19 @@ impl Client {
                     .ok_or_else(invalid)
             })
             .transpose()?;
-        let resume = tracker.zip(request).map(|(tracker, req)| sse::Resume {
+        let resume = tracker.map(|tracker| sse::Resume {
             tracker,
-            id: req.id.clone(),
+            id: request.id.clone(),
         });
         if status.is_success() && media.is_some_and(|media| media.eq_ignore_ascii_case(EVENTS)) {
-            if request.is_none() {
-                return Err(invalid());
-            }
             return Ok(Post::Sse(
                 sse::bounded(
                     Arc::clone(self),
                     response,
-                    resume,
+                    resume.map_or_else(
+                        || sse::StreamRequest::Bootstrap(request.id.clone()),
+                        sse::StreamRequest::Tracked,
+                    ),
                     limits.max_sse_event_size,
                 ),
                 session,
@@ -487,9 +482,6 @@ impl Client {
         }
         let limit = limits.max_json_response_size.min(MAX_RESPONSE_BYTES);
         let raw = read_json(response, limit).await?;
-        if raw.is_empty() && request.is_none() && status.is_success() {
-            return Ok(Post::Accepted);
-        }
         let mut json: ServerJsonRpcMessage = decode(&raw)?;
         if !status.is_success() && !matches!(json, ServerJsonRpcMessage::Error(_)) {
             return Err(invalid());
@@ -500,21 +492,9 @@ impl Client {
             }
             resume.tracker.received(raw.len());
         } else {
-            self.validate_untracked(&mut json)?;
+            validate_bootstrap(&mut json, &request.id)?;
         }
         Ok(Post::Json(json, session))
-    }
-
-    fn validate_untracked(&self, message: &mut ServerJsonRpcMessage) -> Result<()> {
-        if let ServerJsonRpcMessage::Response(response) = message
-            && matches!(response.result, ServerResult::ListToolsResult(_))
-        {
-            return Err(invalid());
-        }
-        if let ServerJsonRpcMessage::Error(response) = message {
-            response.error = safe_discovery_error(&response.error);
-        }
-        Ok(())
     }
 
     fn validate_terminal(
@@ -565,17 +545,38 @@ fn decode(raw: &[u8]) -> Result<ServerJsonRpcMessage> {
     serde_json::from_slice(raw).map_err(|_| invalid())
 }
 
-fn discovery_rejection(raw: &[u8], id: rmcp::model::RequestId) -> Result<ServerJsonRpcMessage> {
-    let error = if let Ok(ServerJsonRpcMessage::Error(error)) = decode(raw) {
-        match error.id.as_ref() {
-            Some(actual) if actual == &id => safe_discovery_error(&error.error),
-            Some(_) => return Err(invalid()),
-            None => ErrorData::invalid_request("upstream rejected discovery", None),
+fn discovery_rejection(raw: &[u8], id: RequestId) -> Result<ServerJsonRpcMessage> {
+    let mut message = match decode(raw) {
+        Ok(error @ ServerJsonRpcMessage::Error(_)) => error,
+        _ => {
+            return Ok(ServerJsonRpcMessage::error(
+                ErrorData::invalid_request("upstream rejected discovery", None),
+                Some(id),
+            ));
         }
-    } else {
-        ErrorData::invalid_request("upstream rejected discovery", None)
     };
-    Ok(ServerJsonRpcMessage::error(error, Some(id)))
+    validate_bootstrap(&mut message, &id)?;
+    Ok(message)
+}
+
+fn validate_bootstrap(message: &mut ServerJsonRpcMessage, id: &RequestId) -> Result<()> {
+    match message {
+        ServerJsonRpcMessage::Error(response) => {
+            response.error = match response.id.as_ref() {
+                Some(actual) if actual == id => safe_discovery_error(&response.error),
+                Some(_) => return Err(invalid()),
+                None => ErrorData::invalid_request("upstream rejected discovery", None),
+            };
+            response.id = Some(id.clone());
+        }
+        ServerJsonRpcMessage::Response(response)
+            if matches!(response.result, ServerResult::ListToolsResult(_)) =>
+        {
+            return Err(invalid());
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn safe_discovery_error(error: &ErrorData) -> ErrorData {
@@ -617,4 +618,36 @@ async fn read_json(response: reqwest::Response, limit: usize) -> Result<Bytes> {
         body.extend_from_slice(&chunk);
     }
     Ok(body.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiation_preserves_only_correlated_supported_versions() -> crate::test_support::TestResult
+    {
+        let id = RequestId::Number(1);
+        for (response_id, correlated) in [(Some(id.clone()), true), (None, false)] {
+            let mut message = ServerJsonRpcMessage::error(
+                ErrorData::new(
+                    ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
+                    "peer diagnostic",
+                    Some(json!({"supported":["2025-11-25","other"],"detail":"peer diagnostic"})),
+                ),
+                response_id,
+            );
+            validate_bootstrap(&mut message, &id)?;
+            let value = serde_json::to_value(message)?;
+            assert_eq!(value["id"], 1);
+            assert!(!value.to_string().contains("peer diagnostic"));
+            if correlated {
+                assert_eq!(value["error"]["data"], json!({"supported":["2025-11-25"]}));
+            } else {
+                assert_eq!(value["error"]["code"], -32600);
+                assert!(value["error"].get("data").is_none());
+            }
+        }
+        Ok(())
+    }
 }

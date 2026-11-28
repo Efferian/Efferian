@@ -690,6 +690,38 @@ async fn resumed_auth_and_expiry_retire_without_replay_and_bootstrap_rejects_bad
 }
 
 #[tokio::test]
+async fn bootstrap_errors_and_notification_acknowledgements_respect_the_request_kind() -> TestResult
+{
+    for (sse, reject_ack) in [(false, false), (true, false), (false, true)] {
+        let fixture = Fixture::start(true, "none").await?;
+        fixture.peer.bootstrap_status.store(200, Ordering::Release);
+        fixture.peer.bootstrap_sse.store(sse, Ordering::Release);
+        fixture
+            .peer
+            .fail_initialized
+            .store(reject_ack, Ordering::Release);
+        let result = fixture
+            .call_json(&fixture.hub.admin_token, "remote", json!({}))
+            .await?;
+        assert_eq!(fixture.peer.requests("server/discover").len(), 2);
+        assert_eq!(fixture.peer.requests("initialize").len(), 1);
+        assert_eq!(fixture.peer.requests("notifications/initialized").len(), 1);
+        if reject_ack {
+            assert_eq!(
+                result["result"]["structuredContent"]["state"], "failed",
+                "{result}"
+            );
+            assert!(fixture.peer.requests("tools/call").is_empty());
+        } else {
+            assert_eq!(result["result"]["content"][1]["data"], PNG, "{result}");
+            assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+        }
+        fixture.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_catalog_tools_make_progress_and_cursors_remain_edition_bound() -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     let token = &fixture.hub.admin_token;

@@ -85,6 +85,8 @@ struct MockPeer {
     hold_list: AtomicBool,
     bootstrap_resumed: CancellationToken,
     bootstrap_status: AtomicU16,
+    bootstrap_sse: AtomicBool,
+    fail_initialized: AtomicBool,
     resume_status: AtomicU16,
     large_schema: AtomicBool,
     pause_delete: AtomicBool,
@@ -103,6 +105,8 @@ impl MockPeer {
             hold_list: AtomicBool::new(false),
             bootstrap_resumed: CancellationToken::new(),
             bootstrap_status: AtomicU16::new(0),
+            bootstrap_sse: AtomicBool::new(false),
+            fail_initialized: AtomicBool::new(false),
             resume_status: AtomicU16::new(0),
             large_schema: AtomicBool::new(false),
             pause_delete: AtomicBool::new(false),
@@ -196,13 +200,24 @@ async fn mock(
     if rpc == "server/discover"
         && let Ok(status) = StatusCode::from_u16(peer.bootstrap_status.load(Ordering::Acquire))
     {
-        let error = if status == StatusCode::BAD_REQUEST {
+        let error = if status == StatusCode::OK {
+            json!({"jsonrpc":"2.0", "error":{"code":-32022, "message":"unreadable request",
+                "data":{"supported":[LEGACY]}}})
+        } else if status == StatusCode::BAD_REQUEST {
             json!({"jsonrpc":"2.0", "id":"unrelated", "error":{
                 "code":-32022, "message":"x".repeat(80 * 1024), "data":{"supported":[LEGACY]}
             }})
         } else {
             json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"fixture"}})
         };
+        if peer.bootstrap_sse.load(Ordering::Acquire) {
+            return (
+                status,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {error}\n\n"),
+            )
+                .into_response();
+        }
         return (status, Json(error)).into_response();
     }
     match rpc {
@@ -332,9 +347,15 @@ async fn mock(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        "notifications/initialized" | "notifications/cancelled" => {
-            StatusCode::ACCEPTED.into_response()
-        }
+        "notifications/initialized" if peer.fail_initialized.load(Ordering::Acquire) => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"jsonrpc":"2.0","error":{"code":-32600,"message":"notification rejected"}}),
+            ),
+        )
+            .into_response(),
+        "notifications/initialized" => Json(json!({"acknowledged":true})).into_response(),
+        "notifications/cancelled" => StatusCode::ACCEPTED.into_response(),
         _ => StatusCode::BAD_REQUEST.into_response(),
     }
 }

@@ -9,10 +9,10 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use efferian_protocol::ExecutionId;
 use futures_util::{Stream, StreamExt, stream};
-use rmcp::model::{RequestId, ServerJsonRpcMessage, ServerResult};
+use rmcp::model::{RequestId, ServerJsonRpcMessage};
 use sse_stream::{Error as SseError, Sse, SseStream as Parser};
 
-use super::{Client, MAX_RESPONSE_BYTES, decode};
+use super::{Client, MAX_RESPONSE_BYTES, decode, validate_bootstrap};
 use crate::upstream_dispatch::{pool::lock, request::RequestTracker};
 
 pub(super) type SseStream = stream::BoxStream<'static, Result<Sse, SseError>>;
@@ -21,6 +21,20 @@ pub(super) type SseStream = stream::BoxStream<'static, Result<Sse, SseError>>;
 pub(super) struct Resume {
     pub tracker: Arc<RequestTracker>,
     pub id: RequestId,
+}
+
+pub(super) enum StreamRequest {
+    Bootstrap(RequestId),
+    Tracked(Resume),
+}
+
+impl StreamRequest {
+    fn tracked(&self) -> Option<&Resume> {
+        match self {
+            Self::Bootstrap(_) => None,
+            Self::Tracked(resume) => Some(resume),
+        }
+    }
 }
 
 pub(super) struct ResumeRegistry {
@@ -132,13 +146,13 @@ enum HubSseByteError {
 pub(super) fn bounded(
     client: Arc<Client>,
     response: reqwest::Response,
-    resume: Option<Resume>,
+    request: StreamRequest,
     limit: usize,
 ) -> SseStream {
     let source = Box::pin(response.bytes_stream());
     let generation = client.generation.io_ct.clone();
-    let rejection = resume
-        .as_ref()
+    let rejection = request
+        .tracked()
         .map(|item| item.tracker.stream_rejection().clone());
     let wire = stream::unfold(
         Some((source, WireBytes::new(limit.min(MAX_RESPONSE_BYTES)))),
@@ -164,24 +178,22 @@ pub(super) fn bounded(
     stream::poll_fn(move |cx| {
         // Drop trailing bytes once the terminal response has been delivered.
         // The returned stream retains the client and its physical slot.
-        if resume
-            .as_ref()
-            .is_some_and(|resume| resume.tracker.completed())
-        {
+        let resume = request.tracked();
+        if resume.is_some_and(|resume| resume.tracker.completed()) {
             return Poll::Ready(None);
         }
         let Some(frame) = ready!(Pin::new(&mut parser).poll_next(cx)) else {
             return Poll::Ready(None);
         };
         let outcome = match frame {
-            Ok(frame) => filter_frame(&client, resume.as_ref(), frame),
+            Ok(frame) => filter_frame(&client, &request, frame),
             Err(SseError::Body(error)) => Err(error
                 .downcast::<HubSseByteError>()
                 .map_or(HubSseByteError::InvalidEvent, |error| *error)),
             Err(_) => Err(HubSseByteError::InvalidEvent),
         };
         Poll::Ready(Some(outcome.map_err(|error| {
-            if let Some(resume) = &resume {
+            if let Some(resume) = resume {
                 match error {
                     HubSseByteError::EventTooLarge | HubSseByteError::InvalidEvent => {
                         resume.tracker.reject_stream()
@@ -249,11 +261,15 @@ impl WireBytes {
 
 fn filter_frame(
     client: &Client,
-    resume: Option<&Resume>,
+    request: &StreamRequest,
     mut frame: Sse,
 ) -> Result<Sse, HubSseByteError> {
     let is_message = matches!(frame.event.as_deref(), None | Some("" | "message"));
-    let message = if let Some(data) = frame
+    if !is_message && matches!(request, StreamRequest::Bootstrap(_)) {
+        // The SDK's bootstrap reader treats every nonempty data field as RPC.
+        frame.data = None;
+    }
+    let mut message = if let Some(data) = frame
         .data
         .as_ref()
         .filter(|data| is_message && !data.trim().is_empty())
@@ -262,7 +278,7 @@ fn filter_frame(
     } else {
         None
     };
-    if let Some(resume) = resume {
+    if let StreamRequest::Tracked(resume) = request {
         let terminal = message
             .as_ref()
             .map(|message| client.validate_terminal(message, resume))
@@ -279,10 +295,12 @@ fn filter_frame(
                 .tracker
                 .received(frame.data.as_ref().map_or(0, String::len));
         }
-    } else if let Some(ServerJsonRpcMessage::Response(response)) = &message
-        && matches!(response.result, ServerResult::ListToolsResult(_))
-    {
-        return Err(HubSseByteError::InvalidEvent);
+    } else if let (StreamRequest::Bootstrap(id), Some(message)) = (request, &mut message) {
+        validate_bootstrap(message, id).map_err(|_| HubSseByteError::InvalidEvent)?;
+        if matches!(message, ServerJsonRpcMessage::Error(_)) {
+            frame.data =
+                Some(serde_json::to_string(message).map_err(|_| HubSseByteError::InvalidEvent)?);
+        }
     }
     frame.retry = frame.retry.map(|retry| retry.min(5_000));
     Ok(frame)
