@@ -1,5 +1,6 @@
 use std::{
     convert::Infallible,
+    io::Write as _,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -15,7 +16,7 @@ use efferian_protocol::{
 use futures_util::{
     Sink, SinkExt, StreamExt,
     future::{AbortHandle, Abortable},
-    stream::{SplitSink, SplitStream},
+    stream::SplitStream,
 };
 use rusqlite::params;
 use tokio::{
@@ -466,7 +467,10 @@ impl ActiveSession<'_> {
                     drop(slot);
                     match result {
                         Ok(ReceiptOutcome::NotOwnedOrNotFound) => {
-                            eprintln!("Node receipt for unowned or missing execution {id}");
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "Node receipt for unowned or missing execution {id}"
+                            );
                         }
                         Ok(_) => {
                             let message = BridgeMessage::ReceiptAck(ReceiptAckPayload {
@@ -547,7 +551,7 @@ impl ActiveSession<'_> {
 }
 
 async fn write(
-    mut sink: SplitSink<WebSocket, Message>,
+    mut sink: impl Sink<Message> + Unpin,
     mut outbox: mpsc::Receiver<Outgoing>,
     mut stop: watch::Receiver<Option<u16>>,
     heartbeat: watch::Receiver<Instant>,
@@ -590,5 +594,39 @@ async fn write(
         }
         drop(send.1);
     };
+    drop(outbox);
     close_socket(&mut sink, code).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{poll, sink};
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_writer_ends_admission_before_awaiting_the_close_frame() {
+        let sink = Box::pin(sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), Infallible>>()
+        }));
+        let (outgoing, outbox) = mpsc::channel(1);
+        let (close, stop) = watch::channel(None);
+        let io = SessionIo {
+            outgoing,
+            close,
+            data_budget: Arc::new(Semaphore::new(1)),
+            data_slots: Arc::new(Semaphore::new(1)),
+        };
+        let (_seen, heartbeat) = watch::channel(Instant::now());
+        let (_flush, control) = mpsc::channel(1);
+        let writer = write(sink, outbox, stop, heartbeat, control);
+        tokio::pin!(writer);
+        assert!(poll!(&mut writer).is_pending());
+        tokio::time::advance(PING_INTERVAL).await;
+        assert!(poll!(&mut writer).is_pending());
+        assert!(io.is_open());
+        tokio::time::advance(SEND_TIMEOUT).await;
+        assert!(poll!(&mut writer).is_pending());
+        assert!(!io.is_open());
+        assert!(io.outgoing.is_closed());
+    }
 }

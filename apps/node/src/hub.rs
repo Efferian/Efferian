@@ -1,4 +1,11 @@
-use std::{fs::File, io::Read, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use efferian_platform::PrivateFs;
 use efferian_protocol::{
@@ -101,12 +108,13 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
         Ok(exchanged) => exchanged,
         Err(error) => {
             if let Some(previous) = &previous {
-                eprintln!(
+                diagnostic!(
                     "Enrollment could not be confirmed for {} on {}",
-                    previous.node_id, args.hub_id
+                    previous.node_id,
+                    args.hub_id
                 );
             } else {
-                eprintln!(
+                diagnostic!(
                     "Enrollment could not be confirmed on {}. Check the target Node name before retrying.",
                     args.hub_id
                 );
@@ -147,7 +155,7 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
                     && visible.node_id == identity.node_id
                     && visible.hub_id == identity.hub_id
                 {
-                    eprintln!("Node database is visible after a publication error");
+                    diagnostic!("Node database is visible after a publication error");
                 }
                 return Err(error);
             }
@@ -157,20 +165,33 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
             if let Ok((_, visible)) = read_token::<NodeId>(Some(&state.token()))
                 && visible.as_slice() == token
             {
-                eprintln!("Node credential is visible after a publication error");
+                diagnostic!("Node credential is visible after a publication error");
             }
             return Err(error.into());
         }
         Ok(())
     };
     if let Err(error) = publish() {
-        eprintln!(
+        diagnostic!(
             "Could not save enrollment for {} on {}. Request a replacement ticket.",
-            exchanged.node_id, exchanged.hub_id
+            exchanged.node_id,
+            exchanged.hub_id
         );
         return Err(error);
     }
-    println!("node_id={}\nhub_id={}", exchanged.node_id, exchanged.hub_id);
+    if let Err(error) = writeln!(
+        io::stdout().lock(),
+        "node_id={}\nhub_id={}",
+        exchanged.node_id,
+        exchanged.hub_id
+    ) {
+        diagnostic!(
+            "Enrollment saved for {} on {}, but writing the IDs failed",
+            exchanged.node_id,
+            exchanged.hub_id
+        );
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -229,7 +250,7 @@ impl Hub {
                 && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&bytes)
                 && permanent(status, &problem)
             {
-                eprintln!("Node bridge credential rejected (HTTP {})", status.as_u16());
+                diagnostic!("Node bridge credential rejected (HTTP {})", status.as_u16());
                 return Err(Error::Revoked);
             }
             return Err(Error::HubStatus(status.as_u16()));
@@ -327,13 +348,8 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
         if bytes.len() as u64 > LIMIT {
             return Err(Error::Invalid("CA certificate file exceeds the byte limit"));
         }
-        if bytes
-            .split(|byte| matches!(byte, b'\r' | b'\n'))
-            .map(<[u8]>::trim_ascii)
-            .any(|line| line.starts_with(b"-----BEGIN ") && line != b"-----BEGIN CERTIFICATE-----")
-        {
-            return Err(Error::Invalid("CA PEM contains a non-certificate section"));
-        }
+        let boundaries = efferian_protocol::ca_certificate_count(&bytes)
+            .map_err(|_| Error::Invalid("invalid or non-certificate section in CA PEM"))?;
         let mut count = 0;
         for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(&bytes) {
             let (kind, der) = section.map_err(|_| Error::Invalid("invalid CA PEM"))?;
@@ -344,6 +360,9 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
                 .add(CertificateDer::from(der))
                 .map_err(|_| Error::Invalid("invalid CA certificate"))?;
             count += 1;
+        }
+        if count != boundaries {
+            return Err(Error::Invalid("invalid CA PEM boundaries"));
         }
         if count == 0 {
             return Err(Error::Invalid("empty CA PEM"));

@@ -310,7 +310,7 @@ impl LiveNodeBridge {
 
 impl SessionIo {
     fn is_open(&self) -> bool {
-        self.close.borrow().is_none()
+        !self.outgoing.is_closed() && self.close.borrow().is_none()
     }
 
     fn enqueue(

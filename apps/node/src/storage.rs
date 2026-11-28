@@ -34,12 +34,6 @@ pub(crate) struct Store {
     thread: thread::JoinHandle<Result<(), Error>>,
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) enum Reservation {
-    Reserved,
-    Pressure,
-}
-
 impl Store {
     pub fn start(mut conn: Connection) -> Result<Self, Error> {
         let (queue, mut commands) = mpsc::channel::<Operation>(16);
@@ -95,17 +89,20 @@ pub(crate) fn contains(conn: &Connection, execution_id: ExecutionId) -> Result<b
     )?)
 }
 
-pub(crate) fn reserve(
-    conn: &mut Connection,
-    id: ExecutionId,
-    started: i64,
-) -> Result<Reservation, Error> {
+pub(crate) fn has_receipt_capacity(conn: &Connection) -> Result<bool, Error> {
     if pressure(conn, 75)? {
         collect(conn)?;
+        return Ok(!pressure(conn, 85)?);
     }
-    if pressure(conn, 85)? {
-        return Ok(Reservation::Pressure);
-    }
+    Ok(true)
+}
+
+// The runtime serializes admission and insertion for each new execution.
+pub(crate) fn insert_running(
+    conn: &Connection,
+    id: ExecutionId,
+    started: i64,
+) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO execution_receipts(execution_id,state,started_at_ms,expires_at_ms)
          VALUES (?1,'running',?2,?3)",
@@ -116,7 +113,7 @@ pub(crate) fn reserve(
         ],
     )?;
     maintain_after_commit(conn);
-    Ok(Reservation::Reserved)
+    Ok(())
 }
 
 pub(crate) fn acknowledge(
@@ -220,7 +217,7 @@ fn maintain_after_commit(conn: &Connection) {
         }
         Ok(())
     })() {
-        eprintln!("Node receipt maintenance failed: {error}");
+        diagnostic!("Node receipt maintenance failed: {error}");
     }
 }
 
@@ -282,15 +279,11 @@ mod tests {
         create_staged(&state, &id, 64)?;
         let (mut conn, _) = open_existing(&state, 64)?;
         let running = ExecutionId::new();
-        assert!(matches!(
-            reserve(&mut conn, running, 0)?,
-            Reservation::Reserved
-        ));
+        assert!(has_receipt_capacity(&conn)?);
+        insert_running(&conn, running, 0)?;
         let finished = ExecutionId::new();
-        assert!(matches!(
-            reserve(&mut conn, finished, now_ms())?,
-            Reservation::Reserved
-        ));
+        assert!(has_receipt_capacity(&conn)?);
+        insert_running(&conn, finished, now_ms())?;
         let deadline = now_ms().saturating_add(UNACKED_TTL_MS);
         while !pressure(&conn, 85)? {
             conn.execute(
@@ -299,10 +292,7 @@ mod tests {
                 params![ExecutionId::new().to_string(), "x".repeat(512), deadline],
             )?;
         }
-        assert!(matches!(
-            reserve(&mut conn, ExecutionId::new(), now_ms())?,
-            Reservation::Pressure
-        ));
+        assert!(!has_receipt_capacity(&conn)?);
         assert!(contains(&conn, running)?);
         conn.execute(
             "UPDATE execution_receipts SET acked_by_hub=1 WHERE state='unknown'",
@@ -313,10 +303,7 @@ mod tests {
         assert!(contains(&conn, running)?);
         assert!(!contains(&conn, finished)?);
         assert!(!pressure(&conn, 75)?);
-        assert!(matches!(
-            reserve(&mut conn, ExecutionId::new(), now_ms())?,
-            Reservation::Reserved
-        ));
+        assert!(has_receipt_capacity(&conn)?);
         Ok(())
     }
 }

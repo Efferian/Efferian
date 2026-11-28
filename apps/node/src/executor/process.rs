@@ -290,7 +290,7 @@ async fn terminate(handle: &mut ProcessHandle, grace: Duration, stop: &mut watch
         status = handle.terminate_group(grace) => status,
     };
     if result.is_err() && handle.terminate_group(Duration::ZERO).await.is_err() {
-        eprintln!("Could not confirm process-group cleanup");
+        diagnostic!("Could not confirm process-group cleanup");
     }
 }
 

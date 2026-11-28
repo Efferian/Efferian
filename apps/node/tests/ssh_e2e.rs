@@ -117,6 +117,22 @@ async fn production_bridge_actions_and_recovery() {
     .await;
     assert!(!mixed.status.success());
     assert!(String::from_utf8_lossy(&mixed.stderr).contains("non-certificate section"));
+    let indented = ca
+        .lines()
+        .map(|line| format!(" {line}\n"))
+        .collect::<String>();
+    fs::write(&ca_bundle, format!("{ca}{indented}")).unwrap();
+    let partial = support::enroll(
+        &node_state,
+        &ticket,
+        &proxy.url,
+        hub.id,
+        Some(&ca_bundle),
+        &[],
+    )
+    .await;
+    assert!(!partial.status.success());
+    assert!(String::from_utf8_lossy(&partial.stderr).contains("CA PEM boundaries"));
     fs::write(&ca_bundle, ca.replace('\n', "\r")).unwrap();
     let node_id = support::enrolled(
         support::enroll(
@@ -714,7 +730,17 @@ async fn verify_active_revocation(
             ),
             node_id
         );
-        let mut node = support::start_node(fixture, work, ssh_root, Some(&proxy.ca));
+        let mut command = support::node_command(fixture, work, ssh_root, Some(&proxy.ca));
+        if matches!(route, RevocationRoute::WebSocket) {
+            // Revocation must stop active work even when diagnostics cannot be written.
+            command.stderr(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            );
+        }
+        let mut node = command.spawn().unwrap();
         hub.live(node_id, "ready").await;
         fs::remove_file(work.join("long-started")).unwrap();
         let process_execution = start(hub, invocation("run-long")).await;
@@ -793,13 +819,16 @@ async fn verify_active_revocation(
             .await
             .unwrap()
             .unwrap();
-        assert!(!exit.success());
-        let diagnostic = match route {
-            RevocationRoute::WebSocket => "Node bridge received Close 4003",
-            RevocationRoute::HttpUnauthorized => "Node bridge credential rejected (HTTP 401)",
-            RevocationRoute::HttpManagerDisabled => "Node bridge credential rejected (HTTP 403)",
-        };
-        wait_for_node_log(fixture, diagnostic).await;
+        assert_eq!(exit.code(), Some(1));
+        match route {
+            RevocationRoute::WebSocket => {}
+            RevocationRoute::HttpUnauthorized => {
+                wait_for_node_log(fixture, "Node bridge credential rejected (HTTP 401)").await
+            }
+            RevocationRoute::HttpManagerDisabled => {
+                wait_for_node_log(fixture, "Node bridge credential rejected (HTTP 403)").await
+            }
+        }
         assert!(
             !Command::new("kill")
                 .args(["-0", &pid])
@@ -847,6 +876,15 @@ async fn node_storage_pressure_reports_volatile_failures_without_persisting_rece
     hub.publish(vec![
         hub.tool("echo", node, shell(&work, "printf 'after-pressure'"))
             .await,
+        hub.tool(
+            "script",
+            node,
+            json!({
+                "kind":"script", "interpreter":"/bin/sh", "cwd":work, "args":[], "env":{},
+                "code":"printf after-pressure"
+            }),
+        )
+        .await,
     ])
     .await;
     let conn = rusqlite::Connection::open(state.join("node.sqlite3")).unwrap();
@@ -867,8 +905,12 @@ async fn node_storage_pressure_reports_volatile_failures_without_persisting_rece
             rusqlite::params![format!("fixture-pressure-{}", efferian_protocol::ExecutionId::new()), "x".repeat(512)],
         ).unwrap();
     }
-    for _ in 0..9 {
-        let id = start(&hub, invocation("echo")).await;
+    // A missing scripts directory makes any attempt to stage the script observable.
+    let scripts = state.join("ephemeral/scripts");
+    let saved = state.join("ephemeral/scripts.saved");
+    fs::rename(&scripts, &saved).unwrap();
+    for name in ["echo", "script"].into_iter().cycle().take(9) {
+        let id = start(&hub, invocation(name)).await;
         let failed = hub.result(&id).await;
         assert_eq!(
             failed["summary"]["error_code"], "node_storage_pressure",
@@ -883,6 +925,8 @@ async fn node_storage_pressure_reports_volatile_failures_without_persisting_rece
     )
     .unwrap();
     drop(conn);
+    fs::rename(saved, scripts).unwrap();
+    assert_result(&hub, "script", "after-pressure").await;
     assert_result(&hub, "echo", "after-pressure").await;
     assert!(support::stop(&mut child, "TERM").await.success());
 }

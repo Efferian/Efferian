@@ -398,26 +398,8 @@ fn add_ca_certificates(roots: &mut RootCertStore, pem: &[u8]) -> Result<(), Clie
     if pem.len() > MAX_PEM_BYTES {
         return Err(ClientError::InvalidCaBundle);
     }
-    let mut in_certificate = false;
-    let mut boundaries = 0;
-    for line in pem.split(|byte| matches!(*byte, b'\n' | b'\r')) {
-        let line = line.trim_ascii();
-        if line.starts_with(b"-----BEGIN ") {
-            if in_certificate || line != b"-----BEGIN CERTIFICATE-----" {
-                return Err(ClientError::InvalidCaBundle);
-            }
-            in_certificate = true;
-        } else if line.starts_with(b"-----END ") {
-            if !in_certificate || line != b"-----END CERTIFICATE-----" {
-                return Err(ClientError::InvalidCaBundle);
-            }
-            in_certificate = false;
-            boundaries += 1;
-        }
-    }
-    if in_certificate || boundaries == 0 {
-        return Err(ClientError::InvalidCaBundle);
-    }
+    let boundaries =
+        efferian_protocol::ca_certificate_count(pem).map_err(|_| ClientError::InvalidCaBundle)?;
     let mut count = 0;
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
         let (kind, der) = section.map_err(|_| ClientError::InvalidCaBundle)?;
@@ -429,7 +411,7 @@ fn add_ca_certificates(roots: &mut RootCertStore, pem: &[u8]) -> Result<(), Clie
             .map_err(|_| ClientError::InvalidCaBundle)?;
         count += 1;
     }
-    if count != boundaries {
+    if count == 0 || count != boundaries {
         return Err(ClientError::InvalidCaBundle);
     }
     Ok(())

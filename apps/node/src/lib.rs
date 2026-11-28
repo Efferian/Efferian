@@ -1,4 +1,12 @@
 //! The Node operator commands and local state.
+// Losing the diagnostic stream must not interrupt cleanup or reconnection.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod config;
 mod daemon;
 mod executor;

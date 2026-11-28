@@ -25,7 +25,7 @@ use crate::{
     executor::{Completed, Executor, Stop, deadline},
     hub::Hub,
     now_ms, read_token,
-    storage::{self, LockedState, Reservation, Store},
+    storage::{self, LockedState, Store},
 };
 
 use link::{End, Link};
@@ -154,7 +154,7 @@ impl<'a> Runtime<'a> {
                 None => return self.stop_offline(&control).await,
                 Some(Err(Error::Revoked)) => return self.revoke(&control).await,
                 Some(Err(error)) => {
-                    eprintln!("Node bridge connection: {error}");
+                    diagnostic!("Node bridge connection: {error}");
                     if self.backoff(backoff, &mut stop).await {
                         return self.stop_offline(&control).await;
                     }
@@ -260,12 +260,12 @@ impl<'a> Runtime<'a> {
             || hello.node_id != hub.identity().node_id
             || hello.session_epoch == 0
         {
-            eprintln!("Bridge HelloAck does not match the enrolled Node identity");
+            diagnostic!("Bridge HelloAck does not match the enrolled Node identity");
             return SessionEnd::Reconnect;
         }
         let current = hello.session_epoch;
         if let Err(error) = self.expire_pending(now_ms()).await {
-            eprintln!("Node receipt expiry failed: {error}");
+            diagnostic!("Node receipt expiry failed: {error}");
             return link.outcome().unwrap_or(End::Reconnect).into();
         }
         // Only this loop mutates active and pending. The jobs can finish
@@ -277,7 +277,7 @@ impl<'a> Runtime<'a> {
         let recovered = match self.store.call(|conn| storage::recovered_count(conn)).await {
             Ok(count) => count,
             Err(error) => {
-                eprintln!("Node roster read failed: {error}");
+                diagnostic!("Node roster read failed: {error}");
                 return SessionEnd::Reconnect;
             }
         };
@@ -310,7 +310,7 @@ impl<'a> Runtime<'a> {
                 return end.into();
             }
             if let Err(error) = self.pump(link, epoch, window).await {
-                eprintln!("Node receipt delivery failed: {error}");
+                diagnostic!("Node receipt delivery failed: {error}");
                 return link.outcome().unwrap_or(End::Reconnect).into();
             }
             let until = window.next_deadline();
@@ -319,7 +319,7 @@ impl<'a> Runtime<'a> {
                 end = Link::ended(&mut end) => return end.into(),
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
-                        eprintln!("Node ReceiptAck timed out for execution {id}");
+                        diagnostic!("Node ReceiptAck timed out for execution {id}");
                     }
                     return SessionEnd::Reconnect;
                 }
@@ -330,7 +330,7 @@ impl<'a> Runtime<'a> {
                         return SessionEnd::Reconnect;
                     }
                     if let Err(error) = self.handle(link, epoch, window, received.frame.message, control).await {
-                        eprintln!("Node bridge input could not be applied: {error}");
+                        diagnostic!("Node bridge input could not be applied: {error}");
                         return link.outcome().unwrap_or(End::Reconnect).into();
                     }
                 }
@@ -400,21 +400,27 @@ impl<'a> Runtime<'a> {
         {
             return self.reject(id, error_codes::NODE_BUSY);
         }
+        match self
+            .store
+            .call(|conn| storage::has_receipt_capacity(conn))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return self.reject(id, error_codes::NODE_STORAGE_PRESSURE),
+            Err(_) => return self.reject(id, error_codes::NODE_STORAGE_ERROR),
+        }
         let prepared = match self.executor.prepare(request) {
             Ok(prepared) => prepared,
             Err(code) => return self.reject(id, code),
         };
         let started_at_ms = now_ms();
-        match self
+        if self
             .store
-            .call(move |conn| storage::reserve(conn, id, started_at_ms))
+            .call(move |conn| storage::insert_running(conn, id, started_at_ms))
             .await
+            .is_err()
         {
-            Ok(Reservation::Reserved) => {}
-            Ok(Reservation::Pressure) => {
-                return self.reject(id, error_codes::NODE_STORAGE_PRESSURE);
-            }
-            Err(_) => return self.reject(id, error_codes::NODE_STORAGE_ERROR),
+            return self.reject(id, error_codes::NODE_STORAGE_ERROR);
         }
         if let Err(error) = ack_execute(link, epoch, id, started_at_ms) {
             self.pending.insert(
@@ -460,16 +466,16 @@ impl<'a> Runtime<'a> {
                     );
                 }
             }
-            Err(error) => eprintln!("Node action task stopped: {error}"),
+            Err(error) => diagnostic!("Node action task stopped: {error}"),
         }
     }
 
     async fn collect(&mut self) {
         if let Err(error) = self.expire_pending(now_ms()).await {
-            eprintln!("Node receipt expiry failed: {error}");
+            diagnostic!("Node receipt expiry failed: {error}");
         }
         if let Err(error) = self.store.call(|conn| storage::collect(conn)).await {
-            eprintln!("Node receipt GC failed: {error}");
+            diagnostic!("Node receipt GC failed: {error}");
         }
     }
 
@@ -619,7 +625,7 @@ impl<'a> Runtime<'a> {
             result = tokio::time::timeout(SHUTDOWN_FLUSH, self.flush(&mut link, epoch, &mut window)) => Some(result),
         };
         if let Some(Ok(Err(error))) = flushed {
-            eprintln!("Node shutdown receipt flush stopped: {error}");
+            diagnostic!("Node shutdown receipt flush stopped: {error}");
         }
         if link.outcome().is_none() {
             link.close(CloseCode::Away).await;
@@ -627,7 +633,7 @@ impl<'a> Runtime<'a> {
         let outcome = link.outcome();
         drop(link);
         if let Err(error) = self.persist_acks(&mut window).await {
-            eprintln!("Node shutdown receipt metadata could not be saved: {error}");
+            diagnostic!("Node shutdown receipt metadata could not be saved: {error}");
         }
         if outcome == Some(End::Revoked) {
             return Err(Error::Revoked);

@@ -195,14 +195,8 @@ async fn roster_recovers_automatically_after_durable_and_volatile_orphans_expire
     let past = now.saturating_sub(storage::UNACKED_TTL_MS + 1);
     store
         .call(move |conn| {
-            assert!(matches!(
-                storage::reserve(conn, active, past)?,
-                Reservation::Reserved
-            ));
-            assert!(matches!(
-                storage::reserve(conn, durable, past)?,
-                Reservation::Reserved
-            ));
+            storage::insert_running(conn, active, past)?;
+            storage::insert_running(conn, durable, past)?;
             Ok(())
         })
         .await?;
@@ -257,10 +251,7 @@ async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> Tes
     let expiry = now_ms() + 15_000;
     store
         .call(move |conn| {
-            assert!(
-                storage::reserve(conn, orphan, expiry - storage::UNACKED_TTL_MS)?
-                    == Reservation::Reserved
-            );
+            storage::insert_running(conn, orphan, expiry - storage::UNACKED_TTL_MS)?;
             Ok(())
         })
         .await?;
@@ -713,10 +704,7 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
         let started = now_ms();
         store
             .call(move |conn| {
-                assert!(matches!(
-                    storage::reserve(conn, id, started)?,
-                    Reservation::Reserved
-                ));
+                storage::insert_running(conn, id, started)?;
                 Ok(())
             })
             .await?;

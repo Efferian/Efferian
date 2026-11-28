@@ -68,6 +68,9 @@ impl Link {
                 stop.send_replace(Stop::Revoked);
             }
             ended.send_replace(Some(end));
+            if end == End::Revoked {
+                diagnostic!("Node bridge received Close 4003");
+            }
             if let Some(code) = code {
                 close_from_reader.send_replace(Some(code));
             }
@@ -146,9 +149,6 @@ async fn read(
                 let revoked = frame
                     .as_ref()
                     .is_some_and(|frame| u16::from(frame.code) == BRIDGE_CLOSE_NODE_REVOKED);
-                if revoked {
-                    eprintln!("Node bridge received Close 4003");
-                }
                 return (
                     if revoked {
                         End::Revoked

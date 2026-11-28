@@ -17,9 +17,10 @@ use crate::{
 /// plaintext localhost must also ensure that its DNS answers are loopback.
 pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, ValidationError> {
     let invalid = ValidationError::InvalidField("Hub base URL");
-    let (_, location) = raw.split_once("://").ok_or(invalid)?;
+    let (scheme, location) = raw.split_once("://").ok_or(invalid)?;
     let authority = location.split('/').next().ok_or(invalid)?;
-    if authority.is_empty()
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
         || authority.contains(['@', '%'])
         || location.contains("//")
         || raw.contains(['?', '#', '\\'])
@@ -40,6 +41,32 @@ pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, V
         url.path_segments_mut().map_err(|_| invalid)?.pop_if_empty();
     }
     Ok(url)
+}
+
+/// Count the certificate sections declared by a Hub trust bundle. Callers must
+/// decode and load exactly this many certificates, and require at least one.
+pub fn ca_certificate_count(pem: &[u8]) -> Result<usize, ValidationError> {
+    let mut in_certificate = false;
+    let mut boundaries = 0;
+    for line in pem.split(|byte| matches!(*byte, b'\n' | b'\r')) {
+        let line = line.trim_ascii();
+        if line.starts_with(b"-----BEGIN ") {
+            if in_certificate || line != b"-----BEGIN CERTIFICATE-----" {
+                return Err(ValidationError::InvalidField("CA PEM boundaries"));
+            }
+            in_certificate = true;
+        } else if line.starts_with(b"-----END ") {
+            if !in_certificate || line != b"-----END CERTIFICATE-----" {
+                return Err(ValidationError::InvalidField("CA PEM boundaries"));
+            }
+            in_certificate = false;
+            boundaries += 1;
+        }
+    }
+    if in_certificate {
+        return Err(ValidationError::InvalidField("CA PEM boundaries"));
+    }
+    Ok(boundaries)
 }
 
 /// Classify the Hub host without resolving DNS.

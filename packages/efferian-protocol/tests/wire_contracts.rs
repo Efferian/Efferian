@@ -797,6 +797,7 @@ fn hub_base_url_and_ssh_paths_use_the_same_literal_policy_on_both_sides() -> Res
     }
     assert!(parse_hub_base_url("http://hub.example/subpath", true).is_ok());
     for url in [
+        "https:hub.example/path://tail",
         "http://hub.example",
         "http://[::ffff:192.0.2.1]:8080",
         "http://127.0.0.1:0",

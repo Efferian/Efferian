@@ -1,4 +1,7 @@
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+};
 
 use clap::Parser;
 use efferian_node::Cli;
@@ -9,13 +12,16 @@ async fn main() -> ExitCode {
         .install_default()
         .is_err()
     {
-        eprintln!("a TLS provider was already installed at startup");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "a TLS provider was already installed at startup"
+        );
         return ExitCode::FAILURE;
     }
     match efferian_node::run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("efferian-node: {error}");
+            let _ = writeln!(io::stderr().lock(), "efferian-node: {error}");
             ExitCode::FAILURE
         }
     }
