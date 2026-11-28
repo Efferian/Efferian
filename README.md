@@ -49,6 +49,10 @@ The default listener is `127.0.0.1:8080`. See the operator guide for configurati
 
 The Hub serves a versioned tool catalog, profile publishing, execution state, and an NDJSON event feed. The checked-in OpenAPI 3.1 snapshot is generated from the Hub's router and verified by `make check`. [Hub OpenAPI contract](contracts/openapi-hub.json)
 
+## Use the CLI or Rust SDK
+
+Use `efferian` to sign in to a Hub, manage contexts, apply a YAML catalog, invoke tools, and follow events. For Rust integrations, `efferian-client` provides typed access to the Hub API with an independent TLS configuration. [CLI and SDK guide](docs/client-cli.md)
+
 ## Hub storage
 
 The Hub storage module owns a single `hub.sqlite3` writer under the `hub.lock` sidecar. The database uses WAL, full synchronous commits by default and eight read-only connections for snapshots. State changes and their outbox events commit together. Live subscribers also receive a dedicated revocation feed and must invalidate cached permissions if it reports a gap or closes.

@@ -484,21 +484,43 @@ dependencies = [
 name = "efferian-cli"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "efferian-client",
  "efferian-platform",
  "efferian-protocol",
+ "libc",
  "rustls",
+ "serde",
  "serde-saphyr",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "efferian-client"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "efferian-protocol",
+ "futures-util",
+ "jsonschema",
  "reqwest",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

@@ -8,10 +8,11 @@ use crate::{
     AccountId, AccountKind, AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding,
     ExecuteReqPayload, ExecutionId, HttpBodyBinding, HttpMethod, MAX_RESOLVED_ACTION_BYTES, NodeId,
     ResolvedAction, SecretString, ToolKind, UpstreamAccountMode, UpstreamId, ValidationError,
-    action::{validate_runtime_limits, validate_ssh_fields},
+    action::{validate_runtime_limits, validate_runtime_structure, validate_ssh_fields},
     binding::copy_text,
     compute_input_schema_sha256,
     validate::*,
+    validate_egress_url_syntax,
     wire::{BoundedJsonError, bounded_json_len, strict_struct},
 };
 
@@ -251,7 +252,29 @@ impl ToolDefinition {
         upstream_hard_timeout_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<(), ValidationError> {
+        let max_runtime_ms = if self.kind() == ToolKind::UpstreamRef {
+            max_runtime_ms.min(upstream_hard_timeout_ms)
+        } else {
+            max_runtime_ms
+        };
+        self.validate_authored(Some((max_runtime_ms, policy)))
+    }
+
+    /// Check an authored definition's policy-independent requirements. The Hub
+    /// checks its runtime limits and egress policy when accepting the definition.
+    pub fn validate_structure(&self) -> Result<(), ValidationError> {
+        self.validate_authored(None)
+    }
+
+    fn validate_authored(
+        &self,
+        limits: Option<(u64, &EgressPolicy)>,
+    ) -> Result<(), ValidationError> {
         validate_definition_size(self)?;
+        let check_runtime = |runtime, output| match limits {
+            Some((max_runtime, _)) => validate_runtime_limits(runtime, max_runtime, output),
+            None => validate_runtime_structure(runtime, output),
+        };
 
         if let ToolSpec::UpstreamRef {
             upstream_tool_name,
@@ -261,7 +284,7 @@ impl ToolDefinition {
             ..
         } = &self.spec
         {
-            validate_runtime_limits(*runtime_ms, max_runtime_ms.min(upstream_hard_timeout_ms), 0)?;
+            check_runtime(*runtime_ms, 0)?;
             if self.input_schema.is_some() {
                 return Err(ValidationError::InvalidField(
                     "authored upstream input schema",
@@ -293,9 +316,8 @@ impl ToolDefinition {
                 .as_ref()
                 .ok_or(ValidationError::InvalidField("input schema"))?,
         )?;
-        validate_runtime_limits(
+        check_runtime(
             self.spec.runtime_ms(),
-            max_runtime_ms,
             self.spec.max_output_bytes().unwrap_or_default(),
         )?;
         if let Some(selector) = self.spec.target_selector() {
@@ -334,7 +356,14 @@ impl ToolDefinition {
                 account_id,
                 ..
             } => {
-                validate_http_base_url(base_url, policy, account_id.is_some())?;
+                match limits {
+                    Some((_, policy)) => {
+                        validate_http_base_url(base_url, policy, account_id.is_some())?;
+                    }
+                    None => {
+                        check_http_base_url(validate_egress_url_syntax(base_url)?)?;
+                    }
+                }
                 validate_http_headers_no_auth_collision(headers, None)?;
                 for segment in path_segments {
                     segment.validate_literal(validate_http_path_segment)?;

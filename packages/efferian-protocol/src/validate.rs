@@ -19,6 +19,10 @@ pub fn validate_http_base_url(
     has_account: bool,
 ) -> Result<Url, ValidationError> {
     let url = validate_egress_url(raw, policy, http_egress_mode(has_account))?;
+    check_http_base_url(url)
+}
+
+pub(crate) fn check_http_base_url(url: Url) -> Result<Url, ValidationError> {
     if url.query().is_some() {
         return Err(ValidationError::InvalidField("HTTP base URL query"));
     }
@@ -416,6 +420,7 @@ pub fn validate_node_tag(tag: &str) -> Result<(), ValidationError> {
 
 pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
     if !(1..=128).contains(&name.len())
+        || matches!(name, "." | "..")
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))

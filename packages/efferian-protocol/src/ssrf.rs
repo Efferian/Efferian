@@ -199,6 +199,29 @@ pub fn validate_egress_url(
     policy: &EgressPolicy,
     mode: EgressUrlMode,
 ) -> Result<Url, SsrfError> {
+    let (url, literal) = parse_egress_url(raw)?;
+    if let Some(ip) = literal
+        && !is_allowed_egress_ip(ip, policy)
+    {
+        return Err(SsrfError::DisallowedIp(ip));
+    }
+    if mode == EgressUrlMode::RequireHttpsByDefault
+        && url.scheme() == "http"
+        && !policy.allow_insecure_http_egress
+        && !literal.is_some_and(|ip| ip.is_loopback())
+    {
+        return Err(SsrfError::InsecureHttpForbidden);
+    }
+    Ok(url)
+}
+
+/// Check URL syntax for authored configuration before the deployment's egress
+/// policy is known. Outbound transports must still use `validate_egress_url`.
+pub fn validate_egress_url_syntax(raw: &str) -> Result<Url, SsrfError> {
+    parse_egress_url(raw).map(|(url, _)| url)
+}
+
+fn parse_egress_url(raw: &str) -> Result<(Url, Option<IpAddr>), SsrfError> {
     if raw.is_empty() || raw.trim() != raw || raw.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(SsrfError::InvalidUrl);
     }
@@ -248,19 +271,7 @@ pub fn validate_egress_url(
             None
         }
     };
-    if let Some(ip) = literal
-        && !is_allowed_egress_ip(ip, policy)
-    {
-        return Err(SsrfError::DisallowedIp(ip));
-    }
-    if mode == EgressUrlMode::RequireHttpsByDefault
-        && url.scheme() == "http"
-        && !policy.allow_insecure_http_egress
-        && !literal.is_some_and(|ip| ip.is_loopback())
-    {
-        return Err(SsrfError::InsecureHttpForbidden);
-    }
-    Ok(url)
+    Ok((url, literal))
 }
 
 #[cfg(test)]

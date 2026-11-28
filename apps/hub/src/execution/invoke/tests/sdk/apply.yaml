@@ -1,0 +1,71 @@
+principals:
+  - name: worker
+    kind: agent
+    owner: first-member
+    managed_by: null
+  - {name: first-member, kind: member}
+  - {name: second-member, kind: member}
+upstreams:
+  - slug: remote
+    url: https://example.com/mcp
+    discover_account: {slug: remote-auth, visibility: shared}
+  - {slug: empty-cache, url: "https://example.com/empty"}
+accounts:
+  - slug: remote-auth
+    visibility: shared
+    upstream: remote
+    secret:
+      kind: http_auth
+      auth: {kind: bearer, token: "file:shared-bearer"}
+  - slug: web-auth
+    visibility: shared
+    secret:
+      kind: http_auth
+      auth: {kind: bearer, token: "file:shared-bearer"}
+account_bindings:
+  - principal: worker
+    upstream: remote
+    account: {slug: remote-auth, visibility: shared}
+tools:
+  - slug: shared-echo
+    spec:
+      kind: upstream_ref
+      upstream: remote
+      upstream_tool_name: echo
+      account_mode: shared_account
+      shared_account: remote-auth
+      runtime_ms: 1000
+  - slug: personal-echo
+    spec:
+      kind: upstream_ref
+      upstream: remote
+      upstream_tool_name: echo
+      account_mode: caller_bound
+      runtime_ms: 1000
+  - slug: web
+    description: Read a page from the build Node.
+    input_schema: {type: object}
+    spec:
+      kind: http
+      method: GET
+      base_url: https://example.com
+      path_segments: [{kind: literal, value: docs}]
+      query: {}
+      headers: {}
+      account: web-auth
+      target_selector: {kind: tag, tag: lab}
+      runtime_ms: 1000
+      max_output_bytes: 1024
+profiles:
+  - slug: jobs
+    discovery_mode: full
+    bindings:
+      - {public_name: z-external-current, tool: external}
+      - {public_name: a-external-pinned, tool: external, tool_version: 1}
+      - {public_name: shared, tool: shared-echo}
+      - {public_name: personal, tool: personal-echo}
+      - {public_name: web, tool: web}
+grants:
+  - {principal: worker, capability: invoke, scope: {scope_kind: profile, profile: jobs}}
+  - {principal: first-member, capability: invoke, scope: {scope_kind: profile, profile: jobs}}
+  - {principal: second-member, capability: invoke, scope: {scope_kind: profile, profile: jobs}}
