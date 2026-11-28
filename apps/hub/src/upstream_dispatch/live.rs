@@ -84,7 +84,7 @@ impl LiveUpstreamDispatcher {
     async fn invoke_call(
         &self,
         request: InvokeUpstream,
-        cancellation: UpstreamCancellation,
+        mut cancellation: UpstreamCancellation,
     ) -> Result<(CallToolResult, usize), Failure> {
         if cancellation.is_cancelled() {
             return Err(Failure::Unavailable);
@@ -104,7 +104,12 @@ impl LiveUpstreamDispatcher {
             authorization: BootstrapAuthorization::Invoke(Arc::clone(&permit)),
         })?;
         // A bootstrap timeout precedes the first tool POST and has no tool effect.
-        let peer = lease.peer().await.map_err(|error| match error {
+        let peer = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(Failure::Unavailable),
+            result = lease.peer() => result,
+        }
+        .map_err(|error| match error {
             Failure::TimedOut => Failure::Unavailable,
             other => other,
         })?;
@@ -113,16 +118,31 @@ impl LiveUpstreamDispatcher {
             lease,
             peer.clone(),
             Arc::clone(&self.in_flight),
-            Some((permit, cancellation)),
+            Some((permit, cancellation.clone())),
             request.mcp_headers,
         );
         let mut call = CallToolRequest::new(
             CallToolRequestParams::new(request.tool_name).with_arguments(request.arguments),
         );
         call.extensions.insert(Arc::clone(&tracker));
-        let response = self
-            .request(&tracker, &peer, ClientRequest::CallToolRequest(call))
-            .await?;
+        let reply = self.request(&tracker, &peer, ClientRequest::CallToolRequest(call));
+        tokio::pin!(reply);
+        let response = tokio::select! {
+            biased;
+            result = &mut reply => result?,
+            () = cancellation.cancelled() => {
+                if cancellation.is_execution_cancelled() {
+                    self.in_flight.cancel_once(request.execution_id);
+                    return Err(Failure::Unavailable);
+                }
+                // The transport validated a complete reply. The SDK may still
+                // be delivering it to this request through its service queue.
+                if !tracker.completed() {
+                    return Err(Failure::Unavailable);
+                }
+                reply.await?
+            }
+        };
         let ServerResult::CallToolResult(result) = response else {
             return Err(Failure::InvalidResponse);
         };
@@ -247,21 +267,10 @@ impl UpstreamDispatcher for LiveUpstreamDispatcher {
     fn invoke(
         &self,
         request: InvokeUpstream,
-        mut cancellation: UpstreamCancellation,
+        cancellation: UpstreamCancellation,
     ) -> DispatchFuture<'_, Result<Bytes, Failure>> {
         Box::pin(async move {
-            let id = request.execution_id;
-            let dispatch_cancellation = cancellation.clone();
-            let (result, response_bytes) = tokio::select! {
-                biased;
-                result = self.invoke_call(request, dispatch_cancellation) => result?,
-                () = cancellation.cancelled() => {
-                    if cancellation.is_execution_cancelled() {
-                        self.in_flight.cancel_once(id);
-                    }
-                    return Err(Failure::Unavailable);
-                }
-            };
+            let (result, response_bytes) = self.invoke_call(request, cancellation).await?;
             // The peer has replied. Graceful shutdown can now drain this
             // execution through serialization, sealing and the terminal CAS.
             let serialize = move || {
@@ -302,11 +311,9 @@ impl UpstreamDispatcher for LiveUpstreamDispatcher {
         self.policy.invalidations.fetch_add(1, Ordering::Release);
     }
 
-    fn shutdown(&self) -> DispatchFuture<'_, ()> {
-        Box::pin(async {
-            self.in_flight.stop();
-            self.pool.shutdown().await;
-        })
+    fn shutdown(&self, deadline: tokio::time::Instant) -> DispatchFuture<'_, ()> {
+        self.in_flight.stop();
+        Box::pin(self.pool.shutdown(deadline))
     }
 }
 

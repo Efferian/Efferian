@@ -492,6 +492,8 @@ impl Client {
                 return Err(invalid());
             }
             resume.tracker.received(raw.len());
+            #[cfg(test)]
+            resume.tracker.pause_after_wire_reply().await;
         } else {
             // A single JSON body is complete; only SSE can carry more frames.
             if !matches!(

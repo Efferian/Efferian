@@ -113,7 +113,7 @@ impl UpstreamDispatcher for UpstreamFixture {
         })
     }
 
-    fn shutdown(&self) -> DispatchFuture<'_, ()> {
+    fn shutdown(&self, _deadline: tokio::time::Instant) -> DispatchFuture<'_, ()> {
         Box::pin(async { eprintln!("fixture upstream shutdown") })
     }
 }

@@ -28,14 +28,7 @@ async fn nonwaiting_get_and_terminal_replay_observe_expiry_during_result_open() 
              "principal_id":fixture.hub.admin_id,"label":"short-lived","expires_at_ms":expiry
         }))).await?;
         assert_eq!(status, StatusCode::CREATED);
-        let gate = Arc::new(tokio::sync::Barrier::new(2));
-        *fixture
-            .hub
-            .state
-            .vault
-            .before_result_open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate.clone());
+        let gate = fixture.hub.state.vault.before_result_open.arm();
         let response = tokio::spawn(
             fixture
                 .call(minted["token"].as_str().ok_or("missing token")?, tool, args)
@@ -43,11 +36,53 @@ async fn nonwaiting_get_and_terminal_replay_observe_expiry_during_result_open() 
         );
         tokio::time::timeout(Duration::from_secs(5), gate.wait()).await?;
         fixture.hub.clock.set(expiry);
-        gate.wait().await;
+        tokio::time::timeout(Duration::from_secs(3), gate.wait()).await?;
         let reply: Value = response.await??.json().await?;
         assert_eq!(reply["error"]["code"], -32001, "{reply}");
         assert!(reply.get("result").is_none());
     }
+    assert_eq!(fixture.peer.requests("tools/call").len(), 1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_preserves_a_validated_reply_queued_for_sdk_delivery() -> TestResult {
+    let fixture = Fixture::start(true, "none").await?;
+    let gate = fixture.hub.state.execution.after_wire_reply.arm();
+    let started = fixture
+        .call_json(
+            &fixture.hub.admin_token,
+            "efferian_invoke",
+            json!({"handle":"remote", "wait_ms":0}),
+        )
+        .await?;
+    let id = started["result"]["structuredContent"]["execution_id"]
+        .as_str()
+        .ok_or("missing execution id")?;
+    tokio::time::timeout(Duration::from_secs(3), gate.wait()).await?;
+    fixture.hub.state.execution.stop();
+    {
+        let cleanup = crate::cli::cleanup_dispatchers(&fixture.hub.state, true);
+        tokio::pin!(cleanup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut cleanup)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(3), gate.wait()).await?;
+        cleanup.await.map_err(|error| error.to_string())?;
+    }
+    let (_, view) = fixture
+        .hub
+        .request_admin(
+            Method::GET,
+            &format!("/v1/executions/{id}?sensitive=true"),
+            None,
+        )
+        .await?;
+    assert_eq!(view["state"], "succeeded", "{view}");
+    assert_eq!(view["result"]["result"]["content"][0]["data"], PNG);
     assert_eq!(fixture.peer.requests("tools/call").len(), 1);
     fixture.close().await;
     Ok(())
@@ -95,6 +130,10 @@ async fn abandoned_discovery_releases_the_only_slot_on_either_side_of_handoff() 
 async fn poll_budget_expires_while_waiter_registration_is_queued() -> TestResult {
     let fixture = Fixture::start(true, "none").await?;
     let token = &fixture.hub.admin_token;
+    let completed = fixture.call_json(token, "remote", json!({})).await?;
+    let completed_id = completed["result"]["_meta"]["efferian/execution_id"]
+        .as_str()
+        .ok_or("missing terminal execution")?;
     let started = fixture
         .call_json(
             token,
@@ -105,7 +144,7 @@ async fn poll_budget_expires_while_waiter_registration_is_queued() -> TestResult
         )
         .await?;
     let id = &started["result"]["structuredContent"]["execution_id"];
-    fixture.peer.seen("tools/call", 1).await?;
+    fixture.peer.seen("tools/call", 2).await?;
     let storage = fixture.hub.state.storage.clone();
     let (entered, ready) = tokio::sync::oneshot::channel();
     let (release, blocked) = tokio::sync::oneshot::channel::<()>();
@@ -119,6 +158,21 @@ async fn poll_budget_expires_while_waiter_registration_is_queued() -> TestResult
             .await
     });
     ready.await?;
+    // The normal 20-second GET of a finished row must complete from a reader
+    // while the writer remains blocked and without consuming a wait slot.
+    let done = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.call_json(
+            token,
+            "efferian_execution_get",
+            json!({"execution_id":completed_id}),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        done["result"]["structuredContent"]["state"], "succeeded",
+        "{done}"
+    );
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         fixture.call_json(

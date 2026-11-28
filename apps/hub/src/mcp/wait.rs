@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution::{
     invoke::AdmittedExecution,
-    state::{ExecutionDetail, ReadViewError, Sensitive, read_view, render_detail},
+    state::{ExecutionDetail, ExecutionView, ReadViewError, Sensitive, read_view, render_detail},
 };
 use crate::http::{ApiError, AppState};
 use crate::storage::{
@@ -31,22 +31,16 @@ pub(super) async fn execution_detail(
     sensitive: Sensitive,
     admission: Option<AdmittedExecution>,
 ) -> Result<ExecutionDetail, ToolFailure> {
-    let mut access = wait_for_result(state, route, ctx, id, wait_ms, admission).await?;
-    access.drain(state, route, &ctx.ct).await?;
-    let result = tokio::select! {
-        biased;
-        () = ctx.ct.cancelled() => return Err(disconnected()),
-        result = read_view(state, route.caller.clone(), id, sensitive, Some(route.target)) => result,
-    };
-    access.drain(state, route, &ctx.ct).await?;
-    let (_, view) = result.map_err(|error| {
-        if wait_ms > 0 {
-            view_failure(error)
-        } else {
-            ApiError::from(error).into()
+    let (mut access, ready) =
+        wait_for_result(state, route, ctx, id, wait_ms, sensitive, admission).await?;
+    let view = match ready {
+        Some(view) => view,
+        None => {
+            access
+                .view(state, route, ctx, id, sensitive, wait_ms > 0)
+                .await?
         }
-    })?;
-    access.version = access.version.max(view.route_version.ok_or_else(internal)?);
+    };
     let detail = tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
@@ -62,8 +56,9 @@ async fn wait_for_result(
     ctx: &Context,
     id: ExecutionId,
     wait_ms: u64,
+    sensitive: Sensitive,
     admission: Option<AdmittedExecution>,
-) -> Result<Watch, ToolFailure> {
+) -> Result<(Watch, Option<ExecutionView>), ToolFailure> {
     let start = Instant::now();
     let (mut access, receiver) = match admission {
         Some(admitted) => (
@@ -89,24 +84,39 @@ async fn wait_for_result(
         ),
     };
     if wait_ms == 0 {
-        return Ok(access);
+        return Ok((access, None));
     }
-    let Some(_permit) = state.execution.reserve_waiter(route.caller.0.principal_id) else {
-        return Ok(access);
-    };
     let wait_ms = access.expires_at_ms.map_or(wait_ms, |expiry| {
         wait_ms.min(expiry.saturating_sub(state.clock.wall_now_ms()).max(0) as u64)
     });
     let mut shutdown = state.execution.shutdown_receiver();
     // Registration, snapshots and progress delivery all spend the same budget.
-    tokio::select! {
+    let ready = tokio::select! {
         biased;
         () = ctx.ct.cancelled() => return Err(disconnected()),
-        _ = shutdown.wait_for(|&stopping| stopping) => {}
-        () = tokio::time::sleep_until(start + Duration::from_millis(wait_ms)) => {}
-        result = observe(state, route, ctx, id, receiver, &mut access, start) => result?,
-    }
-    Ok(access)
+        _ = shutdown.wait_for(|&stopping| stopping) => None,
+        () = tokio::time::sleep_until(start + Duration::from_millis(wait_ms)) => None,
+        result = async {
+            let view = access.view(state, route, ctx, id, sensitive, true).await?;
+            if view.is_terminal() {
+                return Ok(Some(view));
+            }
+            let Some(_permit) = state.execution.reserve_waiter(route.caller.0.principal_id) else {
+                return Ok(Some(view));
+            };
+            let receiver = match receiver {
+                Some(receiver) => receiver,
+                None => match state.storage.subscribe_waiter(id).await {
+                    Ok(Some(receiver)) => receiver,
+                    Ok(None) | Err(StorageError::Overloaded) => return Ok(None),
+                    Err(error) => return Err(ApiError::from(error).into()),
+                },
+            };
+            observe(state, route, ctx, id, receiver, &mut access, start).await?;
+            Ok::<_, ToolFailure>(None)
+        } => result?,
+    };
+    Ok((access, ready))
 }
 
 async fn observe(
@@ -114,35 +124,10 @@ async fn observe(
     route: &RouteContext,
     ctx: &Context,
     id: ExecutionId,
-    receiver: Option<watch::Receiver<ExecutionSnapshot>>,
+    mut receiver: watch::Receiver<ExecutionSnapshot>,
     access: &mut Watch,
     start: Instant,
 ) -> Result<(), ToolFailure> {
-    let mut receiver = match receiver {
-        Some(receiver) => receiver,
-        None => match state.storage.subscribe_waiter(id).await {
-            Ok(Some(receiver)) => receiver,
-            Ok(None) | Err(StorageError::Overloaded) => return Ok(()),
-            Err(error) => return Err(ApiError::from(error).into()),
-        },
-    };
-    access.drain(state, route, &ctx.ct).await?;
-    let view = read_view(
-        state,
-        route.caller.clone(),
-        id,
-        Sensitive::Requested(false),
-        Some(route.target),
-    )
-    .await;
-    // A revocation can commit after the waiter is registered but before the
-    // first snapshot. Keep its protocol error distinct from a missing row.
-    access.drain(state, route, &ctx.ct).await?;
-    let (_, view) = view.map_err(view_failure)?;
-    access.version = access.version.max(view.route_version.ok_or_else(internal)?);
-    if view.is_terminal() {
-        return Ok(());
-    }
     let token = ctx.meta.get_progress_token();
     let mut progress = token.as_ref().map(|_| {
         let mut interval = tokio::time::interval_at(start + PROGRESS_PERIOD, PROGRESS_PERIOD);
@@ -161,11 +146,7 @@ async fn observe(
             () = async {
                 if let Some(interval) = &mut progress { interval.tick().await; } else { pending::<()>().await; }
             } => {
-                access.drain(state, route, &ctx.ct).await?;
-                let read = read_view(state, route.caller.clone(), id, Sensitive::Requested(false), Some(route.target)).await;
-                access.drain(state, route, &ctx.ct).await?;
-                let (_, view) = read.map_err(view_failure)?;
-                access.version = access.version.max(view.route_version.ok_or_else(internal)?);
+                let view = access.view(state, route, ctx, id, Sensitive::Requested(false), true).await?;
                 if view.is_terminal() || receiver.borrow().state.is_terminal() {
                     return Ok(());
                 }
@@ -186,6 +167,35 @@ struct Watch {
 }
 
 impl Watch {
+    async fn view(
+        &mut self,
+        state: &AppState,
+        route: &RouteContext,
+        ctx: &Context,
+        id: ExecutionId,
+        sensitive: Sensitive,
+        waiting: bool,
+    ) -> Result<ExecutionView, ToolFailure> {
+        self.drain(state, route, &ctx.ct).await?;
+        #[cfg(test)]
+        state.execution.before_mcp_snapshot.wait_if_armed().await;
+        let result = tokio::select! {
+            biased;
+            () = ctx.ct.cancelled() => return Err(disconnected()),
+            result = read_view(state, route.caller.clone(), id, sensitive, Some(route.target)) => result,
+        };
+        self.drain(state, route, &ctx.ct).await?;
+        let (_, view) = result.map_err(|error| {
+            if waiting {
+                view_failure(error)
+            } else {
+                ApiError::from(error).into()
+            }
+        })?;
+        self.version = self.version.max(view.route_version.ok_or_else(internal)?);
+        Ok(view)
+    }
+
     async fn drain(
         &mut self,
         state: &AppState,

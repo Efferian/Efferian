@@ -391,34 +391,26 @@ impl UpstreamPool {
         lock(&self.0.state).physical.len()
     }
 
-    pub async fn shutdown(&self) {
+    pub fn shutdown(&self, deadline: tokio::time::Instant) -> impl Future<Output = ()> + '_ {
         self.0.stop();
-        let wait_drained = async {
-            loop {
-                let changed = self.0.changed.notified();
-                if self.connections() == 0 {
-                    return;
+        async move {
+            let delete_deadline = deadline.min(tokio::time::Instant::now() + CONTROL_TIMEOUT);
+            if tokio::time::timeout_at(delete_deadline, self.wait_closed()).await.is_err() {
+                for physical in lock(&self.0.state).physical.values() {
+                    physical.control.delete_ct.cancel();
                 }
-                changed.await;
+                let _ = tokio::time::timeout_at(deadline, self.wait_closed()).await;
             }
-        };
-        if tokio::time::timeout(CONTROL_TIMEOUT, wait_drained)
-            .await
-            .is_err()
-        {
-            for physical in lock(&self.0.state).physical.values() {
-                physical.control.delete_ct.cancel();
+        }
+    }
+
+    async fn wait_closed(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            if self.connections() == 0 {
+                return;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(750), async {
-                loop {
-                    let changed = self.0.changed.notified();
-                    if self.connections() == 0 {
-                        break;
-                    }
-                    changed.await;
-                }
-            })
-            .await;
+            changed.await;
         }
     }
 }

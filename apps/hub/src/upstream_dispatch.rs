@@ -169,7 +169,7 @@ pub(crate) trait UpstreamDispatcher: Send + Sync {
 
     fn invalidate_policy(&self) {}
 
-    fn shutdown(&self) -> DispatchFuture<'_, ()> {
+    fn shutdown(&self, _deadline: tokio::time::Instant) -> DispatchFuture<'_, ()> {
         Box::pin(async {})
     }
 }

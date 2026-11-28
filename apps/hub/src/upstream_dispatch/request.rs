@@ -206,6 +206,13 @@ impl RequestTracker {
         self.stop_resume();
     }
 
+    #[cfg(test)]
+    pub async fn pause_after_wire_reply(&self) {
+        if let Some((_, cancellation)) = &self.invoke {
+            cancellation.after_wire_reply.wait_if_armed().await;
+        }
+    }
+
     pub fn response_bytes(&self) -> usize {
         self.response_bytes.load(Ordering::Acquire)
     }

@@ -16,6 +16,10 @@ use crate::upstream_dispatch::UpstreamDispatcher;
 
 /// Shared limits and cancellation handles for active execution I/O and REST waiters.
 pub(crate) struct ExecutionControl {
+    #[cfg(test)]
+    pub(crate) before_mcp_snapshot: crate::test_support::TestPause,
+    #[cfg(test)]
+    pub(crate) after_wire_reply: Arc<crate::test_support::TestPause>,
     shutdown: watch::Sender<bool>,
     waiters: Arc<Semaphore>,
     waiters_per_principal: Mutex<HashMap<PrincipalId, usize>>,
@@ -43,6 +47,10 @@ struct ReservedUpstream {
 impl ExecutionControl {
     pub(crate) fn new(config: &Config) -> Self {
         Self {
+            #[cfg(test)]
+            before_mcp_snapshot: Default::default(),
+            #[cfg(test)]
+            after_wire_reply: Default::default(),
             shutdown: watch::channel(false).0,
             waiters: Arc::new(Semaphore::new(config.max_concurrent_waiters)),
             waiters_per_principal: Mutex::default(),
@@ -116,6 +124,8 @@ impl ExecutionControl {
             control: Arc::clone(self),
             execution_id,
             cancellation: UpstreamCancellation {
+                #[cfg(test)]
+                after_wire_reply: Arc::clone(&self.after_wire_reply),
                 cancelled: receiver,
                 shutdown: self.shutdown_receiver(),
                 handed_off: Arc::default(),
@@ -170,6 +180,8 @@ impl UpstreamReservation {
 
 #[derive(Clone)]
 pub(crate) struct UpstreamCancellation {
+    #[cfg(test)]
+    pub(crate) after_wire_reply: Arc<crate::test_support::TestPause>,
     cancelled: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     /// Set at the transport handoff immediately before the tool POST.

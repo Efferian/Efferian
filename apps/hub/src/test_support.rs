@@ -26,6 +26,26 @@ use crate::upstream_dispatch::{OfflineUpstreamDispatcher, UpstreamDispatcher};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Pauses one operation at a precise boundary until its test releases it.
+#[derive(Debug, Default)]
+pub(crate) struct TestPause(Mutex<Option<Arc<tokio::sync::Barrier>>>);
+
+impl TestPause {
+    pub fn arm(&self) -> Arc<tokio::sync::Barrier> {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    pub async fn wait_if_armed(&self) {
+        let gate = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+}
+
 pub(crate) struct TestDir(pub PathBuf);
 
 impl TestDir {

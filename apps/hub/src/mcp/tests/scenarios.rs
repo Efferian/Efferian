@@ -1236,16 +1236,18 @@ async fn terminal_poll_classifies_route_revocation_before_or_after_publication()
                 .await
         });
         tokio::time::timeout(Duration::from_secs(2), before_commit).await??;
+        let snapshot = fixture.hub.state.execution.before_mcp_snapshot.arm();
         let poll = tokio::spawn(
             fixture
                 .call(token, "efferian_execution_get", json!({"execution_id":id}))
                 .send(),
         );
-        wait_for_execution_waiters(&fixture, 1).await?;
+        tokio::time::timeout(Duration::from_secs(2), snapshot.wait()).await?;
         release
             .send(())
             .map_err(|_| "writer exited before the barrier")?;
         disable.await??;
+        tokio::time::timeout(Duration::from_secs(2), snapshot.wait()).await?;
         let response = tokio::time::timeout(Duration::from_secs(2), poll).await???;
         assert_eq!(response.status(), StatusCode::OK);
         let error: Value = response.json().await?;
