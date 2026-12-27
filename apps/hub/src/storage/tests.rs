@@ -927,7 +927,13 @@ fn staged_init_recovers_at_real_process_death_boundaries() -> TestResult {
             .env(STAGE_DIR_ENV, &f.dir)
             .env(STAGE_ID_ENV, f.hub_id.to_string());
         let lock = acquire_state_lock(&f.dir)?;
-        assert!(subprocess.env(STAGE_POINT_ENV, "lock").status()?.success());
+        let probe = subprocess.env(STAGE_POINT_ENV, "lock").output()?;
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            probe.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "lock probe failed or skipped:\n{stdout}\n{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
         drop(lock);
         stop_subprocess_at(&mut subprocess, point)?;
         assert_eq!(f.path().exists(), point == "post-link");

@@ -13,30 +13,51 @@ feature=${BASH_REMATCH[3]}
 name=${BASH_REMATCH[4]}
 echo "Partial run only: $TEST_CASE"
 case "$target" in
-    lib) selection=--lib ;;
+    lib) selection=(--lib) ;;
     bin)
         bin=$crate
         if [[ $crate == efferian-cli ]]; then bin=efferian; fi
-        selection="--bin $bin" ;;
-    *) selection="--test $target" ;;
+        selection=(--bin "$bin") ;;
+    *) selection=(--test "$target") ;;
 esac
 case "$crate/$feature" in
     */default) ;;
-    efferian-platform/process) selection+=" --features process" ;;
-    efferian-protocol/openapi) selection+=" --no-default-features --features openapi" ;;
+    efferian-platform/process) selection+=(--features process) ;;
+    efferian-protocol/openapi) selection+=(--no-default-features --features openapi) ;;
     *) usage ;;
 esac
 
 if [[ $crate == efferian-hub ]]; then
     make build-cli
 fi
-# Only this local command requests the writable, disk-backed Cargo target.
-# Do not let Cargo turn a stale name (zero matches) into a successful rerun.
-mkdir -p .artifacts/ci
+# DevKit 0.6.0 read-only exec uses tmpfs. Writable exec invalidates setup.
+# Use the admitted image and keep Cargo's compiler hooks and fingerprints
+# consistent with the normal tests so the focused run reuses their target.
+make doctor
+jobs=$(make --no-print-directory exec toolchain=rust command='printenv CARGO_BUILD_JOBS')
+exec 9<.devkit/state/task.lock
+flock --exclusive --timeout 120 9
+image=$(sed -nE 's/^ *"imageId": "(sha256:[0-9a-f]{64})",$/\1/p' .devkit/state/rust-image.json)
+if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ || ! $jobs =~ ^[1-9][0-9]*$ || -L target ]]; then
+    echo "Expected a prepared Rust image, a build job count and a local target directory." >&2
+    exit 1
+fi
+cache=${DEVKIT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/docouno/devkit}
+mkdir -p .artifacts/ci target
 log=$(mktemp .artifacts/ci/rerun.XXXXXXXX)
 trap 'rm -f -- "$log"' EXIT
-make exec toolchain=rust write=1 \
-    command="cargo test --locked --offline -p $crate $selection -- --exact $name" | tee "$log"
+docker run --rm --init --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,size=1536m \
+    --mount "type=bind,source=$PWD,target=/workspace,readonly" \
+    --mount "type=bind,source=$PWD/target,target=/workspace/target" \
+    --mount "type=bind,source=$cache/cargo,target=/cache/cargo,readonly" \
+    --workdir /workspace -e HOME=/tmp/devkit-home -e CI=true -e RUSTUP_AUTO_INSTALL=0 \
+    -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/workspace/target -e CARGO_INCREMENTAL=0 \
+    -e RUSTC=/usr/local/cargo/bin/rustc -e RUSTDOC=/usr/local/cargo/bin/rustdoc \
+    -e RUSTC_WRAPPER= -e RUSTC_WORKSPACE_WRAPPER= -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
+    -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= -e RUSTDOCFLAGS= -e CARGO_ENCODED_RUSTDOCFLAGS= \
+    -e CARGO_BUILD_JOBS="$jobs" -e RUST_TEST_THREADS="$jobs" \
+    "$image" cargo test --locked --offline -p "$crate" "${selection[@]}" -- --exact "$name" | tee "$log"
 # A test can launch itself in a child process. The final summary belongs
 # to the requested harness, even when the child also printed a result.
 if ! grep -Fxq "test $name ... ok" "$log" ||

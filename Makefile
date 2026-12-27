@@ -12,6 +12,8 @@ endif
 
 # Each group runs in one Make process so shared prerequisites run only once.
 ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(devkit_packages))
+	@$(devkit_task) snapshot
+
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
 ci-plan:

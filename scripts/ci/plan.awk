@@ -44,8 +44,12 @@ END {
         builds = builds " build/packages/" names[i]
     }
     e2e = " e2e_cli_hub test_ssh_e2e"
-    gates = " gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift report_loc_stats"
+    authz = " gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift"
+    gates = " gate_no_internal_leaks gate_unsafe_and_clippy report_loc_stats" authz
     expect("check", checks gates)
+    n = split(authz, names)
+    for (i = 1; i <= n; i++) expect(names[i], "test/packages/efferian-authz")
+    expect("gate_unsafe_and_clippy", checks " test/packages/efferian-platform")
     expect("test", app_tests lib_tests e2e)
     expect("build", builds)
     expect("ci-checks", "gate_no_internal_leaks ci-plan check" lib_tests)
@@ -54,6 +58,7 @@ END {
         fail("test-hub must build the CLI first")
     expect("e2e_cli_hub", "build-hub build-cli")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e")
+    expect("test-recovery", "test-hub doctor_ssh_e2e")
     n = split(checks builds app_tests lib_tests gates e2e " doctor_ssh_e2e", names)
     for (i = 1; i <= n; i++) known[names[i]] = 1
     visit("full", "check")

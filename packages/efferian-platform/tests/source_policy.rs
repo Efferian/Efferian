@@ -1,3 +1,6 @@
+// The default suite already checks workspace policy and lints both feature sets.
+#![cfg(not(feature = "process"))]
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;

@@ -4,7 +4,7 @@ Efferian is a distributed agent tools platform. The Hub, Node and CLI share a Ru
 
 ## Build from a clean checkout
 
-Use Linux on x86-64 or ARM64 with Git, GNU Make, Bash, GNU coreutils, awk, sed, diff, curl, a local Docker Engine and Docker Compose 5 or newer. The repository pins DevKit 0.6.0 and its Rust toolchain. From the repository root, run:
+Use Linux on x86-64 or ARM64 with Git, GNU Make, Bash, GNU coreutils, awk, sed, diff, curl, a local Docker Engine and Docker Compose 5 or newer. Focused reruns also use `flock` from util-linux. The repository pins DevKit 0.6.0 and its Rust toolchain. Run the following commands from the repository root.
 
 ```sh
 make setup

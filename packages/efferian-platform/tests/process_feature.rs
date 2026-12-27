@@ -35,14 +35,7 @@ fn production_platform_builds_with_and_without_process_support() -> Result<(), B
 
 #[test]
 fn default_test_target_runs_the_process_group_suite() -> Result<(), Box<dyn Error>> {
-    let output = cargo(&[
-        "test",
-        "--features",
-        "process",
-        "--lib",
-        "--test",
-        "process_group",
-    ])?;
+    let output = cargo(&["test", "--features", "process", "--tests"])?;
     let stdout = String::from_utf8(output.stdout)?;
     assert!(
         stdout.contains("test normal_leader_exit_cleans_up_a_live_worker_before_reap ... ok")
