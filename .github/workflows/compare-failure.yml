@@ -22,12 +22,13 @@ jobs:
           version: v5.6.0
       - run: make setup
       - run: make doctor
-      - name: Simulate an absent CLI on the first attempt
+      - name: Exercise the first repository gate on the first attempt
         if: github.run_attempt == '1'
         run: |
-          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
-          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
-          grep -q 'join("missing-cli")' "$file"
+          cat >> scripts/test_no_internal_leaks.sh <<'END'
+          echo 'Induced failure in gate_no_internal_leaks' >&2
+          exit 19
+          END
       - run: make ci-checks
 
   applications:
@@ -38,12 +39,13 @@ jobs:
       - *compose
       - run: make setup
       - run: make doctor
-      - name: Simulate an absent CLI on the first attempt
+      - name: Exercise the first repository gate on the first attempt
         if: github.run_attempt == '1'
         run: |
-          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
-          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
-          grep -q 'join("missing-cli")' "$file"
+          cat >> scripts/test_no_internal_leaks.sh <<'END'
+          echo 'Induced failure in gate_no_internal_leaks' >&2
+          exit 19
+          END
       - run: make ci-applications
 
   verify:
@@ -69,12 +71,13 @@ jobs:
       - *compose
       - run: make setup
       - run: make doctor
-      - name: Simulate an absent CLI on the first attempt
+      - name: Exercise the first repository gate on the first attempt
         if: github.run_attempt == '1'
         run: |
-          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
-          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
-          grep -q 'join("missing-cli")' "$file"
+          cat >> scripts/test_no_internal_leaks.sh <<'END'
+          echo 'Induced failure in gate_no_internal_leaks' >&2
+          exit 19
+          END
       - run: make check
       - run: make test
       - run: make build
@@ -87,12 +90,13 @@ jobs:
       - *compose
       - run: make setup
       - run: make doctor
-      - name: Simulate an absent CLI on the first attempt
+      - name: Exercise the first repository gate on the first attempt
         if: github.run_attempt == '1'
         run: |
-          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
-          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
-          grep -q 'join("missing-cli")' "$file"
+          cat >> scripts/test_no_internal_leaks.sh <<'END'
+          echo 'Induced failure in gate_no_internal_leaks' >&2
+          exit 19
+          END
       - run: make check test build
 
   recovery:
@@ -104,3 +108,56 @@ jobs:
       - run: make setup
       - run: make doctor
       - run: make test-recovery
+
+  missing-cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - name: Simulate an absent CLI on the first attempt
+        if: github.run_attempt == '1'
+        run: |
+          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
+          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
+          grep -q 'join("missing-cli")' "$file"
+      - run: make ci-applications
+
+  unowned-ignore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - name: Introduce an unassigned ignored test on the first attempt
+        if: github.run_attempt == '1'
+        run: |
+          cat >> packages/efferian-platform/tests/platform_core.rs <<'RUST'
+          #[test]
+          #[ignore]
+          fn unassigned_case() {}
+          RUST
+      - run: make test package=efferian-platform
+
+  unowned-process:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - name: Introduce an process-only ignored test on the first attempt
+        if: github.run_attempt == '1'
+        run: |
+          cat >> packages/efferian-platform/tests/platform_core.rs <<'RUST'
+          #[cfg(feature = "process")]
+          #[test]
+          #[ignore]
+          fn unassigned_case() {}
+          RUST
+      - run: make test package=efferian-platform

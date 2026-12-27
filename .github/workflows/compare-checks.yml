@@ -8,9 +8,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  baseline:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - &checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -20,6 +20,28 @@ jobs:
         uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
         with:
           version: v5.6.0
+      - run: make setup
+      - run: make doctor
+      - run: make check
+      - run: make test
+      - run: make build
+
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - run: make check test build
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
       - run: make setup
       - run: make doctor
       - run: make ci-checks
@@ -48,25 +70,3 @@ jobs:
         run: |
           echo "checks=$CHECKS applications=$APPLICATIONS"
           test "$CHECKS" = success && test "$APPLICATIONS" = success
-
-  baseline:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - run: make check
-      - run: make test
-      - run: make build
-
-  combined:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - run: make check test build
