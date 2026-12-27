@@ -38,8 +38,14 @@ function visit(group, target,     i,n,children) {
     n = split(rules[target], children)
     for (i = 1; i <= n; i++) visit(group, children[i])
 }
+# Read the trusted registration and task definitions before the expanded rules.
+FILENAME != "-" {
+    if (sub(/^DEVKIT_REGISTERED_APPS := /, "")) apps = $0
+    if (sub(/^DEVKIT_REGISTERED_PACKAGES := /, "")) packages = $0
+    if (/^devkit_(loader|task) /) native[$0] = 1
+    next
+}
 # An intact recipe can still use a different component, loader or shell.
-NR == FNR { if (/^devkit_(loader|task) /) native[$0] = 1; next }
 /^devkit_(loader|task) / && ($0 in native) { matched++ }
 /^SHELL :?= \/bin\/sh$/ { shell = 1 }
 /^[.]SHELLFLAGS :?= -c$/ { shellflags = 1 }
@@ -109,7 +115,8 @@ END {
     expect("gate_no_internal_leaks", "",
            "sh scripts/gate_no_internal_leaks.sh\nsh scripts/test_no_internal_leaks.sh")
     expect("report_loc_stats", "", "-@sh scripts/report_loc_stats.sh")
-    expect("ci-plan", "", "+@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan))")
+    expect("ci-plan", "",
+           "+@$(if $(or $(EFFERIAN_CI_INSPECT),$(ci_skip)),$(error CI must run all commands and propagate errors))\necho 'CI plan covers the full Make graph'")
     expect("doctor_ssh_e2e", "",
            "docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }")
     n = split(checks builds app_tests lib_tests, names)

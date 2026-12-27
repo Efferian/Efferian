@@ -1,3 +1,19 @@
+ifneq ($(filter ci-% test-recovery test_ssh_e2e e2e_cli_hub rerun,$(MAKECMDGOALS)),)
+ifneq ($(strip $(value app)$(value package)$(value component)),)
+$(error CI and isolated targets do not accept component selectors)
+endif
+endif
+
+# Read each graph with the caller's environment, before project exports can
+# change what Make sees. The inspection itself must not start another one.
+ifneq ($(filter ci-% test-recovery,$(MAKECMDGOALS)),)
+ifndef EFFERIAN_CI_INSPECT
+ifneq ($(shell MAKELEVEL=$(MAKELEVEL) bash scripts/ci/plan.sh >&2 && echo ok),ok)
+$(error Invalid CI plan)
+endif
+endif
+endif
+
 include .devkit/runtime/devkit.mk
 
 # Run the local test images on the Docker host's architecture, as DevKit does.
@@ -8,23 +24,19 @@ gates := gate_no_internal_leaks $(cargo_gates) gate_unsafe_and_clippy
 end_to_end := e2e_cli_hub test_ssh_e2e
 .PHONY: $(gates) report_loc_stats $(end_to_end) ci-plan ci-checks ci-applications test-recovery rerun
 
-ifneq ($(filter ci-% test-recovery test_ssh_e2e e2e_cli_hub rerun,$(MAKECMDGOALS)),)
-ifneq ($(strip $(value app)$(value package)$(value component)),)
-$(error CI and isolated targets do not accept component selectors)
-endif
-endif
-
 # Each group runs in one Make process so shared prerequisites run only once.
 ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(devkit_packages))
 	@$(devkit_task) snapshot
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
-# Inspect rules at the calling Make's depth with its normalized switches.
+# Make normalizes the caller's short options only after reading all makefiles.
 # Force expansion even in touch mode and fail before .IGNORE can mask it.
-ci_plan = $(shell MAKELEVEL=$(MAKELEVEL) bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" "$(firstword $(MFLAGS))" >&2 && echo ok)
+ci_flags = $(filter-out --%,$(firstword $(MFLAGS)))
+ci_skip = $(strip $(foreach mode,i n q t,$(findstring $(mode),$(ci_flags))))
 ci-plan:
-	+@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan))
+	+@$(if $(or $(EFFERIAN_CI_INSPECT),$(ci_skip)),$(error CI must run all commands and propagate errors))
+	@echo 'CI plan covers the full Make graph'
 
 ifeq ($(strip $(value app)$(value package)),)
 check: $(gates) report_loc_stats
