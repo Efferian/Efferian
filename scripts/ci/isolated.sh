@@ -31,8 +31,10 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+# Docker parses --mount as CSV, including commas and quotes in the checkout.
+root=${PWD//\"/\"\"}
 options=(--pull never --init --network none
-    --mount "type=bind,source=$PWD/target,target=/workspace/target,readonly")
+    --mount "type=bind,\"source=$root/target\",target=/workspace/target,readonly")
 case "$suite" in
     ssh_e2e)
         [[ -f target/debug/efferian-node && -x target/debug/efferian-node ]] || fail "missing Node"
@@ -48,7 +50,7 @@ case "$suite" in
         free=$(df -B1 --output=avail "$work/tmp" | tail -1)
         (( free >= 5 * 1024 * 1024 * 1024 )) || fail "recovery requires 5 GiB free after compilation"
         options+=(--user "$(id -u):$(id -g)" -e TMPDIR=/recovery
-            --mount "type=bind,source=$PWD/$work/tmp,target=/recovery")
+            --mount "type=bind,\"source=$root/$work/tmp\",target=/recovery")
         ;;
     *) fail "unknown suite" ;;
 esac

@@ -1,5 +1,8 @@
 include .devkit/runtime/devkit.mk
 
+# Run the local test images on the Docker host's architecture, as DevKit does.
+unexport DOCKER_DEFAULT_PLATFORM
+
 cargo_gates := gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift
 gates := gate_no_internal_leaks $(cargo_gates) gate_unsafe_and_clippy
 end_to_end := e2e_cli_hub test_ssh_e2e
@@ -17,11 +20,11 @@ ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(dev
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
-# Fail during Make expansion so .IGNORE cannot silence a rejected plan.
-ci_plan = $(if $(findstring i,$(firstword -$(MAKEFLAGS))),,\
-	$(shell bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" >&2 && echo ok))
+# MFLAGS contains Make's normalized switches. Force expansion even in touch
+# mode and fail inside Make so .IGNORE cannot silence a rejected plan.
+ci_plan = $(shell bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" "$(firstword $(MFLAGS))" >&2 && echo ok)
 ci-plan:
-	@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan or ignored errors))
+	+@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan))
 
 ifeq ($(strip $(value app)$(value package)),)
 check: $(gates) report_loc_stats
@@ -66,7 +69,7 @@ test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN 
 test-hub: build-cli
 
 e2e_cli_hub: build-hub build-cli
-	+@$(MAKE) exec toolchain=rust network=none write=0 prepare=0 command='sh scripts/e2e_cli_hub.sh'
+	@exec sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- sh scripts/e2e_cli_hub.sh
 
 rerun: private export TEST_CASE := $(value case)
 rerun:

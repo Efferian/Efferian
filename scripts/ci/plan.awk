@@ -33,8 +33,8 @@ function visit(group, target,     i,n,children) {
 # Make can keep a recipe intact while changing the loader or its component.
 NR == FNR { if (/^devkit_(loader|task) /) native[$0] = 1; next }
 /^devkit_(loader|task) / && ($0 in native) { matched++ }
-/^DEVKIT_EXEC_/ { options[$0] = 1 }
-/^# Ignore errors$/ { suppressed = 1 }
+/^# Pattern overrides DevKit$/ { pattern_override = 1 }
+/^# Skipped commands or errors$/ { suppressed = 1 }
 /^# Files$/ { files = 1 }
 /^# Finished Make data base/ { complete = 1 }
 files && /^\t/ {
@@ -60,9 +60,9 @@ files && /^[.[:alnum:]_\/-]+:/ {
 }
 END {
     if (!files || !complete || !apps || !packages) fail("incomplete or empty Make database")
-    if (matched != 2) fail("expected the native DevKit loader and task")
+    if (matched != 2 || pattern_override) fail("expected native DevKit task bindings")
     if (suppressed || ".ONESHELL" in rules || (".IGNORE" in rules && !rules[".IGNORE"]))
-        fail("each required command must propagate its own exit status")
+        fail("each required command must run and propagate its own exit status")
     n = split(apps, names)
     for (i = 1; i <= n; i++) {
         app_tests = app_tests " test-" names[i]
@@ -90,12 +90,7 @@ END {
     if (rules["test-hub"] !~ /(^| )build-cli( |$)/)
         fail("test-hub must build the CLI first")
     expect("e2e_cli_hub", "build-hub build-cli",
-           "+@$(MAKE) exec toolchain=rust network=none write=0 prepare=0 command='sh scripts/e2e_cli_hub.sh'")
-    expect("exec", "", "exec sh $(devkit_loader) exec")
-    if (goals == "exec" && (!options["DEVKIT_EXEC_COMMAND := sh scripts/e2e_cli_hub.sh"] ||
-        !options["DEVKIT_EXEC_TOOLCHAIN := rust"] || !options["DEVKIT_EXEC_NETWORK := none"] ||
-        !options["DEVKIT_EXEC_WRITE := 0"] || !options["DEVKIT_EXEC_PREPARE := 0"]))
-        fail("expected the offline CLI check")
+           "exec sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- sh scripts/e2e_cli_hub.sh")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)")
     expect("test-recovery", "test-hub doctor_ssh_e2e",
@@ -103,7 +98,7 @@ END {
     expect("gate_no_internal_leaks", "",
            "sh scripts/gate_no_internal_leaks.sh\nsh scripts/test_no_internal_leaks.sh")
     expect("report_loc_stats", "", "-@sh scripts/report_loc_stats.sh")
-    expect("ci-plan", "", "$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan or ignored errors))")
+    expect("ci-plan", "", "+@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan))")
     expect("doctor_ssh_e2e", "",
            "docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }")
     n = split(checks builds app_tests lib_tests, names)

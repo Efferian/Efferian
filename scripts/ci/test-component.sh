@@ -87,8 +87,10 @@ if [[ ! -f $binary || ! -x $binary || $binary == *$'\n'* ]]; then
     echo "$component: missing or ambiguous $suite test executable" >&2
     exit 1
 fi
-make --no-print-directory exec app= package= component= toolchain=rust network=none write=0 prepare=0 \
-    command="/workspace/$binary --ignored --list --format=terse" |
+# This is a root toolchain command, even when called by a component test.
+unset DEVKIT_APP DEVKIT_PACKAGE DEVKIT_TARGET_COMPONENT
+sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- \
+    "/workspace/$binary" --ignored --list --format=terse |
     sed 's/: test$//' | LC_ALL=C sort | diff -u "scripts/ci/$suite.tests" -
 printf '%s %s\n' "${EFFERIAN_TEST_RUN:?}" "$binary" > "$log/path"
 mv -T -- "$log/path" ".artifacts/ci/$suite"

@@ -37,7 +37,7 @@ fi
 # Use the admitted image and keep Cargo's compiler hooks and fingerprints
 # consistent with the normal tests so the focused run reuses their target.
 make doctor
-limits=$(make --no-print-directory exec toolchain=rust network=none write=0 prepare=0 command='printenv CARGO_BUILD_JOBS RUST_TEST_THREADS')
+limits=$(sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- printenv CARGO_BUILD_JOBS RUST_TEST_THREADS)
 if [[ ! $limits =~ ^([1-9][0-9]*)$'\n'([1-9][0-9]*)$ ]]; then
     echo "Expected the DevKit build and test thread limits." >&2
     exit 1
@@ -54,11 +54,14 @@ cache=${DEVKIT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/docouno/devkit}
 mkdir -p .artifacts/ci target
 log=$(mktemp .artifacts/ci/rerun.XXXXXXXX)
 trap 'rm -f -- "$log"' EXIT
+# Docker parses --mount as CSV. Quote whole source fields and double quotes.
+root=${PWD//\"/\"\"}
+cache=${cache//\"/\"\"}
 docker run --rm --init --pull never --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,size=1536m \
-    --mount "type=bind,source=$PWD,target=/workspace,readonly" \
-    --mount "type=bind,source=$PWD/target,target=/workspace/target" \
-    --mount "type=bind,source=$cache/cargo,target=/cache/cargo,readonly" \
+    --mount "type=bind,\"source=$root\",target=/workspace,readonly" \
+    --mount "type=bind,\"source=$root/target\",target=/workspace/target" \
+    --mount "type=bind,\"source=$cache/cargo\",target=/cache/cargo,readonly" \
     --workdir /workspace -e HOME=/tmp/devkit-home -e CI=true -e RUSTUP_AUTO_INSTALL=0 \
     -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/workspace/target -e CARGO_INCREMENTAL=0 \
     -e RUSTC=/usr/local/cargo/bin/rustc -e RUSTDOC=/usr/local/cargo/bin/rustdoc \

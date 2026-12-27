@@ -1,36 +1,48 @@
 #!/bin/bash
 set -euo pipefail
 
-apps=$1 packages=$2
+apps=$1 packages=$2 flags=$3
 validate() {
-    awk -v apps="$apps" -v packages="$packages" -v goals="$goals" \
-        -f scripts/ci/plan.awk .devkit/runtime/devkit.mk -
+    awk -v apps="$apps" -v packages="$packages" -f scripts/ci/plan.awk .devkit/runtime/devkit.mk -
 }
 
-# Expand conditional rules for the real goals, including the recursive CLI
-# check. Only dry-run help. Keep task bindings, never the environment dump.
-for goals in check test build 'check test build' ci-plan ci-checks ci-applications test-recovery exec; do
-    args=()
-    if [[ $goals == exec ]]; then
-        args=(toolchain=rust network=none write=0 prepare=0 command='sh scripts/e2e_cli_hub.sh')
-    fi
-    rules=$(LC_ALL=C make --no-print-directory -nrRp help MAKECMDGOALS="$goals" "${args[@]}" |
-        sed -nE '
-        /^MAKEFLAGS = [[:alpha:]]*i/ { s/.*/# Ignore errors/p; d; }
+# Use an empty target so Make can report the real options for each goal
+# without running its recipes. Keep task bindings, never the environment dump.
+read_rules() {
+    {
+        printf 'MFLAGS = %s\n' "$flags"
+        LC_ALL=C make --no-print-directory -rRp --eval='.PHONY: ci-database' ci-database MAKECMDGOALS="$goals" "$@"
+    } | sed -nE '
+        /^MFLAGS = -[[:alpha:]]*[inqt]/ { s/.*/# Skipped commands or errors/p; d; }
         /^devkit_(loader|task) /p
-        /^DEVKIT_EXEC_(COMMAND|TOOLCHAIN|NETWORK|WRITE|PREPARE) := /p
+        /^# Pattern-specific Variable Values$/,/^# Directories$/ {
+            /^# (devkit_loader|devkit_task|DEVKIT_TARGET_COMPONENT) /s/.*/# Pattern overrides DevKit/p
+        }
         /^# Files$/,/^# Finished Make data base/ {
             /^# Files$/p
             /^# Finished Make data base/p
             /^\t/ { p; d; }
-            /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task|DEVKIT_EXEC_[A-Z_]+) / { p; d; }
+            /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task) / { p; d; }
             /=/d
             /^[.[:alnum:]_\/-]*:/p
-        }')
+        }'
+}
+
+for goals in check test build 'check test build' ci-plan ci-checks ci-applications test-recovery; do
+    rules=$(read_rules)
     validate <<<"$rules" || { echo "Invalid graph for make $goals" >&2; exit 1; }
 done
 
-# Mutate the last graph (exec) so a new Make format fails closed.
+# Exercise Make's own representation of options and pattern-specific bindings.
+for option in -i -n -t '--eval=test/packages/%: private devkit_task := true'; do
+    invalid=$(read_rules "$option")
+    if validate <<<"$invalid" >/dev/null 2>&1; then
+        echo "CI plan accepted an invalid Make option: $option" >&2
+        exit 1
+    fi
+done
+
+# Keep these mutations on the real graph so a new Make format fails closed.
 reject() {
     if sed "$1" <<<"$rules" | validate >/dev/null 2>&1; then
         echo "CI plan accepted an invalid graph: $1" >&2
@@ -47,13 +59,10 @@ reject '/^gate_crate_dag:/s/:.*/:/'
 reject '/^test-cli:/s/$/ test\/packages\/efferian-client/'
 reject '/^test-cli: DEVKIT_TARGET_COMPONENT /s/apps/packages/'
 reject '/^test\/packages\/efferian-authz: devkit_loader /d'
-reject '/^exec:$/s/$/ test-cli/'
-reject '/^DEVKIT_EXEC_COMMAND /d'
 reject '/isolated.sh ssh_e2e/s/^\t/\t# /'
 reject '/isolated.sh ssh_e2e/s/^\t/\t-/'
 reject '/isolated.sh ssh_e2e/s/$/ 2>\&1 | tee ssh.log/'
 reject 's|sh scripts/e2e_cli_hub.sh|true|'
 reject '/^# Files$/a .IGNORE: test_ssh_e2e'
-reject '/^# Files$/a # Ignore errors'
 reject '/sh scripts\/gate_no_internal_leaks.sh/d'
 echo 'CI plan covers the full Make graph'
