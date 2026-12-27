@@ -102,6 +102,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -252,6 +260,14 @@
           "426": {
             "description": "A WebSocket upgrade is required. incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token. A failed WebSocket handshake returns invalid_input with Upgrade websocket and Sec-WebSocket-Version 13.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Sec-WebSocket-Version": {
                 "schema": {
                   "type": "string"
@@ -446,6 +462,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -623,6 +647,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -807,6 +839,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -993,6 +1033,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1130,6 +1178,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1233,6 +1289,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1346,6 +1410,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1516,6 +1588,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1672,6 +1752,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -1839,6 +1927,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2035,6 +2131,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2204,6 +2308,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2355,6 +2467,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2501,6 +2621,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2670,6 +2798,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2839,6 +2975,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -2995,6 +3139,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -3199,6 +3351,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -3366,6 +3526,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -3555,6 +3723,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -3740,6 +3916,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",
@@ -3909,6 +4093,14 @@
           "426": {
             "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
             "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Upgrade"
+                  ]
+                }
+              },
               "Upgrade": {
                 "schema": {
                   "type": "string",

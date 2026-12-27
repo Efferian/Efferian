@@ -30,6 +30,7 @@ fn json_request(fixture: &Fixture, method: Method, path: &str, body: &Value) -> 
 }
 
 async fn incompatible(response: Response) {
+    assert_eq!(response.headers()[CONNECTION], "Upgrade");
     assert_eq!(response.headers()[UPGRADE], "efferian-v2");
     assert!(!response.headers().contains_key(SEC_WEBSOCKET_VERSION));
     let error = problem(
@@ -126,6 +127,7 @@ async fn contract_header_enforcement() {
     head.headers_mut().remove(CONTRACT);
     let res = send(hub.clone(), head).await;
     assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(res.headers()[CONNECTION], "Upgrade");
     assert_eq!(res.headers()[UPGRADE], "efferian-v2");
     let mut req = fixture.request(Method::GET, "/v1/me", Some(&fixture.api), Body::empty());
     req.headers_mut().remove(HUB);
@@ -151,6 +153,7 @@ async fn websocket_upgrade_error_is_distinct_from_the_contract_error() {
     req.headers_mut()
         .insert(SEC_WEBSOCKET_KEY, value("AAAAAAAAAAAAAAAAAAAAAA=="));
     let res = send(hub, req).await;
+    assert_eq!(res.headers()[CONNECTION], "Upgrade");
     assert_eq!(res.headers()[UPGRADE], "websocket");
     assert_eq!(res.headers()[SEC_WEBSOCKET_VERSION], "13");
     problem(res, StatusCode::UPGRADE_REQUIRED, code::INVALID_INPUT).await;

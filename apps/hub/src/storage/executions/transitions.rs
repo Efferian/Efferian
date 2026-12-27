@@ -9,7 +9,7 @@ use efferian_protocol::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
-use super::super::events::{id, json_write_error, opt_id, scalar, scalar_text};
+use super::super::events::{id, insert_event, json_write_error, opt_id, scalar, scalar_text};
 use super::super::{StorageError, StoragePressure, WriteError, next_revision, storage_pressure};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
@@ -368,7 +368,18 @@ impl WriteTx<'_> {
         let late_at = (receipt_seen && state == ExecutionState::Unknown).then_some(now);
         let next_rev = next_revision(row.revision)?;
         let exec_id = row.id.to_string();
-        if let Some(bytes) = blob {
+        let hub_id = self.hub_id;
+        let history_id = self.history_id;
+        let event_ttl_ms = self.config.event_ttl_ms;
+        let build_event = |summary: &ExecutionSummary| {
+            let payload = row.event(state, summary);
+            if state == ExecutionState::Cancelled {
+                Event::ExecutionCancelled(payload)
+            } else {
+                Event::ExecutionFinished(payload)
+            }
+        };
+        let stored_event = if let Some(bytes) = blob {
             let cap = self.config.max_page_count;
             let sp = self.savepoint()?;
             write_finished_execution(
@@ -381,12 +392,22 @@ impl WriteTx<'_> {
                 next_rev,
                 late_at,
             )?;
+            let stored = insert_event(
+                &sp,
+                hub_id,
+                history_id,
+                now,
+                event_ttl_ms,
+                actor,
+                build_event(&summary),
+            )?;
             let post = storage_pressure(&sp, cap)?;
             if post == StoragePressure::Hard {
-                // B-tree leaf or ptrmap splits pushed actual usage into the 85%
-                // hard reserve; roll back the blob and finalize without it so
-                // earlier fresh results are not evicted by hard-pressure GC.
-                drop(sp);
+                // B-tree leaf, ptrmap, or events splits pushed actual usage into
+                // the 85% hard reserve; roll back both writes and finalize
+                // without the blob so earlier fresh results are not evicted by
+                // hard-pressure GC.
+                sp.finish()?;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
                 blob = None;
                 write_finished_execution(
@@ -399,9 +420,21 @@ impl WriteTx<'_> {
                     next_rev,
                     late_at,
                 )?;
+                let stored = insert_event(
+                    self.conn(),
+                    hub_id,
+                    history_id,
+                    now,
+                    event_ttl_ms,
+                    actor,
+                    build_event(&summary),
+                )?;
+                let _ = self.observe_storage_pressure()?;
+                stored
             } else {
                 sp.commit()?;
                 self.note_pressure_observation(post);
+                stored
             }
         } else {
             write_finished_execution(
@@ -414,17 +447,20 @@ impl WriteTx<'_> {
                 next_rev,
                 late_at,
             )?;
-        }
+            insert_event(
+                self.conn(),
+                hub_id,
+                history_id,
+                now,
+                event_ttl_ms,
+                actor,
+                build_event(&summary),
+            )?
+        };
         if blob.is_some() {
             self.note_result_blob_written();
         }
-        let payload = row.event(state, &summary);
-        let event = if state == ExecutionState::Cancelled {
-            Event::ExecutionCancelled(payload)
-        } else {
-            Event::ExecutionFinished(payload)
-        };
-        self.append_event(actor, event)?;
+        self.stage_event(stored_event);
         self.stage_waiter_finish(
             row.id,
             ExecutionSnapshot {

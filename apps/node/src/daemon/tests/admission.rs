@@ -1289,7 +1289,7 @@ async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResul
             .jobs
             .spawn(prepared.run(stop_rx, control.subscribe(), started_tx));
         assert!(matches!(
-            runtime.fatal(&control, Error::Revoked).await,
+            runtime.fatal(&control, Error::Revoked, None).await,
             Err(Error::Revoked)
         ));
         assert!(!marker.exists());
@@ -1676,7 +1676,7 @@ async fn while_offline_preserves_popped_pre_start_result_when_op_fails_on_second
     assert_eq!(polls, 2);
     // fatal() must still persist the popped pre-start failure from `pending`.
     assert!(matches!(
-        runtime.fatal(&control, Error::Revoked).await,
+        runtime.fatal(&control, Error::Revoked, None).await,
         Err(Error::Revoked)
     ));
     assert!(matches!(
@@ -1708,7 +1708,7 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
     let expired_at = now_ms() - storage::UNACKED_TTL_MS - 5_000;
     let mut window = Window::default();
     let mut in_flight_execs = Vec::new();
-    for _ in 0..3 {
+    for idx in 0..3 {
         let exec = ExecutionIdentity {
             id: ExecutionId::new(),
             key: fixture_key(identity.history_id),
@@ -1726,11 +1726,15 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
                 sent_at: MonotonicClock::now()?,
             },
         );
-        assert!(
-            runtime
-                .pending
-                .insert(completed, Backing::Terminal, expired_at)
-        );
+        // Leave the first in-flight receipt as Backing::Running so it is NOT in
+        // `disk_terminal_ids()`, proving `window.in_flight` protection independently
+        // from `fifth`'s `disk_terminal_ids()` protection.
+        let backing = if idx == 0 {
+            Backing::Running
+        } else {
+            Backing::Terminal
+        };
+        assert!(runtime.pending.insert(completed, backing, expired_at));
         in_flight_execs.push(exec);
     }
     // 4th expired disk terminal queued in `pending` while wire window is full.
@@ -1848,7 +1852,7 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
     runtime.persist_acks(&mut window).await?;
     control.send_replace(Stop::Revoked);
     drop((link, socket));
-    let _ = runtime.fatal(&control, Error::Revoked).await;
+    let _ = runtime.fatal(&control, Error::Revoked, None).await;
     store.close().await?;
     drop((state, temp));
     Ok(())
@@ -1909,7 +1913,7 @@ async fn fatal_persists_more_than_channel_capacity_pre_start_failures_and_reserv
     let (control, _) = watch::channel(Stop::Running);
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        runtime.fatal(&control, Error::Revoked),
+        runtime.fatal(&control, Error::Revoked, None),
     )
     .await?;
     assert!(matches!(outcome, Err(Error::Revoked)));
@@ -2030,13 +2034,201 @@ async fn finish_connection_drops_expired_unprotected_pending_after_cancelled_exp
     finish_res?;
     assert!(runtime.pending.get(fourth.id).is_none());
     for exec in in_flight {
-        assert_eq!(
-            store
-                .call(move |conn| storage::lookup(conn, exec.id, exec.key, now_ms()))
-                .await?,
-            Lookup::Known
-        );
+        let acked: i64 = store
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT acked_by_hub FROM execution_receipts WHERE execution_id = ?1",
+                    [exec.id.to_string()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(acked, 1, "in-flight receipt must be durably acknowledged");
     }
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fatal_revocation_drains_queued_receipt_ack_before_dropping_link() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let cwd = temp.0.join("work/cwd");
+    let marker_a = temp.0.join("work/marker-a");
+    let marker_b = temp.0.join("work/marker-b");
+    let req_a = request(identity.history_id, &cwd, &marker_a, "printf a > {path}")?;
+    let req_b = request(identity.history_id, &cwd, &marker_b, "printf b > {path}")?;
+    let id_a = req_a.execution_id;
+    let id_b = req_b.execution_id;
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&store, executor, 2);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
+        let mut results = 0;
+        while results < 2 {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteAck(_) => {}
+                BridgeMessage::ExecuteRes(_) => results += 1,
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        // Hold SQLite so persist_acks(A) blocks while ACK(B) + Close(4003) arrive.
+        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        acknowledge(&mut socket, id_a).await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        acknowledge(&mut socket, id_b).await?;
+        revoke(&mut socket).await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        blocker.execute_batch("ROLLBACK")?;
+        drop(blocker);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    assert!(marker_a.exists() && marker_b.exists());
+    store.close().await?;
+
+    // Reopen fresh DB: both A and B must have acked_by_hub = 1 and zero
+    // pending recovered receipts (B must not turn into unknown/node_restarted).
+    let (conn, _) = storage::open_existing(&state, storage::DEFAULT_MAX_PAGE_COUNT)?;
+    let reopened = Store::start(conn).await?;
+    for id in [id_a, id_b] {
+        let (state_col, acked): (String, i64) = reopened
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state, acked_by_hub FROM execution_receipts WHERE execution_id = ?1",
+                    [id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await?;
+        assert_eq!(state_col, "succeeded");
+        assert_eq!(acked, 1);
+    }
+    let pending = reopened
+        .call(|conn| storage::recovered_count(conn, now_ms()))
+        .await?;
+    assert_eq!(pending, 0);
+    reopened.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pump_skips_receipt_that_expires_while_waiting_for_window_credit() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 4);
+    let now = now_ms();
+    let future_ttl = now.saturating_add(60_000);
+    let mut window = Window::default();
+    let mut in_flight = Vec::new();
+    for _ in 0..3 {
+        let exec = ExecutionIdentity {
+            id: ExecutionId::new(),
+            key: fixture_key(identity.history_id),
+        };
+        let completed = Completed::failure(exec, error_codes::NODE_BUSY, false);
+        let meta = completed.metadata.clone();
+        store.call(move |conn| storage::reject(conn, &meta)).await?;
+        window.in_flight.insert(
+            exec.id,
+            Flight {
+                frames: 1,
+                metadata: completed.metadata.clone(),
+                durable: true,
+                sent_at: MonotonicClock::now()?,
+            },
+        );
+        assert!(
+            runtime
+                .pending
+                .insert(completed, Backing::Terminal, future_ttl)
+        );
+        in_flight.push(exec);
+    }
+    // 4th receipt is still unexpired when flush() begins, but expires while
+    // waiting for one of the 3 in-flight window slots to be acknowledged.
+    let fourth = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let fourth_completed = Completed::failure(fourth, error_codes::NODE_BUSY, false);
+    assert!(
+        runtime
+            .pending
+            .insert(fourth_completed, Backing::Volatile, now.saturating_add(80),)
+    );
+
+    let (control, _) = watch::channel(Stop::Running);
+    let (link, epoch, mut socket) = {
+        let mut connector = Connector::new(&hub, 4);
+        let connect = connector.next(&control);
+        let accept = async { enter(&peer, &identity).await };
+        let (connected, socket) = tokio::join!(connect, accept);
+        let (link, epoch) = connected?.ok_or("missing link")?;
+        (link, epoch, socket?)
+    };
+    let in_flight_ids: Vec<ExecutionId> = in_flight.iter().map(|e| e.id).collect();
+    let peer_task = async {
+        // Wait past the 4th receipt's TTL before releasing the wire window.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        send(
+            &mut socket,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: in_flight_ids,
+            }),
+        )
+        .await?;
+        // Node must close cleanly without transmitting the expired 4th receipt.
+        handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (finish_res, peer_res) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.finish_connection(link, epoch, window), peer_task)
+    })
+    .await?;
+    peer_res?;
+    finish_res?;
+    // Also verify pump() in Ready (outside Snapshot) skips the expired 4th entry.
+    let (link2, epoch2, _socket2) = {
+        let mut connector = Connector::new(&hub, 4);
+        let connect = connector.next(&control);
+        let accept = async { enter(&peer, &identity).await };
+        let (connected, socket) = tokio::join!(connect, accept);
+        let (link, epoch) = connected?.ok_or("missing link")?;
+        (link, epoch, socket?)
+    };
+    let mut ready_window = Window::default();
+    runtime.pump(&link2, epoch2, &mut ready_window).await?;
+    assert!(
+        ready_window.in_flight.is_empty(),
+        "Ready pump() must skip expired pending receipts"
+    );
+    drop(link2);
     store.close().await?;
     drop((state, temp));
     Ok(())

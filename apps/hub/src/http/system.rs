@@ -268,6 +268,14 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
                     protocols.push("websocket");
                 }
                 response.headers.insert(
+                    "Connection".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["Upgrade"])),
+                    ),
+                );
+                response.headers.insert(
                     "Upgrade".to_owned(),
                     Header::new(
                         ObjectBuilder::new()

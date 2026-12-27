@@ -903,6 +903,7 @@ async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_pr
         handle.apply_receipt(receipt).await?,
         ReceiptOutcome::AppliedTerminal
     );
+    handle.work_barrier().await?;
 
     let after = handle.status_snapshot().await?;
     assert_ne!(
@@ -910,14 +911,24 @@ async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_pr
         StoragePressure::Hard,
         "rolling back the split blob must keep Hub below Hard pressure"
     );
+    assert_eq!(after.events_head_seq, before.events_head_seq + 1);
 
-    let target_row: (String, String, i64, bool, String) = handle
+    let target_row: (String, String, i64, bool, i64, String) = handle
         .read_snapshot(move |conn| {
             conn.query_row(
-                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, revision, summary_json
                  FROM executions WHERE execution_id = ?1",
                 [target.execution_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .map_err(StorageError::from)
         })
@@ -926,7 +937,141 @@ async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_pr
     assert_eq!(target_row.1, "lost");
     assert_eq!(target_row.2, 0);
     assert!(!target_row.3);
-    let summary: ExecutionSummary = serde_json::from_str(&target_row.4)?;
+    assert_eq!(target_row.4, 2);
+    let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+
+    let earlier_row: (String, i64, Option<Vec<u8>>) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT result_status, result_bytes, sealed_result_blob
+                 FROM executions WHERE execution_id = ?1",
+                [earlier.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(earlier_row.0, "available");
+    assert_eq!(earlier_row.1, 1500);
+    assert_eq!(earlier_row.2.as_deref(), Some([0x11; 1500].as_slice()));
+
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_prior_result()
+-> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let earlier_req = RequestId::new();
+    let earlier = handle.invoke(f.request(earlier_req)).await?;
+    let mut earlier_receipt = f.receipt(
+        earlier.execution_id,
+        earlier_req,
+        TerminalExecutionState::Succeeded,
+    );
+    earlier_receipt.sealed_result_blob = Some(vec![0x11; 1500]);
+    assert_eq!(
+        handle.apply_receipt(earlier_receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+
+    let target_req = RequestId::new();
+    let target = handle.invoke(f.request(target_req)).await?;
+
+    // Seed events right up to an `events` B-tree leaf split boundary so the
+    // finalization `INSERT INTO events` allocates an additional page after the
+    // `UPDATE executions` blob write.
+    let hub_actor = ActorId::Hub(f.hub_id);
+    let node_id = f.node;
+    handle
+        .execute_work(0, move |tx| {
+            for _ in 0..30 {
+                tx.append_event(hub_actor, Event::NodeConnected(node_id))?;
+            }
+            let conn = tx.conn();
+            let mut id = 0_u32;
+            loop {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                let used = count - free;
+                if used >= 162 {
+                    assert_eq!(used, 162, "expected exact 84% boundary before receipt");
+                    break;
+                }
+                let payload_bytes = if 162 - used > 2 { 2048 } else { 1024 };
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(?2)), 0, 0)",
+                    params![id, payload_bytes],
+                )?;
+                id += 1;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let before = handle.status_snapshot().await?;
+    assert_eq!(before.storage_pressure, StoragePressure::Soft);
+    assert_eq!(before.page_count - before.freelist_count, 162);
+
+    // 3900 bytes projects +1 page (163/192 = 84% Soft): UPDATE takes 163 pages,
+    // then INSERT INTO events splits `events` to 164/192 (85% Hard). The nested
+    // savepoint covering both writes must roll back the blob and emit one event.
+    let mut receipt = f.receipt(
+        target.execution_id,
+        target_req,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 3900]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+    handle.work_barrier().await?;
+
+    let after = handle.status_snapshot().await?;
+    assert_ne!(
+        after.storage_pressure,
+        StoragePressure::Hard,
+        "rolling back the blob after an events leaf split must keep Hub below Hard pressure"
+    );
+    assert_eq!(after.events_head_seq, before.events_head_seq + 1);
+
+    let target_row: (String, String, i64, bool, i64, String) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, revision, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [target.execution_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(target_row.0, "succeeded");
+    assert_eq!(target_row.1, "lost");
+    assert_eq!(target_row.2, 0);
+    assert!(!target_row.3);
+    assert_eq!(target_row.4, 2);
+    let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
     assert_eq!(
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)

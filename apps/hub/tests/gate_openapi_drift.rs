@@ -405,6 +405,10 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
         );
     }
     let upgrade = &responses["426"];
+    assert_eq!(
+        upgrade["headers"]["Connection"]["schema"]["enum"],
+        json!(["Upgrade"])
+    );
     let allowed = &upgrade["headers"]["Upgrade"]["schema"]["enum"];
     if bridge {
         assert_eq!(allowed, &json!(["efferian-v2", "websocket"]));

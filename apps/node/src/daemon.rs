@@ -152,7 +152,9 @@ impl<'a> Runtime<'a> {
             };
             if let Err(error) = result {
                 if matches!(error, Error::Fatal(_) | Error::Revoked) {
-                    return self.fatal(&control, error).await;
+                    return self
+                        .fatal(&control, error, Some((link, epoch, window)))
+                        .await;
                 }
                 diagnostic!("Node bridge session stopped: {error}");
             }
@@ -162,7 +164,9 @@ impl<'a> Runtime<'a> {
                 link.close(CloseCode::Away).await;
             }
             if let Some(error) = link.finish_if_closed().await {
-                return self.fatal(&control, error).await;
+                return self
+                    .fatal(&control, error, Some((link, epoch, window)))
+                    .await;
             }
             let reason = *control.borrow();
             match reason {
@@ -170,7 +174,11 @@ impl<'a> Runtime<'a> {
                     let channel = window.started.then_some((link, epoch, window));
                     return self.shutdown(channel).await;
                 }
-                Stop::Revoked => return self.fatal(&control, Error::Revoked).await,
+                Stop::Revoked => {
+                    return self
+                        .fatal(&control, Error::Revoked, Some((link, epoch, window)))
+                        .await;
+                }
                 Stop::Running => {
                     // A clean reconnect (such as Hub shutdown 1001) may have queued final
                     // ReceiptAcks before the close frame while SQLite was busy, even when
@@ -187,7 +195,13 @@ impl<'a> Runtime<'a> {
                                 let stop_reason = *control.borrow();
                                 match stop_reason {
                                     Stop::Revoked => {
-                                        return self.fatal(&control, Error::Revoked).await;
+                                        return self
+                                            .fatal(
+                                                &control,
+                                                Error::Revoked,
+                                                Some((link, epoch, window)),
+                                            )
+                                            .await;
                                     }
                                     Stop::Shutdown | Stop::Cancel | Stop::Running => {
                                         drop(link);
@@ -213,7 +227,7 @@ impl<'a> Runtime<'a> {
             {
                 Ok(Some(session)) => session,
                 Ok(None) => return self.shutdown(None).await,
-                Err(error) => return self.fatal(&control, error).await,
+                Err(error) => return self.fatal(&control, error, None).await,
             };
         }
     }
@@ -764,8 +778,14 @@ impl<'a> Runtime<'a> {
                 window.snapshot = None;
                 continue;
             }
-            let next = self.pending.ids().find(|id| {
-                !window.in_flight.contains_key(id) && !window.acknowledged.contains_key(id)
+            let now = now_ms();
+            let next = self.pending.ids().find(|&id| {
+                !window.in_flight.contains_key(&id)
+                    && !window.acknowledged.contains_key(&id)
+                    && self
+                        .pending
+                        .get(id)
+                        .is_some_and(|receipt| !receipt.is_expired(now))
             });
             let Some(receipt) = next.and_then(|id| self.pending.get(id)) else {
                 break;
@@ -775,18 +795,38 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    async fn fatal(mut self, control: &watch::Sender<Stop>, error: Error) -> Result<(), Error> {
+    async fn fatal(
+        mut self,
+        control: &watch::Sender<Stop>,
+        error: Error,
+        connection: Option<(Link, u64, Window)>,
+    ) -> Result<(), Error> {
         control.send_replace(Stop::Revoked);
+        // Drain any current-epoch ReceiptAcks received before the fatal close so
+        // already-confirmed executions are not recovered as unknown on restart.
+        let (acks, acknowledged_ids) = if let Some((mut link, epoch, mut window)) = connection {
+            self.drain_acks(&mut link, epoch, &mut window);
+            drop(link);
+            let acks: Vec<_> = window
+                .acknowledged
+                .values_mut()
+                .filter_map(Option::take)
+                .collect();
+            let acknowledged_ids: HashSet<_> = window.acknowledged.keys().copied().collect();
+            (acks, acknowledged_ids)
+        } else {
+            (Vec::new(), HashSet::new())
+        };
         while let Some(result) = self.jobs.join_next().await {
             self.take_completed(result);
         }
-        // Enqueue all unsettled pre-start failures and any interrupted reservation
-        // as a single batched FIFO write so revocation never blocks on a locked
-        // SQLite writer and never overflows the store channel at high concurrency.
+        // Enqueue already-received ACKs, unsettled pre-start failures, and any
+        // interrupted reservation as a single non-blocking FIFO operation so
+        // revocation never blocks on SQLite and never overflows the store channel.
         let mut batch: Vec<ExecuteResPayload> = self
             .pending
             .running_metadata()
-            .filter(|(_, meta)| is_pre_start_failure(meta))
+            .filter(|(id, meta)| !acknowledged_ids.contains(id) && is_pre_start_failure(meta))
             .map(|(_, meta)| meta.clone())
             .collect();
         if let Some(execution) = self.reserving.take() {
@@ -794,14 +834,21 @@ impl<'a> Runtime<'a> {
                 Completed::failure(execution, error_codes::NODE_SHUTTING_DOWN, false).metadata,
             );
         }
-        if !batch.is_empty()
+        if (!acks.is_empty() || !batch.is_empty())
             && !self.store.try_enqueue(move |conn| {
-                if let Err(err) = storage::reject_running_batch(conn, &batch) {
+                if !acks.is_empty()
+                    && let Err(err) = storage::acknowledge(conn, &acks)
+                {
+                    diagnostic!("Node fatal ACK batch failed: {err}");
+                }
+                if !batch.is_empty()
+                    && let Err(err) = storage::reject_running_batch(conn, &batch)
+                {
                     diagnostic!("Node fatal pre-start batch failed: {err}");
                 }
             })
         {
-            diagnostic!("Node fatal pre-start batch could not be queued");
+            diagnostic!("Node fatal metadata batch could not be queued");
         }
         Err(error)
     }

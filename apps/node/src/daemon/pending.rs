@@ -49,6 +49,12 @@ pub(super) struct Receipt {
     expires_at_ms: i64,
 }
 
+impl Receipt {
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at_ms <= now
+    }
+}
+
 impl PendingAckMap {
     pub fn insert(&mut self, result: Completed, backing: Backing, expires_at_ms: i64) -> bool {
         let id = result.metadata.execution_id;

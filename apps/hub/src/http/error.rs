@@ -117,6 +117,9 @@ impl IntoResponse for ApiError {
         if self.code == code::INCOMPATIBLE_CONTRACT {
             headers.insert(UPGRADE, HeaderValue::from_static(CONTRACT_UPGRADE_TOKEN));
         }
+        if self.status == StatusCode::UPGRADE_REQUIRED {
+            headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        }
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }

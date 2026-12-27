@@ -89,144 +89,166 @@ impl WriteTx<'_> {
         actor_id: ActorId,
         event: Event,
     ) -> Result<(), StorageError> {
-        let conn = self.conn();
-        let kind = event.kind();
-        let aggregate_id = event.aggregate_id();
-        let mut auth = EventAuthTarget {
-            kind,
-            owner_principal_id: None,
-            caller_principal_id: None,
-            owner_at_accept: None,
-            profile_id: None,
-            edition_id: None,
-            node_id: None,
-            upstream_id: None,
-        };
-        let mut origin_history_id = None;
-        let mut revision = None;
-        let payload = match &event {
-            Event::ExecutionStarted(payload)
-            | Event::ExecutionFinished(payload)
-            | Event::ExecutionCancelled(payload)
-            | Event::ExecutionLateReceipt(payload) => {
-                efferian_protocol::validate_error_code(payload.error_code.as_deref())
-                    .map_err(|_| StorageError::InvalidDatabase("invalid execution error code"))?;
-                let mut stmt = conn.prepare_cached(
-                    "SELECT origin_history_id, caller_principal_id, owner_at_accept, profile_id,
-                            edition_id, node_id, upstream_id, revision, tool_id, public_name, state
-                     FROM executions WHERE execution_id = ?1",
-                )?;
-                let matches = stmt.query_row([payload.execution_id.to_string()], |row| {
-                    origin_history_id = Some(id::<HistoryId>(row, 0)?);
-                    auth.caller_principal_id = Some(id(row, 1)?);
-                    auth.owner_at_accept = opt_id(row, 2)?;
-                    auth.profile_id = opt_id(row, 3)?;
-                    auth.edition_id = opt_id(row, 4)?;
-                    auth.node_id = opt_id(row, 5)?;
-                    auth.upstream_id = opt_id(row, 6)?;
-                    revision = Some(row.get::<_, u64>(7)?);
-                    let state = scalar::<ExecutionState>(row, 10)?;
-                    // A late receipt reports the observed terminal state without
-                    // replacing the already recorded unknown outcome.
-                    let state_matches = if kind == EventKind::ExecutionLateReceipt {
-                        state == ExecutionState::Unknown && payload.state.is_terminal()
-                    } else {
-                        state == payload.state
-                    };
-                    Ok(state_matches
-                        && payload.tool_id == id(row, 8)?
-                        && payload.public_name == row.get_ref(9)?.as_str()?
-                        && execution_matches(payload, &auth, origin_history_id, revision))
-                })?;
-                if !matches {
-                    return Err(StorageError::InvalidDatabase("event projection mismatch"));
-                }
-                serde_json::to_string(payload).map_err(json_write_error)?
-            }
-            Event::NodeConnected(node_id)
-            | Event::NodeDisconnected(node_id)
-            | Event::NodeRevoked(node_id) => {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT managed_by_principal_id FROM nodes WHERE node_id = ?1",
-                )?;
-                auth.owner_principal_id =
-                    stmt.query_row([node_id.to_string()], |row| opt_id(row, 0))?;
-                auth.node_id = Some(*node_id);
-                "{}".to_owned()
-            }
-            Event::ProfilePublished(profile_id) => {
-                auth.profile_id = Some(*profile_id);
-                "{}".to_owned()
-            }
-            Event::PrincipalRevoked(principal_id) => {
-                auth.owner_principal_id = Some(*principal_id);
-                "{}".to_owned()
-            }
-            Event::TokenRevoked(token_id) => {
-                let mut stmt = conn
-                    .prepare_cached("SELECT principal_id FROM auth_tokens WHERE token_id = ?1")?;
-                auth.owner_principal_id =
-                    Some(stmt.query_row([token_id.to_string()], |row| id(row, 0))?);
-                "{}".to_owned()
-            }
-        };
-
-        let event_id = EventId::new();
-        let now = self.now_ms();
-        let aggregate_type = scalar_text(aggregate_id.aggregate_type())?;
-        let seq = {
-            let mut insert = conn.prepare_cached(
-                "INSERT INTO events(event_id, history_id, origin_history_id, kind, aggregate_type,
-                     aggregate_id, actor_id, owner_principal_id, caller_principal_id, owner_at_accept,
-                     profile_id, edition_id, node_id, upstream_id, revision,
-                     created_at_ms, expires_at_ms, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                         ?13, ?14, ?15, ?16, ?17, ?18) RETURNING seq",
-            )?;
-            let seq = insert.query_row(
-                params![
-                    event_id.to_string(),
-                    self.history_id.to_string(),
-                    origin_history_id.map(|id| id.to_string()),
-                    kind.as_str(),
-                    aggregate_type,
-                    aggregate_id.to_string(),
-                    actor_id.to_string(),
-                    auth.owner_principal_id.map(|id| id.to_string()),
-                    auth.caller_principal_id.map(|id| id.to_string()),
-                    auth.owner_at_accept.map(|id| id.to_string()),
-                    auth.profile_id.map(|id| id.to_string()),
-                    auth.edition_id.map(|id| id.to_string()),
-                    auth.node_id.map(|id| id.to_string()),
-                    auth.upstream_id.map(|id| id.to_string()),
-                    revision,
-                    now,
-                    now.saturating_add(self.config.event_ttl_ms),
-                    payload,
-                ],
-                |row| row.get::<_, i64>(0),
-            )?;
-            let mut update_head = conn.prepare_cached(
-                "UPDATE hub_meta SET events_head_seq = MAX(events_head_seq, ?1) WHERE id = 1",
-            )?;
-            update_head.execute([seq])?;
-            seq
-        };
-        self.stage_event(StoredEvent {
-            envelope: EventEnvelope {
-                seq,
-                event_id,
-                source_id: self.hub_id,
-                history_id: self.history_id,
-                revision,
-                actor_id,
-                created_at_ms: now,
-                event,
-            },
-            auth,
-        });
+        let stored = insert_event(
+            self.conn(),
+            self.hub_id,
+            self.history_id,
+            self.now_ms(),
+            self.config.event_ttl_ms,
+            actor_id,
+            event,
+        )?;
+        self.stage_event(stored);
         Ok(())
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single SQL event insert helper shared with finish_active savepoint"
+)]
+pub(super) fn insert_event(
+    conn: &Connection,
+    hub_id: HubId,
+    history_id: HistoryId,
+    now: i64,
+    event_ttl_ms: i64,
+    actor_id: ActorId,
+    event: Event,
+) -> Result<StoredEvent, StorageError> {
+    let kind = event.kind();
+    let aggregate_id = event.aggregate_id();
+    let mut auth = EventAuthTarget {
+        kind,
+        owner_principal_id: None,
+        caller_principal_id: None,
+        owner_at_accept: None,
+        profile_id: None,
+        edition_id: None,
+        node_id: None,
+        upstream_id: None,
+    };
+    let mut origin_history_id = None;
+    let mut revision = None;
+    let payload = match &event {
+        Event::ExecutionStarted(payload)
+        | Event::ExecutionFinished(payload)
+        | Event::ExecutionCancelled(payload)
+        | Event::ExecutionLateReceipt(payload) => {
+            efferian_protocol::validate_error_code(payload.error_code.as_deref())
+                .map_err(|_| StorageError::InvalidDatabase("invalid execution error code"))?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT origin_history_id, caller_principal_id, owner_at_accept, profile_id,
+                        edition_id, node_id, upstream_id, revision, tool_id, public_name, state
+                 FROM executions WHERE execution_id = ?1",
+            )?;
+            let matches = stmt.query_row([payload.execution_id.to_string()], |row| {
+                origin_history_id = Some(id::<HistoryId>(row, 0)?);
+                auth.caller_principal_id = Some(id(row, 1)?);
+                auth.owner_at_accept = opt_id(row, 2)?;
+                auth.profile_id = opt_id(row, 3)?;
+                auth.edition_id = opt_id(row, 4)?;
+                auth.node_id = opt_id(row, 5)?;
+                auth.upstream_id = opt_id(row, 6)?;
+                revision = Some(row.get::<_, u64>(7)?);
+                let state = scalar::<ExecutionState>(row, 10)?;
+                // A late receipt reports the observed terminal state without
+                // replacing the already recorded unknown outcome.
+                let state_matches = if kind == EventKind::ExecutionLateReceipt {
+                    state == ExecutionState::Unknown && payload.state.is_terminal()
+                } else {
+                    state == payload.state
+                };
+                Ok(state_matches
+                    && payload.tool_id == id(row, 8)?
+                    && payload.public_name == row.get_ref(9)?.as_str()?
+                    && execution_matches(payload, &auth, origin_history_id, revision))
+            })?;
+            if !matches {
+                return Err(StorageError::InvalidDatabase("event projection mismatch"));
+            }
+            serde_json::to_string(payload).map_err(json_write_error)?
+        }
+        Event::NodeConnected(node_id)
+        | Event::NodeDisconnected(node_id)
+        | Event::NodeRevoked(node_id) => {
+            let mut stmt = conn
+                .prepare_cached("SELECT managed_by_principal_id FROM nodes WHERE node_id = ?1")?;
+            auth.owner_principal_id =
+                stmt.query_row([node_id.to_string()], |row| opt_id(row, 0))?;
+            auth.node_id = Some(*node_id);
+            "{}".to_owned()
+        }
+        Event::ProfilePublished(profile_id) => {
+            auth.profile_id = Some(*profile_id);
+            "{}".to_owned()
+        }
+        Event::PrincipalRevoked(principal_id) => {
+            auth.owner_principal_id = Some(*principal_id);
+            "{}".to_owned()
+        }
+        Event::TokenRevoked(token_id) => {
+            let mut stmt =
+                conn.prepare_cached("SELECT principal_id FROM auth_tokens WHERE token_id = ?1")?;
+            auth.owner_principal_id =
+                Some(stmt.query_row([token_id.to_string()], |row| id(row, 0))?);
+            "{}".to_owned()
+        }
+    };
+
+    let event_id = EventId::new();
+    let aggregate_type = scalar_text(aggregate_id.aggregate_type())?;
+    let seq = {
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO events(event_id, history_id, origin_history_id, kind, aggregate_type,
+                 aggregate_id, actor_id, owner_principal_id, caller_principal_id, owner_at_accept,
+                 profile_id, edition_id, node_id, upstream_id, revision,
+                 created_at_ms, expires_at_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                     ?13, ?14, ?15, ?16, ?17, ?18) RETURNING seq",
+        )?;
+        let seq = insert.query_row(
+            params![
+                event_id.to_string(),
+                history_id.to_string(),
+                origin_history_id.map(|id| id.to_string()),
+                kind.as_str(),
+                aggregate_type,
+                aggregate_id.to_string(),
+                actor_id.to_string(),
+                auth.owner_principal_id.map(|id| id.to_string()),
+                auth.caller_principal_id.map(|id| id.to_string()),
+                auth.owner_at_accept.map(|id| id.to_string()),
+                auth.profile_id.map(|id| id.to_string()),
+                auth.edition_id.map(|id| id.to_string()),
+                auth.node_id.map(|id| id.to_string()),
+                auth.upstream_id.map(|id| id.to_string()),
+                revision,
+                now,
+                now.saturating_add(event_ttl_ms),
+                payload,
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let mut update_head = conn.prepare_cached(
+            "UPDATE hub_meta SET events_head_seq = MAX(events_head_seq, ?1) WHERE id = 1",
+        )?;
+        update_head.execute([seq])?;
+        seq
+    };
+    Ok(StoredEvent {
+        envelope: EventEnvelope {
+            seq,
+            event_id,
+            source_id: hub_id,
+            history_id,
+            revision,
+            actor_id,
+            created_at_ms: now,
+            event,
+        },
+        auth,
+    })
 }
 
 #[derive(Debug)]
