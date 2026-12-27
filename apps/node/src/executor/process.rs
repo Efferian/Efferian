@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -8,12 +8,12 @@ use efferian_platform::{
     EphemeralDir, EphemeralSecretFile, PlatformError, PrivateFs, ProcessHandle, safe_path,
 };
 use efferian_protocol::{
-    ExecuteReqPayload, ResolvedAction, TerminalExecutionState, build_ssh_remote_command,
-    error_codes, validate_ssh_path,
+    ExecuteReqPayload, ProcessInput, ResolvedAction, SecretString, TerminalExecutionState,
+    build_ssh_remote_command, error_codes, validate_ssh_path, validate_strict_json,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, Command},
     sync::watch,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -28,6 +28,7 @@ const POST_REAP_FLUSH: Duration = Duration::from_millis(300);
 
 pub(super) struct PreparedProcess {
     command: Command,
+    stdin_json: Option<SecretString>,
     // Drop the file before its enclosing directory.
     _file: Option<EphemeralSecretFile>,
     _directory: Option<EphemeralDir>,
@@ -39,22 +40,24 @@ pub(super) fn prepare(
 ) -> Result<PreparedProcess, &'static str> {
     let mut file = None;
     let mut directory = None;
+    let mut stdin_json = None;
     let mut command = match request.action {
         ResolvedAction::Command {
             program,
-            args,
+            io,
             cwd,
             env,
         } => {
             let cwd = local_cwd(executor, &cwd)?;
             let mut command = command(program);
-            command.current_dir(cwd).args(args).envs(env);
+            command.current_dir(cwd).envs(env);
+            stdin_json = configure_input(&mut command, io);
             command
         }
         ResolvedAction::Script {
             interpreter,
             mut code,
-            args,
+            io,
             cwd,
             env,
         } => {
@@ -72,9 +75,9 @@ pub(super) fn prepare(
             command
                 .current_dir(cwd)
                 .arg(script.path())
-                .args(args)
                 .envs(env)
                 .env("PYTHONSAFEPATH", "1");
+            stdin_json = configure_input(&mut command, io);
             file = Some(script);
             directory = Some(dir);
             command
@@ -181,9 +184,23 @@ pub(super) fn prepare(
     }
     Ok(PreparedProcess {
         command,
+        stdin_json,
         _file: file,
         _directory: directory,
     })
+}
+
+fn configure_input(command: &mut Command, io: ProcessInput) -> Option<SecretString> {
+    match io {
+        ProcessInput::Text { args } => {
+            command.args(args);
+            None
+        }
+        ProcessInput::Json { stdin_json } => {
+            command.stdin(Stdio::piped());
+            Some(stdin_json)
+        }
+    }
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -225,11 +242,18 @@ fn ssh_literal(path: &Path) -> Result<&str, &'static str> {
     Ok(path)
 }
 
+enum Interrupted {
+    Stop(Stop),
+    Timeout,
+    Delivery,
+    Wait,
+}
+
 pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Completed {
     let RunContext {
         execution,
         runtime,
-        output_limit,
+        budget,
         mut stop,
         mut control,
         started,
@@ -249,46 +273,125 @@ pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Compl
     };
     let _ = started.send(());
     drop(prepared.command);
-    let stdout = handle.take_stdout();
-    let stderr = handle.take_stderr();
-    let mut capture = Capture::new(output_limit);
-    let (mut result, drained) = {
-        let lifecycle = async {
+    let json = prepared.stdin_json.is_some();
+    let mut delivered = !json;
+    let mut stdout = Capture::new(budget.stdout_bytes);
+    let mut stderr = Capture::new(budget.stderr_bytes);
+    // Take all three descriptors before the handle starts waiting. The scope
+    // drops any pending I/O, including a blocked write, before termination.
+    let ended = {
+        let input = deliver(handle.take_stdin(), prepared.stdin_json);
+        let out = handle.take_stdout();
+        let err = handle.take_stderr();
+        let drains = async {
+            tokio::join!(drain(out, &mut stdout), drain(err, &mut stderr));
+        };
+        let mut drained = false;
+        let signal = stopped(&mut stop, &mut control);
+        let expired = deadline(start, runtime);
+        let wait = handle.wait_and_cleanup();
+        tokio::pin!(signal, expired, wait, input, drains);
+        loop {
             tokio::select! {
                 biased;
-                signal = stopped(&mut stop, &mut control) => {
-                    let grace = if signal == Stop::Revoked { Duration::ZERO } else { GRACE };
-                    terminate(&mut handle, grace, &mut control).await;
-                    Completed::stopped(execution, signal)
-                }
-                () = deadline(start, runtime) => {
-                    terminate(&mut handle, GRACE, &mut control).await;
-                    Completed::timed_out(execution)
-                }
-                status = handle.wait_and_cleanup() => {
-                    match status {
-                        Ok(status) => exit_result(execution, status.code()),
-                        Err(_) => {
-                            terminate(&mut handle, Duration::ZERO, &mut control).await;
-                            Completed::new(execution, TerminalExecutionState::Unknown, true, Some(error_codes::NODE_SPAWN_FAILED))
+                reason = &mut signal => break Err(Interrupted::Stop(reason)),
+                () = &mut expired => break Err(Interrupted::Timeout),
+                status = &mut wait => {
+                    let Ok(status) = status else { break Err(Interrupted::Wait) };
+                    if !drained {
+                        // An escaped descendant can retain a pipe indefinitely.
+                        let elapsed = start.elapsed().unwrap_or(runtime);
+                        let flush = runtime.min(elapsed.saturating_add(POST_REAP_FLUSH));
+                        tokio::select! {
+                            biased;
+                            _ = &mut signal => {},
+                            () = deadline(start, flush) => {},
+                            () = &mut drains => {},
                         }
                     }
+                    break Ok(status);
                 }
+                written = &mut input, if !delivered => {
+                    if written.is_err() {
+                        break Err(Interrupted::Delivery);
+                    }
+                    delivered = true;
+                }
+                () = &mut drains, if !drained => drained = true,
             }
-        };
-        let drain = drain_streams(stdout, stderr, &mut capture);
-        tokio::pin!(lifecycle, drain);
-        tokio::select! {
-            drained = &mut drain => (lifecycle.await, drained),
-            result = &mut lifecycle => (result, tokio::time::timeout(POST_REAP_FLUSH, drain).await.unwrap_or(false)),
         }
     };
-    capture.truncated |= !drained;
-    result.capture(capture);
+    let mut result = match ended {
+        Ok(status) if delivered => exit_result(execution, status.code()),
+        Ok(status) => interrupted(execution, Interrupted::Delivery, Some(status)),
+        Err(reason) => {
+            let grace = match reason {
+                Interrupted::Stop(Stop::Revoked) | Interrupted::Wait => Duration::ZERO,
+                _ => GRACE,
+            };
+            let status = terminate(&mut handle, grace, &mut control).await;
+            interrupted(execution, reason, status)
+        }
+    };
+    if json {
+        finish_json(&mut result, &mut stdout);
+    }
+    result.capture(stdout, Some(stderr));
     result
 }
 
-async fn terminate(handle: &mut ProcessHandle, grace: Duration, stop: &mut watch::Receiver<Stop>) {
+async fn deliver(pipe: Option<ChildStdin>, input: Option<SecretString>) -> std::io::Result<()> {
+    let (Some(mut pipe), Some(input)) = (pipe, input) else {
+        return Err(std::io::ErrorKind::BrokenPipe.into());
+    };
+    pipe.write_all(input.expose_secret().as_bytes()).await?;
+    // Dropping the sole write end delivers EOF without a trailing delimiter.
+    pipe.shutdown().await
+}
+
+fn finish_json(result: &mut Completed, stdout: &mut Capture) {
+    if result.metadata.state == TerminalExecutionState::Succeeded {
+        let code = if stdout.overflow {
+            error_codes::OUTPUT_TOO_LARGE
+        } else if !stdout.eof || validate_strict_json(&stdout.bytes).is_err() {
+            error_codes::INVALID_OUTPUT
+        } else {
+            return;
+        };
+        result.metadata.state = TerminalExecutionState::Failed;
+        result.metadata.error_code = Some(code.into());
+    }
+    // Never expose partial JSON, or a plausible value from a failed action.
+    stdout.bytes.zeroize();
+}
+
+fn interrupted(
+    execution: ExecutionIdentity,
+    reason: Interrupted,
+    status: Option<ExitStatus>,
+) -> Completed {
+    let mut result = match (reason, status) {
+        (_, None) | (Interrupted::Wait, _) => Completed::new(
+            execution,
+            TerminalExecutionState::Unknown,
+            true,
+            Some(error_codes::NODE_PROCESS_CLEANUP_FAILED),
+        ),
+        (Interrupted::Stop(signal), _) => Completed::stopped(execution, signal),
+        (Interrupted::Timeout, _) => Completed::timed_out(execution),
+        (Interrupted::Delivery, _) => {
+            Completed::failure(execution, error_codes::INPUT_DELIVERY_FAILED, true)
+        }
+    };
+    result.metadata.exit_code = status.and_then(|status| status.code());
+    result
+}
+
+async fn terminate(
+    handle: &mut ProcessHandle,
+    grace: Duration,
+    stop: &mut watch::Receiver<Stop>,
+) -> Option<ExitStatus> {
     let result = tokio::select! {
         biased;
         () = revoked(stop) => handle.terminate_group(Duration::ZERO).await,
@@ -296,7 +399,10 @@ async fn terminate(handle: &mut ProcessHandle, grace: Duration, stop: &mut watch
     };
     if result.is_err() && handle.terminate_group(Duration::ZERO).await.is_err() {
         diagnostic!("Could not confirm process-group cleanup");
+        return None;
     }
+    // terminate_group has already reaped the leader. Read its cached status.
+    handle.wait_and_cleanup().await.ok()
 }
 
 async fn revoked(stop: &mut watch::Receiver<Stop>) {
@@ -314,7 +420,12 @@ fn spawn_failure(execution: ExecutionIdentity, error: &PlatformError) -> Complet
             operation: "register_process_pipes_after_spawn",
             ..
         } => Completed::failure(execution, code, true),
-        _ => Completed::new(execution, TerminalExecutionState::Unknown, true, Some(code)),
+        _ => Completed::new(
+            execution,
+            TerminalExecutionState::Unknown,
+            true,
+            Some(error_codes::NODE_PROCESS_CLEANUP_FAILED),
+        ),
     }
 }
 
@@ -328,49 +439,21 @@ fn exit_result(execution: ExecutionIdentity, exit_code: Option<i32>) -> Complete
     result
 }
 
-async fn drain_streams(
-    mut stdout: Option<impl AsyncRead + Unpin>,
-    mut stderr: Option<impl AsyncRead + Unpin>,
-    capture: &mut Capture,
-) -> bool {
-    let mut out = Zeroizing::new([0; 8192]);
-    let mut err = Zeroizing::new([0; 8192]);
-    let mut complete = true;
-    while stdout.is_some() || stderr.is_some() {
-        let (is_stderr, read) = tokio::select! {
-            value = read(&mut stdout, &mut out[..]) => (false, value),
-            value = read(&mut stderr, &mut err[..]) => (true, value),
-        };
-        match read {
-            Ok(0) | Err(_) => {
-                complete &= read.is_ok();
-                if is_stderr {
-                    stderr = None;
-                } else {
-                    stdout = None;
-                }
+async fn drain(pipe: Option<impl AsyncRead + Unpin>, capture: &mut Capture) {
+    let Some(mut pipe) = pipe else { return };
+    let mut buffer = Zeroizing::new([0; 8192]);
+    loop {
+        match pipe.read(&mut buffer[..]).await {
+            Ok(0) => {
+                capture.eof = true;
+                return;
             }
             Ok(n) => {
-                let bytes = if is_stderr {
-                    &mut err[..n]
-                } else {
-                    &mut out[..n]
-                };
-                capture.append(is_stderr, bytes);
-                bytes.zeroize();
+                capture.append(&buffer[..n]);
+                buffer[..n].zeroize();
             }
+            Err(_) => return,
         }
-    }
-    complete
-}
-
-async fn read(
-    pipe: &mut Option<impl AsyncRead + Unpin>,
-    buffer: &mut [u8],
-) -> std::io::Result<usize> {
-    match pipe {
-        Some(pipe) => pipe.read(buffer).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -379,7 +462,8 @@ mod tests {
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     use efferian_protocol::{
-        EgressPolicy, ExecutionId, HistoryId, NodeId, PlatformOs, RosterSyncPayload,
+        BridgeMessage, BridgeReceiver, EgressPolicy, ExecutionId, HistoryId, NodeId, PlatformOs,
+        RosterSyncPayload, decode_bridge_frame,
     };
 
     use super::*;
@@ -426,6 +510,76 @@ mod tests {
                 pending_receipt_count: 0,
             },
         }
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_never_claims_a_definitive_result() {
+        let execution = ExecutionIdentity {
+            id: ExecutionId::new(),
+            key: crate::executor::fixture_key(HistoryId::new()),
+        };
+        for reason in [
+            Interrupted::Stop(Stop::Cancel),
+            Interrupted::Timeout,
+            Interrupted::Delivery,
+            Interrupted::Wait,
+        ] {
+            let result = interrupted(execution, reason, None);
+            assert_eq!(result.metadata.state, TerminalExecutionState::Unknown);
+            assert_eq!(
+                result.metadata.error_code.as_deref(),
+                Some(error_codes::NODE_PROCESS_CLEANUP_FAILED)
+            );
+            assert!(result.metadata.effect_may_have_occurred);
+        }
+    }
+
+    #[tokio::test]
+    async fn cat_receives_exact_json_and_eof_while_writing_to_stdout() -> TestResult {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = Directory::new()?;
+        let state = PrivateFs::ensure_private_dir(&fixture.0.join("state"))?;
+        let work = PrivateFs::ensure_private_dir(&fixture.0.join("work"))?;
+        let mut settings = settings(&state, &state.join("ephemeral"), &fixture.0);
+        settings.allowed_cwd_roots.push(work.clone());
+        let executor = Executor::new(settings, &state)?;
+        let input = format!(r#"{{"data":"{}"}}"#, "é".repeat(65_536));
+        let request = ExecuteReqPayload {
+            execution_id: ExecutionId::new(),
+            request_key: crate::executor::fixture_key(HistoryId::new()),
+            action: ResolvedAction::Command {
+                program: "/bin/cat".into(),
+                io: ProcessInput::Json {
+                    stdin_json: SecretString::new(&input),
+                },
+                cwd: work.to_str().ok_or("invalid fixture path")?.into(),
+                env: BTreeMap::new(),
+            },
+            env_secrets: BTreeMap::new(),
+            http_auth_headers: vec![],
+            ssh_key_pem: None,
+            runtime_ms: 3000,
+            max_output_bytes: 256 * 1024,
+        };
+        executor.validate(&request)?;
+        let prepared = executor.prepare(request)?;
+        let (_stop, stop) = watch::channel(Stop::Running);
+        let (started, _) = tokio::sync::oneshot::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            prepared.run(stop.clone(), stop, started),
+        )
+        .await?;
+        assert_eq!(result.metadata.state, TerminalExecutionState::Succeeded);
+        assert!(!result.metadata.truncated);
+        let frame = decode_bridge_frame(&result.encode_frame(1)?, BridgeReceiver::Hub)?;
+        let BridgeMessage::ExecuteRes(receipt) = frame.message else {
+            return Err("expected ExecuteRes".into());
+        };
+        let output = receipt.decode_and_validate_output(256 * 1024)?;
+        assert_eq!(output.stdout.as_slice(), input.as_bytes());
+        assert!(output.stderr.is_empty());
+        Ok(())
     }
 
     #[test]

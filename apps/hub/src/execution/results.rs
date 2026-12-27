@@ -1,22 +1,20 @@
 use std::sync::Arc;
 
 use efferian_protocol::{
-    ExecuteResPayload, HubMode, MAX_OUTPUT_BYTES, NodeId, StoredResult, ToolDefinition,
+    BodyTruncationReason, ExecuteResPayload, ExecutionState, HubMode, IoMode, MAX_OUTPUT_BYTES,
+    NodeId, OutputBudget, StoredResult, TerminalExecutionState, ToolDefinition, ToolKind,
+    error_codes as code, parse_strict_json, validate_strict_json,
 };
-use rusqlite::params;
+use rusqlite::{Row, params};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::{
-    ReceiptOutcome, ReceiptWrite, StorageError, StorageHandle, WriteError, json,
-    read_receipt_target,
+    ReceiptOutcome, ReceiptWrite, StorageError, StorageHandle, WriteError, invalid_text_msg, json,
+    read_receipt_target, scalar,
 };
 use crate::vault::{ExecutionAad, Vault};
 
-// The binary envelope bounds worst-case UTF-8 replacement expansion at 3x,
-// including when every byte of a stream is invalid.
 const RESULT_FORMAT: u8 = 2;
-const MANAGED: u8 = 0;
-const MAX_MANAGED_TEXT_BYTES: usize = 3 * MAX_OUTPUT_BYTES as usize;
 const OFFLOAD_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -31,8 +29,73 @@ pub(crate) enum NodeReceiptError {
     Unavailable,
 }
 
-/// Seal a managed result using its original revision and the writer's
-/// current-session fence.
+use NodeReceiptError::{InvalidPayload, Unavailable};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Format {
+    Text = b'T',
+    Json = b'J',
+    Http = b'H',
+}
+
+/// Only the exact stored revision may determine the output format and budgets.
+#[derive(Clone, Copy)]
+pub(super) struct OutputSpec {
+    format: Format,
+    pub(super) budget: OutputBudget,
+    pub(super) runtime_ms: u64,
+    pub(super) max_output_bytes: u32,
+}
+
+impl OutputSpec {
+    pub(super) fn read(row: &Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        let kind: ToolKind = scalar(row, column)?;
+        let definition: ToolDefinition = json(row, column + 1)?;
+        let invalid = || invalid_text_msg(column, "invalid managed output definition");
+        let spec = &definition.spec;
+        let format = match (kind, spec.io_mode()) {
+            (ToolKind::Command | ToolKind::Script, Some(IoMode::Json)) => Format::Json,
+            (ToolKind::Command | ToolKind::Script, Some(IoMode::Text)) | (ToolKind::Ssh, None) => {
+                Format::Text
+            }
+            (ToolKind::Http, None) => Format::Http,
+            _ => return Err(invalid()),
+        };
+        let max_output_bytes = spec.max_output_bytes().ok_or_else(invalid)?;
+        if kind != spec.kind()
+            || max_output_bytes > MAX_OUTPUT_BYTES
+            || (format == Format::Json && max_output_bytes == 0)
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            format,
+            budget: spec.output_budget().ok_or_else(invalid)?,
+            runtime_ms: spec.runtime_ms(),
+            max_output_bytes,
+        })
+    }
+
+    fn fits(self, stdout: &[u8], stderr: &[u8]) -> bool {
+        stdout.len() <= self.budget.stdout_bytes as usize
+            && stderr.len() <= self.budget.stderr_bytes as usize
+    }
+}
+
+// Also clear encoded data on errors, cancellation and ownership mismatches.
+struct Receipt(ExecuteResPayload);
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        self.0.stdout_b64.zeroize();
+        self.0.stderr_b64.zeroize();
+        self.0.error_message.zeroize();
+    }
+}
+
+/// Seal against the pinned revision outside the writer. Only a committed
+/// receipt that passed the writer's session fence authorizes an ACK.
 pub(crate) async fn apply_node_result(
     storage: &StorageHandle,
     vault: &Arc<Vault>,
@@ -40,40 +103,43 @@ pub(crate) async fn apply_node_result(
     frame_epoch: u64,
     payload: ExecuteResPayload,
 ) -> Result<(), NodeReceiptError> {
-    let request_key = payload.request_key;
+    let receipt = Receipt(payload);
+    let request_key = receipt.0.request_key;
     if request_key.origin_history_id != *storage.history_id() || storage.hub_mode() != HubMode::Live
     {
         return Err(NodeReceiptError::HistoryChanged);
     }
-    let execution_id = payload.execution_id;
-    let target = storage
+    let execution_id = receipt.0.execution_id;
+    let output = storage
         .read_snapshot(move |conn| -> Result<_, StorageError> {
-            let Some(target) = read_receipt_target(conn, node_id, frame_epoch, execution_id, request_key)? else {
+            let Some(target) =
+                read_receipt_target(conn, node_id, frame_epoch, execution_id, request_key)?
+            else {
                 return Ok(None);
             };
             // A delayed or repeated receipt cannot replace settled output.
-            // Only a new result needs the exact revision's private budget.
+            // Retired revisions need not be readable for an ACK.
             if target.state.is_terminal() {
-                return Ok(Some((false, MAX_OUTPUT_BYTES)));
+                return Ok(Some(None));
             }
-            let definition: ToolDefinition = conn
+            let output = conn
                 .prepare_cached(
-                    "SELECT definition_json FROM tool_revisions WHERE tool_id = ?1 AND version = ?2",
+                    "SELECT t.kind, r.definition_json FROM tool_revisions r
+                     JOIN tools t USING(tool_id)
+                     WHERE r.tool_id = ?1 AND r.version = ?2",
                 )?
-                .query_row(params![target.tool_id.to_string(), target.tool_version], |row| json(row, 0))?;
-            let limit = definition.spec.max_output_bytes()
-                .ok_or(StorageError::InvalidDatabase("missing output budget for node action"))?;
-            Ok(Some((true, limit)))
+                .query_row(
+                    params![target.tool_id.to_string(), target.tool_version],
+                    |row| OutputSpec::read(row, 0),
+                )?;
+            Ok(Some(Some(output)))
         })
-        .await.map_err(|_| NodeReceiptError::Unavailable)?;
-    let Some((store_output, max_output)) = target else {
-        return Err(NodeReceiptError::NotOwnedOrNotFound);
-    };
-    let summary = payload
-        .summary(None)
-        .map_err(|_| NodeReceiptError::InvalidPayload)?;
-    let terminal_state = payload.state;
-    let prepared_result = prepare_managed_result(payload, max_output, store_output).await?;
+        .await
+        .map_err(|_| Unavailable)?
+        .ok_or(NodeReceiptError::NotOwnedOrNotFound)?;
+    let summary = receipt.0.summary(None).map_err(|_| InvalidPayload)?;
+    let terminal_state = receipt.0.state;
+    let prepared_result = prepare_result(receipt, output).await?;
     let sealed_result_blob = if let Some(plaintext) = prepared_result {
         let aad = ExecutionAad {
             execution_id,
@@ -83,7 +149,7 @@ pub(crate) async fn apply_node_result(
             vault
                 .seal_execution_async(aad, plaintext)
                 .await
-                .map_err(|_| NodeReceiptError::Unavailable)?,
+                .map_err(|_| Unavailable)?,
         )
     } else {
         None
@@ -100,10 +166,10 @@ pub(crate) async fn apply_node_result(
         })
         .await
         .map_err(|error| match error {
-            WriteError::Domain(_) => NodeReceiptError::InvalidPayload,
+            WriteError::Domain(_) => InvalidPayload,
             WriteError::Storage(_)
             | WriteError::PreCommitAborted
-            | WriteError::CommitOutcomeUnknown => NodeReceiptError::Unavailable,
+            | WriteError::CommitOutcomeUnknown => Unavailable,
         })?;
     match outcome {
         ReceiptOutcome::HistoryChanged => Err(NodeReceiptError::HistoryChanged),
@@ -114,87 +180,227 @@ pub(crate) async fn apply_node_result(
     }
 }
 
-async fn prepare_managed_result(
-    mut payload: ExecuteResPayload,
-    max_output: u32,
-    store_output: bool,
+async fn prepare_result(
+    receipt: Receipt,
+    output: Option<OutputSpec>,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, NodeReceiptError> {
-    // The payload crosses this function by value so encoded output can be
-    // zeroized and freed before allocating the normalized UTF-8 plaintext.
-    let encoded_bytes = payload
+    let encoded_bytes = receipt
+        .0
         .stdout_b64
         .as_ref()
         .map_or(0, String::len)
-        .saturating_add(payload.stderr_b64.as_ref().map_or(0, String::len));
+        .saturating_add(receipt.0.stderr_b64.as_ref().map_or(0, String::len));
     let prepare = move || {
-        let decoded = payload.decode_and_validate_output(max_output);
-        let has_output = payload.stdout_b64.is_some()
-            || payload.stderr_b64.is_some()
-            || payload.exit_code.is_some()
-            || payload.http_status.is_some();
-        let exit_code = payload.exit_code;
-        let http_status = payload.http_status;
-        let discarded = payload.loss_reason.is_some();
-        payload.stdout_b64.zeroize();
-        payload.stderr_b64.zeroize();
-        payload.error_message.zeroize();
-        drop(payload);
-        let decoded = decoded.map_err(|_| NodeReceiptError::InvalidPayload)?;
-        if !store_output || discarded || !has_output {
+        let payload = &receipt.0;
+        let limit = output.map_or(MAX_OUTPUT_BYTES, |o| o.max_output_bytes);
+        let decoded = payload
+            .decode_and_validate_output(limit)
+            .map_err(|_| InvalidPayload)?;
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        let stdout = &decoded.stdout;
+        let stderr = &decoded.stderr;
+        if !output.fits(stdout, stderr) || !valid_outcome(output, payload, stdout.len()) {
+            return Err(InvalidPayload);
+        }
+        let has_value =
+            output.format == Format::Json && payload.state == TerminalExecutionState::Succeeded;
+        let lost = payload.loss_reason.is_some();
+        drop(receipt);
+        if lost {
             return Ok(None);
         }
-        let stored = StoredResult::managed_from_bytes(
-            &decoded.stdout,
-            &decoded.stderr,
-            exit_code,
-            http_status,
-            max_output,
-        )
-        .map_err(|_| NodeReceiptError::InvalidPayload)?;
-        drop(decoded);
-        encode_managed(stored).map(Some)
+        if has_value {
+            validate_strict_json(stdout).map_err(|_| InvalidPayload)?;
+        }
+        if stdout.is_empty() && stderr.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(encode(output.format, has_value, stdout, stderr)))
     };
     if encoded_bytes >= OFFLOAD_BYTES {
         tokio::task::spawn_blocking(prepare)
             .await
-            .map_err(|_| NodeReceiptError::Unavailable)?
+            .map_err(|_| Unavailable)?
     } else {
         prepare()
     }
 }
 
-// Format byte, kind byte, flags, length-prefixed UTF-8 streams, then
-// optional exit code and HTTP status. All integers are big-endian.
-fn encode_managed(result: StoredResult) -> Result<Zeroizing<Vec<u8>>, NodeReceiptError> {
-    let StoredResult::Managed {
-        stdout,
-        stderr,
-        exit_code,
-        http_status,
-    } = result
-    else {
-        return Err(NodeReceiptError::Unavailable);
-    };
-    let stdout = Zeroizing::new(stdout);
-    let stderr = Zeroizing::new(stderr);
-    let bytes = stdout
-        .len()
-        .checked_add(stderr.len())
-        .filter(|&len| len <= MAX_MANAGED_TEXT_BYTES)
-        .ok_or(NodeReceiptError::Unavailable)?;
-    let mut plaintext = Zeroizing::new(Vec::with_capacity(bytes + 17));
-    let flags = u8::from(exit_code.is_some()) | (u8::from(http_status.is_some()) << 1);
-    plaintext.extend_from_slice(&[RESULT_FORMAT, MANAGED, flags]);
-    for stream in [&*stdout, &*stderr] {
-        let len = u32::try_from(stream.len()).map_err(|_| NodeReceiptError::Unavailable)?;
-        plaintext.extend_from_slice(&len.to_be_bytes());
-        plaintext.extend_from_slice(stream.as_bytes());
+// A Node can supply diagnostics but only codes tied to the observed outcome
+// belong in the public summary. Wire validation has already checked loss flags.
+fn valid_outcome(output: OutputSpec, result: &ExecuteResPayload, stdout_len: usize) -> bool {
+    use TerminalExecutionState::{Cancelled, Failed, Succeeded, TimedOut, Unknown};
+    let reason = result.error_code.as_deref();
+    if !result.effect_may_have_occurred {
+        return result.state == Failed
+            && result.exit_code.is_none()
+            && result.http_status.is_none()
+            && result.stdout_b64.is_none()
+            && result.stderr_b64.is_none()
+            && !result.truncated
+            && matches!(
+                (output.format, reason),
+                (
+                    _,
+                    Some(
+                        code::NODE_BUSY
+                            | code::NODE_INVALID_REQUEST
+                            | code::NODE_SHUTTING_DOWN
+                            | code::NODE_WS_BACKPRESSURE
+                            | code::NODE_STORAGE_ERROR
+                            | code::NODE_STORAGE_PRESSURE
+                    )
+                ) | (Format::Http | Format::Text, Some(code::NODE_EGRESS_DENIED))
+                    | (Format::Http, Some(code::NODE_HTTP_CONNECT_FAILED))
+                    | (
+                        Format::Text | Format::Json,
+                        Some(code::NODE_POLICY_DENIED | code::NODE_SPAWN_FAILED)
+                    )
+            );
     }
-    if let Some(code) = exit_code {
-        plaintext.extend_from_slice(&code.to_be_bytes());
+    if reason == Some(code::NODE_RESTARTED) {
+        return result.exit_code.is_none()
+            && result.http_status.is_none()
+            && !result.stdout_truncated
+            && !result.stderr_truncated;
     }
-    if let Some(status) = http_status {
-        plaintext.extend_from_slice(&status.to_be_bytes());
+    if output.format == Format::Http {
+        return valid_http(result, stdout_len, output.budget.stdout_bytes);
     }
-    Ok(plaintext)
+    let json = output.format == Format::Json;
+    if result.http_status.is_some()
+        || (json && result.state != Succeeded && result.stdout_b64.is_some())
+    {
+        return false;
+    }
+    match (result.state, reason) {
+        (Succeeded, None) => result.exit_code == Some(0) && (!json || !result.stdout_truncated),
+        (Failed, None) => result.exit_code.is_some_and(|value| value != 0),
+        (Failed, Some(code::INVALID_OUTPUT | code::OUTPUT_TOO_LARGE)) => {
+            json && result.exit_code == Some(0)
+                && (reason != Some(code::OUTPUT_TOO_LARGE) || result.stdout_truncated)
+        }
+        (Failed, Some(code::INPUT_DELIVERY_FAILED)) => json,
+        (Failed, Some(code::NODE_PROCESS_SIGNALED)) => result.exit_code.is_none(),
+        (Failed, Some(code::NODE_SPAWN_FAILED)) => {
+            result.exit_code.is_none()
+                && result.stdout_b64.is_none()
+                && result.stderr_b64.is_none()
+                && !result.truncated
+        }
+        (Cancelled, None)
+        | (TimedOut, Some(code::DEADLINE_EXCEEDED))
+        | (Unknown, Some(code::NODE_PROCESS_CLEANUP_FAILED | code::NODE_SHUTTING_DOWN)) => true,
+        _ => false,
+    }
 }
+
+fn valid_http(result: &ExecuteResPayload, stdout_len: usize, budget: u32) -> bool {
+    use TerminalExecutionState::{Cancelled, Failed, Succeeded, Unknown};
+    if result.exit_code.is_some() || result.stderr_b64.is_some() || result.stderr_truncated {
+        return false;
+    }
+    let reason = result.error_code.as_deref();
+    let Some(status) = result.http_status else {
+        return result.stdout_b64.is_none()
+            && !result.truncated
+            && matches!(
+                (result.state, reason),
+                (Cancelled, None)
+                    | (
+                        Unknown,
+                        Some(
+                            code::NODE_HTTP_REQUEST_FAILED
+                                | code::DEADLINE_EXCEEDED
+                                | code::CANCELLED
+                                | code::NODE_REVOKED
+                                | code::NODE_SHUTTING_DOWN
+                        )
+                    )
+            );
+    };
+    if result.body_truncation_reason == Some(BodyTruncationReason::BodyLimit)
+        && result.loss_reason.is_none()
+        && stdout_len != budget as usize
+    {
+        return false;
+    }
+    match status {
+        200..=299 => result.state == Succeeded && reason.is_none(),
+        100..=199 | 300..=999 => result.state == Failed && reason == Some(code::HTTP_STATUS),
+        _ => false,
+    }
+}
+
+// Format, kind, JSON presence, then two length-prefixed raw streams (big-endian).
+// Keeping raw bytes through sealing bounds the plaintext at 1 MiB + 11 bytes.
+fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(11 + stdout.len() + stderr.len()));
+    bytes.extend_from_slice(&[RESULT_FORMAT, format as u8, u8::from(has_value)]);
+    for stream in [stdout, stderr] {
+        bytes.extend_from_slice(&(stream.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(stream);
+    }
+    bytes
+}
+
+pub(super) async fn decode_result(
+    bytes: Zeroizing<Vec<u8>>,
+    output: OutputSpec,
+    state: ExecutionState,
+) -> Result<StoredResult, NodeReceiptError> {
+    if bytes.len() < OFFLOAD_BYTES {
+        return decode(&bytes, output, state);
+    }
+    tokio::task::spawn_blocking(move || decode(&bytes, output, state))
+        .await
+        .map_err(|_| Unavailable)?
+}
+
+fn decode(
+    bytes: &[u8],
+    output: OutputSpec,
+    state: ExecutionState,
+) -> Result<StoredResult, NodeReceiptError> {
+    let has_value = output.format == Format::Json && state == ExecutionState::Succeeded;
+    let mut input = bytes
+        .strip_prefix(&[RESULT_FORMAT, output.format as u8, u8::from(has_value)])
+        .ok_or(InvalidPayload)?;
+    let stdout = read_stream(&mut input)?;
+    let stderr = read_stream(&mut input)?;
+    if !input.is_empty() || !output.fits(stdout, stderr) {
+        return Err(InvalidPayload);
+    }
+    let text = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+    Ok(match output.format {
+        Format::Text => StoredResult::TextStreams {
+            stdout: text(stdout),
+            stderr: text(stderr),
+        },
+        Format::Http => StoredResult::Http { body: text(stdout) },
+        Format::Json => StoredResult::JsonValueAndStderr {
+            value: if has_value {
+                Some(parse_strict_json(stdout).map_err(|_| InvalidPayload)?)
+            } else if stdout.is_empty() {
+                None
+            } else {
+                return Err(InvalidPayload);
+            },
+            stderr: text(stderr),
+        },
+    })
+}
+
+fn read_stream<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], NodeReceiptError> {
+    let (length, rest) = input.split_first_chunk::<4>().ok_or(InvalidPayload)?;
+    let (bytes, remaining) = rest
+        .split_at_checked(u32::from_be_bytes(*length) as usize)
+        .ok_or(InvalidPayload)?;
+    *input = remaining;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests;

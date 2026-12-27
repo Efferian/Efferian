@@ -18,6 +18,18 @@ The first setup needs network access to fetch the engine, prepare the Rust and O
 
 DevKit builds each application separately so Cargo resolves its production features in isolation. The binaries are named `efferian-hub`, `efferian-node` and `efferian`. To work on one component, use commands such as `make test app=hub` or `make check package=efferian-client`.
 
+## Check a portable tool offline
+
+From the checkout, run the bundled inventory example after `make build`.
+
+```sh
+target/debug/efferian check -f docs/examples/portable/deployment.yaml
+```
+
+This checks a GET request and a script against their input schemas and examples. It needs no Hub, login or installed target interpreter. Change the argument name `sku` to `item` in a copy of `stock.yaml` to see the failing binding and its JSON pointer.
+
+The [two-Node walkthrough](docs/portable-tools.md) uses the same sources with different working directories. An administrator can preview the exact targets with `plan`, store immutable revisions with `stage`, then run one example on one selected Node with `test`. **A test can change external systems.** Planning and staging never execute the tool.
+
 ## Workspace boundaries
 
 | Component | Responsibility | Direct workspace dependencies |
@@ -63,15 +75,15 @@ efferian status -o json
 efferian events --follow=false
 ```
 
-Keep the state directory, token and CLI credentials private and out of version control. The Hub supports principals, API tokens, Node enrollment, the WebSocket bridge, events and local recovery. Catalog, grant, execution and MCP routes are closed. The [OpenAPI document](contracts/openapi-hub.json) describes all 24 operations on 20 paths. The [CLI and SDK guide](docs/client-cli.md) covers contexts, API access and resuming event streams.
+Keep the state directory, token and CLI credentials private and out of version control. The Hub supports principals, API tokens, Node enrollment, the WebSocket bridge, events and local recovery. Unrestricted human administrators on a live Hub can also configure shared accounts, plan and stage managed tools, run tests and read individual results. Profile publication and invocation, grant management, upstreams and MCP remain unavailable. The [OpenAPI document](contracts/openapi-hub.json) describes all 30 operations on 25 paths. The [CLI and SDK guide](docs/client-cli.md) covers contexts, API access and resuming event streams.
 
-Use one build across the installation. The REST prefix is `/v1`. The API contract, bridge protocol, Hub and Node SQLite schemas and CLI configuration all require version 2. There is no migration or mixed-version operation. Before changing state, clients verify the contract and the expected `hub_id` and `history_id` against `GET /v1/info`. A restart preserves both IDs.
+Use the same build for every component. Start with empty Hub and Node state, fresh registrations and a new CLI configuration. The REST prefix is `/v1`. The API contract, bridge, databases and CLI config use version 2. Intermediate builds can share that number despite incompatible formats. There is no migration or mixed-build operation. Before changing state, clients verify the contract and the expected `hub_id` and `history_id` against `GET /v1/info`. Restarting the same build preserves both IDs.
 
 ## Connect a Node
 
 Issue a one-time ticket using `efferian node enroll`. Run the printed command on the execution host, supplying the ticket on stdin and verifying both IDs. Start `efferian-node serve` with that state directory and check for `ready` using `efferian node get`. The Node persists identity and receipt metadata. Credentials live in a separate private file and execution output stays in bounded memory. See [Node enrollment and settings](docs/hub-operations.md#enroll-and-run-a-node).
 
-The offline integration tests exercise the real Hub and Node with a loopback TLS proxy. A test bridge peer exercises Node actions, including a local OpenSSH server, without exposing invocation routes on the Hub. Run `make test app=node` for the Node's Rust checks alone.
+The offline integration tests exercise the real Hub and Node with a loopback TLS proxy. They also run the portable examples on two Nodes and exercise process pipes, receipt delivery and OpenSSH with a test bridge peer. The test image supplies Python and OpenSSH. Run `make test app=node` for the Node's Rust checks alone.
 
 ## Hub storage and recovery
 

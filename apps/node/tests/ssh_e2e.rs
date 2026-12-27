@@ -8,6 +8,10 @@ mod support;
 
 #[path = "ssh_e2e/actions.rs"]
 mod actions;
+#[path = "ssh_e2e/pipes.rs"]
+mod pipes;
+#[path = "ssh_e2e/portable.rs"]
+mod portable;
 #[path = "ssh_e2e/pressure.rs"]
 mod pressure;
 #[path = "ssh_e2e/recovery.rs"]

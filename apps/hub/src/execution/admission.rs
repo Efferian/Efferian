@@ -1,0 +1,451 @@
+//! An explicit test selects one immutable revision and one registered Node.
+//! Only the writer can turn a prepared frame into a dispatch after commit.
+
+use std::num::NonZeroU64;
+
+use efferian_protocol::{
+    AccountPin, DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, ExecutionId,
+    InvokeKind, MAX_WAIT_MS, ManagedAccount, NodeId, PreparedArgumentsDigest,
+    RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId, ToolDefinition, ToolId,
+    ToolKind, ToolTestRequest, ValidationError, canonical_json_sha256, compute_input_schema_sha256,
+    error_codes as code, validate_slug,
+};
+use http::StatusCode;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::{
+    catalog,
+    http::{ApiError, ApiResult, AppState, refresh_admin},
+    node_bridge::{ExecuteFrame, ReadyNode},
+    storage::{
+        Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, WriteTx, WriteTxError, id,
+        lookup_invocation_replay, opt_id, scalar,
+    },
+    vault::auth::VerifiedCredential,
+};
+
+type Credential = VerifiedCredential<TokenId>;
+
+/// Inputs retained through admission. The compiler, unsealed account and raw
+/// arguments stay out of the work queue.
+struct Test {
+    key: RequestKey,
+    slug: String,
+    tool_id: ToolId,
+    version: NonZeroU64,
+    definition_digest: String,
+    node: NodeId,
+    account: Option<AccountPin>,
+    binding_ref: Option<String>,
+    arguments: PreparedArgumentsDigest,
+}
+
+struct Prepared {
+    execution_id: ExecutionId,
+    epoch: u64,
+    runtime_ms: u64,
+    kind: ToolKind,
+    schema_digest: String,
+    frame: ExecuteFrame,
+}
+
+enum Decision {
+    Replay(InvokeOutcome),
+    New(Prepared),
+}
+
+pub(crate) async fn admit(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    request: ToolTestRequest,
+) -> ApiResult<InvokeOutcome> {
+    if !state.is_accepting() {
+        return Err(ApiError::admission_closed());
+    }
+    if request.hub_id != *state.storage.hub_id() {
+        return Err(ApiError::conflict(code::HUB_IDENTITY_MISMATCH));
+    }
+    if request.history_id != *state.storage.history_id() {
+        return Err(ApiError::conflict(code::HISTORY_CHANGED));
+    }
+    if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
+        return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
+    }
+    validate_slug(&slug)
+        .map_err(|_| ApiError::bad_input().with_extension("path", "/slug".into()))?;
+
+    let reader = state.clone();
+    let proof = credential.clone();
+    let (test, decision) = state
+        .storage
+        .read_snapshot(move |conn| {
+            let now = reader.clock.wall_now_ms();
+            let caller = refresh_admin(conn, &proof, now)?.caller.principal_id;
+            if request.caller_principal_id != caller {
+                return Err(ApiError::forbidden());
+            }
+            let test = Test {
+                key: request.request_key(),
+                slug,
+                tool_id: request.tool_id,
+                version: request.tool_version,
+                definition_digest: request.definition_digest,
+                node: request.node_id,
+                account: request.account,
+                binding_ref: request
+                    .account
+                    .map(|pin| {
+                        serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version))
+                    })
+                    .transpose()
+                    .map_err(|_| ApiError::internal())?,
+                arguments: PreparedArgumentsDigest::new(&request.arguments)
+                    .map_err(|_| invalid_arguments())?,
+            };
+            let decision = match test.replay(conn)? {
+                Some(original) => Ok(Decision::Replay(original)),
+                None => test
+                    .prepare(&reader, conn, now, &Value::Object(request.arguments))
+                    .map(Decision::New),
+            };
+            Ok::<_, ApiError>((test, decision))
+        })
+        .await?;
+
+    let prepared = match decision {
+        Ok(Decision::Replay(original)) => return Ok(original),
+        Ok(Decision::New(prepared)) => prepared,
+        Err(error) => {
+            // A concurrent acceptance can itself make this preflight fail,
+            // for example if its Node goes offline just after the first read.
+            let proof = credential.clone();
+            let clock = state.clock.clone();
+            return state
+                .storage
+                .read_snapshot(move |conn| {
+                    test.authorize(conn, &proof, clock.wall_now_ms())?;
+                    test.replay(conn)?.ok_or(error)
+                })
+                .await;
+        }
+    };
+    let bytes = prepared.frame.len()
+        + test.slug.capacity()
+        + test.definition_digest.capacity()
+        + prepared.schema_digest.capacity()
+        + test.binding_ref.as_ref().map_or(0, String::capacity)
+        + credential.verifier().len();
+    let writer = state.clone();
+    let proof = credential.clone();
+    let commit = move |tx: &mut WriteTx<'_>| test.commit(tx, &writer, proof, prepared);
+    Ok(state
+        .storage
+        .execute_work(size_of_val(&commit) + bytes, commit)
+        .await?)
+}
+
+impl Test {
+    fn authorize(&self, conn: &Connection, credential: &Credential, now: i64) -> ApiResult<()> {
+        let context = refresh_admin(conn, credential, now)?;
+        if self.key.caller_principal_id != context.caller.principal_id {
+            return Err(ApiError::forbidden());
+        }
+        Ok(())
+    }
+
+    fn replay(&self, conn: &Connection) -> ApiResult<Option<InvokeOutcome>> {
+        let Some(recorded) = lookup_invocation_replay(conn, self.key)? else {
+            return Ok(None);
+        };
+        let digest = self
+            .arguments
+            .finish(&RequestDigestMetadata {
+                invoke_kind: InvokeKind::ToolTest,
+                profile_id: None,
+                edition_id: None,
+                public_name: &self.slug,
+                tool_id: self.tool_id,
+                tool_version: self.version,
+                target: Target::Node { node_id: self.node },
+                binding_ref: self.binding_ref.as_deref(),
+            })
+            .map_err(|_| invalid_arguments())?;
+        if recorded.request_digest != digest
+            || recorded.tool_id != self.tool_id
+            || recorded.tool_version != self.version
+            || recorded.definition_digest != self.definition_digest
+        {
+            return Err(ApiError::conflict(code::REQUEST_ID_CONFLICT));
+        }
+        Ok(Some(InvokeOutcome {
+            execution_id: recorded.execution_id,
+            snapshot: recorded.snapshot,
+            replayed: true,
+            waiter: None,
+        }))
+    }
+
+    fn check_freshness(&self, now: i64) -> ApiResult<()> {
+        self.key
+            .request_id
+            .validate_freshness(
+                now,
+                DEFAULT_REQUEST_ID_MAX_AGE_MS,
+                DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS,
+            )
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, code::REQUEST_ID_EXPIRED))
+    }
+
+    fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
+        let epoch: u64 = conn
+            .prepare_cached(
+                "SELECT session_epoch FROM nodes WHERE node_id = ?1 AND history_id = ?2
+                AND revoked_at_ms IS NULL",
+            )?
+            .query_row(
+                params![
+                    self.node.to_string(),
+                    self.key.origin_history_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(revision_conflict)?;
+        state
+            .bridge
+            .ready_node(self.node)
+            .filter(|ready| ready.epoch == epoch && epoch > 0)
+            .ok_or_else(node_offline)
+    }
+
+    fn prepare(
+        &self,
+        state: &AppState,
+        conn: &Connection,
+        now: i64,
+        arguments: &Value,
+    ) -> ApiResult<Prepared> {
+        self.check_freshness(now)?;
+        let revision = self.revision(conn, true)?;
+        let raw = revision.body.ok_or_else(ApiError::internal)?;
+        let value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+        if canonical_json_sha256(&value).map_err(|_| ApiError::internal())?
+            != self.definition_digest
+        {
+            return Err(revision_conflict());
+        }
+        let definition: ToolDefinition =
+            serde_json::from_value(value).map_err(|_| ApiError::internal())?;
+        let schema = definition
+            .input_schema
+            .as_ref()
+            .ok_or_else(revision_conflict)?;
+        if definition.kind() != revision.kind
+            || definition.spec.account_id() != self.account.map(|pin| pin.account_id)
+            || !matches!(definition.spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
+            || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?
+                != revision.schema_digest
+        {
+            return Err(revision_conflict());
+        }
+        let policy = state.config.egress_policy();
+        let maximum = state.config.max_runtime_ms;
+        definition
+            .validate(maximum, maximum, &policy)
+            .map_err(|_| revision_conflict())?;
+        state.schemas.validate(
+            self.tool_id,
+            self.version,
+            &revision.schema_digest,
+            schema,
+            arguments,
+        )?;
+        let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
+        let secret = self
+            .account
+            .map(|pin| catalog::open_account(conn, &state.vault, &pin))
+            .transpose()?;
+        let account = self
+            .account
+            .zip(secret.as_ref())
+            .map(|(pin, payload)| ManagedAccount {
+                account_id: pin.account_id,
+                upstream_id: None,
+                payload,
+            });
+        let execution_id = ExecutionId::new();
+        let action = definition
+            .resolve_managed(execution_id, self.key, arguments, account, maximum, &policy)
+            .map_err(|error| match error {
+                ValidationError::InvalidAccount
+                | ValidationError::MissingSecret
+                | ValidationError::HeaderCollision => revision_conflict(),
+                _ => invalid_arguments(),
+            })?;
+        let epoch = self.ready(conn, state)?.epoch;
+        let frame = ExecuteFrame::new(self.node, epoch, action).map_err(|_| invalid_arguments())?;
+        Ok(Prepared {
+            execution_id,
+            epoch,
+            runtime_ms: definition.spec.runtime_ms(),
+            kind: definition.kind(),
+            schema_digest: revision.schema_digest,
+            frame,
+        })
+    }
+
+    /// The catalog never rewrites a revision. The writer confirms the exact
+    /// digest and dependencies without loading code or compiling schemas.
+    fn revision(&self, conn: &Connection, load_body: bool) -> ApiResult<Revision> {
+        let version = i64::try_from(self.version.get()).map_err(|_| ApiError::bad_input())?;
+        conn.prepare_cached(
+            "SELECT t.tool_id, t.kind, t.disabled_at_ms IS NOT NULL OR t.deleted_at_ms IS NOT NULL,
+                    r.definition_digest, r.input_schema_sha256, r.account_id, r.upstream_id IS NOT NULL,
+                    CASE WHEN ?3 THEN r.definition_json END
+             FROM tools t LEFT JOIN tool_revisions r
+               ON t.tool_id = r.tool_id AND r.version = ?2 AND r.version <= t.last_version
+             WHERE t.slug = ?1"
+        )?.query_row(params![self.slug, version, load_body], |row| {
+            if id::<ToolId>(row, 0)? != self.tool_id || row.get::<_, bool>(2)? {
+                return Ok(Err(revision_conflict()));
+            }
+            let Some(digest) = row.get::<_,Option<String>>(3)? else {
+                return Ok(Err(ApiError::not_found()));
+            };
+            let kind: ToolKind = scalar(row, 1)?;
+            if digest != self.definition_digest || kind == ToolKind::UpstreamRef
+                || opt_id(row, 5)? != self.account.map(|pin| pin.account_id)
+                || row.get::<_,bool>(6)?
+            {
+                return Ok(Err(revision_conflict()));
+            }
+            Ok(Ok(Revision {
+                kind,
+                schema_digest: row.get(4)?,
+                body: row.get(7)?,
+            }))
+        }).optional()?.ok_or_else(ApiError::not_found)?
+    }
+
+    fn commit(
+        self,
+        tx: &mut WriteTx<'_>,
+        state: &AppState,
+        credential: Credential,
+        prepared: Prepared,
+    ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
+        self.authorize(tx.conn(), &credential, tx.now_ms())?;
+        if let Some(mut original) = self.replay(tx.conn())? {
+            if !original.snapshot.state.is_terminal() {
+                original.waiter = tx.waiter(original.execution_id);
+            }
+            return Ok(original);
+        }
+        let revision = self.revision(tx.conn(), false)?;
+        if revision.schema_digest != prepared.schema_digest
+            || revision.kind != prepared.kind
+            || prepared.runtime_ms > state.config.max_runtime_ms
+        {
+            return Err(revision_conflict().into());
+        }
+        if let Some(pin) = &self.account {
+            catalog::check_account(tx.conn(), pin)?;
+        }
+        let ready = self.ready(tx.conn(), state)?;
+        if ready.epoch != prepared.epoch {
+            return Err(node_offline().into());
+        }
+        let active: usize = tx
+            .conn()
+            .prepare_cached(
+                "SELECT count(*) FROM executions
+             WHERE node_id = ?1 AND state IN ('accepted','running')",
+            )?
+            .query_row([self.node.to_string()], |row| row.get(0))?;
+        let limit = state
+            .config
+            .max_node_concurrent_executions
+            .min(ready.max_concurrent_executions);
+        if active >= limit {
+            return Err(
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, code::NODE_BUSY)
+                    .retryable()
+                    .into(),
+            );
+        }
+        if !state.is_accepting() {
+            return Err(ApiError::admission_closed().into());
+        }
+        self.check_freshness(state.clock.wall_now_ms())?;
+        let deadline_at_ms =
+            efferian_protocol::execution_deadline_ms(tx.now_ms(), prepared.runtime_ms);
+        let outcome = tx
+            .insert_execution(
+                self.key.caller_principal_id,
+                NewExecutionWrite {
+                    execution_id: prepared.execution_id,
+                    invocation: Invocation::ToolTest {
+                        key: self.key,
+                        tool_id: self.tool_id,
+                        tool_version: self.version,
+                        public_name: &self.slug,
+                        target: Target::Node { node_id: self.node },
+                        binding_ref: self.binding_ref.as_deref(),
+                    },
+                    token: credential.id(),
+                    arguments: &self.arguments,
+                    node_epoch: Some(ready.epoch),
+                    credential: self.account.map(|pin| (pin.account_id, pin.secret_version)),
+                    deadline_at_ms,
+                },
+            )
+            .map_err(write_error)?;
+        if !outcome.replayed {
+            tx.check_hard_storage_pressure()?;
+            prepared.frame.stage(tx, state, credential);
+        }
+        Ok(outcome)
+    }
+}
+
+struct Revision {
+    kind: ToolKind,
+    schema_digest: String,
+    body: Option<String>,
+}
+
+fn invalid_arguments() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, code::INVALID_ARGUMENTS)
+        .with_extension("path", "/arguments".into())
+}
+
+fn revision_conflict() -> ApiError {
+    ApiError::conflict(code::REVISION_CONFLICT)
+}
+
+fn node_offline() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::NODE_OFFLINE).retryable()
+}
+
+fn write_error(error: WriteTxError<InvokeWriteError>) -> WriteTxError<ApiError> {
+    match error {
+        WriteTxError::Domain(error) => WriteTxError::Domain(match error {
+            InvokeWriteError::RequestIdConflict => ApiError::conflict(code::REQUEST_ID_CONFLICT),
+            InvokeWriteError::TargetUnavailable => node_offline(),
+            InvokeWriteError::IntegerOutOfRange => ApiError::bad_input(),
+            InvokeWriteError::PrincipalUnavailable => ApiError::forbidden(),
+            _ => ApiError::internal(),
+        }),
+        WriteTxError::Sqlite(error) => WriteTxError::Sqlite(error),
+        WriteTxError::InvalidDatabase(reason) => WriteTxError::InvalidDatabase(reason),
+        WriteTxError::StoragePressure => WriteTxError::StoragePressure,
+        WriteTxError::LastAdmin => WriteTxError::LastAdmin,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+mod tests;

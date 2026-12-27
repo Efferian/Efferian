@@ -9,7 +9,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    EgressPolicy, EgressUrlMode, ValidationError, canonicalize_ip,
+    EgressPolicy, EgressUrlMode, ToolValidationError, ValidationError, canonicalize_ip,
     profile::RESERVED_CONTROL_TOOL_NAMES, validate_egress_url,
 };
 
@@ -457,6 +457,27 @@ pub fn validate_ssh_command_token(token: &str, allow_empty: bool) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn validate_ssh_fields(
+    host: &str,
+    port: u16,
+    user: &str,
+    command: &str,
+    known_hosts_file: &str,
+    identity_file: Option<&str>,
+) -> Result<(), ToolValidationError> {
+    use crate::validation_error::at;
+
+    validate_ssh_host(host).map_err(at("/host"))?;
+    validate_ssh_port(port).map_err(at("/port"))?;
+    validate_ssh_user(user).map_err(at("/user"))?;
+    validate_ssh_command_token(command, false).map_err(at("/command"))?;
+    validate_ssh_path(known_hosts_file).map_err(at("/known_hosts_file"))?;
+    if let Some(path) = identity_file {
+        validate_ssh_path(path).map_err(at("/identity_file"))?;
+    }
+    Ok(())
+}
+
 /// Quote one argument for a POSIX shell.
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -532,108 +553,90 @@ pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
 
 const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
 
-/// Gate references in positions occupied by Draft 2020-12 schemas and reject
-/// remote references or alternate draft declarations anywhere in the JSON tree.
-/// The consumer compiles the schema separately with external resolution disabled.
+/// Check Draft 2020-12 schema positions and forbid non-local references.
+/// Consumers compile the schema separately with external resolution disabled.
 pub fn validate_input_schema_structure(schema: &Value) -> Result<(), ValidationError> {
+    check_input_schema(schema).map_err(|issue| issue.error)
+}
+
+pub(crate) fn check_input_schema(schema: &Value) -> Result<(), ToolValidationError> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(ValidationError::InvalidField("object input schema"));
+        return Err(schema_issue("object input schema").under("type"));
     }
-    let mut pending = vec![schema];
-    while let Some(schema) = pending.pop() {
-        let Value::Object(schema) = schema else {
-            if schema.is_boolean() {
-                continue;
+    check_schema_node(schema, true, 0)
+}
+
+fn schema_issue(field: &'static str) -> ToolValidationError {
+    ToolValidationError::new("", ValidationError::InvalidField(field))
+}
+
+// Unknown keywords and nested definitions may be reached by local pointers.
+// Also check them for references, without assigning schema semantics to their
+// contents. Literal data and property names are not schema keywords.
+fn check_schema_node(value: &Value, schema: bool, depth: usize) -> Result<(), ToolValidationError> {
+    if depth >= crate::MAX_JSON_DEPTH && (value.is_array() || value.is_object()) {
+        return Err(schema_issue("input schema depth"));
+    }
+    let Some(node) = value.as_object() else {
+        if schema && !value.is_boolean() {
+            return Err(schema_issue("input subschema"));
+        }
+        if let Some(items) = value.as_array() {
+            check_schema_array(items, false, depth + 1)?;
+        }
+        return Ok(());
+    };
+
+    for (key, child) in node {
+        let result = match key.as_str() {
+            "const" | "default" | "examples" | "enum" => continue,
+            "$schema" if child.as_str() != Some(DRAFT_2020_12_SCHEMA_URI) => {
+                Err(schema_issue("input schema draft"))
             }
-            return Err(ValidationError::InvalidField("input subschema"));
+            "$ref" | "$dynamicRef" if !child.as_str().is_some_and(|s| s.starts_with('#')) => {
+                Err(schema_issue("non-local input schema reference"))
+            }
+            "$defs" | "properties" | "patternProperties" | "dependentSchemas" | "definitions" => {
+                let schema_map = schema && key != "definitions";
+                match child.as_object() {
+                    Some(entries) => entries.iter().try_for_each(|(name, entry)| {
+                        check_schema_node(entry, schema_map, depth + 2)
+                            .map_err(|issue| issue.under(name))
+                    }),
+                    None if schema_map => Err(schema_issue("input subschema map")),
+                    None => check_schema_node(child, false, depth + 1),
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" if schema => match child.as_array() {
+                Some(items) => check_schema_array(items, true, depth + 2),
+                None => Err(schema_issue("input subschema array")),
+            },
+            "not"
+            | "if"
+            | "then"
+            | "else"
+            | "items"
+            | "contains"
+            | "additionalProperties"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contentSchema" => check_schema_node(child, schema, depth + 1),
+            _ => check_schema_node(child, false, depth + 1),
         };
-        for keyword in [
-            "$defs",
-            "properties",
-            "patternProperties",
-            "dependentSchemas",
-        ] {
-            if let Some(value) = schema.get(keyword) {
-                pending.extend(
-                    value
-                        .as_object()
-                        .ok_or(ValidationError::InvalidField("input subschema map"))?
-                        .values(),
-                );
-            }
-        }
-        for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-            if let Some(value) = schema.get(keyword) {
-                pending.extend(
-                    value
-                        .as_array()
-                        .ok_or(ValidationError::InvalidField("input subschema array"))?,
-                );
-            }
-        }
-        for keyword in [
-            "not",
-            "if",
-            "then",
-            "else",
-            "items",
-            "contains",
-            "additionalProperties",
-            "propertyNames",
-            "unevaluatedItems",
-            "unevaluatedProperties",
-            "contentSchema",
-        ] {
-            if let Some(value) = schema.get(keyword) {
-                pending.push(value);
-            }
-        }
-    }
-    // Walk non-data subtrees (including legacy `definitions` and custom keys
-    // reachable through local JSON Pointers) so no remote `$ref` or alternate
-    // `$schema` URI can hide outside standard Draft 2020-12 keywords, while
-    // leaving literal data keywords (`const`, `default`, `examples`, `enum`)
-    // and schema-map property names untouched.
-    let mut walk = vec![schema];
-    while let Some(node) = walk.pop() {
-        match node {
-            Value::Object(map) => {
-                if let Some(uri) = map.get("$schema")
-                    && uri.as_str() != Some(DRAFT_2020_12_SCHEMA_URI)
-                {
-                    return Err(ValidationError::InvalidField("input schema draft"));
-                }
-                for keyword in ["$ref", "$dynamicRef"] {
-                    if let Some(reference) = map.get(keyword)
-                        && !reference
-                            .as_str()
-                            .is_some_and(|reference| reference.starts_with('#'))
-                    {
-                        return Err(ValidationError::InvalidField(
-                            "non-local input schema reference",
-                        ));
-                    }
-                }
-                for (key, value) in map {
-                    match key.as_str() {
-                        "const" | "default" | "examples" | "enum" => continue,
-                        "$defs" | "definitions" | "properties" | "patternProperties"
-                        | "dependentSchemas" => {
-                            if let Some(entries) = value.as_object() {
-                                walk.extend(entries.values());
-                            } else {
-                                walk.push(value);
-                            }
-                        }
-                        _ => walk.push(value),
-                    }
-                }
-            }
-            Value::Array(items) => walk.extend(items),
-            _ => {}
-        }
+        result.map_err(|issue| issue.under(key))?;
     }
     Ok(())
+}
+
+fn check_schema_array(
+    items: &[Value],
+    schema: bool,
+    depth: usize,
+) -> Result<(), ToolValidationError> {
+    items.iter().enumerate().try_for_each(|(index, item)| {
+        check_schema_node(item, schema, depth).map_err(|issue| issue.under(&index.to_string()))
+    })
 }
 
 pub(crate) fn spend_action_bytes(

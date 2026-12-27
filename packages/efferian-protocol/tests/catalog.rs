@@ -6,6 +6,9 @@ use serde_json::{Map, Value, json};
 #[cfg(feature = "openapi")]
 mod support;
 
+#[path = "catalog/portable.rs"]
+mod portable;
+
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 fn target() -> TargetSelector {
@@ -15,9 +18,23 @@ fn target() -> TargetSelector {
 }
 
 fn managed(spec: ToolSpec) -> ToolDefinition {
+    let schema = if spec.kind() == ToolKind::Http {
+        json!({
+            "type":"object",
+            "properties":{
+                "path":{"type":"string"},
+                "query":{"type":"string"},
+                "header":{"type":"string"},
+                "body":{}
+            },
+            "required":["path","query","header","body"]
+        })
+    } else {
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]})
+    };
     ToolDefinition {
         description: Some("Run a managed tool".into()),
-        input_schema: Some(json!({"type":"object"})),
+        input_schema: Some(schema),
         annotations: None,
         spec,
     }
@@ -30,6 +47,7 @@ fn arg(name: &str) -> ArgBinding {
 fn command(account_id: Option<AccountId>) -> ToolDefinition {
     managed(ToolSpec::Command {
         program: "git".into(),
+        io: IoMode::Text,
         args: vec![arg("value")],
         cwd: "/srv/tools".into(),
         env: if account_id.is_some() {
@@ -453,7 +471,12 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
         request.env_secrets.get("API_KEY"),
         Some(&SecretString::new("sentinel"))
     );
-    let ResolvedAction::Command { args, env, .. } = request.action else {
+    let ResolvedAction::Command {
+        io: ProcessInput::Text { args },
+        env,
+        ..
+    } = request.action
+    else {
         return Err("process action".into());
     };
     assert_eq!(args, ["a b"]);
@@ -466,6 +489,7 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
     let script = managed(ToolSpec::Script {
         interpreter: "/bin/sh".into(),
         code: "printf '%s'".into(),
+        io: IoMode::Text,
         args: vec![arg("value")],
         cwd: "/tmp".into(),
         env: BTreeMap::new(),
@@ -629,6 +653,9 @@ fn env_ssh_and_header_syntax_is_checked_in_context() -> Result {
 #[test]
 fn schema_references_are_validated_only_in_schema_positions() -> Result {
     let mut command = command(None);
+    if let ToolSpec::Command { args, .. } = &mut command.spec {
+        args.clear();
+    }
     let policy = EgressPolicy::default();
     for invalid in [
         json!({"type":"object","properties":{"a":{"$ref":"https://example.org/schema"}}}),

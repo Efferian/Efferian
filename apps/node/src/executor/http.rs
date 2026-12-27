@@ -1,8 +1,8 @@
 use std::{error::Error as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use efferian_protocol::{
-    EgressPolicy, ExecuteReqPayload, HttpMethod, ResolvedAction, TerminalExecutionState,
-    error_codes, is_allowed_egress_ip,
+    BodyTruncationReason, EgressPolicy, ExecuteReqPayload, HttpMethod, ResolvedAction,
+    TerminalExecutionState, error_codes, is_allowed_egress_ip,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header::HOST};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -127,7 +127,7 @@ pub(super) async fn run(
     let RunContext {
         execution,
         runtime,
-        output_limit,
+        budget,
         mut stop,
         mut control,
         started,
@@ -145,49 +145,73 @@ pub(super) async fn run(
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
     };
-    let mut capture = Capture::new(output_limit);
-    let mut result = tokio::select! {
+    let signal = stopped(&mut stop, &mut control);
+    let expired = deadline(start, runtime);
+    tokio::pin!(signal, expired);
+    let mut response = tokio::select! {
         biased;
-        signal = stopped(&mut stop, &mut control) => Completed::stopped(execution, signal),
-        () = deadline(start, runtime) => Completed::timed_out(execution),
-        result = send(client, request, execution, &mut capture) => result,
-    };
-    result.capture(capture);
-    result
-}
-
-async fn send(
-    client: reqwest::Client,
-    request: reqwest::Request,
-    execution: ExecutionIdentity,
-    capture: &mut Capture,
-) -> Completed {
-    let mut response = match client.execute(request).await {
-        Ok(response) => response,
-        Err(error) => return request_failed(execution, &error),
-    };
-    let status = response.status().as_u16();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                capture.append(false, &chunk);
-                if capture.truncated {
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(_) => {
-                return Completed::failure(execution, error_codes::NODE_HTTP_REQUEST_FAILED, true);
-            }
+        response = client.execute(request) => match response {
+            Ok(response) => response,
+            Err(error) => return request_failed(execution, &error),
+        },
+        reason = &mut signal => {
+            let code = match reason {
+                Stop::Revoked => error_codes::NODE_REVOKED,
+                Stop::Shutdown => error_codes::NODE_SHUTTING_DOWN,
+                _ => error_codes::CANCELLED,
+            };
+            return unknown(execution, code);
         }
-    }
-    let mut result = if response.status().is_success() {
+        () = &mut expired => return unknown(execution, error_codes::DEADLINE_EXCEEDED),
+    };
+
+    // The final status fixes the outcome. A later interruption can only
+    // affect the completeness of the captured body.
+    let status = response.status();
+    let mut capture = Capture::new(budget.stdout_bytes);
+    let reason = tokio::select! {
+        biased;
+        complete = read_body(&mut response, &mut capture) => complete,
+        reason = &mut signal => Some(match reason {
+            Stop::Revoked => BodyTruncationReason::NodeRevoked,
+            _ => BodyTruncationReason::Cancelled,
+        }),
+        () = &mut expired => Some(BodyTruncationReason::DeadlineExceeded),
+    };
+    let mut result = if status.is_success() {
         Completed::new(execution, TerminalExecutionState::Succeeded, true, None)
     } else {
         Completed::failure(execution, error_codes::HTTP_STATUS, true)
     };
-    result.metadata.http_status = Some(status);
+    result.metadata.http_status = Some(status.as_u16());
+    result.metadata.body_truncation_reason = reason;
+    result.capture(capture, None);
     result
+}
+
+async fn read_body(
+    response: &mut reqwest::Response,
+    capture: &mut Capture,
+) -> Option<BodyTruncationReason> {
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                capture.append(&chunk);
+                if capture.overflow {
+                    return Some(BodyTruncationReason::BodyLimit);
+                }
+            }
+            Ok(None) => {
+                capture.eof = true;
+                return None;
+            }
+            Err(_) => return Some(BodyTruncationReason::BodyReadFailed),
+        }
+    }
+}
+
+fn unknown(execution: ExecutionIdentity, code: &'static str) -> Completed {
+    Completed::new(execution, TerminalExecutionState::Unknown, true, Some(code))
 }
 
 fn request_failed(execution: ExecutionIdentity, error: &reqwest::Error) -> Completed {
@@ -201,7 +225,7 @@ fn request_failed(execution: ExecutionIdentity, error: &reqwest::Error) -> Compl
     if error.is_connect() {
         Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false)
     } else {
-        Completed::failure(execution, error_codes::NODE_HTTP_REQUEST_FAILED, true)
+        unknown(execution, error_codes::NODE_HTTP_REQUEST_FAILED)
     }
 }
 #[cfg(test)]

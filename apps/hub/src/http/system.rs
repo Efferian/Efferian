@@ -72,6 +72,7 @@ pub(super) fn admin_routes() -> RouteGroups {
 }
 
 pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
+    super::tools::document_managed_schemas(doc);
     for (template, path) in &mut doc.paths.paths {
         for (method, operation) in [
             (Method::GET, &mut path.get),
@@ -214,7 +215,9 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
     {
         problems.push((Status::GONE, "resync_required for a different Hub, history, subject, route or filter. Restart the list without a cursor."));
     }
-    if headers::is_mutation(method) || operation.request_body.is_some() {
+    if headers::requires_pins(method, path) && path != headers::BRIDGE_PATH
+        || operation.request_body.is_some()
+    {
         problems.extend([
             (
                 Status::REQUEST_TIMEOUT,

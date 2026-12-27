@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use crate::{
     ValidationError,
     validate::spend_action_bytes,
-    wire::{BoundedBuffer, BoundedJsonError, bounded_json_len},
+    wire::{BoundedJsonError, encode_json},
 };
 
 strict_enum! {
@@ -61,16 +61,6 @@ impl ArgBinding {
             Self::Arg { name } => resolve_text(argument(args, name)?, remaining),
         }
     }
-
-    pub(crate) fn validate_literal(
-        &self,
-        validate: impl FnOnce(&str) -> Result<(), ValidationError>,
-    ) -> Result<(), ValidationError> {
-        if let Self::Literal { value } = self {
-            validate(value)?;
-        }
-        Ok(())
-    }
 }
 
 strict_enum! {
@@ -109,7 +99,10 @@ strict_enum! {
     #[derive(Clone, Debug, PartialEq)]
     pub enum HttpBodyBinding {
         LiteralText { value: String },
-        LiteralJson { value: Value },
+        LiteralJson {
+            #[serde(deserialize_with = "crate::strict_json::deserialize_value")]
+            value: Value,
+        },
         ArgText { name: String },
         ArgJson { name: String },
     }
@@ -153,15 +146,14 @@ fn resolve_text(value: &Value, remaining: &mut usize) -> Result<String, Validati
     }
 }
 
-fn resolve_json(value: &Value, remaining: &mut usize) -> Result<String, ValidationError> {
-    let bytes = bounded_json_len(*remaining, |writer| serde_json::to_writer(writer, value))
-        .map_err(|error| match error {
-            BoundedJsonError::TooLarge => ValidationError::ActionLimit,
-            BoundedJsonError::Serialization => ValidationError::InvalidJson,
-        })?;
-    let mut buffer = Vec::with_capacity(bytes);
-    serde_json::to_writer(BoundedBuffer::new(&mut buffer, bytes), value)
-        .map_err(|_| ValidationError::InvalidJson)?;
-    spend_action_bytes(remaining, buffer.len())?;
-    String::from_utf8(buffer).map_err(|_| ValidationError::InvalidJson)
+pub(crate) fn resolve_json(
+    value: &impl serde::Serialize,
+    remaining: &mut usize,
+) -> Result<String, ValidationError> {
+    let mut bytes = encode_json(value, *remaining).map_err(|error| match error {
+        BoundedJsonError::TooLarge => ValidationError::ActionLimit,
+        BoundedJsonError::Serialization => ValidationError::InvalidJson,
+    })?;
+    spend_action_bytes(remaining, bytes.len())?;
+    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| ValidationError::InvalidJson)
 }

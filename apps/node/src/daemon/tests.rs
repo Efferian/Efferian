@@ -1,5 +1,6 @@
 mod admission;
 mod handshake;
+mod receipts;
 
 use std::{
     collections::BTreeMap,
@@ -10,8 +11,8 @@ use std::{
 use clap::Parser;
 use efferian_protocol::{
     BRIDGE_CLOSE_HISTORY_CHANGED, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED,
-    BridgeEnvelope, BridgeReceiver, HelloAckPayload, HistoryId, HubId, ResolvedAction,
-    decode_bridge_frame, encode_bridge_frame,
+    BridgeEnvelope, BridgeReceiver, HelloAckPayload, HistoryId, HubId, ProcessInput,
+    ResolvedAction, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -28,6 +29,9 @@ use crate::{Cli, config::Command as CliCommand, executor::fixture_key, storage::
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Peer = WebSocketStream<TcpStream>;
+
+const RUNTIME_MS: u64 = 45_000;
+const RESERVED_TTL_MS: i64 = RUNTIME_MS as i64 + 30_000 + storage::UNACKED_TTL_MS;
 
 struct Temp(PathBuf);
 
@@ -222,16 +226,18 @@ fn request(
         action: ResolvedAction::Command {
             program: "/bin/sh".into(),
             cwd: cwd.into(),
-            args: vec![
-                "-c".into(),
-                text.replace("{path}", &efferian_protocol::shell_quote(marker)),
-            ],
+            io: ProcessInput::Text {
+                args: vec![
+                    "-c".into(),
+                    text.replace("{path}", &efferian_protocol::shell_quote(marker)),
+                ],
+            },
             env: BTreeMap::new(),
         },
         env_secrets: BTreeMap::new(),
         http_auth_headers: vec![],
         ssh_key_pem: None,
-        runtime_ms: 45_000,
+        runtime_ms: RUNTIME_MS,
         max_output_bytes: 1024,
     })
 }
@@ -274,23 +280,24 @@ async fn roster_recovers_automatically_after_durable_and_volatile_orphans_expire
     let active_key = fixture_key(identity.history_id);
     let durable_key = fixture_key(identity.history_id);
     let now = now_ms();
-    let past = now.saturating_sub(storage::UNACKED_TTL_MS + 1);
+    let past = now.saturating_sub(RESERVED_TTL_MS + 1);
     store
         .call(move |conn| {
-            storage::insert_running(conn, active, active_key, past)?;
-            storage::insert_running(conn, durable, durable_key, past)?;
+            storage::insert_running(conn, active, active_key, past, RUNTIME_MS)?;
+            storage::insert_running(conn, durable, durable_key, past, RUNTIME_MS)?;
             Ok(())
         })
         .await?;
     let mut runtime = Runtime::new(&store, executor, 4);
     assert!(runtime.pending.insert(
-        Completed::failure(
+        Completed::new(
             ExecutionIdentity {
                 id: durable,
                 key: durable_key
             },
-            error_codes::NODE_HTTP_REQUEST_FAILED,
-            true
+            TerminalExecutionState::Unknown,
+            true,
+            Some(error_codes::NODE_HTTP_REQUEST_FAILED)
         ),
         Backing::Running,
         now - 1
@@ -348,7 +355,13 @@ async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> Tes
     let expiry = now_ms() + 15_000;
     store
         .call(move |conn| {
-            storage::insert_running(conn, orphan, orphan_key, expiry - storage::UNACKED_TTL_MS)?;
+            storage::insert_running(
+                conn,
+                orphan,
+                orphan_key,
+                expiry - RESERVED_TTL_MS,
+                RUNTIME_MS,
+            )?;
             Ok(())
         })
         .await?;
@@ -798,17 +811,14 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
         let id = ExecutionId::new();
         let key = fixture_key(identity.history_id);
         let started = now_ms();
-        store
-            .call(move |conn| {
-                storage::insert_running(conn, id, key, started)?;
-                Ok(())
-            })
+        let expires_at_ms = store
+            .call(move |conn| storage::insert_running(conn, id, key, started, RUNTIME_MS))
             .await?;
         ids.push(id);
         assert!(runtime.pending.insert(
             Completed::with_fixture_stdout(id, key, 1024 * 1024),
             Backing::Running,
-            started.saturating_add(storage::UNACKED_TTL_MS)
+            expires_at_ms
         ));
     }
     let task = tokio::spawn(async move {
@@ -829,7 +839,7 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
                 assert!(receipt.stdout_b64.is_none() && receipt.stderr_b64.is_none());
                 assert_eq!(
                     receipt.error_code.as_deref(),
-                    Some(error_codes::NODE_HTTP_REQUEST_FAILED)
+                    Some(error_codes::DEADLINE_EXCEEDED)
                 );
             }
             if awaiting_ack.len() == RECEIPT_WINDOW || i + 1 == total {

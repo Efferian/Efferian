@@ -6,7 +6,8 @@ use efferian_protocol::{
 use super::super::tests::{Fixture, TestResult, seed_token};
 use super::*;
 use crate::storage::{
-    OpenMode, PrincipalLiveness, ShutdownReport, StorageConfig, principal_liveness,
+    CatalogWrite, DAY_MS, OpenMode, PrincipalLiveness, ShutdownReport, StorageConfig, WriteError,
+    principal_liveness,
 };
 
 fn seed_execution(
@@ -19,6 +20,10 @@ fn seed_execution(
     bytes: usize,
 ) -> rusqlite::Result<ExecutionId> {
     let execution_id = ExecutionId::new();
+    let summary = ExecutionSummary {
+        effect_may_have_occurred: (!matches!(state, "accepted" | "running")).then_some(true),
+        ..ExecutionSummary::default()
+    };
     conn.execute(
         "INSERT INTO executions(execution_id, invoke_kind, origin_history_id, request_id, request_digest,
             caller_principal_id, caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id,
@@ -27,11 +32,11 @@ fn seed_execution(
          VALUES (?1, 'tool_test', ?2, ?3, 'digest', ?4, ?5, ?6, 1, 'tool', 'node', ?7, 1, ?8,
             0, 0, CASE WHEN ?8 NOT IN ('accepted','running') THEN 0 END, ?9, ?10,
             CASE WHEN ?11 > 0 THEN zeroblob(?11) END, ?11,
-            CASE WHEN ?11 = 0 THEN 'none' ELSE 'available' END,
-            CASE WHEN ?8 IN ('accepted','running') THEN '{}' ELSE '{\"effect_may_have_occurred\":true}' END)",
+            CASE WHEN ?11 = 0 THEN 'none' ELSE 'available' END, ?12)",
         params![execution_id.to_string(), fixture.history_id.to_string(), RequestId::new().to_string(),
             caller.to_string(), fixture.token.to_string(), fixture.tool.to_string(),
-            fixture.node.to_string(), state, result_expiry, metadata_expiry, bytes],
+            fixture.node.to_string(), state, result_expiry, metadata_expiry, bytes,
+            serde_json::to_string(&summary).map_err(super::super::events::json_write_error)?],
     )?;
     Ok(execution_id)
 }
@@ -46,6 +51,157 @@ fn fill_pages(conn: &Connection, fixture: &Fixture, target: u32) -> rusqlite::Re
          VALUES (?1, 'pressure', ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
         params![AccountId::new().to_string(), fixture.principal.to_string(), bytes],
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let db = f.open(OpenMode::Serve)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 190)?;
+    let expired = seed_execution(conn, &f, f.principal, "failed", 0, 100, 8)?;
+    let fresh = seed_execution(conn, &f, f.principal, "failed", 100, 200, 8)?;
+    let p = Pages::read(conn)?;
+    let used = p.count - p.free;
+    // Account data fits below 75%, its table and four indexes reach 75%.
+    let bytes = ((225 - used - 5) * (PAGE_SIZE - 4)) as usize;
+    let (handle, runtime) = db.start_runtime()?;
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let projected = handle
+        .execute_work(bytes, move |tx| {
+            tx.write_catalog(
+                CatalogWrite::Account {
+                    sealed_bytes: bytes,
+                    previous_bytes: None,
+                },
+                |_| {
+                    let _ = entered.send(());
+                    Ok(())
+                },
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        projected,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    assert!(observed.await.is_err());
+    handle.work_barrier().await?;
+    handle
+        .read_snapshot(move |conn| {
+            for (id, status) in [(expired, "expired"), (fresh, "available")] {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT result_status FROM executions WHERE execution_id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                    status
+                );
+            }
+            Ok::<_, StorageError>(())
+        })
+        .await?;
+
+    // Inject unforecast page allocations in the same savepoint.
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let denied = handle
+        .execute_work(bytes, move |tx| {
+            tx.write_catalog(
+                CatalogWrite::Revision {
+                    definition_bytes: 2,
+                    new_tool: true,
+                },
+                |conn| {
+                    conn.execute(
+                    "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                          sealed_secret_blob, created_at_ms, updated_at_ms)
+                     SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                            zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                    [45 * PAGE_SIZE],
+                )?;
+                    let _ = entered.send(());
+                    Ok(())
+                },
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        denied,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    observed.await?;
+    let status = handle.status_snapshot().await?;
+    assert_eq!(status.page_count - status.freelist_count, used);
+    assert_eq!(status.storage_pressure, StoragePressure::Normal);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_outlives_the_result_and_the_full_node_receipt_window() -> TestResult {
+    let config = StorageConfig {
+        result_ttl_ms: 1,
+        execution_ttl_ms: 2,
+        ..StorageConfig::default()
+    };
+    let key = RequestId::new();
+    let now = key.timestamp_ms();
+    let deadline = now + DAY_MS + 30_000;
+    let expires = deadline + DAY_MS + DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS;
+    let earliest = now - DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS;
+    assert_eq!(
+        config.execution_expiry(earliest, earliest, key),
+        now + DEFAULT_REQUEST_ID_MAX_AGE_MS + 1
+    );
+    assert_eq!(config.execution_expiry(now, i64::MAX, key), i64::MAX);
+    assert_eq!(
+        StorageConfig::default().execution_expiry(now, deadline, key),
+        now + 30 * DAY_MS
+    );
+
+    let f = Fixture::create(config)?;
+    f.set_wall_ms(now);
+    let (handle, runtime) = f.start()?;
+    let mut request = f.request(key);
+    request.deadline_at_ms = deadline;
+    let id = handle.invoke(request).await?.execution_id;
+    handle
+        .apply_receipt(f.receipt(id, key, efferian_protocol::TerminalExecutionState::Failed))
+        .await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    assert_eq!(gc_transaction(conn, |tx| expire_results(tx, now))?, 0);
+    assert_eq!(gc_transaction(conn, |tx| expire_results(tx, now + 1))?, 1);
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires - 1))?,
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT expires_at_ms FROM executions WHERE execution_id = ?1
+             AND request_id = ?2 AND result_status = 'expired' AND sealed_result_blob IS NULL",
+            params![id.to_string(), key.to_string()],
+            |row| row.get::<_, i64>(0),
+        )?,
+        expires
+    );
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires))?,
+        1
+    );
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires + 1))?,
+        0
+    );
     Ok(())
 }
 
@@ -146,6 +302,8 @@ fn pressure_classifies_each_result_against_real_time_and_preserves_outcomes() ->
             assert_eq!(summary.exit_code, Some(42));
             assert_eq!(summary.error_code.as_deref(), Some("test_failure"));
             assert_eq!(summary.loss_reason, reason);
+            assert_eq!(summary.truncated, status == "lost");
+            assert!(!summary.stdout_truncated && !summary.stderr_truncated);
         }
         assert_eq!(gc_transaction(conn, |tx| expire_results(tx, 200))?, 0);
     }

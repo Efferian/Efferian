@@ -1,0 +1,15 @@
+name: summary
+description: Summarize stock on this machine
+input: ./summary.schema.json
+example: ./summary.example.json
+selector: {kind: tag, tag: stock}
+script:
+  file: ./summary.py
+  interpreter: python
+  cwd: work
+  io: json
+account: reader
+env:
+  REPORT_TOKEN: {kind: secret, key: token}
+runtime_ms: 45000
+max_output_bytes: 65536

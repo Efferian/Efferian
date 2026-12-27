@@ -12,8 +12,8 @@ use std::{
 use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
 use efferian_protocol::{
-    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecuteReqPayload, ExecutionId, HubMode,
-    MAX_BRIDGE_FRAME_BYTES, NodeId, ReceiptAckPayload, encode_bridge_frame,
+    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecutionId, HubMode, MAX_BRIDGE_FRAME_BYTES,
+    NodeId, ReceiptAckPayload, encode_bridge_frame,
 };
 use futures_util::future::{AbortHandle, BoxFuture};
 use http::StatusCode;
@@ -23,7 +23,9 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-use super::{BridgeCloseReason, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode};
+use super::{
+    BridgeCloseReason, ExecuteFrame, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode,
+};
 use crate::{
     http::{ApiError, ApiResult},
     storage::StorageHandle,
@@ -411,28 +413,21 @@ impl NodeDispatcher for LiveNodeBridge {
         registry.ready(node_id)?.ready
     }
 
-    fn try_send_execute(
-        &self,
-        node_id: NodeId,
-        epoch: u64,
-        request: ExecuteReqPayload,
-    ) -> Result<(), NodeSendError> {
+    fn try_send_execute(&self, frame: ExecuteFrame) -> Result<(), NodeSendError> {
         if self.shared.storage.hub_mode() != HubMode::Live
-            || request.request_key.origin_history_id != *self.shared.storage.history_id()
+            || frame.key.origin_history_id != *self.shared.storage.history_id()
         {
             return Err(NodeSendError::Closed);
         }
-        let frame = encode_bridge_frame(&BridgeEnvelope {
-            epoch,
-            message: BridgeMessage::ExecuteReq(request),
-        })
-        .map_err(|_| NodeSendError::Full)?;
         let registry = self.shared.registry();
+        if registry.shutting_down {
+            return Err(NodeSendError::ShuttingDown);
+        }
         let session = registry
-            .ready(node_id)
-            .filter(|entry| entry.epoch == epoch)
+            .ready(frame.node_id)
+            .filter(|entry| entry.epoch == frame.epoch)
             .ok_or(NodeSendError::Closed)?;
-        session.socket.enqueue_execute(frame)
+        session.socket.enqueue_execute(frame.bytes)
     }
 
     fn try_send_cancel(

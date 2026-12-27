@@ -31,7 +31,7 @@ impl Serialize for SortedJson<'_> {
     }
 }
 
-struct SortedObject<'a>(&'a Map<String, Value>);
+pub(crate) struct SortedObject<'a>(pub(crate) &'a Map<String, Value>);
 
 impl Serialize for SortedObject<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

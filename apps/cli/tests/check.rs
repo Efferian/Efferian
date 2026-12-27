@@ -1,0 +1,448 @@
+use std::{
+    error::Error,
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+use efferian_protocol::{NodeId, canonical_json_sha256};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct Fixture {
+    dir: PathBuf,
+    node: NodeId,
+}
+
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        let dir = std::env::temp_dir().join(format!("efferian-check-{}", Uuid::now_v7()));
+        fs::create_dir_all(dir.join("ops"))?;
+        let fixture = Self {
+            dir,
+            node: NodeId::new(),
+        };
+        fixture.deployment("program: echo\n  work: /absent")?;
+        fixture.file("ops/input.json", r#"{"type":"object"}"#)?;
+        fixture.file("ops/example.json", "{}")?;
+        fixture.operation("command: {program: program, cwd: work, io: text}")?;
+        Ok(fixture)
+    }
+
+    fn file(&self, name: &str, data: impl AsRef<[u8]>) -> TestResult {
+        fs::write(self.dir.join(name), data)?;
+        Ok(())
+    }
+
+    fn deployment(&self, bindings: &str) -> TestResult {
+        self.file(
+            "deploy.yaml",
+            format!(
+                "operations: [ops/tool.yaml]\nnode_ids: [{}]\nbindings:\n  {bindings}\n",
+                self.node
+            ),
+        )
+    }
+
+    fn operation(&self, fields: &str) -> TestResult {
+        self.file("ops/tool.yaml", format!(
+            "name: example\ndescription: Check only\ninput: input.json\nexample: example.json\nruntime_ms: 1000\nmax_output_bytes: 4096\n{fields}\n"
+        ))
+    }
+
+    fn run(&self) -> TestResult<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_efferian"))
+            .env_clear()
+            .args(["check", "-o", "json", "-f"])
+            .arg(self.dir.join("deploy.yaml"))
+            .output()?)
+    }
+
+    fn success(&self) -> TestResult<Value> {
+        let output = self.run()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    fn error(&self, expected: &str) -> TestResult<String> {
+        let output = self.run()?;
+        assert!(
+            !output.status.success(),
+            "accepted invalid input, expected {expected}"
+        );
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr)?;
+        assert!(
+            message.contains(expected),
+            "expected {expected:?} in {message:?}"
+        );
+        Ok(message)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn nested_files_and_remote_paths_work_without_configuration_or_execution() -> TestResult {
+    let f = Fixture::new()?;
+    f.deployment("runtime: /missing/python\n  work: /other/work\n  reader: report-user")?;
+    f.operation(
+        "script: {file: script.py, interpreter: runtime, cwd: work, io: json}\naccount: reader\nenv: {REPORT_TOKEN: {kind: secret, key: token}}",
+    )?;
+    let code = "raise Exception('private code')\r\n";
+    f.file("ops/script.py", code)?;
+    f.file(
+        "ops/example.json",
+        r#"{"nested":{"list":["private example"]}}"#,
+    )?;
+    let result = f.success()?;
+    let task = &result["operations"][0];
+    assert_eq!(task["slug"], "example");
+    assert_eq!(task["account"], "report-user");
+    assert_eq!(
+        task["selector"],
+        json!({"kind":"fixed","node_ids":[f.node]})
+    );
+    assert_eq!(
+        task["summary"],
+        json!({
+            "action": {
+                "kind":"script","io":"json","cwd":"/other/work","interpreter":"/missing/python",
+                "code_digest":canonical_json_sha256(&json!(code))?,
+            },
+            "runtime_ms":1000,"max_output_bytes":4096,"stdout_bytes":3072,"stderr_bytes":1024
+        })
+    );
+    assert!(!result.to_string().contains("private"));
+    assert!(!result.to_string().contains("REPORT_TOKEN"));
+    assert!(
+        result["deferred_checks"]
+            .as_array()
+            .ok_or("checks")?
+            .contains(&json!("shared_account"))
+    );
+    Ok(())
+}
+
+#[test]
+fn check_agrees_with_the_hub_on_binding_schema_and_example_paths() -> TestResult {
+    let f = Fixture::new()?;
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../tests/tool_validation.json"))?;
+    for case in cases {
+        let slug = case["name"].as_str().ok_or("missing name")?;
+        let mut action = case["spec"].as_object().ok_or("missing spec")?.clone();
+        let kind = action.remove("kind").ok_or("no kind")?;
+        let mut op = json!({
+            "name":slug, "description":"Validation", "input":"input.json", "example":"example.json",
+            "runtime_ms":1000, "max_output_bytes":4096,
+        });
+        if let Some(env) = action.remove("env") {
+            op["env"] = env;
+        }
+        if let Some(code) = action.remove("code") {
+            f.file("ops/code.sh", code.as_str().ok_or("bad code")?)?;
+            action.insert("file".into(), json!("code.sh"));
+        }
+        let mut deployment =
+            json!({"operations":["ops/tool.yaml"],"node_ids":[f.node],"bindings":{}});
+        for key in [
+            "program",
+            "interpreter",
+            "cwd",
+            "base_url",
+            "host",
+            "user",
+            "identity_file",
+            "known_hosts_file",
+        ] {
+            if let Some(value) = action.get_mut(key) {
+                deployment["bindings"][key] = std::mem::replace(value, json!(key));
+            }
+        }
+        op[kind.as_str().ok_or("bad kind")?] = Value::Object(action);
+        f.file("deploy.yaml", serde_json::to_vec(&deployment)?)?;
+        f.file("ops/tool.yaml", serde_json::to_vec(&op)?)?;
+        f.file("ops/input.json", serde_json::to_vec(&case["schema"])?)?;
+        f.file("ops/example.json", serde_json::to_vec(&case["example"])?)?;
+        if let Some(path) = case["error"].as_str() {
+            assert!(f.error(path)?.contains(slug));
+        } else {
+            assert_eq!(f.success()?["operations"][0]["slug"], slug);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_ambiguous_yaml_and_displaced_forms() -> TestResult {
+    let f = Fixture::new()?;
+    let command = "command: {program: program, cwd: work, io: text}";
+    for field in [
+        "unknown: true",
+        "name: example",
+        "env: {DUP: {kind: literal, value: abc}, DUP: {kind: literal, value: def}}",
+        "annotations: &unused {}",
+        "annotations: *missing",
+        "annotations: {<<: {title: title}}",
+        "annotations: {title: !custom title}",
+        "annotations: {title: '${VARIABLE}'}",
+        "annotations: {title: '{{ title }}'}",
+        "annotations: {other: true}",
+        "annotations: null",
+        "account: null",
+        "selector: null",
+        "command: {program: program, cwd: work, io: text}",
+        "http: {method: GET, base_url: program, path_segments: []}",
+        "env: {ARG: {kind: arg, name: sku}}",
+        "env: {VALUE: {kind: secret, key: token}}",
+        "---\nname: another",
+        "---",
+    ] {
+        f.operation(&format!("{command}\n{field}"))?;
+        f.error("/")?;
+    }
+    for action in [
+        "",
+        "command: null",
+        "command: [program, text, [], work]",
+        "command: {program: program, cwd: work}",
+        "command: {program: program, cwd: work, io: json, args: [{kind: literal, value: a}]}",
+        "command: {program: program, cwd: work, io: text, args: [{kind: secret, key: token}]}",
+        "command: {program: program, cwd: work, io: text, env: {}}",
+        "command: {program: /bin/echo, cwd: work, io: text}",
+        "command: {program: program, cwd: /work, io: text}",
+        "script: {interpreter: program, cwd: work, file: example.json}",
+        "upstream_ref: {name: discovery}",
+    ] {
+        f.operation(action)?;
+        f.error("/")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn checks_example_values_without_echoing_them() -> TestResult {
+    let f = Fixture::new()?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}"#,
+    )?;
+    f.operation(
+        "command: {program: program, cwd: work, io: text, args: [{kind: arg, name: sku}]}",
+    )?;
+    f.file("ops/example.json", br#"{"sku":"private\u0000example"}"#)?;
+    assert!(!f.error("/spec/args/0")?.contains("private"));
+    f.file("ops/example.json", br#"{"sku":{"hidden":"private"}}"#)?;
+    assert!(!f.error("/candidate/example/sku")?.contains("private"));
+    f.file(
+        "ops/example.json",
+        br#"{"sku":"private","nested":{"k":1,"k":2}}"#,
+    )?;
+    assert!(!f.error("/candidate/example")?.contains("private"));
+    f.file(
+        "ops/input.json",
+        br#"{"type":"object","properties":{"sku":{"type":"integer","type":"string"}}}"#,
+    )?;
+    f.file("ops/example.json", br#"{"sku":"valid"}"#)?;
+    f.error("/candidate/definition/input_schema")?;
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_or_inconsistent_targets_and_duplicate_operations() -> TestResult {
+    let f = Fixture::new()?;
+    let fields = "command: {program: program, cwd: work, io: text}";
+    let bindings = "bindings: {program: echo, work: /absent}";
+    f.operation(&format!(
+        "{fields}\nselector: {{kind: fixed, node_ids: [{}]}}",
+        NodeId::new()
+    ))?;
+    f.error("/node_ids")?;
+    f.file(
+        "deploy.yaml",
+        format!("operations: [ops/tool.yaml]\n{bindings}"),
+    )?;
+    f.operation(fields)?;
+    f.error("/selector")?;
+    f.operation(&format!("{fields}\nselector: {{kind: tag, tag: workers}}"))?;
+    assert_eq!(f.success()?["operations"][0]["selector"]["tag"], "workers");
+    f.file(
+        "deploy.yaml",
+        format!("operations: [ops/tool.yaml, ops/tool.yaml]\n{bindings}"),
+    )?;
+    f.error("/operations/1/name")?;
+    f.file(
+        "deploy.yaml",
+        format!(
+            "operations: [ops/tool.yaml]\nnode_ids: [{0}, {0}]\n{bindings}",
+            f.node
+        ),
+    )?;
+    f.error("/node_ids")?;
+    f.file(
+        "deploy.yaml",
+        format!("operations: [ops/tool.yaml]\nnode_ids: []\n{bindings}"),
+    )?;
+    f.error("/node_ids")?;
+    Ok(())
+}
+
+#[test]
+fn limits_files_depth_and_the_encoded_request_independently() -> TestResult {
+    let f = Fixture::new()?;
+    const LIMIT: usize = 256 * 1024;
+    let nested = |n| format!(r#"{{"x":{}0{}}}"#, "[".repeat(n), "]".repeat(n));
+    f.file("ops/example.json", nested(63))?;
+    f.success()?;
+    f.file("ops/example.json", nested(64))?;
+    f.error("/candidate/example")?;
+    f.file("ops/example.json", format!("{{}}{}", " ".repeat(LIMIT - 2)))?;
+    f.success()?;
+    f.file("ops/example.json", format!("{{}}{}", " ".repeat(LIMIT - 1)))?;
+    f.error("262144")?;
+    f.file(
+        "ops/example.json",
+        serde_json::to_vec(&json!({"v":"a".repeat(LIMIT-16)}))?,
+    )?;
+    f.error("plan request")?;
+    fs::remove_file(f.dir.join("ops/example.json"))?;
+    f.error("/candidate/example")?;
+    fs::create_dir(f.dir.join("ops/example.json"))?;
+    f.error("regular file")?;
+    Ok(())
+}
+
+fn repeated_operations(f: &Fixture, count: usize, work: &str) -> TestResult {
+    let fields = fs::read_to_string(f.dir.join("ops/tool.yaml"))?;
+    let mut files = Vec::new();
+    for index in 0..count {
+        let path = format!("ops/{index}.yaml");
+        f.file(
+            &path,
+            fields.replace("name: example", &format!("name: op{index}")),
+        )?;
+        files.push(path);
+    }
+    f.file(
+        "deploy.yaml",
+        serde_json::to_vec(&json!({
+            "operations": files, "bindings": {"program":"echo","work":work}, "node_ids":[f.node]
+        }))?,
+    )
+}
+
+#[test]
+fn aggregate_read_limit_charges_every_reference_even_to_the_same_example() -> TestResult {
+    let f = Fixture::new()?;
+    f.file(
+        "ops/example.json",
+        format!("{{}}{}", " ".repeat(256 * 1024 - 2)),
+    )?;
+    repeated_operations(&f, 64, "/work")?;
+    assert!(f.error("/candidate/example")?.contains("op63"));
+    Ok(())
+}
+
+#[test]
+fn repeated_binding_expansion_stops_when_the_summaries_alone_exceed_the_file_budget() -> TestResult
+{
+    let f = Fixture::new()?;
+    repeated_operations(&f, 86, &format!("/{}", "x".repeat(192 * 1024)))?;
+    assert!(
+        f.error("deployment summaries exceed")?
+            .contains("/operations/85")
+    );
+    Ok(())
+}
+
+#[test]
+fn yaml_depth_counts_container_nodes_and_literal_json_is_preserved() -> TestResult {
+    let f = Fixture::new()?;
+    f.deployment("api: https://example.com")?;
+    let fields = |depth| {
+        format!(
+            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value: {}null{}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    // The operation, action and body maps use three levels.
+    f.operation(&fields(61))?;
+    f.success()?;
+    f.operation(&fields(62))?;
+    f.error("YAML")?;
+    Ok(())
+}
+
+#[test]
+fn ssh_identity_source_is_exclusive_and_the_account_is_an_unresolved_slug() -> TestResult {
+    let f = Fixture::new()?;
+    f.deployment("server: example.com\n  login: worker\n  known: /etc/hosts\n  id: /keys/id\n  sshkey: read-only")?;
+    let ssh = "ssh:\n  host: server\n  user: login\n  port: 22\n  command: echo\n  known_hosts_file: known";
+    f.operation(ssh)?;
+    f.error("/spec/identity_file")?;
+    f.operation(&format!("{ssh}\n  identity_file: id\naccount: sshkey"))?;
+    f.error("/spec/identity_file")?;
+    f.operation(&format!(
+        "{ssh}\n  identity_file: id\n  args: [{{kind: literal, value: private-argument}}]"
+    ))?;
+    let output = f.success()?;
+    let action = &output["operations"][0]["summary"]["action"];
+    assert_eq!(action["identity_file"], "/keys/id");
+    assert_eq!(action["host"], "example.com");
+    assert_eq!(action["command"], "echo");
+    assert!(!output.to_string().contains("private-argument"));
+    f.operation(&format!("{ssh}\naccount: sshkey"))?;
+    let output = f.success()?;
+    assert_eq!(output["operations"][0]["account"], "read-only");
+    assert!(
+        output["operations"][0]["summary"]["action"]
+            .get("identity_file")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_plan_sizing_includes_the_candidate_envelope_at_the_last_byte() -> TestResult {
+    let f = Fixture::new()?;
+    let request = json!({
+        "candidate":{
+            "definition":{
+                "description":"Check only",
+                "input_schema":{"type":"object"},
+                "spec":{
+                    "kind":"command","program":"echo","cwd":"/absent","args":[],
+                    "env":{},"io":"text","runtime_ms":1000,"max_output_bytes":4096,
+                    "target_selector":{"kind":"fixed","node_ids":[f.node]}
+                }
+            },
+            "example":{"v":""}
+        }
+    });
+    let maximum = 256 * 1024 - serde_json::to_vec(&request)?.len();
+    for length in [maximum - 1, maximum, maximum + 1] {
+        f.file(
+            "ops/example.json",
+            serde_json::to_vec(&json!({"v":"x".repeat(length)}))?,
+        )?;
+        if length > maximum {
+            f.error("plan request")?;
+        } else {
+            f.success()?;
+        }
+    }
+    Ok(())
+}

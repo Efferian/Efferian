@@ -1,0 +1,290 @@
+use super::*;
+
+fn secret(value: &str, previous: Option<&Value>) -> Value {
+    let expected = match previous {
+        Some(account) => json!({
+            "kind":"existing",
+            "account_id":account["account_id"],
+            "secret_version":account["secret_version"],
+        }),
+        None => json!({"kind":"absent"}),
+    };
+    json!({"expected":expected,"secret":{"kind":"secret_kv","entries":{"token":value}}})
+}
+
+async fn save(
+    hub: &TestHub,
+    value: &str,
+    previous: Option<&Value>,
+) -> TestResult<(StatusCode, Value)> {
+    let response = hub
+        .request_admin(Method::PUT, ACCOUNT, Some(secret(value, previous)))
+        .await?;
+    assert!(!response.1.to_string().contains(value));
+    Ok(response)
+}
+
+fn with_account(account: &Value) -> Value {
+    let mut candidate = script("printf '{}'");
+    candidate["definition"]["spec"]["account_id"] = account["account_id"].clone();
+    candidate["definition"]["spec"]["env"] =
+        json!({"REPORT_TOKEN":{"kind":"secret","key":"token"}});
+    candidate["account"] = json!({
+        "kind":account["kind"],
+        "account_id":account["account_id"],
+        "secret_version":account["secret_version"],
+    });
+    candidate
+}
+
+async fn blob(hub: &TestHub) -> TestResult<Vec<u8>> {
+    Ok(hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            conn.query_row("SELECT sealed_secret_blob FROM accounts", [], |row| {
+                row.get(0)
+            })
+            .map_err(StorageError::from)
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn shared_secrets_are_conditional_sealed_and_independent_of_revision_identity() -> TestResult
+{
+    let (hub, _) = fixture(Config::default()).await?;
+    let token = "first-material-that-must-stay-sealed";
+    let next = "second-material-that-must-stay-sealed";
+    let (status, data) = save(&hub, token, None).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let account = &data["account"];
+    assert_eq!(account["secret_version"], 1);
+    assert_eq!(account["kind"], "secret_kv");
+    let sealed = blob(&hub).await?;
+    assert!(sealed.starts_with(b"EFS1"));
+    assert!(
+        !sealed
+            .windows(token.len())
+            .any(|bytes| bytes == token.as_bytes())
+    );
+    let (status, info) = hub.request_admin(Method::GET, ACCOUNT, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info, *account);
+    assert_conflict(save(&hub, token, None).await?);
+    let (status, equal) = save(&hub, token, Some(account)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(equal["outcome"], "unchanged");
+    assert_eq!(blob(&hub).await?, sealed);
+    let mut wrong_kind = secret(next, Some(account));
+    wrong_kind["secret"] = json!({"kind":"http_auth","auth":{"kind":"bearer","token":next}});
+    assert_conflict(
+        hub.request_admin(Method::PUT, ACCOUNT, Some(wrong_kind))
+            .await?,
+    );
+    let mut wrong_id = account.clone();
+    wrong_id["account_id"] = json!(efferian_protocol::AccountId::new());
+    assert_conflict(save(&hub, token, Some(&wrong_id)).await?);
+
+    let candidate = with_account(account);
+    let initial = plan(&hub, &candidate).await?;
+    assert!(!initial.to_string().contains(token));
+    assert_eq!(initial["pins"]["account"]["secret_version"], 1);
+    let request = stage_request(&candidate, &initial);
+    let (status, result) = put(&hub, &request).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!result.to_string().contains(token));
+    assert_eq!(result["tool_version"], 1);
+    let before = counts(&hub).await?;
+
+    // The rotation commits ahead of a prepared replay in the same writer batch.
+    let mutation = save(&hub, next, Some(account));
+    assert_conflict(stage::after_mutation(&hub, &request, mutation).await?);
+    assert_ne!(blob(&hub).await?, sealed);
+    assert_conflict(save(&hub, next, Some(account)).await?);
+    assert_conflict(put(&hub, &request).await?);
+    let updated = hub.request_admin(Method::GET, ACCOUNT, None).await?.1;
+    assert_eq!(updated["account_id"], account["account_id"]);
+    assert_eq!(updated["secret_version"], 2);
+    let candidate = with_account(&updated);
+    let rotated = plan(&hub, &candidate).await?;
+    assert_eq!(rotated["definition_digest"], initial["definition_digest"]);
+    assert_eq!(rotated["pins"]["account"]["secret_version"], 2);
+    assert_eq!(rotated["change"], "unchanged");
+    assert_eq!(
+        put(&hub, &stage_request(&candidate, &rotated)).await?.1["tool_version"],
+        1
+    );
+    let mut missing = candidate;
+    missing["definition"]["spec"]["env"]["REPORT_TOKEN"]["key"] = json!("missing");
+    let (status, error) = hub
+        .request_admin(Method::POST, PLAN, Some(json!({"candidate":missing})))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error["extensions"]["path"],
+        "/candidate/definition/spec/env/REPORT_TOKEN"
+    );
+    assert!(!error.to_string().contains(next));
+    assert_eq!(counts(&hub).await?, before);
+
+    // Replacing an envelope with the previous version must fail the Vault check.
+    hub.write(move |conn| {
+        conn.execute("UPDATE accounts SET sealed_secret_blob = ?1", [sealed])?;
+        Ok(())
+    })
+    .await?;
+    let request = stage_request(&with_account(&updated), &rotated);
+    assert_eq!(
+        put(&hub, &request).await?.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        hub.request_admin(Method::GET, ACCOUNT, None).await?.1,
+        updated
+    );
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn racing_account_writes_require_the_exact_base_even_for_the_same_secret() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let mut previous = None;
+    for (number, value, success) in [
+        (1, "initial-material", StatusCode::CREATED),
+        (2, "rotated-material", StatusCode::OK),
+    ] {
+        let save_once = || save(&hub, value, previous.as_ref());
+        let (a, b) = tokio::try_join!(save_once(), save_once())?;
+        let (winner, loser) = if a.0 == success { (a, b) } else { (b, a) };
+        assert_eq!(winner.0, success);
+        assert_conflict(loser);
+        assert_eq!(winner.1["account"]["secret_version"], number);
+        previous = Some(winner.1["account"].clone());
+    }
+    assert_eq!(counts(&hub).await?[2], 1);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_selection_requires_shared_visibility_and_active_pins() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let before = counts(&hub).await?;
+    let mut invalid = secret("unused", None);
+    invalid["secret"]["entries"] = json!({});
+    assert_eq!(
+        hub.request_admin(Method::PUT, ACCOUNT, Some(invalid))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let duplicate = br#"{"expected":{"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"t":"secret-one","t":"secret-two"}}}"#;
+    let (status, problem) = hub
+        .request_bytes(Method::PUT, ACCOUNT, &hub.admin_token, duplicate.to_vec())
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!problem.to_string().contains("secret-"));
+    assert_eq!(counts(&hub).await?, before);
+
+    let (_, data) = save(&hub, "private-sentinel", None).await?;
+    let account = &data["account"];
+    let candidate = with_account(account);
+    let mut unused = candidate.clone();
+    unused["definition"]["spec"]["env"] = json!({});
+    let (status, error) = hub
+        .request_admin(Method::POST, PLAN, Some(json!({"candidate":unused})))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error["extensions"]["path"],
+        "/candidate/definition/spec/account_id"
+    );
+    let request = stage_request(&candidate, &plan(&hub, &candidate).await?);
+    hub.write(|conn| {
+        conn.execute("UPDATE accounts SET disabled_at_ms = 10", [])?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.request_admin(Method::GET, ACCOUNT, None).await?.1["available"],
+        false
+    );
+    assert_conflict(save(&hub, "new-material", Some(account)).await?);
+    assert_conflict(put(&hub, &request).await?);
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE accounts SET visibility = 'private', disabled_at_ms = NULL",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.request_admin(Method::GET, ACCOUNT, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_conflict(put(&hub, &request).await?);
+    let (status, new) = save(&hub, "new-shared", None).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(new["account"]["account_id"], account["account_id"]);
+    assert_conflict(put(&hub, &request).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+async fn usage(hub: &TestHub) -> TestResult<usize> {
+    Ok(hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            conn.query_row(
+                "SELECT (SELECT sum(octet_length(definition_json)) FROM tool_revisions)
+                  + (SELECT sum(length(sealed_secret_blob)) FROM accounts)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn a_full_catalog_rejects_growth_but_preserves_reads_and_exact_retries() -> TestResult {
+    let config = toml::from_str("max_catalog_bytes=4096\nmax_catalog_slugs=2")?;
+    let (hub, _) = fixture(config).await?;
+    let first = "initial-material";
+    let (_, data) = save(&hub, first, None).await?;
+    let candidate = script("first");
+    let request = stage_request(&candidate, &plan(&hub, &candidate).await?);
+    assert_eq!(put(&hub, &request).await?.0, StatusCode::CREATED);
+    let full = "x".repeat(4096 - usage(&hub).await? + first.len());
+    let (status, data) = save(&hub, &full, Some(&data["account"])).await?;
+    assert_eq!(status, StatusCode::OK);
+    let account = &data["account"];
+    assert_eq!(usage(&hub).await?, 4096);
+    assert_eq!(
+        save(&hub, &full, Some(account)).await?.1["outcome"],
+        "unchanged"
+    );
+    assert_eq!(put(&hub, &request).await?.1["outcome"], "unchanged");
+    let next = script("second");
+    let planned = plan(&hub, &next).await?;
+    assert_eq!(planned["change"], "updated");
+    for (status, error) in [
+        put(&hub, &stage_request(&next, &planned)).await?,
+        save(&hub, &format!("{full}x"), Some(account)).await?,
+    ] {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["code"], error_codes::STORAGE_PRESSURE);
+        assert_eq!(error["retryable"], true);
+    }
+    assert_eq!(usage(&hub).await?, 4096);
+    assert_eq!(
+        hub.request_admin(Method::GET, ACCOUNT, None).await?.1,
+        *account
+    );
+    hub.shutdown().await;
+    Ok(())
+}

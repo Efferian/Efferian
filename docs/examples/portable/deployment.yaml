@@ -1,0 +1,7 @@
+operations: [./stock.yaml, ./summary.yaml]
+node_ids: [node_0123456789ab7def8123456789abcdef]
+bindings:
+  api: http://127.0.0.1:8088
+  work: /srv/worker-a
+  python: /usr/bin/python3
+  reader: report-reader

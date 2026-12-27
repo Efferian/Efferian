@@ -296,6 +296,14 @@ async fn unfinished_routes_and_mcp_closed() {
         (Method::GET, "/v1/account-bindings"),
         (Method::GET, "/v1/grants"),
         (Method::GET, "/v1/executions"),
+        (
+            Method::GET,
+            "/v1/executions/by-request/history/caller/request",
+        ),
+        (Method::POST, "/v1/executions/id/cancel"),
+        (Method::POST, "/v1/tools/stock/enable"),
+        (Method::POST, "/v1/tools/stock/invoke"),
+        (Method::PUT, "/v1/account-bindings/me/service"),
     ] {
         let (polls, body) = counted_body();
         let req = fixture.request(method, path, None, body);
@@ -378,6 +386,12 @@ async fn recovery_admits_only_inspection_and_token_management() {
         (Method::POST, "/v1/nodes/id/reenroll-tokens"),
         (Method::POST, "/v1/nodes/id/revoke"),
         (Method::DELETE, "/v1/nodes/id"),
+        (Method::GET, "/v1/accounts/reader?visibility=shared"),
+        (Method::PUT, "/v1/accounts/reader?visibility=shared"),
+        (Method::POST, "/v1/tools/stock/plan"),
+        (Method::PUT, "/v1/tools/stock"),
+        (Method::POST, "/v1/tools/stock/test"),
+        (Method::GET, "/v1/executions/id?sensitive=true"),
     ] {
         for (bearer, status, code) in [
             (None, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED),
@@ -570,6 +584,157 @@ async fn pagination_real_continuations() {
             )
             .await;
         }
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn managed_routes_check_authority_and_both_pins_before_the_body() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    let mut bearers = Vec::new();
+    for (name, spec) in [
+        ("member", json!({"kind":"member"})),
+        ("agent", json!({"kind":"agent"})),
+        ("service", json!({"kind":"service","is_orchestrator":true})),
+        ("narrow", Value::Null),
+    ] {
+        let principal = if spec.is_null() {
+            json!(fixture.admin_id)
+        } else {
+            let req = json_request(
+                &fixture,
+                Method::PUT,
+                &format!("/v1/principals/{name}"),
+                &spec,
+            );
+            let created = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+            created["principal"]["principal_id"].clone()
+        };
+        let req = json_request(
+            &fixture,
+            Method::POST,
+            "/v1/tokens",
+            &json!({
+                "principal_id": principal, "label":name, "withhold_sensitive":name=="narrow"
+            }),
+        );
+        let issued = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+        let mut bearer = value(&format!("Bearer {}", issued["token"].as_str().unwrap()));
+        bearer.set_sensitive(true);
+        bearers.push(bearer);
+    }
+
+    for (method, path) in [
+        (Method::GET, "/v1/accounts/reader?visibility=shared"),
+        (Method::PUT, "/v1/accounts/reader?visibility=shared"),
+        (Method::POST, "/v1/tools/stock/plan"),
+        (Method::PUT, "/v1/tools/stock"),
+        (Method::POST, "/v1/tools/stock/test"),
+        (Method::GET, "/v1/executions/id?sensitive=true"),
+    ] {
+        for bearer in &bearers {
+            let (polls, body) = counted_body();
+            let req = fixture.request(method.clone(), path, Some(bearer), body);
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::FORBIDDEN,
+                code::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+        for header in [HUB, HISTORY] {
+            let (polls, body) = counted_body();
+            let mut req = fixture.request(method.clone(), path, Some(&fixture.api), body);
+            req.headers_mut().remove(header);
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            )
+            .await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn managed_requests_require_explicit_scope_and_report_only_safe_locations() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    for path in [
+        "/v1/accounts/reader",
+        "/v1/accounts/reader?visibility=private",
+        "/v1/accounts/reader?visibility=shared&visibility=shared",
+        "/v1/accounts/reader?visibility=shared&secret=true",
+    ] {
+        for method in [Method::GET, Method::PUT] {
+            let (polls, body) = counted_body();
+            let req = fixture.request(method, path, Some(&fixture.api), body);
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            )
+            .await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    let path = "/v1/accounts/reader?visibility=shared";
+    let req = fixture.request(Method::GET, path, Some(&fixture.api), Body::from("{}"));
+    problem(
+        send(hub.clone(), req).await,
+        StatusCode::BAD_REQUEST,
+        code::INVALID_INPUT,
+    )
+    .await;
+    for (method, path, data, location) in [
+        (
+            Method::PUT,
+            path,
+            json!({
+                "expected":{"kind":"absent"},
+                "secret":{"kind":"secret_kv","entries":{"opaque-marker":["opaque-marker"]}}
+            }),
+            "/secret",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            json!({
+                "candidate":{"example":"opaque-marker"}
+            }),
+            "/candidate/example",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/test",
+            json!({"wait_ms":null}),
+            "/wait_ms",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/test",
+            json!({"tool_version":0}),
+            "/tool_version",
+        ),
+    ] {
+        let req = json_request(&fixture, method, path, &data);
+        let error = problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("opaque-marker")
+        );
+        assert_eq!(error.extensions["path"], location);
     }
     fixture.finish().await;
 }

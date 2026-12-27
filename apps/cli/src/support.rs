@@ -9,13 +9,20 @@ use clap::{Args, ValueEnum};
 use efferian_client::{ClientError, Page, PageQuery};
 use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{SecretString, deserialize_object};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::{CliError, Result};
 
 const MAX_INPUT_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_BEARER_BYTES: u64 = 512;
+
+// Optional fields in deployment files may be omitted. An explicit null is invalid.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Output {

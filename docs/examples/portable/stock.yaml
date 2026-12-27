@@ -1,0 +1,13 @@
+name: stock
+description: Read stock by SKU
+input: ./stock.schema.json
+example: ./stock.example.json
+selector: {kind: tag, tag: stock}
+http:
+  method: GET
+  base_url: api
+  path_segments:
+    - {kind: literal, value: stock}
+    - {kind: arg, name: sku}
+runtime_ms: 10000
+max_output_bytes: 65536

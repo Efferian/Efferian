@@ -7,7 +7,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use efferian_protocol::{API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, NodeId};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, ExecutionDetail, ExecutionId, ExecutionState, HEADER_CONTRACT_VERSION,
+    HEADER_HISTORY_ID, HEADER_HUB_ID, MAX_WAIT_MS, NodeId,
+};
 use futures_util::future::BoxFuture;
 use reqwest::{Client, StatusCode};
 use rusqlite::{Connection, OpenFlags};
@@ -15,16 +18,19 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc as async_mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::super::serve_running;
+use super::super::{serve_running, sweep_deadlines};
 use crate::config::Config;
+use crate::execution::admission::fixture::Fixture;
 use crate::http::AppState;
-use crate::node_bridge::{BridgeCloseReason, NodeDispatcher, NodeLiveStatus};
+use crate::node_bridge::{
+    BridgeCloseReason, ExecuteFrame, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode,
+};
 use crate::operations;
 use crate::storage::{
     OpenMode, ShutdownReport, StorageClock, StorageError, SystemStorageClock, WriteTxError,
     acquire_state_lock,
 };
-use crate::test_support::{TestDir, TestResult};
+use crate::test_support::{ManualClock, TestResult};
 
 const WAIT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(10);
@@ -40,6 +46,17 @@ impl NodeDispatcher for NodeFixture {
 
     fn online_nodes_count(&self) -> usize {
         1
+    }
+
+    fn ready_node(&self, _: NodeId) -> Option<ReadyNode> {
+        Some(ReadyNode {
+            epoch: 1,
+            max_concurrent_executions: 4,
+        })
+    }
+
+    fn try_send_execute(&self, _: ExecuteFrame) -> Result<(), NodeSendError> {
+        Ok(())
     }
 
     fn close_session(&self, _: NodeId, _: u64, _: BridgeCloseReason) {}
@@ -123,7 +140,18 @@ async fn serve_subprocess() -> TestResult {
     let storage = app.storage.clone();
     let trigger = directory.join("trigger-writer");
     let release = directory.join("release-writer");
+    let waiters = app.waiters.clone();
+    let capacity = app.config.max_concurrent_waiters;
     let writer = tokio::spawn(async move {
+        if !fatal {
+            timeout(WAIT, async {
+                while waiters.available_permits() == capacity {
+                    sleep(TICK).await;
+                }
+            })
+            .await?;
+            eprintln!("fixture waiting");
+        }
         timeout(WAIT, wait_for_file(&trigger)).await??;
         storage
             .execute_work(0, move |tx| {
@@ -290,25 +318,41 @@ fn check_durable_shutdown(directory: &Path, fatal: bool) -> TestResult {
 
 async fn exercise_supervisor(signal: Option<&str>) -> TestResult {
     let fatal = signal.is_none();
-    let fixture = TestDir::new("supervisor")?;
+    let Fixture {
+        hub, mut request, ..
+    } = Fixture::start(4, 4).await?;
+    let fixture = hub._dir;
+    let token = hub.admin_token;
+    assert!(matches!(
+        hub.runtime.shutdown().await,
+        ShutdownReport::Complete
+    ));
     let directory = fixture.join("state");
-    let token_path = fixture.join("admin-token");
-    operations::init(
-        &directory,
-        "admin",
-        &token_path,
-        &Config::default().storage_config(),
-    )?;
-    let token = fs::read_to_string(token_path)?;
-    let token = token.trim_end();
     let mut server = Process::start(&fixture.0, fatal)?;
     let addr: SocketAddr = server.observe("Hub listening on ").await?.parse()?;
     server.observe("fixture reader held").await?;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::builder().no_proxy().timeout(WAIT).build()?;
+    let pending = if fatal {
+        None
+    } else {
+        request.wait_ms = Some(MAX_WAIT_MS);
+        let post = client
+            .post(format!("http://{addr}/v1/tools/example/test"))
+            .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION)
+            .header(HEADER_HUB_ID, request.hub_id.to_string())
+            .header(HEADER_HISTORY_ID, request.history_id.to_string())
+            .bearer_auth(&token)
+            .json(&request);
+        let pending = tokio::spawn(post.send());
+        server.observe("fixture waiting").await?;
+        Some(pending)
+    };
     let stream = client
-        .get(format!("http://{addr}/v1/events/stream"))
+        .get(format!(
+            "http://{addr}/v1/events/stream?kinds=execution.finished"
+        ))
         .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION)
         .bearer_auth(token)
         .send()
@@ -318,9 +362,22 @@ async fn exercise_supervisor(signal: Option<&str>) -> TestResult {
     fs::write(fixture.join("trigger-writer"), [])?;
     if let Some(signal) = signal {
         server.observe("fixture writer held").await?;
+        assert!(pending.as_ref().is_some_and(|post| !post.is_finished()));
         server.signal(signal)?;
     }
     server.observe("fixture node stopping").await?;
+    let mut dispatched = None;
+    if let Some(pending) = pending {
+        // The waiter must finish from a fresh read before the writer barrier,
+        // well inside the HTTP drain window and without cancelling the action.
+        let response = timeout(Duration::from_secs(3), pending).await???;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let detail = response.json::<ExecutionDetail>().await?;
+        assert_eq!(detail.request_id, request.request_id);
+        assert_eq!(detail.state, ExecutionState::Accepted);
+        assert_eq!(detail.cancel_requested_at_ms, None);
+        dispatched = Some(detail.execution_id);
+    }
     assert!(stream.bytes().await?.is_empty());
     if !fatal {
         fs::write(fixture.join("release-writer"), [])?;
@@ -342,7 +399,54 @@ async fn exercise_supervisor(signal: Option<&str>) -> TestResult {
 
     fs::write(fixture.join("release-reader"), [])?;
     server.finish().await?;
-    check_durable_shutdown(&directory, fatal)
+    check_durable_shutdown(&directory, fatal)?;
+    if let Some(id) = dispatched {
+        check_restarted_deadline(&directory, id).await?;
+    }
+    Ok(())
+}
+
+async fn check_restarted_deadline(directory: &Path, id: ExecutionId) -> TestResult {
+    let config = Config::default();
+    let clock = Arc::new(ManualClock::new(0));
+    let (opened, vault) = operations::open_existing(
+        directory,
+        OpenMode::Serve,
+        &config.storage_config(),
+        clock.clone(),
+    )?;
+    let (storage, runtime) = opened.start_runtime()?;
+    let deadline = storage
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT deadline_at_ms FROM executions WHERE execution_id=?1
+             AND state='accepted' AND cancel_requested_at_ms IS NULL",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    let mut waiter = storage
+        .subscribe_waiter(id)
+        .await?
+        .ok_or("lost active waiter")?;
+    clock.set(deadline);
+    let app = AppState::new(
+        storage,
+        vault,
+        clock,
+        Arc::new(config),
+        Arc::new(NodeFixture),
+    );
+    tokio::select! {
+        () = sweep_deadlines(&app) => return Err("sweeper stopped unexpectedly".into()),
+        changed = timeout(Duration::from_secs(3), waiter.changed()) => changed??,
+    }
+    assert_eq!(waiter.borrow().state, ExecutionState::Unknown);
+    assert_eq!(waiter.borrow().finished_at_ms, Some(deadline));
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
 }
 
 #[tokio::test]

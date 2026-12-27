@@ -1,0 +1,219 @@
+//! Read, bind and check one deployment before any Hub request.
+//! All later steps use this same snapshot, including the example sent to a test.
+
+mod report;
+mod yaml;
+
+use std::{collections::BTreeSet, fmt, path::Path};
+
+use efferian_protocol::{
+    MAX_API_BODY_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest, ToolSpec,
+    ToolValidationError, canonical_json_sha256, json_fits_byte_limit, parse_strict_json,
+    validate_slug,
+};
+use serde_json::{Map, Value, json};
+
+pub(crate) use report::{SourceSummary, check};
+use yaml::{Deployment, OperationFile};
+
+use crate::{CliError, Result, support::read_file};
+
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct Source {
+    pub fingerprint: String,
+    pub operations: Vec<Operation>,
+}
+
+pub(crate) struct Operation {
+    pub slug: String,
+    pub definition: ToolDefinition,
+    pub pinned_node_ids: Option<Vec<NodeId>>,
+    pub account: Option<String>,
+    pub example: Map<String, Value>,
+    pub example_digest: String,
+    pub summary: SourceSummary,
+}
+
+pub(crate) fn load(path: &Path) -> Result<Source> {
+    let mut inputs = Inputs {
+        remaining: MAX_DEPLOYMENT_BYTES as u64,
+    };
+    let mut summary_budget = MAX_DEPLOYMENT_BYTES;
+    let document = yaml::document(&inputs.read(path, "")?, "")?;
+    let mut deployment: Deployment = yaml::decode(&document, "deployment")?;
+    deployment.validate()?;
+    let mut names = BTreeSet::new();
+    let mut operations = Vec::new();
+    let mut sources = Vec::new();
+    for (index, relative) in deployment.operations.iter().enumerate() {
+        let path = directory(path).join(relative);
+        let pointer = format!("/operations/{index}");
+        let bytes = inputs.read(&path, &pointer)?;
+        let raw = yaml::document(&bytes, &pointer)?;
+        let name = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| validate_slug(name).is_ok())
+            .ok_or_else(|| invalid(&format!("{pointer}/name"), "invalid operation name"))?;
+        if !names.insert(name.to_owned()) {
+            return Err(invalid(
+                &format!("{pointer}/name"),
+                format!("duplicate operation {name}"),
+            ));
+        }
+        let operation = inputs
+            .operation(&raw, &deployment, directory(&path))
+            .map_err(|error| CliError::message(format!("{name}: {error}")))?;
+        // A single long deployment binding can expand into many definitions.
+        // Each summary must fit in the eventual plan and prepared file, even
+        // before adding the Hub's pins and the rest of the document.
+        summary_budget = summary_budget
+            .checked_sub(serde_json::to_vec(&operation.summary)?.len())
+            .ok_or_else(|| {
+                invalid(
+                    &pointer,
+                    format!("{name}: deployment summaries exceed 16 MiB"),
+                )
+            })?;
+        // Bind the normalized authoring input as well as file contents. A change
+        // of a binding name or a file reference must invalidate a reviewed plan.
+        let code = match &operation.definition.spec {
+            ToolSpec::Script { code, .. } => Some(code),
+            _ => None,
+        };
+        sources.push(json!({
+            "source": raw, "schema": operation.definition.input_schema,
+            "example": operation.example, "code": code,
+        }));
+        operations.push(operation);
+    }
+    let fingerprint = digest(&Value::Object(Map::from_iter([
+        ("deployment".into(), document),
+        ("operations".into(), Value::Array(sources)),
+    ])))?;
+    Ok(Source {
+        fingerprint,
+        operations,
+    })
+}
+
+fn directory(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+struct Inputs {
+    remaining: u64,
+}
+
+impl Inputs {
+    // Charge every reference, even if a different operation already read the file.
+    fn read(&mut self, file: &Path, pointer: &str) -> Result<Vec<u8>> {
+        let bytes = read_file(file, self.remaining.min(MAX_FILE_BYTES))
+            .map_err(|error| invalid(pointer, error))?;
+        self.remaining -= bytes.len() as u64;
+        Ok(bytes)
+    }
+
+    fn json(&mut self, file: &Path, pointer: &str) -> Result<Value> {
+        parse_strict_json(&self.read(file, pointer)?).map_err(|error| invalid(pointer, error))
+    }
+
+    fn operation(
+        &mut self,
+        raw: &Value,
+        deployment: &Deployment,
+        directory: &Path,
+    ) -> Result<Operation> {
+        let mut file: OperationFile = yaml::decode(raw, "operation")?;
+        let (target, pinned_node_ids) = file.target(deployment)?;
+        let account = deployment.account(file.account.as_deref())?;
+        let schema = self.json(
+            &directory.join(&file.input),
+            "/candidate/definition/input_schema",
+        )?;
+        let example = self.json(&directory.join(&file.example), "/candidate/example")?;
+        let slug = std::mem::take(&mut file.name);
+        let definition = ToolDefinition {
+            description: Some(std::mem::take(&mut file.description)),
+            input_schema: Some(schema),
+            annotations: file.annotations.take(),
+            spec: file.resolve(deployment, target, directory, self)?,
+        };
+        check_example(&definition, &example, account.is_some())?;
+        let example_digest = digest(&example)?;
+        let Value::Object(example) = example else {
+            return Err(invalid("/candidate/example", "expected an example object"));
+        };
+        // Account IDs are resolved only by plan. Check the known portion here
+        // and measure the complete request again after the account lookup.
+        let request = ToolPlanRequest {
+            candidate: ToolCandidate {
+                definition,
+                example,
+                pinned_node_ids,
+                account: None,
+            },
+        };
+        if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
+            return Err(invalid("/candidate", "plan request exceeds 256 KiB"));
+        }
+        let candidate = request.candidate;
+        Ok(Operation {
+            slug,
+            account,
+            example_digest,
+            summary: SourceSummary::new(&candidate.definition.spec)?,
+            definition: candidate.definition,
+            example: candidate.example,
+            pinned_node_ids: candidate.pinned_node_ids,
+        })
+    }
+}
+
+fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
+    let source_error = |issue: ToolValidationError| {
+        invalid(&format!("/candidate/definition{}", issue.path), issue.error)
+    };
+    definition
+        .validate_source(has_account)
+        .map_err(source_error)?;
+    let schema = definition
+        .input_schema
+        .as_ref()
+        .ok_or_else(|| invalid("/candidate/definition/input_schema", "missing schema"))?;
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .offline()
+        .should_validate_formats(false)
+        .build(schema)
+        .map_err(|error| {
+            invalid(
+                &format!(
+                    "/candidate/definition/input_schema{}",
+                    error.instance_path()
+                ),
+                "invalid JSON schema",
+            )
+        })?;
+    validator.validate(example).map_err(|error| {
+        invalid(
+            &format!("/candidate/example{}", error.instance_path()),
+            "example violates the input schema",
+        )
+    })?;
+    let arguments = example
+        .as_object()
+        .ok_or_else(|| invalid("/candidate/example", "expected an example object"))?;
+    definition.validate_example(arguments).map_err(source_error)
+}
+
+fn digest(value: &Value) -> Result<String> {
+    canonical_json_sha256(value).map_err(|_| CliError::message("could not hash deployment inputs"))
+}
+
+fn invalid(path: &str, error: impl fmt::Display) -> CliError {
+    let pointer = if path.is_empty() { "/" } else { path };
+    CliError::message(format!("{}: {error}", pointer.escape_debug()))
+}

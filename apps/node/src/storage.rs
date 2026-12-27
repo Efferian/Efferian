@@ -16,7 +16,7 @@ pub(crate) use lifecycle::checkpoint;
 pub(crate) use lifecycle::open_validated_writer;
 pub use lifecycle::{LockedState, create_staged, inspect, open_existing};
 
-pub(crate) const UNACKED_TTL_MS: i64 = 86_400_000;
+pub(crate) use efferian_protocol::RECEIPT_DELIVERY_MS as UNACKED_TTL_MS;
 const ACKED_TTL_MS: i64 = 3_600_000;
 const INVALID_RECEIPT: &str = "invalid stored receipt metadata";
 pub const DEFAULT_MAX_PAGE_COUNT: u32 = 65_536;
@@ -185,21 +185,27 @@ pub(crate) fn has_receipt_capacity(
 }
 
 // The runtime serializes admission and insertion for each new execution.
+// Return the exact persisted deadline for RAM replay, including the time
+// allowed for the action itself, cleanup and one full day for delivery.
 pub(crate) fn insert_running(
     conn: &Connection,
     id: ExecutionId,
     key: RequestKey,
     started: i64,
-) -> Result<(), Error> {
-    reserve(conn, id, key, started, None)
+    runtime_ms: u64,
+) -> Result<i64, Error> {
+    let expires = efferian_protocol::execution_deadline_ms(started, runtime_ms)
+        .saturating_add(UNACKED_TTL_MS);
+    reserve(conn, id, key, started, expires, None)
 }
 
-pub(crate) fn reject(conn: &Connection, result: &ExecuteResPayload) -> Result<(), Error> {
+pub(crate) fn reject(conn: &Connection, result: &ExecuteResPayload) -> Result<i64, Error> {
     reserve(
         conn,
         result.execution_id,
         result.request_key,
         result.finished_at_ms,
+        result.finished_at_ms.saturating_add(UNACKED_TTL_MS),
         Some(rejection_code(result)?),
     )
 }
@@ -209,8 +215,9 @@ fn reserve(
     id: ExecutionId,
     key: RequestKey,
     started: i64,
+    expires: i64,
     rejection: Option<&str>,
-) -> Result<(), Error> {
+) -> Result<i64, Error> {
     let [id, history, caller, request] = receipt_ids(id, key);
     let (state, effect, finished) = match rejection {
         None => ("running", None, None),
@@ -234,7 +241,7 @@ fn reserve(
             effect,
             started,
             finished,
-            started.saturating_add(UNACKED_TTL_MS)
+            expires
         ])?;
     if inserted != 1 {
         return Err(Error::Invalid(
@@ -242,7 +249,7 @@ fn reserve(
         ));
     }
     maintain_after_commit(conn);
-    Ok(())
+    Ok(expires)
 }
 
 fn rejection_code(result: &ExecuteResPayload) -> Result<&str, Error> {
@@ -428,6 +435,11 @@ fn read_receipt(row: &Row<'_>) -> Result<ExecuteResPayload, Error> {
         error_code: row.get("error_code")?,
         error_message: None,
         finished_at_ms: row.get("finished_at_ms")?,
+        // Only pre-start refusals and interrupted reservations replay from
+        // disk. Neither can vouch for a captured stream after a restart.
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
         truncated: loss_reason.is_some(),
         loss_reason,
         stdout_b64: None,
@@ -475,7 +487,7 @@ fn pressure(conn: &Connection, percent: u64) -> Result<bool, Error> {
 fn maintain_after_commit(conn: &Connection) {
     if let Err(error) = (|| -> Result<(), Error> {
         // ACKs may arrive during replay. Keep the unacknowledged snapshot
-        // intact and skip the long tail of 24-hour rows via the expiry index.
+        // intact and skip unacknowledged rows via the expiry index.
         if pressure(conn, 75)? {
             purge_acknowledged(conn, now_ms().saturating_add(ACKED_TTL_MS))?;
         }

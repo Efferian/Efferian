@@ -4,7 +4,9 @@ use efferian_protocol::{ExecuteResPayload, ExecutionId, RequestKey};
 
 use crate::executor::Completed;
 
-const MAX_OUTPUT_BYTES: usize = 30 * 1024 * 1024;
+// Reserve the remaining two MiB for one serialized frame. Link holds that
+// slot through the actual send, independently of the receipt ACK window.
+const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024 - efferian_protocol::MAX_BRIDGE_FRAME_BYTES;
 const REJECTION_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,8 +172,8 @@ mod tests {
     use super::*;
     use crate::executor::fixture_key;
     use efferian_protocol::{
-        BridgeEnvelope, BridgeMessage, BridgeReceiver, HistoryId, OutputLossReason,
-        decode_bridge_frame, encode_bridge_frame, error_codes,
+        BodyTruncationReason, BridgeMessage, BridgeReceiver, HistoryId, OutputLossReason,
+        TerminalExecutionState, decode_bridge_frame, error_codes,
     };
 
     fn fixture(id: ExecutionId, len: usize) -> Completed {
@@ -195,25 +197,52 @@ mod tests {
         assert_eq!(pending.raw_output_bytes, MAX_OUTPUT_BYTES);
         assert_eq!(pending.reserved_len(), 32);
         assert!(!pending.get(empty).unwrap().result.metadata.truncated);
-        let result = pending.get(oldest).unwrap().result.payload();
+        let cached = &pending.get(oldest).unwrap().result;
+        let result = &cached.metadata;
         assert_eq!(result.loss_reason, Some(OutputLossReason::RamCap));
+        assert!(!result.stdout_truncated && !result.stderr_truncated);
+        assert_eq!(result.state, TerminalExecutionState::TimedOut);
         assert_eq!(
             result.error_code.as_deref(),
-            Some(error_codes::NODE_HTTP_REQUEST_FAILED)
+            Some(error_codes::DEADLINE_EXCEEDED)
         );
         assert_eq!(result.exit_code, Some(42));
-        assert_eq!(result.http_status, Some(503));
+        assert!(result.http_status.is_none());
         assert!(result.truncated && result.stdout_b64.is_none() && result.stderr_b64.is_none());
         assert!(result.decode_and_validate_output(1024 * 1024).is_ok());
-        let frame = BridgeEnvelope {
-            epoch: 1,
-            message: BridgeMessage::ExecuteRes(result),
-        };
-        let encoded = encode_bridge_frame(&frame).unwrap();
+        let encoded = cached.encode_frame(1).unwrap();
         assert_eq!(
-            decode_bridge_frame(&encoded, BridgeReceiver::Hub).unwrap(),
-            frame
+            decode_bridge_frame(&encoded, BridgeReceiver::Hub)
+                .unwrap()
+                .message,
+            BridgeMessage::ExecuteRes(result.clone())
         );
+        pending.remove(oldest);
+        assert_eq!(pending.raw_output_bytes, MAX_OUTPUT_BYTES);
+        let next = pending.ids().nth(1).unwrap();
+        pending.remove(next);
+        assert_eq!(pending.raw_output_bytes, MAX_OUTPUT_BYTES - 1024 * 1024);
+    }
+
+    #[test]
+    fn discarding_a_partial_http_body_preserves_status_and_reason() {
+        let mut completed = fixture(ExecutionId::new(), 16);
+        let meta = &mut completed.metadata;
+        meta.state = TerminalExecutionState::Succeeded;
+        meta.error_code = None;
+        meta.exit_code = None;
+        meta.http_status = Some(200);
+        meta.stdout_truncated = true;
+        meta.truncated = true;
+        meta.body_truncation_reason = Some(BodyTruncationReason::BodyReadFailed);
+        let mut expected = meta.clone();
+        expected.loss_reason = Some(OutputLossReason::RamCap);
+
+        completed.discard_output();
+        assert_eq!(completed.output_size(), 0);
+        let bytes = completed.encode_frame(42).unwrap();
+        let frame = decode_bridge_frame(&bytes, BridgeReceiver::Hub).unwrap();
+        assert_eq!(frame.message, BridgeMessage::ExecuteRes(expected));
     }
 
     #[test]

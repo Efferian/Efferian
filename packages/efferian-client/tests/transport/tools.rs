@@ -1,0 +1,288 @@
+use std::num::NonZeroU64;
+
+use efferian_client::{AccountPutRequest, ExecutionQuery, ToolTestRequest};
+use efferian_protocol::{AccountId, MAX_API_BODY_BYTES, RequestId};
+
+use super::{
+    history::{exchange, preflight, respond, setup},
+    *,
+};
+
+fn sample_test(pins: Pins) -> ToolTestRequest {
+    ToolTestRequest {
+        hub_id: pins.hub,
+        history_id: pins.history,
+        caller_principal_id: PrincipalId::new_user(),
+        request_id: RequestId::new(),
+        tool_id: ToolId::new(),
+        tool_version: NonZeroU64::MIN,
+        definition_digest: "a".repeat(64),
+        node_id: NodeId::new(),
+        account: None,
+        arguments: serde_json::Map::new(),
+        wait_ms: None,
+    }
+}
+
+fn sample_result(body: &ToolTestRequest, id: ExecutionId) -> Value {
+    json!({
+        "hub_id": body.hub_id, "history_id": body.history_id, "origin_history_id": body.history_id,
+        "execution_id": id, "request_id": body.request_id, "caller_principal_id": body.caller_principal_id,
+        "invoke_kind": "tool_test", "public_name": "stock", "tool_id": body.tool_id,
+        "tool_version": 1, "definition_digest": body.definition_digest, "node_id": body.node_id,
+        "runtime_ms": 1000, "max_output_bytes": 4096,
+        "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+        "revision": 3, "state": "succeeded", "effect_may_have_occurred": true,
+        "summary": {
+            "exit_code": 0, "effect_may_have_occurred": true, "duration_ms": 5,
+            "truncated": false, "stdout_truncated": false, "stderr_truncated": false
+        },
+        "access": "available", "preview_truncated": false,
+        "payload": {"kind": "json_value_and_stderr", "value": null, "stderr": "private-output"}
+    })
+}
+
+#[tokio::test]
+async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let mut account = json!({
+        "slug":"reports", "account_id":AccountId::new(), "secret_version":2,
+        "kind":"secret_kv", "available":true
+    });
+    let body: AccountPutRequest = serde_json::from_value(json!({
+        "expected":{"kind":"existing", "account_id":AccountId::new(), "secret_version":1},
+        "secret":{"kind":"secret_kv", "entries":{"token":"confidential-token"}}
+    }))?;
+    assert!(!format!("{body:?}").contains("confidential-token"));
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(
+            &listener,
+            "200 OK",
+            "PUT /v1/accounts/reports?visibility=shared ",
+            json!({"outcome":"updated", "account":account}),
+        )
+        .await
+    };
+    assert!(matches!(
+        exchange(serve, client.put_shared_account("reports", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    account["secret"] = json!("confidential-token");
+    let serve = respond(
+        &listener,
+        "200 OK",
+        "GET /v1/accounts/reports?visibility=shared ",
+        account,
+    );
+    let error = exchange(serve, client.get_shared_account("reports"))
+        .await?
+        .err()
+        .ok_or("accepted an account containing secret material")?;
+    assert!(matches!(error, ClientError::InvalidJson { .. }));
+    assert!(!format!("{error} {error:?}").contains("confidential-token"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_test_parameters_fail_before_contacting_the_hub() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let mut body = sample_test(pins);
+    for slug in ["A", "two/parts", "..", "name?test"] {
+        assert!(matches!(
+            client.test_tool(slug, &body).await,
+            Err(ClientError::InvalidPathSegment)
+        ));
+    }
+    body.history_id = HistoryId::new();
+    assert!(matches!(
+        client.test_tool("stock", &body).await,
+        Err(ClientError::HistoryChanged)
+    ));
+    body.history_id = pins.history;
+    body.wait_ms = Some(25_001);
+    assert!(matches!(
+        client.test_tool("stock", &body).await,
+        Err(ClientError::InvalidRequest(_))
+    ));
+    body.wait_ms = None;
+    body.arguments
+        .insert("text".into(), json!(" ".repeat(MAX_API_BODY_BYTES)));
+    assert!(matches!(
+        client.test_tool("stock", &body).await,
+        Err(ClientError::InvalidRequest(_))
+    ));
+    assert!(
+        matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_identity_check_shares_only_a_successful_preflight() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let stale = Pins {
+        history: HistoryId::new(),
+        ..pins
+    };
+    let wrong = exchange(
+        preflight(&listener, &stale.info()),
+        client.verify_identity(),
+    )
+    .await?;
+    assert!(matches!(wrong, Err(ClientError::HistoryChanged)));
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let body = sample_test(pins);
+    let serve = respond(
+        &listener,
+        "200 OK",
+        "POST /v1/tools/stock/test ",
+        sample_result(&body, ExecutionId::new()),
+    );
+    let shared = client.clone();
+    exchange(serve, async {
+        shared.verify_identity().await?;
+        shared.test_tool("stock", &body).await
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_test_response_never_repeats_a_post() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let body = sample_test(pins);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let request = read_request(&mut stream).await?;
+        assert!(request.starts_with("POST /v1/tools/stock/test "));
+        pins.assert_pinned(&request)?;
+        assert!(request.contains(&body.request_id.to_string()));
+        Ok(())
+    };
+    assert!(
+        exchange(serve, client.test_tool("stock", &body))
+            .await?
+            .is_err_and(|e| e.is_transport())
+    );
+    assert!(
+        matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let id = ExecutionId::new();
+    let body = sample_test(pins);
+    let detail = sample_result(&body, id);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(
+            &listener,
+            "200 OK",
+            &format!("GET /v1/executions/{id}?wait_ms=0&sensitive=false "),
+            detail.clone(),
+        )
+        .await
+    };
+    assert!(matches!(
+        exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    let mut metadata = detail.clone();
+    metadata["access"] = json!("withheld");
+    metadata
+        .as_object_mut()
+        .ok_or("missing metadata")?
+        .remove("payload");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", metadata);
+    let protected = exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await??;
+    assert!(protected.payload.is_none());
+    assert_eq!(protected.state, ExecutionState::Succeeded);
+    let query = ExecutionQuery {
+        sensitive: true,
+        ..Default::default()
+    };
+    let get = || respond(&listener, "200 OK", "GET /v1/executions/", detail.clone());
+    assert!(matches!(
+        exchange(get(), client.get_execution(ExecutionId::new(), &query)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    let complete = exchange(get(), client.get_execution(id, &query)).await??;
+    assert!(!format!("{complete:?}").contains("private-output"));
+    assert_eq!(
+        serde_json::to_value(complete.payload)?.get("value"),
+        Some(&Value::Null)
+    );
+    let mut incomplete = detail.clone();
+    incomplete["payload"]
+        .as_object_mut()
+        .ok_or("missing payload")?
+        .remove("value");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", incomplete);
+    assert!(matches!(
+        exchange(serve, client.get_execution(id, &query)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+
+    for (field, wrong) in [
+        ("node_id", json!(NodeId::new())),
+        ("tool_version", json!(2)),
+        ("request_id", json!(RequestId::new())),
+        ("caller_principal_id", json!(PrincipalId::new_user())),
+        ("definition_digest", json!("b".repeat(64))),
+        ("public_name", json!("other-tool")),
+        ("state", json!("failed")),
+    ] {
+        let mut unrelated = detail.clone();
+        unrelated[field] = wrong;
+        let serve = respond(&listener, "200 OK", "POST /v1/tools/stock/test ", unrelated);
+        let error = exchange(serve, client.test_tool("stock", &body))
+            .await?
+            .err()
+            .ok_or("accepted an unrelated test response")?;
+        assert!(matches!(error, ClientError::ResponseMismatch), "{field}");
+        assert!(!format!("{error} {error:?}").contains("private-output"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn maximum_escaped_http_output_fits_the_response_budget() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let id = ExecutionId::new();
+    let query = ExecutionQuery {
+        sensitive: true,
+        ..Default::default()
+    };
+    // A one-MiB body of NULs expands to six MiB of escaped JSON on the wire.
+    let mut large = sample_result(&sample_test(pins), id);
+    let limit = efferian_protocol::MAX_OUTPUT_BYTES;
+    large["max_output_bytes"] = json!(limit);
+    large["output_budget"] = json!({"stdout_bytes":limit,"stderr_bytes":0});
+    large["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
+    large["summary"]["http_status"] = json!(200);
+    large["payload"] = json!({"kind":"http", "body":"\0".repeat(limit as usize)});
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "200 OK", "GET /v1/executions/", large).await
+    };
+    let result = exchange(serve, client.get_execution(id, &query)).await??;
+    assert!(matches!(
+        result.payload,
+        Some(efferian_protocol::StoredResult::Http { body }) if body.len() == limit as usize
+    ));
+    Ok(())
+}

@@ -27,6 +27,8 @@ use tokio_tungstenite::{
 
 #[path = "transport/history.rs"]
 mod history;
+#[path = "transport/tools.rs"]
+mod tools;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const CA: &[u8] = include_bytes!("fixtures/sdk-ca.pem");

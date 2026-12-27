@@ -1,12 +1,12 @@
 use std::{collections::BTreeSet, future::Future};
 
-use efferian_client::{EnrollmentToken, MintEnrollment, PageQuery};
+use efferian_client::{EnrollmentToken, ExecutionQuery, MintEnrollment, PageQuery};
 use efferian_protocol::{EnrollmentId, ExchangeEnrollment};
 use tokio::time::timeout;
 
 use super::*;
 
-async fn setup(pins: Pins) -> TestResult<(TcpListener, HubClient)> {
+pub(super) async fn setup(pins: Pins) -> TestResult<(TcpListener, HubClient)> {
     setup_with_timeout(pins, Duration::from_secs(5)).await
 }
 
@@ -21,7 +21,7 @@ async fn setup_with_timeout(pins: Pins, budget: Duration) -> TestResult<(TcpList
     Ok((listener, client))
 }
 
-async fn exchange<T>(
+pub(super) async fn exchange<T>(
     serve: impl Future<Output = TestResult>,
     call: impl Future<Output = Result<T, ClientError>>,
 ) -> TestResult<Result<T, ClientError>> {
@@ -32,7 +32,7 @@ async fn exchange<T>(
     Ok(result)
 }
 
-async fn preflight(listener: &TcpListener, info: &Value) -> TestResult {
+pub(super) async fn preflight(listener: &TcpListener, info: &Value) -> TestResult {
     let (mut stream, _) = listener.accept().await?;
     answer_info(&mut stream, "", info).await
 }
@@ -61,8 +61,14 @@ async fn each_missing_pin_fails_before_network_io() -> TestResult {
             .build()?
             .with_api_token(ApiToken::new("api-token")?);
         for result in [
+            client.verify_identity().await,
             client.delete_node(NodeId::new()).await,
             client.revoke_node(NodeId::new()).await,
+            client.get_shared_account("reports").await.map(drop),
+            client
+                .get_execution(ExecutionId::new(), &ExecutionQuery::default())
+                .await
+                .map(drop),
             consume(&client, &ticket).await,
             client.bridge_connect(&node).await.map(drop),
         ] {
@@ -109,6 +115,12 @@ async fn failed_checks_remain_anonymous_and_never_admit_a_write() -> TestResult 
             )
             .await?,
             exchange(preflight(&listener, &info), consume(&client, &ticket)).await?,
+            exchange(
+                preflight(&listener, &info),
+                client.get_shared_account("reports"),
+            )
+            .await?
+            .map(drop),
             exchange(preflight(&listener, &info), client.bridge_connect(&node))
                 .await?
                 .map(drop),
@@ -567,7 +579,12 @@ async fn both_feeds_leave_a_stale_history_to_the_cursor_without_preflight() -> T
     Ok(())
 }
 
-async fn respond(listener: &TcpListener, status: &str, path: &str, body: Value) -> TestResult {
+pub(super) async fn respond(
+    listener: &TcpListener,
+    status: &str,
+    path: &str,
+    body: Value,
+) -> TestResult {
     let (mut stream, _) = listener.accept().await?;
     let request = read_request(&mut stream).await?;
     assert!(request.starts_with(path));

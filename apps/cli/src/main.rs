@@ -7,7 +7,9 @@ use efferian_platform::PlatformError;
 mod config;
 mod events;
 mod operator;
+mod source;
 mod support;
+mod tools;
 
 use config::{Context, ContextStore};
 use support::Output;
@@ -69,6 +71,23 @@ enum Command {
     /// Issue and manage API tokens.
     #[command(subcommand)]
     Token(operator::TokenCommand),
+    /// Validate an entire deployment offline, without opening a Hub context.
+    Check {
+        #[arg(short = 'f', long, value_name = "DEPLOYMENT")]
+        file: PathBuf,
+    },
+    /// Resolve deployment targets and preview revisions without writing to the Hub.
+    Plan(tools::PlanArgs),
+    /// Stage revisions from a reviewed plan without executing or publishing them.
+    Stage(tools::StageArgs),
+    /// Run one prepared example on an exact node. This can have external effects.
+    Test(tools::TestArgs),
+    /// Manage shared tool accounts.
+    #[command(subcommand)]
+    Account(tools::AccountCommand),
+    /// Read the result of a tool test.
+    #[command(subcommand)]
+    Execution(tools::ExecutionCommand),
     /// Read or follow events.
     Events(events::EventsArgs),
 }
@@ -81,10 +100,10 @@ struct Runtime {
 
 impl Cli {
     async fn run(self) -> Result<()> {
-        let store = ContextStore::locate(self.config_dir)?;
         let selected = self.context.as_deref();
+        let store = || ContextStore::locate(self.config_dir.clone());
         let connect = || -> Result<Runtime> {
-            let (context, client) = store.connect(selected)?;
+            let (context, client) = store()?.connect(selected)?;
             Ok(Runtime {
                 client,
                 context,
@@ -92,12 +111,18 @@ impl Cli {
             })
         };
         match self.command {
-            Command::Auth(command) => store.auth(command, selected, self.output).await,
-            Command::Context(command) => store.context(command, selected, self.output).await,
+            Command::Check { file } => source::check(&file, self.output),
+            Command::Auth(command) => store()?.auth(command, selected, self.output).await,
+            Command::Context(command) => store()?.context(command, selected, self.output).await,
             Command::Status => operator::status(&connect()?).await,
             Command::Node(command) => command.run(&connect()?).await,
             Command::Principal(command) => command.run(&connect()?).await,
             Command::Token(command) => command.run(&connect()?).await,
+            Command::Account(command) => command.run(&connect()?).await,
+            Command::Plan(args) => args.run(&connect()?).await,
+            Command::Stage(args) => args.run(&connect()?).await,
+            Command::Test(args) => args.run(&connect()?).await,
+            Command::Execution(command) => command.run(&connect()?).await,
             Command::Events(args) => args.run(&connect()?.client).await,
         }
     }

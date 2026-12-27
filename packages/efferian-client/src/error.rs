@@ -1,6 +1,6 @@
 use std::fmt;
 
-use efferian_protocol::{ProblemDetails, error_codes};
+use efferian_protocol::{ProblemDetails, ValidationError, error_codes};
 use reqwest::StatusCode;
 
 /// Errors from local validation, transport, or the Hub.
@@ -32,6 +32,10 @@ pub enum ClientError {
     InvalidCursor,
     #[error("invalid Hub API path segment")]
     InvalidPathSegment,
+    #[error("invalid Hub request: {0}")]
+    InvalidRequest(#[source] ValidationError),
+    #[error("the Hub response does not match the request")]
+    ResponseMismatch,
     #[error("timeout duration exceeds supported range")]
     InvalidTimeout,
     #[error("invalid CA certificate bundle")]

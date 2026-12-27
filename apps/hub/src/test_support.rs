@@ -171,7 +171,7 @@ pub(crate) async fn send_json(
     send_bytes(state, router, method, uri, token, bytes).await
 }
 
-async fn send_bytes(
+pub(crate) async fn send_bytes(
     state: &AppState,
     router: &Router,
     method: Method,
@@ -179,7 +179,10 @@ async fn send_bytes(
     token: &str,
     body: Option<Vec<u8>>,
 ) -> TestResult<(StatusCode, Value)> {
-    let pinned = !matches!(method, Method::GET | Method::HEAD) || uri == "/v1/bridge/connect";
+    let pinned = !matches!(method, Method::GET | Method::HEAD)
+        || uri == "/v1/bridge/connect"
+        || uri.starts_with("/v1/accounts/")
+        || uri.starts_with("/v1/executions/");
     let mut req = Request::builder()
         .method(method)
         .uri(uri)

@@ -257,20 +257,20 @@ impl<P: Send + Unpin + 'static> HttpBody for PermitBody<P> {
     }
 }
 
-struct SlotMap<K> {
+pub(crate) struct SlotMap<K> {
     limit: usize,
     slots: Mutex<HashMap<K, usize>>,
 }
 
 impl<K: Copy + Eq + Hash> SlotMap<K> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             slots: Mutex::default(),
         }
     }
 
-    fn reserve(self: &Arc<Self>, key: K) -> ApiResult<SlotPermit<K>> {
+    pub(crate) fn reserve(self: &Arc<Self>, key: K) -> ApiResult<SlotPermit<K>> {
         let mut slots = self.counts();
         let count = slots.entry(key).or_default();
         if *count == self.limit {
@@ -288,7 +288,7 @@ impl<K: Copy + Eq + Hash> SlotMap<K> {
     }
 }
 
-struct SlotPermit<K: Copy + Eq + Hash> {
+pub(crate) struct SlotPermit<K: Copy + Eq + Hash> {
     slots: Arc<SlotMap<K>>,
     key: K,
 }

@@ -17,7 +17,7 @@ use crate::vault::auth::{AuthenticatedApi, AuthenticatedEnrollment, VerifiedCred
 use super::{ApiError, ApiResult};
 
 pub const ENROLLMENT_LIMIT: usize = 16 * 1024;
-pub const API_LIMIT: usize = 256 * 1024;
+pub const API_LIMIT: usize = efferian_protocol::MAX_API_BODY_BYTES;
 
 #[derive(Clone, Copy)]
 pub(super) struct BodyTier(pub usize);
@@ -115,10 +115,39 @@ where
                         ApiError::too_large()
                     }
                     JsonRejection::BytesRejection(error) => ApiError::body_error(&error),
-                    _ => ApiError::bad_input(),
+                    error => json_rejection(&error),
                 })?;
         Ok(value)
     }
+}
+
+// Axum wraps the Serde path in its rejection. Keep only the location and
+// never return the offending value, a validator message or secret key names.
+fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
+    use serde_path_to_error::Segment;
+    let mut current = Some(error);
+    let mut path = String::new();
+    while let Some(cause) = current {
+        if let Some(data) = cause.downcast_ref::<serde_path_to_error::Error<serde_json::Error>>() {
+            for part in data.path() {
+                let key = match part {
+                    Segment::Seq { index } => index.to_string(),
+                    Segment::Map { key } if key.len() <= 128 => {
+                        key.replace('~', "~0").replace('/', "~1")
+                    }
+                    _ => break,
+                };
+                path.push('/');
+                path.push_str(&key);
+                if path == "/secret" {
+                    break;
+                }
+            }
+            break;
+        }
+        current = cause.source();
+    }
+    ApiError::bad_input().with_extension("path", path.into())
 }
 
 /// Reject a bodyless mutation as soon as the request declares or delivers bytes.

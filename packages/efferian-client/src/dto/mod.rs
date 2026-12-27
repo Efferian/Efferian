@@ -3,6 +3,11 @@
 mod identity;
 mod system;
 
+pub use efferian_protocol::{
+    AccountExpected, AccountPin, AccountPutRequest, AccountPutResponse, ExecutionDetail, Outcome,
+    SharedAccount, ToolCandidate, ToolExpected, ToolPins, ToolPlan, ToolPlanRequest,
+    ToolPutRequest, ToolPutResponse, ToolTestRequest,
+};
 pub use identity::*;
 pub use system::*;
 
@@ -35,13 +40,12 @@ pub struct PageQuery {
     pub cursor: Option<String>,
 }
 
-/// The outcome reported by the Hub for an upsert.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Created,
-    Updated,
-    Unchanged,
+/// Read execution metadata immediately by default. Request the output explicitly
+/// and allow the Hub up to 25 seconds to wait for completion.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ExecutionQuery {
+    pub wait_ms: u32,
+    pub sensitive: bool,
 }
 
 // A field can be omitted on the wire but reject explicit null when specified.

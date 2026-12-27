@@ -94,6 +94,11 @@ impl Reply {
         self
     }
 
+    pub fn interrupted(mut self) -> Self {
+        self.interrupted = true;
+        self
+    }
+
     pub fn problem(status: &'static str, problem: &ProblemDetails) -> TestResult<Self> {
         Ok(Self {
             status,
@@ -187,12 +192,30 @@ impl Harness {
         input: &[u8],
         stdout: Stdio,
     ) -> TestResult<(Output, Vec<Request>)> {
+        let mut replies = replies.into_iter();
+        self.respond(args, input, stdout, move |_| {
+            Ok(replies.next().unwrap_or(Reply {
+                status: "500 Unexpected request",
+                media_type: "text/plain",
+                body: Vec::new(),
+                interrupted: false,
+                before_write: None,
+            }))
+        })
+    }
+
+    pub fn respond(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        stdout: Stdio,
+        mut reply: impl FnMut(&Request) -> TestResult<Reply> + Send + 'static,
+    ) -> TestResult<(Output, Vec<Request>)> {
         let listener = self.listener.try_clone()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
         let worker = thread::spawn(move || -> io::Result<Vec<Request>> {
             let mut requests = Vec::new();
-            let mut replies = replies.into_iter();
             while !stop.load(Ordering::Acquire) {
                 let (stream, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -203,15 +226,11 @@ impl Harness {
                     Err(error) => return Err(error),
                 };
                 stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-                requests.push(read_request(&stream)?);
-                let reply = replies.next().unwrap_or(Reply {
-                    status: "500 Unexpected request",
-                    media_type: "text/plain",
-                    body: Vec::new(),
-                    interrupted: false,
-                    before_write: None,
-                });
-                reply.write(stream)?;
+                let request = read_request(&stream)?;
+                let response =
+                    reply(&request).map_err(|error| io::Error::other(error.to_string()))?;
+                requests.push(request);
+                response.write(stream)?;
             }
             Ok(requests)
         });

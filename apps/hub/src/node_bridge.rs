@@ -1,7 +1,9 @@
 //! The Hub's control and dispatch boundary for the node bridge.
 
+mod dispatch;
 mod live;
 
+pub(crate) use dispatch::ExecuteFrame;
 pub(crate) use live::LiveNodeBridge;
 
 use axum::extract::{
@@ -10,8 +12,8 @@ use axum::extract::{
 };
 use axum::response::{IntoResponse, Response};
 use efferian_protocol::{
-    BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED, CancelReqPayload, ExecuteReqPayload,
-    NodeId, ProblemDetails, error_codes,
+    BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED, CancelReqPayload, NodeId, ProblemDetails,
+    error_codes,
 };
 use futures_util::future::BoxFuture;
 use http::{
@@ -61,6 +63,7 @@ pub(crate) struct ReadyNode {
 pub(crate) enum NodeSendError {
     Full,
     Closed,
+    ShuttingDown,
 }
 
 /// Synchronous methods must return promptly. Close only sessions at or below
@@ -70,30 +73,17 @@ pub(crate) trait NodeDispatcher: Send + Sync {
     fn online_nodes_count(&self) -> usize;
     fn close_session(&self, node_id: NodeId, through_epoch: u64, reason: BridgeCloseReason);
 
-    #[allow(
-        dead_code,
-        reason = "dispatch is exercised directly until invocation opens"
-    )]
     fn ready_node(&self, _node_id: NodeId) -> Option<ReadyNode> {
         None
     }
 
-    #[allow(
-        dead_code,
-        reason = "dispatch is exercised directly until invocation opens"
-    )]
-    fn try_send_execute(
-        &self,
-        _node_id: NodeId,
-        _epoch: u64,
-        _request: ExecuteReqPayload,
-    ) -> Result<(), NodeSendError> {
+    fn try_send_execute(&self, _frame: ExecuteFrame) -> Result<(), NodeSendError> {
         Err(NodeSendError::Closed)
     }
 
     #[allow(
         dead_code,
-        reason = "cancellation is exercised directly until invocation opens"
+        reason = "the bridge supports cancellation before there is a public cancel route"
     )]
     fn try_send_cancel(
         &self,

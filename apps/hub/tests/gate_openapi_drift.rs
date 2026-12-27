@@ -22,7 +22,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
     let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
     assert_eq!(doc["openapi"], "3.1.0");
     let paths = doc["paths"].as_object().ok_or("OpenAPI paths missing")?;
-    assert_eq!(paths.len(), 20);
+    assert_eq!(paths.len(), 25);
     let mut operations = BTreeSet::new();
     let mut operation_ids = BTreeSet::new();
     for (path, item) in paths {
@@ -65,7 +65,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
         }
     }
     let expected: BTreeSet<_> = OPERATIONS.lines().map(str::to_owned).collect();
-    assert_eq!(operations.len(), 24);
+    assert_eq!(operations.len(), 30);
     assert_eq!(operations, expected);
     assert_schema_references(&doc, &doc);
 
@@ -79,6 +79,36 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
             "/v1/enrollment/exchange",
             "post",
             &["200", "400", "409", "503"],
+        ),
+        (
+            "/v1/accounts/{slug}",
+            "get",
+            &["200", "401", "403", "404", "409", "503"],
+        ),
+        (
+            "/v1/accounts/{slug}",
+            "put",
+            &["200", "201", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}/plan",
+            "post",
+            &["200", "400", "403", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}",
+            "put",
+            &["200", "201", "400", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}/test",
+            "post",
+            &["200", "202", "400", "404", "409", "413", "429", "503"],
+        ),
+        (
+            "/v1/executions/{id}",
+            "get",
+            &["200", "401", "403", "404", "409", "503"],
         ),
         ("/v1/principals", "get", &["200", "410"]),
         ("/v1/tokens", "get", &["200", "410"]),
@@ -342,7 +372,13 @@ post /v1/nodes/{id}/revoke
 delete /v1/nodes/{id}
 get /v1/bridge/connect
 get /v1/events
-get /v1/events/stream";
+get /v1/events/stream
+get /v1/accounts/{slug}
+put /v1/accounts/{slug}
+post /v1/tools/{slug}/plan
+put /v1/tools/{slug}
+post /v1/tools/{slug}/test
+get /v1/executions/{id}";
 
 fn check_cursor(schema: &Value) {
     assert_eq!(schema["maxLength"], 512);
@@ -352,7 +388,8 @@ fn check_cursor(schema: &Value) {
 fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
     let bridge = path == "/v1/bridge/connect";
     let public = matches!(path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
-    let pins = method != "get" || bridge;
+    let pins =
+        method != "get" || bridge || matches!(path, "/v1/accounts/{slug}" | "/v1/executions/{id}");
     let params = operation["parameters"]
         .as_array()
         .ok_or("parameters missing")?;
@@ -493,5 +530,127 @@ fn exchange_requires_the_exact_enrollment_intent() -> TestResult {
             "unexpected valid exchange: {invalid}"
         );
     }
+    Ok(())
+}
+
+fn component(doc: &Value, name: &str) -> Result<jsonschema::Validator, String> {
+    jsonschema::validator_for(&json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("#/components/schemas/{name}"),
+        "components":doc["components"],
+    }))
+    .map_err(|error| error.to_string())
+}
+
+#[test]
+fn managed_candidates_exclude_upstream_and_require_explicit_process_io() -> TestResult {
+    let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
+    let schemas = &doc["components"]["schemas"];
+    for method in ["get", "put"] {
+        let parameters = doc["paths"]["/v1/accounts/{slug}"][method]["parameters"]
+            .as_array()
+            .ok_or("parameters missing")?;
+        let visibility = parameters
+            .iter()
+            .find(|p| p["name"] == "visibility")
+            .ok_or("missing visibility")?;
+        assert_eq!(visibility["required"], true);
+        assert_eq!(visibility["schema"]["enum"], json!(["shared"]));
+    }
+    assert_eq!(schemas["SecretString"]["writeOnly"], true);
+    let variants = schemas["ToolSpec"]["oneOf"]
+        .as_array()
+        .ok_or("missing tool kinds")?;
+    let kinds: BTreeSet<_> = variants
+        .iter()
+        .filter_map(|s| s["properties"]["kind"]["enum"][0].as_str())
+        .collect();
+    assert_eq!(kinds, BTreeSet::from(["command", "script", "http", "ssh"]));
+
+    let node = efferian_protocol::NodeId::new();
+    let candidate = json!({
+        "definition": {
+            "description":"Inspect a sample", "input_schema":{"type":"object","properties":{"a":{}}},
+            "spec":{"kind":"command","io":"json","program":"sample","args":[],"env":{},
+                "cwd":"/work","target_selector":{"kind":"fixed","node_ids":[node]},
+                "runtime_ms":100,"max_output_bytes":8}
+        },
+        "example":{"a":{"list":[null, 0, true]}}
+    });
+    let planned = component(&doc, "ToolCandidate")?;
+    assert!(planned.is_valid(&candidate));
+    for (key, value) in [
+        ("/definition/input_schema", json!({"type":"string"})),
+        ("/definition/description", json!("")),
+        ("/definition/spec/io", json!("auto")),
+        ("/definition/spec/target_selector/node_ids", json!([])),
+        ("/example", json!([])),
+    ] {
+        let mut bad = candidate.clone();
+        *bad.pointer_mut(key).ok_or("missing candidate field")? = value;
+        assert!(!planned.is_valid(&bad), "{key}");
+    }
+    for (object, key) in [
+        ("/definition", "input_schema"),
+        ("/definition", "description"),
+        ("/definition/spec", "io"),
+    ] {
+        let mut bad = candidate.clone();
+        bad.pointer_mut(object)
+            .and_then(Value::as_object_mut)
+            .ok_or("missing object")?
+            .remove(key);
+        assert!(!planned.is_valid(&bad), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes() -> TestResult {
+    use efferian_protocol::{HistoryId, HubId, NodeId, PrincipalId, RequestId, ToolId};
+
+    let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
+    let fields = &doc["components"]["schemas"]["ExecutionDetail"]["properties"];
+    assert_eq!(fields["invoke_kind"]["enum"], json!(["tool_test"]));
+    assert_eq!(fields["preview_truncated"]["enum"], json!([false]));
+    let test = component(&doc, "ToolTestRequest")?;
+    let request = json!({
+        "hub_id":HubId::new(), "history_id":HistoryId::new(),
+        "caller_principal_id":PrincipalId::new_user(), "request_id":RequestId::new(),
+        "tool_id":ToolId::new(),"tool_version":1,"definition_digest":"f".repeat(64),
+        "node_id":NodeId::new(),"arguments":{"nested":[{},false,null]},"wait_ms":25000
+    });
+    assert!(test.is_valid(&request));
+    for (key, value) in [
+        ("arguments", json!(false)),
+        ("wait_ms", json!(25001)),
+        ("tool_version", json!(0)),
+        ("definition_digest", json!("latest")),
+        ("account", Value::Null),
+        ("profile_id", json!("extra")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[key] = value;
+        assert!(!test.is_valid(&invalid), "{key}");
+    }
+
+    let literal = component(&doc, "HttpBodyBinding")?;
+    let output = component(&doc, "StoredResult")?;
+    for value in [
+        Value::Null,
+        json!(false),
+        json!(4),
+        json!("data"),
+        json!([]),
+        json!({"a":1}),
+    ] {
+        assert!(literal.is_valid(&json!({"kind":"literal_json","value":value})));
+        assert!(
+            output.is_valid(&json!({"kind":"json_value_and_stderr","value":value,"stderr":""}))
+        );
+    }
+    assert!(output.is_valid(&json!({"kind":"json_value_and_stderr","stderr":"diagnostics"})));
+    assert!(!output.is_valid(&json!({"kind":"managed","stdout":"data","stderr":""})));
+    assert!(!output.is_valid(&json!({"kind":"http","body":"","extra":0})));
     Ok(())
 }

@@ -14,17 +14,22 @@ macro_rules! fixture_ids {
 }
 
 fixture_ids! {
+    ACCOUNT: "acc",
     AGENT: "agt",
     ENROLLMENT: "enr",
     EVENT: "evt",
+    EXECUTION: "exec",
     HUB: "hub",
     HISTORY: "hist",
     NODE: "node",
     TOKEN: "tok",
+    TOOL: "tool",
     TRACE: "req",
     USER: "usr",
 }
 
+pub(super) const REQUEST: &str = "018f8f21-7a11-7602-8579-f0443fee237f";
+pub(super) const DIGEST: &str = "1d5ba4823d08405772f1932ee1b3547f725d8692ac29e82c21d0c256698e8a99";
 pub(super) const API_TOKEN: &str = "fixture-api-bearer";
 pub(super) const ENROLLMENT_TOKEN: &str = "fixture-enrollment-bearer";
 pub(super) const NODE_TOKEN: &str = "fixture-node-bearer";
@@ -65,6 +70,68 @@ pub(super) fn mint_token() -> Value {
     json!({"principal_id": AGENT, "label": "automation", "limits": []})
 }
 
+pub(super) fn account_pin() -> Value {
+    json!({"account_id": ACCOUNT, "kind": "secret_kv", "secret_version": 1})
+}
+
+pub(super) fn tool_pins() -> Value {
+    json!({"node_ids": [NODE], "account": account_pin()})
+}
+
+pub(super) fn candidate() -> Value {
+    json!({
+        "definition": {
+            "description": "Count items",
+            "input_schema": {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+                "required": ["items"]
+            },
+            "spec": {
+                "kind": "script", "io": "json",
+                "code": "import json, sys\nprint(len(json.load(sys.stdin)['items']))\n",
+                "interpreter": "/usr/bin/python3", "cwd": "/srv/worker", "args": [],
+                "env": {"TOKEN": {"kind": "secret", "key": "token"}}, "account_id": ACCOUNT,
+                "target_selector": {"kind": "fixed", "node_ids": [NODE]},
+                "runtime_ms": 10000, "max_output_bytes": 4096
+            }
+        },
+        "example": {"items": ["A1", "B2"]}, "account": account_pin(), "pinned_node_ids": [NODE]
+    })
+}
+
+pub(super) fn test_request() -> Value {
+    json!({
+        "hub_id": HUB, "history_id": HISTORY, "caller_principal_id": USER, "request_id": REQUEST,
+        "tool_id": TOOL, "tool_version": 1, "definition_digest": DIGEST, "node_id": NODE,
+        "account": account_pin(), "arguments": {"items": ["A1", "B2"]}, "wait_ms": 15000
+    })
+}
+
+fn execution_detail(status: u16) -> Value {
+    let mut detail = json!({
+        "hub_id": HUB, "history_id": HISTORY, "origin_history_id": HISTORY,
+        "caller_principal_id": USER, "request_id": REQUEST, "execution_id": EXECUTION,
+        "invoke_kind": "tool_test", "public_name": SLUG, "tool_id": TOOL, "tool_version": 1,
+        "definition_digest": DIGEST, "node_id": NODE, "account_id": ACCOUNT,
+        "account_kind": "secret_kv", "credential_version": 1, "runtime_ms": 10000,
+        "max_output_bytes": 4096, "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+        "revision": 1, "state": "accepted", "access": "none", "preview_truncated": false,
+        "summary": {"truncated": false, "stdout_truncated": false, "stderr_truncated": false}
+    });
+    if status == 200 {
+        detail["revision"] = json!(2);
+        detail["state"] = json!("succeeded");
+        detail["access"] = json!("available");
+        detail["effect_may_have_occurred"] = json!(true);
+        detail["summary"]["exit_code"] = json!(0);
+        detail["summary"]["duration_ms"] = json!(42);
+        detail["summary"]["effect_may_have_occurred"] = json!(true);
+        detail["payload"] = json!({"kind": "json_value_and_stderr", "value": 2, "stderr": ""});
+    }
+    detail
+}
+
 pub(super) fn event() -> Value {
     json!({
         "seq": 7, "event_id": EVENT, "source_kind": "hub", "source_id": HUB,
@@ -75,6 +142,13 @@ pub(super) fn event() -> Value {
 }
 
 pub(super) fn problem(status: u16) -> Value {
+    if status == 400 {
+        return json!({
+            "type": "about:blank", "title": "Invalid arguments", "status": status,
+            "code": "invalid_arguments", "trace_id": TRACE, "retryable": false,
+            "extensions": {"path": "/candidate/example"},
+        });
+    }
     json!({
         "type": "about:blank", "title": "Hub identity mismatch", "status": status,
         "code": "hub_identity_mismatch", "trace_id": TRACE, "retryable": false,
@@ -96,6 +170,26 @@ pub(super) fn response(schema: &str, status: u16) -> TestResult<Value> {
     }
 
     let value = match schema {
+        "SharedAccount" => json!({
+            "slug": SLUG, "account_id": ACCOUNT, "kind": "secret_kv",
+            "secret_version": 1, "available": true,
+        }),
+        "AccountPutResponse" => json!({
+            "outcome": if status == 201 { "created" } else { "unchanged" },
+            "account": response("SharedAccount", status)?,
+        }),
+        "ToolPlan" => json!({
+            "slug": SLUG, "expected": {"kind":"absent"}, "pins": tool_pins(),
+            "proposed_version": 1, "change": "created", "definition_digest": DIGEST,
+            "runtime_ms": 10000, "max_output_bytes": 4096,
+            "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+        }),
+        "ToolPutResponse" => json!({
+            "outcome": if status == 201 { "created" } else { "unchanged" },
+            "slug": SLUG, "tool_id": TOOL, "tool_version": 1,
+            "definition_digest": DIGEST, "pins": tool_pins(),
+        }),
+        "ExecutionDetail" => execution_detail(status),
         "HubHealth" => json!({"status": "ok"}),
         "HubInfo" => {
             json!({"hub_id": HUB, "history_id": HISTORY, "contract_version": 2, "version": "0.1.0"})

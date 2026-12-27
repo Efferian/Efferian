@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use efferian_authz::{MAX_ORCHESTRATOR_AGENT_TOKEN_TTL_MS, MAX_ORCHESTRATOR_ENROLLMENT_TTL_MS};
+use efferian_protocol::{EgressPolicy, MAX_RUNTIME_MS};
 use serde::{Deserialize, Deserializer};
 
 use crate::storage::{SqliteSynchronous, StorageConfig};
@@ -120,6 +121,13 @@ pub struct Config {
     pub max_control_requests: usize,
     pub max_node_concurrent_executions: usize,
     pub max_concurrent_waiters: usize,
+    pub max_concurrent_waiters_per_principal: usize,
+    pub max_runtime_ms: u64,
+    pub max_catalog_bytes: u64,
+    pub max_catalog_slugs: u64,
+    #[serde(deserialize_with = "deserialize_cidrs")]
+    allowed_egress_cidrs: EgressPolicy,
+    allow_insecure_http_egress: bool,
     pub max_event_streams: usize,
     pub max_event_streams_per_principal: usize,
     pub max_managed_agents_per_member: usize,
@@ -147,6 +155,12 @@ impl Default for Config {
             max_control_requests: 64,
             max_node_concurrent_executions: 64,
             max_concurrent_waiters: 512,
+            max_concurrent_waiters_per_principal: 32,
+            max_runtime_ms: 300_000,
+            max_catalog_bytes: StorageConfig::default().max_catalog_bytes,
+            max_catalog_slugs: StorageConfig::default().max_catalog_slugs,
+            allowed_egress_cidrs: EgressPolicy::default(),
+            allow_insecure_http_egress: false,
             max_event_streams: 256,
             max_event_streams_per_principal: 8,
             max_managed_agents_per_member: 16,
@@ -238,6 +252,17 @@ impl Config {
             "MAX_NODE_CONCURRENT_EXECUTIONS"
         );
         overlay!(max_concurrent_waiters, "MAX_CONCURRENT_WAITERS");
+        overlay!(
+            max_concurrent_waiters_per_principal,
+            "MAX_CONCURRENT_WAITERS_PER_PRINCIPAL"
+        );
+        overlay!(max_runtime_ms, "MAX_RUNTIME_MS");
+        overlay!(max_catalog_bytes, "MAX_CATALOG_BYTES");
+        overlay!(max_catalog_slugs, "MAX_CATALOG_SLUGS");
+        overlay!(allowed_egress_cidrs, "ALLOWED_EGRESS_CIDRS", |raw: &str| {
+            EgressPolicy::from_cidrs(&raw.split(',').collect::<Vec<_>>(), false)
+        });
+        overlay!(allow_insecure_http_egress, "ALLOW_INSECURE_HTTP_EGRESS");
         overlay!(max_event_streams, "MAX_EVENT_STREAMS");
         overlay!(
             max_event_streams_per_principal,
@@ -317,11 +342,19 @@ impl Config {
         }
     }
 
+    pub fn egress_policy(&self) -> EgressPolicy {
+        let mut policy = self.allowed_egress_cidrs.clone();
+        policy.allow_insecure_http_egress = self.allow_insecure_http_egress;
+        policy
+    }
+
     pub fn storage_config(&self) -> StorageConfig {
         StorageConfig {
             synchronous: self.sqlite_synchronous,
             max_page_count: self.max_page_count,
             max_concurrent_waiters: self.max_concurrent_waiters,
+            max_catalog_bytes: self.max_catalog_bytes,
+            max_catalog_slugs: self.max_catalog_slugs,
             ..StorageConfig::default()
         }
     }
@@ -344,6 +377,10 @@ impl Config {
             ),
             ("max_control_requests", self.max_control_requests),
             ("max_concurrent_waiters", self.max_concurrent_waiters),
+            (
+                "max_concurrent_waiters_per_principal",
+                self.max_concurrent_waiters_per_principal,
+            ),
             ("max_event_streams", self.max_event_streams),
             (
                 "max_event_streams_per_principal",
@@ -353,6 +390,15 @@ impl Config {
             if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit) {
                 return Err(ConfigError::InvalidSetting(key));
             }
+        }
+        if !(1..=MAX_RUNTIME_MS).contains(&self.max_runtime_ms) {
+            return Err(ConfigError::InvalidSetting("max_runtime_ms"));
+        }
+        if self.max_catalog_bytes == 0 {
+            return Err(ConfigError::InvalidSetting("max_catalog_bytes"));
+        }
+        if self.max_catalog_slugs == 0 {
+            return Err(ConfigError::InvalidSetting("max_catalog_slugs"));
         }
         self.storage_config()
             .validate()
@@ -415,6 +461,12 @@ pub fn state_dir(flag: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
         return Err(ConfigError::InvalidSetting("state_dir"));
     }
     Ok(path)
+}
+
+fn deserialize_cidrs<'de, D: Deserializer<'de>>(d: D) -> Result<EgressPolicy, D::Error> {
+    let list = Vec::<String>::deserialize(d)?;
+    EgressPolicy::from_cidrs(&list.iter().map(String::as_str).collect::<Vec<_>>(), false)
+        .map_err(serde::de::Error::custom)
 }
 
 fn deserialize_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -520,6 +572,48 @@ mod tests {
     }
 
     #[test]
+    fn managed_limits_and_egress_require_explicit_configuration() -> crate::test_support::TestResult
+    {
+        let defaults = Config::default();
+        assert_eq!(defaults.max_catalog_slugs, 16_384);
+        assert_eq!(defaults.max_catalog_bytes, 64 << 20);
+        assert_eq!(defaults.max_runtime_ms, 300_000);
+        assert_eq!(defaults.max_concurrent_waiters_per_principal, 32);
+        assert_eq!(defaults.egress_policy(), EgressPolicy::default());
+        let dir = TestDir::new("managed-config")?;
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "state_dir = 'state'\nallowed_egress_cidrs = ['127.0.0.1/32']\nmax_runtime_ms = 1",
+        )?;
+        let file = Config::load_with(Some(&path), Overrides::default(), |_| None)?;
+        assert_eq!(file.max_runtime_ms, 1);
+        assert_eq!(
+            file.egress_policy(),
+            EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?
+        );
+        let env = Config::load_with(Some(&path), Overrides::default(), |key| match key {
+            "EFFERIAN_HUB_ALLOWED_EGRESS_CIDRS" => Some("::1/128,10.0.0.0/8".into()),
+            "EFFERIAN_HUB_ALLOW_INSECURE_HTTP_EGRESS" => Some("true".into()),
+            "EFFERIAN_HUB_MAX_RUNTIME_MS" => Some("86400000".into()),
+            "EFFERIAN_HUB_MAX_CATALOG_SLUGS" => Some("4".into()),
+            _ => None,
+        })?;
+        assert_eq!(
+            env.egress_policy(),
+            EgressPolicy::from_cidrs(&["::1/128", "10.0.0.0/8"], true)?
+        );
+        assert_eq!(env.max_runtime_ms, MAX_RUNTIME_MS);
+        assert_eq!(env.storage_config().max_catalog_slugs, 4);
+        fs::write(
+            &path,
+            "state_dir = 'state'\nallowed_egress_cidrs = ['invalid']",
+        )?;
+        assert!(Config::load_with(Some(&path), Overrides::default(), |_| None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn config_precedence_and_bounds_are_enforced() -> crate::test_support::TestResult {
         let dir = TestDir::new("config")?;
         let toml = dir.join("hub.toml");
@@ -576,6 +670,11 @@ mod tests {
         );
 
         let bad_cases: &[fn(&mut Config)] = &[
+            |c| c.max_catalog_slugs = 0,
+            |c| c.max_catalog_bytes = 0,
+            |c| c.max_runtime_ms = 0,
+            |c| c.max_runtime_ms = MAX_RUNTIME_MS + 1,
+            |c| c.max_concurrent_waiters_per_principal = 0,
             |c| c.max_tcp_connections = 0,
             |c| c.max_tcp_connections = tokio::sync::Semaphore::MAX_PERMITS + 1,
             |c| c.max_pre_auth_in_flight = 0,

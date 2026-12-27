@@ -10,6 +10,8 @@ use efferian_protocol::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const CAP: u32 = 64;
+const RUNTIME_MS: u64 = 45_000;
+const RESERVED_TTL_MS: i64 = RUNTIME_MS as i64 + 30_000 + UNACKED_TTL_MS;
 
 struct Database {
     state: LockedState,
@@ -56,6 +58,9 @@ impl Database {
             error_code: Some(error_codes::NODE_BUSY.to_owned()),
             error_message: None,
             finished_at_ms: now_ms(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            body_truncation_reason: None,
             truncated: false,
             loss_reason: None,
             stdout_b64: None,
@@ -92,8 +97,8 @@ async fn receipt_identity_and_recovery() -> TestResult {
         origin_history_id: HistoryId::new(),
         ..key
     };
-    assert!(insert_running(&conn, id, stale, now).is_err());
-    insert_running(&conn, id, key, now)?;
+    assert!(insert_running(&conn, id, stale, now, RUNTIME_MS).is_err());
+    insert_running(&conn, id, key, now, RUNTIME_MS)?;
     assert_eq!(lookup(&conn, id, key, now)?, Lookup::Known);
     for other in [
         stale,
@@ -127,7 +132,8 @@ async fn receipt_identity_and_recovery() -> TestResult {
         &conn,
         expired.execution_id,
         expired.request_key,
-        now - UNACKED_TTL_MS,
+        now - RESERVED_TTL_MS,
+        RUNTIME_MS,
     )?;
     drop(conn);
 
@@ -166,14 +172,68 @@ async fn receipt_identity_and_recovery() -> TestResult {
     let conn = db.open()?;
     assert_eq!(
         lookup(&conn, id, key, now)?,
-        Lookup::Pending(crashed, now + UNACKED_TTL_MS)
+        Lookup::Pending(crashed, now + RESERVED_TTL_MS)
     );
     assert_eq!(
         lookup(&conn, busy.execution_id, busy.request_key, expiry)?,
         Lookup::Known
     );
-    assert_eq!(recovered_count(&conn, expiry)?, 0);
-    assert!(recovered_after(&conn, i64::MIN, expiry)?.is_none());
+    assert_eq!(recovered_count(&conn, expiry)?, 1);
+    assert_eq!(recovered_count(&conn, now + RESERVED_TTL_MS)?, 0);
+    assert!(recovered_after(&conn, i64::MIN, now + RESERVED_TTL_MS)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_action_keeps_the_same_delivery_deadline_across_restarts() -> TestResult {
+    let db = Database::new()?;
+    let id = ExecutionId::new();
+    let key = db.key();
+    // The full-day action just exhausted its runtime and five-second cleanup.
+    // A restart before ACK must still leave a complete delivery window.
+    let now = now_ms();
+    let started = now - 86_400_000 - 5_000;
+    let expires = started + 86_400_000 + 30_000 + 86_400_000;
+    let conn = db.open()?;
+    assert_eq!(
+        insert_running(&conn, id, key, started, 86_400_000)?,
+        expires
+    );
+    drop(conn);
+
+    let mut previous = None;
+    for _ in 0..2 {
+        let store = Store::start(db.open()?).await?;
+        let receipt = store
+            .call(move |conn| {
+                let Lookup::Pending(receipt, deadline) = lookup(conn, id, key, expires - 1)? else {
+                    return Err(Error::Invalid("unacknowledged receipt expired early"));
+                };
+                assert_eq!(deadline, expires);
+                assert_eq!(receipt.state, TerminalExecutionState::Unknown);
+                assert_eq!(receipt.loss_reason, Some(OutputLossReason::NodeRestarted));
+                assert!(!receipt.stdout_truncated && !receipt.stderr_truncated);
+                assert!(receipt.truncated && receipt.body_truncation_reason.is_none());
+                assert_eq!(recovered_count(conn, expires - 1)?, 1);
+                for instant in [expires, expires + 1] {
+                    assert_eq!(recovered_count(conn, instant)?, 0);
+                    assert_eq!(lookup(conn, id, key, instant)?, Lookup::Known);
+                    assert!(recovered_after(conn, i64::MIN, instant)?.is_none());
+                }
+                Ok(receipt)
+            })
+            .await?;
+        if let Some(first) = previous.as_ref() {
+            assert_eq!(first, &receipt);
+        }
+        previous = Some(receipt);
+        store.close().await?;
+    }
+
+    let mut conn = db.open()?;
+    acknowledge(&mut conn, &[previous.ok_or("no receipt")?])?;
+    assert_eq!(recovered_count(&conn, now_ms())?, 0);
+    assert_eq!(lookup(&conn, id, key, now_ms())?, Lookup::Known);
     Ok(())
 }
 
@@ -181,7 +241,7 @@ async fn receipt_identity_and_recovery() -> TestResult {
 async fn failed_recovery_is_a_start_error() -> TestResult {
     let db = Database::new()?;
     let conn = db.open()?;
-    insert_running(&conn, ExecutionId::new(), db.key(), now_ms())?;
+    insert_running(&conn, ExecutionId::new(), db.key(), now_ms(), RUNTIME_MS)?;
     conn.pragma_update(None, "query_only", true)?;
     assert!(matches!(Store::start(conn).await, Err(Error::Sqlite(_))));
     Ok(())
@@ -243,7 +303,13 @@ fn aborted_launch_settles_only_its_reservation_without_extending_expiry() -> Tes
     let mut result = db.rejection();
     result.error_code = Some(error_codes::NODE_WS_BACKPRESSURE.to_owned());
     let started = result.finished_at_ms - 100;
-    insert_running(&conn, result.execution_id, result.request_key, started)?;
+    insert_running(
+        &conn,
+        result.execution_id,
+        result.request_key,
+        started,
+        RUNTIME_MS,
+    )?;
     let mut wrong = result.clone();
     wrong.request_key = db.key();
     assert!(reject_running(&conn, &wrong).is_err());
@@ -251,7 +317,7 @@ fn aborted_launch_settles_only_its_reservation_without_extending_expiry() -> Tes
     assert!(reject_running(&conn, &result).is_err());
     assert_eq!(
         lookup(&conn, result.execution_id, result.request_key, now_ms())?,
-        Lookup::Pending(result, started + UNACKED_TTL_MS)
+        Lookup::Pending(result, started + RESERVED_TTL_MS)
     );
     Ok(())
 }
@@ -262,22 +328,29 @@ fn ack_requires_both_ids_rolls_back_the_batch_and_persists_only_metadata() -> Te
     let mut conn = db.open()?;
     let now = now_ms();
     let mut first = db.rejection();
+    first.state = TerminalExecutionState::TimedOut;
     first.exit_code = Some(42);
-    first.http_status = Some(503);
-    first.error_code = Some(error_codes::NODE_HTTP_REQUEST_FAILED.to_owned());
+    first.error_code = Some(error_codes::DEADLINE_EXCEEDED.to_owned());
     first.effect_may_have_occurred = true;
     first.loss_reason = Some(OutputLossReason::RamCap);
     first.truncated = true;
     roundtrip(&first)?;
-    insert_running(&conn, first.execution_id, first.request_key, now)?;
+    insert_running(
+        &conn,
+        first.execution_id,
+        first.request_key,
+        now,
+        RUNTIME_MS,
+    )?;
     let mut second = db.rejection();
-    second.error_code = Some(error_codes::NODE_HTTP_REQUEST_FAILED.to_owned());
+    second.error_code = Some(error_codes::NODE_PROCESS_SIGNALED.to_owned());
     second.effect_may_have_occurred = true;
     insert_running(
         &conn,
         second.execution_id,
         second.request_key,
-        now - UNACKED_TTL_MS + 120_000,
+        now - RESERVED_TTL_MS + 120_000,
+        RUNTIME_MS,
     )?;
     let mut wrong = second.clone();
     wrong.request_key.request_id = RequestId::new();
@@ -316,7 +389,7 @@ fn ack_requires_both_ids_rolls_back_the_batch_and_persists_only_metadata() -> Te
     assert_eq!(saved, first);
     assert!((now + ACKED_TTL_MS..=now_ms() + ACKED_TTL_MS).contains(&deadline));
     assert_eq!(persisted(second.execution_id)?.1, now + 120_000);
-    for file in ["node.sqlite3", "node.sqlite3-wal"] {
+    for file in ["node.sqlite3", "node.sqlite3-wal", "node.sqlite3-shm"] {
         let bytes = fs::read(db.state.path().join(file))?;
         for value in [canary, &encoded] {
             assert!(!bytes.windows(value.len()).any(|s| s == value.as_bytes()));
@@ -337,7 +410,8 @@ fn only_runtime_completed_ids_may_leave_running_on_ttl_expiry() -> TestResult {
             &conn,
             receipt.execution_id,
             receipt.request_key,
-            now - UNACKED_TTL_MS,
+            now - RESERVED_TTL_MS,
+            RUNTIME_MS,
         )?;
     }
     collect(&mut conn, &[])?;
@@ -404,7 +478,13 @@ fn admission_reclaims_acknowledged_receipts_only_at_soft_pressure() -> TestResul
     assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Missing);
     assert_eq!(recovered_count(&conn, now_ms())?, pending);
     let next = db.rejection();
-    insert_running(&conn, next.execution_id, next.request_key, now_ms())?;
+    insert_running(
+        &conn,
+        next.execution_id,
+        next.request_key,
+        now_ms(),
+        RUNTIME_MS,
+    )?;
     assert_eq!(lookup_receipt(&conn, &next)?, Lookup::Known);
     Ok(())
 }
@@ -482,7 +562,13 @@ fn reserve_protects_ack_writes_and_pressure_cleanup_preserves_the_roster() -> Te
     let expiring = db.rejection();
     let now = now_ms();
     assert!(has_receipt_capacity(&mut conn, &[])?);
-    insert_running(&conn, active.execution_id, active.request_key, 0)?;
+    insert_running(
+        &conn,
+        active.execution_id,
+        active.request_key,
+        0,
+        RUNTIME_MS,
+    )?;
     reject(&conn, &ack)?;
     reject(&conn, &expiring)?;
     fill_to_pressure(&db, &mut conn, 85)?;

@@ -6,17 +6,17 @@ mod extract;
 mod headers;
 mod pagination;
 mod system;
+mod tools;
 
 use std::sync::{Arc, OnceLock};
 
+pub(crate) use admission::SlotMap;
 use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn_with_state};
 use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
 use efferian_protocol::{PrincipalKind, error_codes as code};
 use http::StatusCode;
-use serde::Serialize;
 use tokio::sync::watch;
-use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::{
@@ -46,6 +46,8 @@ pub(crate) struct AppState {
     pub clock: Arc<dyn StorageClock>,
     pub config: Arc<Config>,
     pub bridge: Arc<dyn NodeDispatcher>,
+    pub schemas: Arc<crate::catalog::SchemaCache>,
+    pub waiters: crate::execution::detail::WaiterLimits,
     shutdown: watch::Sender<bool>,
 }
 
@@ -58,6 +60,8 @@ impl AppState {
         bridge: Arc<dyn NodeDispatcher>,
     ) -> Self {
         Self {
+            schemas: Arc::default(),
+            waiters: crate::execution::detail::WaiterLimits::new(&config),
             storage,
             vault,
             clock,
@@ -82,14 +86,15 @@ impl AppState {
 
 /// Recheck operational admission inside the write transaction.
 pub(crate) fn require_live(tx: &WriteTx<'_>) -> Result<(), WriteTxError<ApiError>> {
-    let live: bool = tx
-        .conn()
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")?
-        .query_row([], |row| row.get(0))?;
-    if !live {
+    if !is_live(tx.conn())? {
         return Err(WriteTxError::Domain(ApiError::admission_closed()));
     }
     Ok(())
+}
+
+fn is_live(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")?
+        .query_row([], |row| row.get(0))
 }
 
 #[derive(Default)]
@@ -125,21 +130,27 @@ impl RouteGroups {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
-    Created,
-    Updated,
-    Unchanged,
+pub(crate) use efferian_protocol::Outcome;
+
+pub(crate) const fn outcome_status(outcome: Outcome) -> StatusCode {
+    match outcome {
+        Outcome::Created => StatusCode::CREATED,
+        Outcome::Updated | Outcome::Unchanged => StatusCode::OK,
+    }
 }
 
-impl Outcome {
-    pub(crate) const fn status(self) -> StatusCode {
-        match self {
-            Self::Created => StatusCode::CREATED,
-            Self::Updated | Self::Unchanged => StatusCode::OK,
-        }
+/// Check access against the same snapshot as the catalog or execution record.
+pub(crate) fn refresh_admin(
+    conn: &rusqlite::Connection,
+    credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
+    now_ms: i64,
+) -> ApiResult<AuthContext> {
+    let ctx = crate::vault::auth::refresh_api(conn, credential, now_ms)?;
+    authorize_admin(&ctx)?;
+    if !is_live(conn)? {
+        return Err(ApiError::admission_closed());
     }
+    Ok(ctx)
 }
 
 pub(crate) fn point_missing(ctx: &AuthContext, mutating: bool) -> ApiError {
@@ -194,6 +205,7 @@ pub(crate) fn require_unrestricted_operator(
 
 fn production_routes() -> RouteGroups {
     system::admin_routes()
+        .merge(tools::routes())
         .merge(crate::principals::routes())
         .merge(crate::tokens::routes())
         .merge(crate::nodes::routes())

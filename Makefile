@@ -20,9 +20,10 @@ setup_ssh_e2e:
 doctor_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo 'OpenSSH test image is missing. Run make setup with network access.' >&2; exit 1; }
 
-test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
+test_ssh_e2e: test-node build-cli build-hub build-node doctor_ssh_e2e
 	@binary=$$(cat target/debug/.ssh_e2e_bin) && test -x "target/debug/$$binary" && \
 	docker run --rm --network none --mount "type=bind,source=$(CURDIR),target=/workspace,readonly" \
+		-e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian \
 		-e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub \
 		-e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node \
 		$(SSH_TEST_IMAGE) "/workspace/target/debug/$$binary" --ignored

@@ -207,6 +207,13 @@ wire_enum! {
 }
 
 wire_enum! {
+    pub enum IoMode {
+        Text => "text",
+        Json => "json",
+    }
+}
+
+wire_enum! {
     pub enum HttpMethod {
         Get => "GET",
         Post => "POST",

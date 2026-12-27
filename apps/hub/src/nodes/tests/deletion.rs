@@ -1,14 +1,20 @@
+use std::time::Duration;
+
 use efferian_protocol::{EditionId, ExecutionId, GrantId, ProfileId, RequestId, ToolId};
+use tokio::sync::{mpsc, oneshot};
 
 use super::*;
+use crate::node_bridge::NodeLiveStatus;
+use crate::test_support::send_json;
 
-fn command_definition(target_selector: Value) -> String {
+fn command_definition(target_selector: Value) -> Value {
     json!({
         "description": "Check node reachability",
         "input_schema": {"type": "object"},
         "spec": {
             "kind": "command",
             "program": "/bin/true",
+            "io": "text",
             "args": [],
             "cwd": "/tmp",
             "env": {},
@@ -17,7 +23,6 @@ fn command_definition(target_selector: Value) -> String {
             "target_selector": target_selector,
         }
     })
-    .to_string()
 }
 
 fn assert_resource_in_use((status, problem): (StatusCode, Value)) {
@@ -44,7 +49,14 @@ async fn delete_rechecks_grants_before_writing_and_cascades_reenrollment_tickets
     let revision = hub.revision().await?;
     let (ticket, _) = hub.rotate(node, 10_000).await?;
 
-    hub.hub.bridge.sessions().insert(node, 0);
+    let bridge = Arc::clone(&hub.hub.bridge);
+    let response = hub
+        .change_after_read(hub.delete(node), move |_| {
+            bridge.sessions().insert(node, 0);
+            Ok(())
+        })
+        .await?;
+    assert_resource_in_use(response);
     assert_resource_in_use(hub.delete(node).await?);
     hub.hub.bridge.sessions().remove(&node);
 
@@ -96,6 +108,41 @@ async fn delete_rechecks_grants_before_writing_and_cascades_reenrollment_tickets
 }
 
 #[tokio::test]
+async fn delete_rechecks_live_mode_and_authority_on_the_writer() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let node = enroll(&hub, "worker").await?;
+    assert_eq!(
+        hub.revoke(node, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let before = hub.revision().await?;
+    let (status, problem) = hub
+        .change_after_read(hub.delete(node), |conn| {
+            conn.execute("UPDATE hub_meta SET mode = 'recovery' WHERE id = 1", [])?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], error_codes::ADMISSION_CLOSED);
+    hub.write(|conn| {
+        conn.execute("UPDATE hub_meta SET mode = 'live' WHERE id = 1", [])?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .change_after_read(hub.delete(node), |conn| {
+            conn.execute("UPDATE auth_tokens SET withhold_sensitive = 1", [])?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(problem["code"], error_codes::TOKEN_NARROWED);
+    assert_eq!(hub.revision().await?, before);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delete_checks_every_retained_revision_and_keeps_terminal_execution_targets() -> TestResult
 {
     let hub = Fixture::new(Config::default()).await?;
@@ -107,8 +154,8 @@ async fn delete_checks_every_retained_revision_and_keeps_terminal_execution_targ
     );
     let tool = ToolId::new();
     let admin = hub.hub.admin_id;
-    let previous = command_definition(json!({"kind":"fixed","node_ids":[node]}));
-    let current = command_definition(json!({"kind":"fixed","node_ids":[other]}));
+    let previous = command_definition(json!({"kind":"fixed","node_ids":[node]})).to_string();
+    let current = command_definition(json!({"kind":"fixed","node_ids":[other]})).to_string();
     hub.write(move |conn| {
         conn.execute(
             "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, disabled_at_ms,
@@ -129,8 +176,8 @@ async fn delete_checks_every_retained_revision_and_keeps_terminal_execution_targ
     assert_resource_in_use(hub.delete(node).await?);
     for invalid in [
         "{".to_owned(),
-        command_definition(json!({"kind":"tag","tag":"sandbox"})),
-        command_definition(json!({"kind":"fixed","node_ids":[]})),
+        command_definition(json!({"kind":"tag","tag":"sandbox"})).to_string(),
+        command_definition(json!({"kind":"fixed","node_ids":[]})).to_string(),
     ] {
         hub.write(move |conn| {
             conn.execute(
@@ -180,6 +227,184 @@ async fn delete_checks_every_retained_revision_and_keeps_terminal_execution_targ
     })
     .await?;
     assert_eq!(hub.delete(node).await?.0, StatusCode::NO_CONTENT);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_scans_a_populated_catalog_only_in_the_read_pool() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let free = enroll(&hub, "free").await?;
+    let retained = enroll(&hub, "retained").await?;
+    let other = enroll(&hub, "other").await?;
+    let admin = hub.hub.admin_id;
+    let earlier = command_definition(json!({"kind":"fixed","node_ids":[other]}));
+    let last = command_definition(json!({"kind":"fixed","node_ids":[retained]}));
+    hub.write(move |conn| {
+        let tool = ToolId::new().to_string();
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version,
+                                created_at_ms, updated_at_ms)
+             VALUES (?1, 'check', 'command', ?2, 1024, 1, 1)",
+            params![tool, admin.to_string()],
+        )?;
+        let inserted = conn.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1024)
+             INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                         created_at_ms, stage_expires_at_ms, definition_json)
+             SELECT ?1, n, 'digest', 'schema', 1, 50000,
+                    CASE WHEN n = 1024 THEN ?3 ELSE ?2 END FROM seq",
+            params![tool, earlier.to_string(), last.to_string()],
+        )?;
+        assert_eq!(inserted, 1024);
+
+        // Only the writer sees this shadow view. A second catalog scan there
+        // would see a malformed revision and incorrectly reject the free node.
+        conn.execute_batch("CREATE TEMP VIEW tool_revisions AS SELECT '{' AS definition_json")?;
+        Ok(())
+    })
+    .await?;
+    for id in [free, retained] {
+        assert_eq!(
+            hub.revoke(id, &hub.hub.admin_token).await?.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(hub.delete(free).await?.0, StatusCode::NO_CONTENT);
+    assert_resource_in_use(hub.delete(retained).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_retries_stale_snapshots_but_bounds_catalog_scans() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let node = enroll(&hub, "worker").await?;
+    assert_eq!(
+        hub.revoke(node, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let before = hub.revision().await?;
+    let change = |conn: &Connection| crate::storage::bump_access_revision(conn, 10_000).map(|_| ());
+    let (status, problem) = {
+        let storage = &hub.hub.state.storage;
+        let mut delete = std::pin::pin!(hub.delete(node));
+        for _ in 0..3 {
+            let (release, paused) = pause_writer(storage).await?;
+            let mut write = std::pin::pin!(hub.write(change));
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+            tokio::select! {
+                _ = &mut delete => return Err("delete did not recheck after invalidation".into()),
+                ready = wait_for_queue(storage, 2) => ready?,
+            }
+            release.send(()).map_err(|()| "writer dropped the pause")?;
+            paused.await?;
+            write.await?;
+        }
+        delete.await?
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], error_codes::OVERLOADED);
+    assert_eq!(problem["retryable"], true);
+    assert_eq!(hub.revision().await?, before + 3);
+
+    // One unrelated change allows the next snapshot to succeed.
+    let (status, _) = hub.change_after_read(hub.delete(node), change).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(hub.revision().await?, before + 5);
+    hub.shutdown().await;
+    Ok(())
+}
+
+// Pause one read snapshot after it observed a revoked registration. Other
+// requests keep using the normal bridge and real writer.
+struct ReadBarrier(mpsc::Sender<oneshot::Sender<()>>);
+
+impl NodeDispatcher for ReadBarrier {
+    fn live_status(&self, _: NodeId) -> NodeLiveStatus {
+        let (resume, paused) = oneshot::channel();
+        if self.0.try_send(resume).is_ok() {
+            let _ = paused.blocking_recv();
+        }
+        NodeLiveStatus::Offline
+    }
+
+    fn online_nodes_count(&self) -> usize {
+        0
+    }
+
+    fn close_session(&self, _: NodeId, _: u64, _: BridgeCloseReason) {}
+}
+
+#[tokio::test]
+async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let node = enroll(&hub, "worker").await?;
+    let token = &hub.hub.admin_token;
+    assert_eq!(hub.revoke(node, token).await?.0, StatusCode::NO_CONTENT);
+    let (ticket, _) = hub.rotate(node, 10_000).await?;
+    let before = hub.revision().await?;
+    let (pause, mut barrier) = mpsc::channel(1);
+    let mut state = hub.hub.state.clone();
+    state.bridge = Arc::new(ReadBarrier(pause));
+    let router = crate::http::router(state.clone(), 8080)?;
+    let path = format!("/v1/nodes/{node}");
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut delete = std::pin::pin!(send_json(
+            &state,
+            &router,
+            Method::DELETE,
+            &path,
+            token,
+            None,
+        ));
+        let resume = tokio::select! {
+            _ = &mut delete => return Err("delete skipped the read snapshot".into()),
+            resume = barrier.recv() => resume.ok_or("read snapshot stopped")?,
+        };
+        drop(barrier);
+        assert_eq!(
+            hub.exchange_rotation(&ticket, node).await?.0,
+            StatusCode::OK
+        );
+        let candidate = json!({
+            "definition": command_definition(json!({"kind":"fixed","node_ids":[node]})),
+            "example": {}
+        });
+        let (status, plan) = hub
+            .hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/rebound/plan",
+                Some(json!({"candidate":candidate})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let (status, staged) = hub
+            .hub
+            .request_admin(
+                Method::PUT,
+                "/v1/tools/rebound",
+                Some(json!({
+                    "candidate":candidate,
+                    "expected":plan["expected"],
+                    "pins":plan["pins"],
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{staged}");
+        assert_eq!(hub.revoke(node, token).await?.0, StatusCode::NO_CONTENT);
+        resume.send(()).map_err(|()| "read snapshot disappeared")?;
+        delete.await
+    })
+    .await??;
+
+    assert_resource_in_use(response);
+    assert_eq!(hub.revision().await?, before + 2);
+    let (status, info) = hub.read(node, token).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["revoked_at_ms"], 10_000);
+    assert_resource_in_use(hub.delete(node).await?);
     hub.shutdown().await;
     Ok(())
 }

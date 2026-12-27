@@ -632,7 +632,7 @@ async fn spawn_failure_persists_before_restart_without_becoming_unknown() -> Tes
     let mut request = request(identity.history_id, &cwd, &marker, "true")?;
     request.action = ResolvedAction::Command {
         program: "/nonexistent-efferian-binary-for-spawn-test".to_owned(),
-        args: vec![],
+        io: ProcessInput::Text { args: vec![] },
         cwd: cwd.to_string_lossy().into_owned(),
         env: Default::default(),
     };
@@ -696,12 +696,11 @@ async fn expire_pending_preserves_in_flight_window_receipts() -> TestResult {
         key: fixture_key(identity.history_id),
     };
     let started = now_ms();
-    store
-        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, started))
+    let expires = store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, started, RUNTIME_MS))
         .await?;
     let completed = Completed::new(exec, TerminalExecutionState::Succeeded, true, None);
     let metadata = completed.metadata.clone();
-    let expires = started.saturating_add(storage::UNACKED_TTL_MS);
     assert!(runtime.pending.insert(completed, Backing::Running, expires));
 
     let mut window = Window::default();
@@ -835,7 +834,7 @@ async fn full_collect_and_capacity_preserve_in_flight_terminal_receipt() -> Test
         id: ExecutionId::new(),
         key: fixture_key(identity.history_id),
     };
-    let expired_at = now_ms() - storage::UNACKED_TTL_MS - 5_000;
+    let expired_at = now_ms() - RESERVED_TTL_MS - 5_000;
     let mut terminal = Completed::failure(terminal_exec, error_codes::NODE_BUSY, false);
     terminal.metadata.finished_at_ms = expired_at;
     let mut settled = Completed::failure(settled_exec, error_codes::NODE_SPAWN_FAILED, false);
@@ -845,7 +844,13 @@ async fn full_collect_and_capacity_preserve_in_flight_terminal_receipt() -> Test
     store
         .call(move |conn| {
             storage::reject(conn, &t_meta)?;
-            storage::insert_running(conn, settled_exec.id, settled_exec.key, expired_at)?;
+            storage::insert_running(
+                conn,
+                settled_exec.id,
+                settled_exec.key,
+                expired_at,
+                RUNTIME_MS,
+            )?;
             storage::reject_running(conn, &s_meta)?;
             Ok(())
         })
@@ -931,7 +936,7 @@ async fn pre_start_failures_above_rejection_limit_do_not_drop_session() -> TestR
         let mut req = request(identity.history_id, &cwd, &marker, "true")?;
         req.action = ResolvedAction::Command {
             program: "/nonexistent-efferian-binary-for-burst-test".to_owned(),
-            args: vec![],
+            io: ProcessInput::Text { args: vec![] },
             cwd: cwd.to_string_lossy().into_owned(),
             env: Default::default(),
         };
@@ -1032,11 +1037,11 @@ async fn pre_start_failure_during_syncing_does_not_skip_recovered_disk_receipt()
     };
     let receipt_b = Completed::failure(exec_b, error_codes::NODE_BUSY, false).metadata;
     let b_copy = receipt_b.clone();
-    store
+    let expires_at_ms = store
         .call(move |conn| {
-            storage::insert_running(conn, exec_a.id, exec_a.key, now)?;
+            let expires = storage::insert_running(conn, exec_a.id, exec_a.key, now, RUNTIME_MS)?;
             storage::reject(conn, &b_copy)?;
-            Ok(())
+            Ok(expires)
         })
         .await?;
     // Seed 3 RAM receipts so Syncing fills RECEIPT_WINDOW=3 before scanning disk.
@@ -1046,13 +1051,13 @@ async fn pre_start_failure_during_syncing_does_not_skip_recovered_disk_receipt()
             id: ExecutionId::new(),
             key: fixture_key(identity.history_id),
         };
-        store
-            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+        let expires_at_ms = store
+            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now, RUNTIME_MS))
             .await?;
         assert!(runtime.pending.insert(
             Completed::new(exec, TerminalExecutionState::Succeeded, true, None),
             Backing::Running,
-            now.saturating_add(storage::UNACKED_TTL_MS),
+            expires_at_ms,
         ));
         ram_ids.push(exec.id);
     }
@@ -1066,6 +1071,7 @@ async fn pre_start_failure_during_syncing_does_not_skip_recovered_disk_receipt()
         Active {
             key: exec_a.key,
             started_at_ms: now,
+            expires_at_ms,
             stop: stop_tx,
             started: started_rx,
         },
@@ -1149,8 +1155,8 @@ async fn while_offline_stops_immediately_on_fatal_even_while_reject_running_wait
         id: ExecutionId::new(),
         key: fixture_key(identity.history_id),
     };
-    store
-        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+    let expires_at_ms = store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now, RUNTIME_MS))
         .await?;
     let trigger = std::sync::Arc::new(tokio::sync::Notify::new());
     let trigger_task = std::sync::Arc::clone(&trigger);
@@ -1161,6 +1167,7 @@ async fn while_offline_stops_immediately_on_fatal_even_while_reject_running_wait
         Active {
             key: exec.key,
             started_at_ms: now,
+            expires_at_ms,
             stop: stop_tx,
             started: started_rx,
         },
@@ -1269,8 +1276,8 @@ async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResul
         let key = req.request_key;
         let prepared = executor.prepare(req)?;
         let now = now_ms();
-        store
-            .call(move |conn| storage::insert_running(conn, id, key, now))
+        let expires_at_ms = store
+            .call(move |conn| storage::insert_running(conn, id, key, now, RUNTIME_MS))
             .await?;
         let (control, _) = watch::channel(Stop::Revoked);
         let (stop_tx, stop_rx) = watch::channel(Stop::Running);
@@ -1281,6 +1288,7 @@ async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResul
             Active {
                 key,
                 started_at_ms: now,
+                expires_at_ms,
                 stop: stop_tx,
                 started: started_rx,
             },
@@ -1323,8 +1331,8 @@ async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResul
         let key = req.request_key;
         let prepared = executor.prepare(req)?;
         let now = now_ms();
-        store
-            .call(move |conn| storage::insert_running(conn, id, key, now))
+        let expires_at_ms = store
+            .call(move |conn| storage::insert_running(conn, id, key, now, RUNTIME_MS))
             .await?;
         let (control, _) = watch::channel(Stop::Running);
         let (link, epoch) = {
@@ -1349,6 +1357,7 @@ async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResul
             Active {
                 key,
                 started_at_ms: now,
+                expires_at_ms,
                 stop: stop_tx,
                 started: started_rx,
             },
@@ -1529,8 +1538,8 @@ async fn online_shutdown_preserves_http_connect_failure_without_synthesizing_unk
     let key = req.request_key;
     let prepared = executor.prepare(req)?;
     let now = now_ms();
-    store
-        .call(move |conn| storage::insert_running(conn, id, key, now))
+    let expires_at_ms = store
+        .call(move |conn| storage::insert_running(conn, id, key, now, RUNTIME_MS))
         .await?;
 
     let (control, _) = watch::channel(Stop::Running);
@@ -1569,6 +1578,7 @@ async fn online_shutdown_preserves_http_connect_failure_without_synthesizing_unk
         Active {
             key,
             started_at_ms: now,
+            expires_at_ms,
             stop: stop_tx,
             started: started_rx,
         },
@@ -1641,8 +1651,8 @@ async fn while_offline_preserves_popped_pre_start_result_when_op_fails_on_second
         id: ExecutionId::new(),
         key: fixture_key(identity.history_id),
     };
-    store
-        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+    let expires_at_ms = store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now, RUNTIME_MS))
         .await?;
     let (stop_tx, _stop_rx) = watch::channel(Stop::Running);
     let (_started_tx, started_rx) = oneshot::channel();
@@ -1651,6 +1661,7 @@ async fn while_offline_preserves_popped_pre_start_result_when_op_fails_on_second
         Active {
             key: exec.key,
             started_at_ms: now,
+            expires_at_ms,
             stop: stop_tx,
             started: started_rx,
         },
@@ -1798,7 +1809,7 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
                     id: ExecutionId::new(),
                     key: fixture_key(history_id),
                 };
-                storage::insert_running(conn, filler.id, filler.key, now_ms())?;
+                storage::insert_running(conn, filler.id, filler.key, now_ms(), RUNTIME_MS)?;
                 filler_idx += 1;
                 assert!(filler_idx < 5000, "failed to reach 75% fill");
             }
@@ -1877,8 +1888,8 @@ async fn fatal_persists_more_than_channel_capacity_pre_start_failures_and_reserv
             id: ExecutionId::new(),
             key: fixture_key(identity.history_id),
         };
-        store
-            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+        let expires_at_ms = store
+            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now, RUNTIME_MS))
             .await?;
         let (stop_tx, _stop_rx) = watch::channel(Stop::Running);
         let (_started_tx, started_rx) = oneshot::channel();
@@ -1887,6 +1898,7 @@ async fn fatal_persists_more_than_channel_capacity_pre_start_failures_and_reserv
             Active {
                 key: exec.key,
                 started_at_ms: now,
+                expires_at_ms,
                 stop: stop_tx,
                 started: started_rx,
             },
@@ -1902,7 +1914,7 @@ async fn fatal_persists_more_than_channel_capacity_pre_start_failures_and_reserv
         key: fixture_key(identity.history_id),
     };
     store
-        .call(move |conn| storage::insert_running(conn, reserved.id, reserved.key, now))
+        .call(move |conn| storage::insert_running(conn, reserved.id, reserved.key, now, RUNTIME_MS))
         .await?;
     runtime.reserving = Some(reserved);
 
@@ -2261,18 +2273,18 @@ async fn persist_acks_preserves_metadata_when_cancelled_during_queue_reserve() -
     };
     let completed = Completed::new(exec, TerminalExecutionState::Succeeded, true, None);
     let now = now_ms();
-    store
-        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+    let expires_at_ms = store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now, RUNTIME_MS))
         .await?;
     let mut window = Window::default();
     window
         .acknowledged
         .insert(exec.id, Some(completed.metadata.clone()));
-    assert!(runtime.pending.insert(
-        completed,
-        Backing::Running,
-        now.saturating_add(storage::UNACKED_TTL_MS),
-    ));
+    assert!(
+        runtime
+            .pending
+            .insert(completed, Backing::Running, expires_at_ms,)
+    );
 
     // Park the Store worker and saturate all 16 channel slots so `store.reserve()`
     // genuinely returns Pending while `persist_acks` is cancelled.
@@ -2551,7 +2563,7 @@ async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
             identity.history_id,
             &cwd,
             &marker,
-            "dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'x'",
+            "dd if=/dev/zero bs=4096 count=128 2>/dev/null; dd if=/dev/zero bs=4096 count=128 >&2 2>/dev/null",
         )?;
         req.max_output_bytes = efferian_protocol::MAX_OUTPUT_BYTES;
         big_reqs.push(req);
@@ -2681,11 +2693,11 @@ async fn duplicate_execute_req_does_not_replay_expired_in_flight_receipt() -> Te
     let marker = temp.0.join("work/marker");
     let req = request(identity.history_id, &cwd, &marker, "printf dup > {path}")?;
     let exec = ExecutionIdentity::from(&req);
-    let expired_at = now_ms() - storage::UNACKED_TTL_MS - 5_000;
+    let expired_at = now_ms() - RESERVED_TTL_MS - 5_000;
     let mut completed = Completed::new(exec, TerminalExecutionState::Succeeded, true, None);
     completed.metadata.finished_at_ms = now_ms();
     store
-        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, expired_at))
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, expired_at, RUNTIME_MS))
         .await?;
 
     let mut runtime = Runtime::new(&store, executor, 2);

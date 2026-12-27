@@ -3,17 +3,18 @@
     reason = "fixtures require known frames and state"
 )]
 
+mod dispatch;
 mod receipts;
 
-use std::{convert::Infallible, future::pending, num::NonZeroU64};
+use std::{convert::Infallible, future::pending};
 
 use efferian_protocol::{
     API_CONTRACT_VERSION, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED,
     BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
     BridgeReceiver, ExecuteResPayload, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID,
     HelloAckPayload, HistoryId, HubId, PlatformOs, PrincipalId, RequestId, RequestKey,
-    RosterSyncPayload, SyncCompletePayload, Target, TerminalExecutionState, TokenId,
-    ToolDefinition, ToolId, canonical_json_sha256, decode_bridge_frame,
+    RosterSyncPayload, SyncCompletePayload, TerminalExecutionState, ToolDefinition, ToolId,
+    canonical_json_sha256, decode_bridge_frame,
 };
 use futures_util::{SinkExt, StreamExt, poll};
 use http::{Method, header::AUTHORIZATION};
@@ -32,7 +33,7 @@ use super::*;
 use crate::{
     config::Config,
     http as hub_http, http_transport,
-    storage::{InvokeResource, InvokeWrite, PriorityKind, StorageError, WriteTxError},
+    storage::{PriorityKind, StorageError, WriteTxError},
     test_support::{TestHub, TestResult, pause_writer, wait_for_queue},
 };
 
@@ -53,7 +54,8 @@ impl Fixture {
     async fn with_cap(cap: usize) -> TestResult<Self> {
         let mut config = Config::default();
         config.max_node_concurrent_executions = cap;
-        let mut hub = TestHub::start("live-bridge", config, 10_000).await?;
+        let mut hub =
+            TestHub::start("live-bridge", config, RequestId::new().timestamp_ms()).await?;
         let (live, url, server) = Self::bind(&mut hub, cap).await?;
         Ok(Self {
             hub,
@@ -178,51 +180,45 @@ impl Fixture {
         Ok((socket, epoch))
     }
 
-    // The catalog and invocation endpoints are closed. Seed an exact tool
-    // revision, then use the real admission and dispatch paths directly.
     async fn tool(&self, node: NodeId) -> TestResult<TestTool> {
-        let id = ToolId::new();
-        let data = json!({
-            "description":"Bridge fixture tool","input_schema":{"type":"object"},
-            "spec":{"kind":"command","program":"/bin/echo","cwd":"/work","args":[],"env":{},
-                "target_selector":{"kind":"fixed","node_ids":[node]},"runtime_ms":30_000,"max_output_bytes":4}
+        self.stage_tool(node, None).await
+    }
+
+    async fn stage_tool(&self, node: NodeId, account: Option<Value>) -> TestResult<TestTool> {
+        let slug = format!("echo-{node}");
+        let mut body = json!({
+            "expected":{"kind":"absent"},
+            "pins":{"node_ids":[node]},
+            "candidate":{
+                "example":{},
+                "definition":{
+                    "description":"Bridge fixture tool","input_schema":{"type":"object"},
+                    "spec":{"kind":"command","program":"/bin/echo","cwd":"/work","args":[],
+                        "io":"text","env":{},"target_selector":{"kind":"fixed","node_ids":[node]},
+                        "runtime_ms":30_000,"max_output_bytes":8}
+                }
+            }
         });
-        let digest = canonical_json_sha256(&data)?;
-        let schema = canonical_json_sha256(&data["input_schema"])?;
-        let definition: ToolDefinition = serde_json::from_value(data.clone())?;
-        let caller = self.hub.admin_id;
-        self.hub.write(move |conn| {
-            conn.execute(
-                "INSERT INTO tools(tool_id,slug,kind,created_by,last_version,created_at_ms,updated_at_ms)
-                 VALUES(?1,?1,'command',?2,1,1,1)",
-                params![id.to_string(), caller.to_string()],
-            )?;
-            conn.execute(
-                "INSERT INTO tool_revisions(tool_id,version,definition_digest,input_schema_sha256,
-                      created_at_ms,stage_expires_at_ms,definition_json)
-                 VALUES(?1,1,?2,?3,1,1000000,?4)",
-                params![id.to_string(), digest, schema, data.to_string()],
-            )?;
-            Ok(())
-        }).await?;
-        let token = self
+        if let Some(pin) = &account {
+            body["pins"]["account"] = pin.clone();
+            body["candidate"]["account"] = pin.clone();
+            let spec = &mut body["candidate"]["definition"]["spec"];
+            spec["account_id"] = pin["account_id"].clone();
+            spec["env"] = json!({"TOKEN":{"kind":"secret","key":"token"}});
+        }
+        let definition = serde_json::from_value(body["candidate"]["definition"].clone())?;
+        let (status, response) = self
             .hub
-            .state
-            .storage
-            .read_snapshot(move |conn| {
-                conn.query_row(
-                    "SELECT token_id FROM auth_tokens WHERE principal_id = ?1",
-                    [caller.to_string()],
-                    |row| crate::storage::id(row, 0),
-                )
-                .map_err(StorageError::from)
-            })
+            .request_admin(Method::PUT, &format!("/v1/tools/{slug}"), Some(body))
             .await?;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
         Ok(TestTool {
             node,
-            id,
+            slug,
+            id: serde_json::from_value(response["tool_id"].clone())?,
+            digest: serde_json::from_value(response["definition_digest"].clone())?,
             definition,
-            token,
+            account,
         })
     }
 
@@ -236,34 +232,16 @@ impl Fixture {
 
     async fn dispatch(&self, tool: &TestTool, epoch: u64) -> TestResult<Job> {
         let key = self.key();
-        let outcome = self
+        let (status, response) = self
             .hub
-            .state
-            .storage
-            .invoke(InvokeWrite {
-                key,
-                token: tool.token,
-                resource: InvokeResource::ToolTest {
-                    tool_id: tool.id,
-                    tool_version: NonZeroU64::MIN,
-                },
-                public_name: "echo".to_owned(),
-                target: Target::Node { node_id: tool.node },
-                node_epoch: Some(epoch),
-                binding_ref: None,
-                arguments: Default::default(),
-                credential: None,
-                deadline_at_ms: 70_000,
-            })
+            .request_admin(Method::POST, &tool.path(), Some(tool.body(self, key)))
             .await?;
-        let job = Job {
-            id: outcome.execution_id,
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(self.epoch(tool.node).await?, epoch);
+        Ok(Job {
+            id: serde_json::from_value(response["execution_id"].clone())?,
             key,
-        };
-        self.live
-            .try_send_execute(tool.node, epoch, tool.request(job)?)
-            .unwrap();
-        Ok(job)
+        })
     }
 
     async fn state(&self, job: Job) -> TestResult<Execution> {
@@ -391,20 +369,45 @@ async fn complete(socket: &mut Socket, epoch: u64) -> TestResult {
 struct TestTool {
     node: NodeId,
     id: ToolId,
+    slug: String,
     definition: ToolDefinition,
-    token: TokenId,
+    digest: String,
+    account: Option<Value>,
 }
 
 impl TestTool {
-    fn request(&self, job: Job) -> TestResult<ExecuteReqPayload> {
-        Ok(self.definition.resolve_managed(
+    fn path(&self) -> String {
+        format!("/v1/tools/{}/test", self.slug)
+    }
+
+    fn body(&self, fixture: &Fixture, key: RequestKey) -> Value {
+        let mut body = json!({
+            "hub_id": fixture.hub.state.storage.hub_id(),
+            "history_id": key.origin_history_id,
+            "caller_principal_id": key.caller_principal_id,
+            "request_id": key.request_id,
+            "node_id": self.node,
+            "tool_id": self.id,
+            "tool_version": 1,
+            "definition_digest": self.digest,
+            "arguments": {},
+        });
+        if let Some(pin) = &self.account {
+            body["account"] = pin.clone();
+        }
+        body
+    }
+
+    fn frame(&self, epoch: u64, job: Job) -> TestResult<ExecuteFrame> {
+        let request = self.definition.resolve_managed(
             job.id,
             job.key,
             &Default::default(),
             None,
             30_000,
             &Default::default(),
-        )?)
+        )?;
+        Ok(ExecuteFrame::new(self.node, epoch, request)?)
     }
 }
 
@@ -439,6 +442,9 @@ impl Job {
             stdout_b64: Some("YWJjZA==".into()),
             stderr_b64: None,
             truncated: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            body_truncation_reason: None,
             loss_reason: None,
             finished_at_ms: 10_001,
         }
@@ -489,9 +495,7 @@ async fn sync_complete_fences_old_work_and_replays_cancel_before_admission() -> 
         .close_session(node, old_epoch, BridgeCloseReason::Superseded);
     assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Syncing);
     assert_eq!(
-        fixture
-            .live
-            .try_send_execute(node, epoch, tool.request(active)?),
+        fixture.live.try_send_execute(tool.frame(epoch, active)?),
         Err(NodeSendError::Closed)
     );
     assert!(storage.cancel_execution(active.id).await?);
@@ -506,9 +510,7 @@ async fn sync_complete_fences_old_work_and_replays_cancel_before_admission() -> 
         ..active
     };
     assert_eq!(
-        fixture
-            .live
-            .try_send_execute(node, epoch, tool.request(foreign)?),
+        fixture.live.try_send_execute(tool.frame(epoch, foreign)?),
         Err(NodeSendError::Closed)
     );
     let new = fixture.dispatch(&tool, epoch).await?;

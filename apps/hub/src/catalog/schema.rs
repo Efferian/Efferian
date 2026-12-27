@@ -1,0 +1,127 @@
+//! Draft 2020-12 validation. Only immutable revisions enter the cache.
+
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use efferian_protocol::{ToolId, error_codes};
+use hashlink::LruCache;
+use http::StatusCode;
+use jsonschema::{Draft, Validator};
+use serde_json::Value;
+
+use super::invalid_input;
+use crate::http::{ApiError, ApiResult};
+
+const MAX_SCHEMAS: usize = 2048;
+
+type CacheKey = (ToolId, NonZeroU64, String);
+
+pub(crate) struct SchemaCache(Mutex<LruCache<CacheKey, Arc<Validator>>>);
+
+impl Default for SchemaCache {
+    fn default() -> Self {
+        Self(Mutex::new(LruCache::new(MAX_SCHEMAS)))
+    }
+}
+
+impl SchemaCache {
+    /// The caller verifies the exact revision and its schema digest on the same snapshot.
+    pub(crate) fn validate(
+        &self,
+        id: ToolId,
+        version: NonZeroU64,
+        schema_digest: &str,
+        schema: &Value,
+        arguments: &Value,
+    ) -> ApiResult<()> {
+        let key = (id, version, schema_digest.to_owned());
+        let cached = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        // Keep both compilation and validation outside the LRU lock. Concurrent
+        // misses can safely compile the same immutable revision independently.
+        let validator = match cached {
+            Some(validator) => validator,
+            None => {
+                let validator = Arc::new(compile(schema)?);
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, validator.clone());
+                validator
+            }
+        };
+        validate(&validator, arguments, "/arguments")
+    }
+}
+
+pub(super) fn check_example(schema: &Value, example: &Value) -> ApiResult<()> {
+    validate(&compile(schema)?, example, "/candidate/example")
+}
+
+fn compile(schema: &Value) -> ApiResult<Validator> {
+    jsonschema::options()
+        .with_draft(Draft::Draft202012)
+        .offline()
+        .should_validate_formats(false)
+        .build(schema)
+        .map_err(|error| {
+            invalid_input(format!(
+                "/candidate/definition/input_schema{}",
+                error.instance_path()
+            ))
+        })
+}
+
+fn validate(validator: &Validator, value: &Value, path: &str) -> ApiResult<()> {
+    validator.validate(value).map_err(|error| {
+        ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+            .with_extension("path", format!("{path}{}", error.instance_path()).into())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestResult;
+    use serde_json::json;
+
+    #[test]
+    fn only_valid_schemas_are_cached_by_exact_revision_and_digest() -> TestResult {
+        let cache = SchemaCache(Mutex::new(LruCache::new(2)));
+        let id = ToolId::new();
+        let other_id = ToolId::new();
+        let first = NonZeroU64::MIN;
+        let second = first.checked_add(1).ok_or("invalid version")?;
+        let schema = json!({"type":"object","required":["sku"]});
+        let digest = efferian_protocol::compute_input_schema_sha256(&schema)?;
+        let arguments = json!({"sku":"A1"});
+        let invalid = json!({"type":"object","required":42});
+        let bad_digest = efferian_protocol::compute_input_schema_sha256(&invalid)?;
+
+        cache.validate(id, first, &digest, &schema, &arguments)?;
+        cache.validate(id, second, &digest, &schema, &arguments)?;
+        assert!(
+            cache
+                .validate(id, first, &bad_digest, &invalid, &arguments)
+                .is_err()
+        );
+        assert!(
+            cache
+                .validate(id, first, &digest, &schema, &json!({}))
+                .is_err()
+        );
+        cache.validate(other_id, first, &digest, &schema, &arguments)?;
+
+        let cached = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(cached.contains_key(&(id, first, digest.clone())));
+        assert!(cached.contains_key(&(other_id, first, digest.clone())));
+        assert!(!cached.contains_key(&(id, second, digest)));
+        Ok(())
+    }
+}

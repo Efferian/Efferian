@@ -43,6 +43,12 @@ post /v1/enrollment/tokens
 post /v1/nodes/{id}/reenroll-tokens
 post /v1/enrollment/exchange
 get /v1/bridge/connect
+get /v1/accounts/{slug}
+put /v1/accounts/{slug}
+post /v1/tools/{slug}/plan
+put /v1/tools/{slug}
+post /v1/tools/{slug}/test
+get /v1/executions/{id}
 get /v1/events
 get /v1/events/stream";
 
@@ -141,7 +147,7 @@ impl Contract {
         let paths = self.document["paths"]
             .as_object()
             .ok_or("missing OpenAPI paths")?;
-        assert_eq!(paths.len(), 20);
+        assert_eq!(paths.len(), 25);
         let mut operations = BTreeSet::new();
         for (path, item) in paths {
             for (method, definition) in item.as_object().ok_or("invalid path item")? {
@@ -157,9 +163,9 @@ impl Contract {
         }
         assert_eq!(operations, OPERATIONS.lines().map(String::from).collect());
         let ids: Vec<_> = self.operations().map(|(id, _)| id).collect();
-        assert_eq!(ids.len(), 24, "frozen OpenAPI operation count");
+        assert_eq!(ids.len(), 30, "frozen OpenAPI operation count");
         let expected: BTreeMap<_, _> = ids.into_iter().map(|id| (id.to_owned(), 1)).collect();
-        assert_eq!(expected.len(), 24, "OpenAPI operation IDs must be unique");
+        assert_eq!(expected.len(), 30, "OpenAPI operation IDs must be unique");
         assert_eq!(
             self.covered, expected,
             "each documented operation must be called exactly once"
@@ -265,19 +271,33 @@ impl Contract {
             "{id} path parameters"
         );
         for (key, value) in expected.query {
-            if matches!(*key, "after" | "cursor") {
-                let parameter = declared
-                    .iter()
-                    .find(|p| p["in"] == "query" && p["name"] == *key)
-                    .ok_or("missing cursor parameter")?;
-                self.assert_schema(id, key, &parameter["schema"], &json!(value))?;
-                for invalid in [json!(7), json!("7"), json!(fixtures::AGENT)] {
-                    assert!(
-                        self.assert_schema(id, key, &parameter["schema"], &invalid)
-                            .is_err(),
-                        "{id} accepts a bare cursor"
+            let parameter = declared
+                .iter()
+                .find(|p| p["in"] == "query" && p["name"] == *key)
+                .ok_or("missing query parameter")?;
+            let (wire, rejected) = match *key {
+                "after" | "cursor" => (
+                    json!(value),
+                    vec![json!(7), json!("7"), json!(fixtures::AGENT)],
+                ),
+                "visibility" => {
+                    assert_eq!(
+                        parameter["required"], true,
+                        "{id} visibility must be explicit"
                     );
+                    (json!(value), vec![json!("private")])
                 }
+                "wait_ms" => (json!(value.parse::<u32>()?), vec![json!(-1), json!(25001)]),
+                "sensitive" => (json!(value.parse::<bool>()?), vec![json!("true")]),
+                _ => continue,
+            };
+            self.assert_schema(id, key, &parameter["schema"], &wire)?;
+            for invalid in rejected {
+                assert!(
+                    self.assert_schema(id, key, &parameter["schema"], &invalid)
+                        .is_err(),
+                    "{id} accepts invalid {key} value {invalid}"
+                );
             }
         }
 
@@ -381,17 +401,21 @@ impl Contract {
     ) -> TestResult {
         let public = matches!(op.path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
         let feed = matches!(op.path, "/v1/events" | "/v1/events/stream");
-        let mutating = op.method != "get" || op.path == "/v1/bridge/connect";
+        let pinned = op.method != "get"
+            || matches!(
+                op.path,
+                "/v1/bridge/connect" | "/v1/accounts/{slug}" | "/v1/executions/{id}"
+            );
         let declared = op.definition["parameters"]
             .as_array()
             .ok_or("missing parameters")?;
         for (name, value, required, sent) in [
             ("x-efferian-contract", "2", !public, !public),
-            ("x-efferian-hub", fixtures::HUB, mutating, !public),
+            ("x-efferian-hub", fixtures::HUB, pinned, !public),
             (
                 "x-efferian-history",
                 fixtures::HISTORY,
-                mutating,
+                pinned,
                 !public && !feed,
             ),
         ]

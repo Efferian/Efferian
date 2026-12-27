@@ -4,6 +4,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
 };
+use zeroize::Zeroizing;
 
 /// Parse an already decoded wire tag with the enum's regular string decoder.
 pub(crate) fn parse_tag<'de, T: Deserialize<'de>>(
@@ -335,6 +336,22 @@ pub fn json_fits_byte_limit(value: &impl serde::Serialize, limit: usize) -> bool
     bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).is_ok()
 }
 
+/// Count the serialized bytes before allocating the final, non-growing buffer.
+/// A stateful serializer changing length between passes must fail closed.
+pub(crate) fn encode_json(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, BoundedJsonError> {
+    let len = bounded_json_len(limit, |writer| serde_json::to_writer(writer, value))?;
+    let mut bytes = Zeroizing::new(vec![0; len]);
+    let mut remaining = bytes.as_mut_slice();
+    serde_json::to_writer(&mut remaining, value).map_err(|_| BoundedJsonError::Serialization)?;
+    if !remaining.is_empty() {
+        return Err(BoundedJsonError::Serialization);
+    }
+    Ok(bytes)
+}
+
 /// Count the serialized bytes without retaining their contents.
 pub(crate) fn bounded_json_len(
     limit: usize,
@@ -367,33 +384,6 @@ impl std::io::Write for ByteCounter {
         };
         self.remaining = remaining;
         Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Refuse a write before it could grow the preallocated buffer.
-pub(crate) struct BoundedBuffer<'a> {
-    bytes: &'a mut Vec<u8>,
-    limit: usize,
-}
-
-impl<'a> BoundedBuffer<'a> {
-    pub(crate) fn new(bytes: &'a mut Vec<u8>, limit: usize) -> Self {
-        let limit = limit.min(bytes.capacity());
-        Self { bytes, limit }
-    }
-}
-
-impl std::io::Write for BoundedBuffer<'_> {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        if input.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.extend_from_slice(input);
-        Ok(input.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

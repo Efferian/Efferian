@@ -5,8 +5,8 @@ use std::{fs, path::PathBuf, time::Duration};
 use efferian_protocol::{
     API_CONTRACT_VERSION, BridgeEnvelope, BridgeMessage, BridgeReceiver, ExecuteReqPayload,
     ExecuteResPayload, ExecutionId, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID,
-    HelloAckPayload, HttpMethod, NodeId, PrincipalId, ReceiptAckPayload, RequestId, RequestKey,
-    ResolvedAction, TerminalExecutionState, decode_bridge_frame, encode_bridge_frame,
+    HelloAckPayload, HttpMethod, NodeId, PrincipalId, ProcessInput, ReceiptAckPayload, RequestId,
+    RequestKey, ResolvedAction, TerminalExecutionState, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -97,7 +97,9 @@ impl Peer {
     pub fn shell(&self, text: &str) -> ExecuteReqPayload {
         self.request(ResolvedAction::Command {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), text.into()],
+            io: ProcessInput::Text {
+                args: vec!["-c".into(), text.into()],
+            },
             cwd: utf8(&self.work).into(),
             env: Default::default(),
         })
@@ -107,7 +109,9 @@ impl Peer {
         self.request(ResolvedAction::Script {
             interpreter: "/bin/sh".into(),
             code: code.into(),
-            args: vec!["script-output".into()],
+            io: ProcessInput::Text {
+                args: vec!["script-output".into()],
+            },
             cwd: utf8(&self.work).into(),
             env: Default::default(),
         })
@@ -184,12 +188,22 @@ impl Peer {
 
     pub fn assert_metadata_only(&self, markers: &[&str], require_sidecars: bool) {
         let token = fs::read_to_string(self.state.join("node.token")).unwrap();
-        for path in [
+        let mut paths = vec![
             self.state.join("node.sqlite3"),
             self.state.join("node.sqlite3-wal"),
             self.state.join("node.sqlite3-shm"),
             self.fixture.path("node.log"),
-        ] {
+            self.state.join("ephemeral"),
+        ];
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                paths.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
             if !require_sidecars
                 && matches!(
                     path.file_name().unwrap().to_str(),

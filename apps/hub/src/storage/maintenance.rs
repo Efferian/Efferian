@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use efferian_protocol::{HistoryId, HubId, HubMode};
+use efferian_protocol::{
+    DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, HistoryId, HubId,
+    HubMode, RequestId,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -15,7 +18,7 @@ use super::access::bump_access_revision;
 use super::actor::{MAX_WORK_BYTES, WriteTx, WriteTxError};
 use super::lifecycle::{OpenedDb, WAL_FILE, WalCheckpointOutcome, truncate_checkpoint};
 use super::next_revision;
-use super::{PAGE_SIZE, StorageError, StorageHandle};
+use super::{PAGE_SIZE, StorageConfig, StorageError, StorageHandle};
 
 const GC_ROWS: usize = 32;
 const PRUNE_EVENTS_LIMIT: usize = GC_ROWS - 1;
@@ -68,8 +71,12 @@ impl Pages {
     }
 
     fn percent(self, cap: u32) -> u32 {
-        // A validated writer budget always covers at most u32::MAX pages.
-        let ratio = u64::from(self.count.saturating_sub(self.free)) * 100 / u64::from(cap);
+        self.projected_percent(cap, 0)
+    }
+
+    fn projected_percent(self, cap: u32, extra_pages: u64) -> u32 {
+        let used = u64::from(self.count.saturating_sub(self.free));
+        let ratio = used.saturating_add(extra_pages).saturating_mul(100) / u64::from(cap);
         u32::try_from(ratio).unwrap_or(u32::MAX)
     }
 }
@@ -84,6 +91,23 @@ fn pressure(percent: u32) -> StoragePressure {
 
 pub(crate) fn storage_pressure(conn: &Connection, cap: u32) -> rusqlite::Result<StoragePressure> {
     Ok(pressure(Pages::read(conn)?.percent(cap)))
+}
+
+impl StorageConfig {
+    /// Keep a replay key through its last admissible millisecond and allow a
+    /// full day of receipt delivery after the execution deadline, plus skew.
+    /// Compute once at acceptance so retention can use the expiry index.
+    pub(super) fn execution_expiry(&self, now: i64, deadline: i64, request_id: RequestId) -> i64 {
+        let key = request_id
+            .timestamp_ms()
+            .saturating_add(DEFAULT_REQUEST_ID_MAX_AGE_MS + 1);
+        let receipt = deadline.saturating_add(
+            efferian_protocol::RECEIPT_DELIVERY_MS + DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS,
+        );
+        now.saturating_add(self.execution_ttl_ms)
+            .max(key)
+            .max(receipt)
+    }
 }
 
 impl StorageHandle {
@@ -162,9 +186,18 @@ impl WriteTx<'_> {
         }
         // Each SQLite overflow page stores PAGE_SIZE - 4 payload bytes (4-byte next pointer).
         let extra_pages = (extra_bytes as u64).div_ceil(u64::from(PAGE_SIZE - 4));
-        let used = u64::from(pages.count.saturating_sub(pages.free));
-        let projected = used.saturating_add(extra_pages).saturating_mul(100) / u64::from(cap);
-        Ok(projected >= 85)
+        Ok(pressure(pages.projected_percent(cap, extra_pages)) == StoragePressure::Hard)
+    }
+
+    pub(super) fn check_catalog_pressure(&mut self, extra_pages: u64) -> Result<(), StorageError> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        self.note_pressure_observation(pressure(pages.percent(cap)));
+        if pressure(pages.projected_percent(cap, extra_pages)) != StoragePressure::Normal {
+            self.note_catalog_pressure();
+            return Err(StorageError::StoragePressure);
+        }
+        Ok(())
     }
 
     /// Read the current transaction's page usage after the replay lookup.
@@ -239,6 +272,16 @@ impl Maintenance {
 
     pub(super) fn level(&self) -> StoragePressure {
         pressure(self.used_percent)
+    }
+
+    /// A rejected forecast can leave actual usage below the soft watermark.
+    /// Recover expired data promptly without evicting live results early.
+    pub(super) fn request_reclamation(&mut self) {
+        for step in [GcStep::Results, GcStep::Executions] {
+            if !self.scheduled_steps.contains(&step) {
+                self.scheduled_steps.push_back(step);
+            }
+        }
     }
 
     /// Give retention and soft reclamation time to recover capacity between
@@ -702,7 +745,8 @@ fn release_results(
         "UPDATE executions SET sealed_result_blob = NULL, result_bytes = 0, revision = ?2,
           result_status = CASE WHEN result_expires_at_ms <= ?1 THEN 'expired' ELSE 'lost' END,
           summary_json = CASE WHEN result_expires_at_ms <= ?1 THEN summary_json
-                         ELSE json_set(summary_json, '$.loss_reason', 'storage_pressure') END
+                         ELSE json_set(summary_json, '$.loss_reason', 'storage_pressure',
+                                       '$.truncated', json('true')) END
          WHERE rowid = ?3",
     )?;
     for (rowid, revision) in &batch {

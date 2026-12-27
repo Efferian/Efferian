@@ -2,7 +2,8 @@ use std::{env, fs, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use efferian_protocol::{
-    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, PlatformOs, RosterSyncPayload,
+    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, MAX_RUNTIME_MS, PlatformOs,
+    RosterSyncPayload,
 };
 use serde::Deserialize;
 
@@ -163,7 +164,7 @@ impl Settings {
             DEFAULT_MAX_PAGE_COUNT,
         )?;
         if !(1..=MAX_NODE_CONCURRENT_EXECUTIONS).contains(&max_concurrent)
-            || !(1..=86_400_000).contains(&max_runtime_ms)
+            || !(1..=MAX_RUNTIME_MS).contains(&max_runtime_ms)
             || !(64..=MAX_PAGE_COUNT).contains(&max_page_count)
         {
             return Err(Error::Invalid(

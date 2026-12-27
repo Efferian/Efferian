@@ -25,6 +25,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::Instant,
 };
+use zeroize::Zeroizing;
 
 use super::{
     CLOSE_AWAY, CLOSE_OVERLOAD, HANDSHAKE_TIMEOUT, HandshakeGuard, HandshakeSlot, Outgoing,
@@ -300,7 +301,7 @@ async fn first_roster(
     })
     .map_err(|_| CLOSE_INTERNAL)?;
     socket
-        .send(text_frame(&frame)?)
+        .send(text_frame(frame)?)
         .await
         .map_err(|_| CLOSE_AWAY)?;
     loop {
@@ -340,8 +341,8 @@ fn decode(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<BridgeMessag
     Ok(frame.message)
 }
 
-fn text_frame(raw: &[u8]) -> Result<Message, u16> {
-    Utf8Bytes::try_from(Bytes::copy_from_slice(raw))
+fn text_frame(raw: Zeroizing<Vec<u8>>) -> Result<Message, u16> {
+    Utf8Bytes::try_from(Bytes::from_owner(raw))
         .map(Message::Text)
         .map_err(|_| CLOSE_INTERNAL)
 }
@@ -619,8 +620,8 @@ async fn write(
                 (Message::Ping(Bytes::new()), None)
             }
             outgoing = outbox.recv() => {
-                let Some(outgoing) = outgoing else { break CLOSE_AWAY; };
-                let Ok(frame) = text_frame(&outgoing.frame) else { break CLOSE_INTERNAL };
+                let Some(mut outgoing) = outgoing else { break CLOSE_AWAY; };
+                let Ok(frame) = text_frame(std::mem::take(&mut outgoing.frame)) else { break CLOSE_INTERNAL };
                 (frame, Some(outgoing))
             }
         };

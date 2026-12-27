@@ -1,0 +1,208 @@
+[
+  {
+    "name": "command-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"item"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "script-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"script","interpreter":"/bin/sh","cwd":"/work","code":"exit 0","io":"text","args":[{"kind":"arg","name":"item"}],"env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "ssh-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"ssh","host":"example.com","user":"reader","port":22,"known_hosts_file":"/etc/known_hosts","identity_file":"/etc/identity","command":"echo","args":[{"kind":"arg","name":"item"}]},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "http-path-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[{"kind":"arg","name":"item"}],"query":{},"headers":{}},
+    "error": "/candidate/definition/spec/path_segments/0/name"
+  },
+  {
+    "name": "http-query-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{"a/b~":{"kind":"arg","name":"item"}},"headers":{}},
+    "error": "/candidate/definition/spec/query/a~1b~0/name"
+  },
+  {
+    "name": "http-header-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{"X-Stock":{"kind":"arg","name":"item"}}},
+    "error": "/candidate/definition/spec/headers/X-Stock/name"
+  },
+  {
+    "name": "http-text-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_text","name":"item"}},
+    "error": "/candidate/definition/spec/body/name"
+  },
+  {
+    "name": "http-json-typo",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"item"}},
+    "error": "/candidate/definition/spec/body/name"
+  },
+  {
+    "name": "argv-optional",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "argv-conditional",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"allOf":[{"required":["sku"]}]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "argv-ref",
+    "schema": {"type":"object","properties":{"sku":{"$ref":"#/$defs/id"}},"$defs":{"id":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "argv-nullable",
+    "schema": {"type":"object","properties":{"sku":{"type":["string","null"]}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "argv-array",
+    "schema": {"type":"object","properties":{"sku":{"type":"array"}},"required":["sku"]},
+    "example": {"sku":[1]},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": "/candidate/definition/spec/args/0/name"
+  },
+  {
+    "name": "text-nullable",
+    "schema": {"type":"object","properties":{"sku":{"type":["string","null"]}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_text","name":"sku"}},
+    "error": "/candidate/definition/spec/body/name"
+  },
+  {
+    "name": "json-null",
+    "schema": {"type":"object","properties":{"sku":{"type":["string","null"]}},"required":["sku"]},
+    "example": {"sku":null},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "json-string",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "json-bool",
+    "schema": {"type":"object","properties":{"sku":{"type":"boolean"}},"required":["sku"]},
+    "example": {"sku":false},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "json-number",
+    "schema": {"type":"object","properties":{"sku":{"type":"integer"}},"required":["sku"]},
+    "example": {"sku":0},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "json-object",
+    "schema": {"type":"object","properties":{"sku":{"type":"object"}},"required":["sku"]},
+    "example": {"sku":{"a":[1,2]}},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "text-scalars",
+    "schema": {"type":"object","properties":{"sku":{"type":["string","number","boolean"]}},"required":["sku"]},
+    "example": {"sku":false},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": null
+  },
+  {
+    "name": "local-ref",
+    "schema": {"type":"object","properties":{"sku":{"$ref":"#/$defs/id"}},"$defs":{"id":{"type":"object"}},"required":["sku"]},
+    "example": {"sku":{"tags":[1,2]}},
+    "spec": {"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{},"headers":{},"body":{"kind":"arg_json","name":"sku"}},
+    "error": null
+  },
+  {
+    "name": "unresolved-ref",
+    "schema": {"type":"object","$ref":"#/$defs/missing"},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema"
+  },
+  {
+    "name": "external-ref",
+    "schema": {"type":"object","properties":{"sku":{"$ref":"https://example.com/item"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/$ref"
+  },
+  {
+    "name": "format-annotation",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","format":"email"}},"required":["sku"]},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "error": null
+  },
+  {
+    "name": "argv-nul",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":"A\u0000B"},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "code": "invalid_arguments",
+    "error": "/candidate/definition/spec/args/0"
+  },
+  {
+    "name": "http-path-parent",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":".."},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[{"kind":"arg","name":"sku"}],"query":{},"headers":{}},
+    "code": "invalid_arguments",
+    "error": "/candidate/definition/spec/path_segments/0"
+  },
+  {
+    "name": "bad-example",
+    "schema": {"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+    "example": {"sku":1},
+    "spec": {"kind":"command","program":"echo","cwd":"/work","args":[{"kind":"arg","name":"sku"}],"io":"text","env":{}},
+    "code": "invalid_arguments",
+    "error": "/candidate/example/sku"
+  },
+  {
+    "name": "schema-type",
+    "schema": {"type":"string"},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/type"
+  },
+  {
+    "name": "invalid-schema",
+    "schema": {"type":"object","required":42},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/required"
+  }
+]

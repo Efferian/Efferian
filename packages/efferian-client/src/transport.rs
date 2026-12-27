@@ -74,6 +74,8 @@ bearer_credential!(/// Enrolled node credential for opening the Hub WebSocket br
 
 pub(crate) enum Auth<'a> {
     Api,
+    /// Catalog and execution reads are scoped to a verified installation too.
+    PinnedApi,
     Enrollment(&'a EnrollmentToken),
     Node(&'a NodeToken),
 }
@@ -245,7 +247,7 @@ impl HubClientBuilder {
         self
     }
 
-    /// Pin the history to which mutations, exchanges and bridge connections belong.
+    /// Pin the history used for mutations, tool preparation, tests and bridge connections.
     pub fn history_id(mut self, history_id: HistoryId) -> Self {
         self.history_id = Some(history_id);
         self
@@ -383,6 +385,21 @@ impl HubClient {
         Ok(())
     }
 
+    fn require_pins(&self) -> Result<(), ClientError> {
+        if self.transport.hub_id.is_none() || self.transport.history_id.is_none() {
+            return Err(ClientError::MissingHistoryPin);
+        }
+        Ok(())
+    }
+
+    /// Verify both configured pins anonymously before a credentialed read such
+    /// as [Self::me]. Clones share this successful check with pinned requests.
+    /// Use [Self::info] to fetch the current identity on every call.
+    pub async fn verify_identity(&self) -> Result<(), ClientError> {
+        self.require_pins()?;
+        self.verify_pins(&Auth::Api).await.map(drop)
+    }
+
     pub(crate) fn public_get(&self, endpoint: &str) -> Result<RequestBuilder, ClientError> {
         Ok(self.transport.client.get(self.url(&[endpoint])?))
     }
@@ -402,7 +419,7 @@ impl HubClient {
     }
 
     /// An incompatible Hub can ignore new headers. Verify its public contract
-    /// before sending any mutation or presenting an enrollment or node credential.
+    /// before sending any pinned request or presenting an enrollment or node credential.
     pub(crate) async fn request(
         &self,
         method: Method,
@@ -419,12 +436,12 @@ impl HubClient {
         auth: Auth<'_>,
     ) -> Result<(RequestBuilder, Option<Instant>), ClientError> {
         let url = self.url(path)?;
-        let mutating = method != Method::GET || !matches!(auth, Auth::Api);
-        if mutating && (self.transport.hub_id.is_none() || self.transport.history_id.is_none()) {
-            return Err(ClientError::MissingHistoryPin);
+        let requires_pins = method != Method::GET || !matches!(auth, Auth::Api);
+        if requires_pins {
+            self.require_pins()?;
         }
         let secret = match auth {
-            Auth::Api => self
+            Auth::Api | Auth::PinnedApi => self
                 .api_token
                 .as_ref()
                 .ok_or(ClientError::MissingApiToken)?
@@ -438,8 +455,8 @@ impl HubClient {
             .request(method, url)
             .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
         let mut deadline = None;
-        if mutating {
-            let (remaining, limit) = self.verify_before_write(&auth).await?;
+        if requires_pins {
+            let (remaining, limit) = self.verify_pins(&auth).await?;
             deadline = Some(limit);
             if !matches!(auth, Auth::Node(_)) {
                 request = request.timeout(remaining);
@@ -450,7 +467,7 @@ impl HubClient {
         }
         // On both feeds the cursor identifies the history. Leave a stale
         // position to the Hub so it can return 410 with the current bounds.
-        let event_feed = !mutating && matches!(path, ["events"] | ["events", "stream"]);
+        let event_feed = !requires_pins && matches!(path, ["events"] | ["events", "stream"]);
         if !event_feed && let Some(id) = self.transport.history_id {
             request = request.header(HEADER_HISTORY_ID, id.to_string());
         }
@@ -466,13 +483,10 @@ impl HubClient {
     // Every caller has its own budget, including time queued behind another
     // clone's check. A failed check never initializes the shared probe, and
     // dropping one caller keeps the in-flight probe alive for remaining waiters.
-    async fn verify_before_write(
-        &self,
-        auth: &Auth<'_>,
-    ) -> Result<(Duration, Instant), ClientError> {
+    async fn verify_pins(&self, auth: &Auth<'_>) -> Result<(Duration, Instant), ClientError> {
         let budget = match auth {
             Auth::Node(_) => self.transport.handshake_timeout,
-            Auth::Api | Auth::Enrollment(_) => self.transport.json_timeout,
+            Auth::Api | Auth::PinnedApi | Auth::Enrollment(_) => self.transport.json_timeout,
         };
         let deadline = deadline_after(budget)?;
         let elapsed = || ClientError::Timeout("checking the Hub identity");
@@ -483,7 +497,7 @@ impl HubClient {
                 .ok_or_else(elapsed)
         };
         match auth {
-            Auth::Api => self.ensure_api_verified(deadline).await?,
+            Auth::Api | Auth::PinnedApi => self.ensure_api_verified(deadline).await?,
             Auth::Enrollment(_) | Auth::Node(_) => {
                 let budget = remaining()?;
                 self.info_with_timeout(budget).await?;
@@ -715,13 +729,12 @@ pub(crate) async fn bounded_body(
     mut response: Response,
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    // Avoid reallocating and copying sensitive execution output for sized bodies.
+    let length = response.content_length().unwrap_or_default();
+    if length > limit as u64 {
         return Err(ClientError::ResponseTooLarge { limit });
     }
-    let mut body = Zeroizing::new(Vec::new());
+    let mut body = Zeroizing::new(Vec::with_capacity(length as usize));
     while let Some(chunk) = response.chunk().await.map_err(ClientError::http)? {
         if chunk.len() > limit - body.len() {
             return Err(ClientError::ResponseTooLarge { limit });

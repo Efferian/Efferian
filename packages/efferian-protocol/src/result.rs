@@ -17,8 +17,21 @@ pub const DEFAULT_OUTPUT_BYTES: u32 = MAX_OUTPUT_BYTES;
 pub const MAX_EXECUTION_ERROR_CODE_BYTES: usize = 64;
 pub const MAX_EXECUTION_ERROR_MESSAGE_BYTES: usize = 512;
 
+crate::wire::string_enum! {
+    /// Why the Node captured only a prefix after receiving an HTTP status.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    pub enum BodyTruncationReason {
+        BodyLimit => "body_limit",
+        BodyReadFailed => "body_read_failed",
+        DeadlineExceeded => "deadline_exceeded",
+        Cancelled => "cancelled",
+        NodeRevoked => "node_revoked",
+    }
+}
+
 strict_struct! {
-    /// Summary persisted for an execution. Active executions can have an empty summary.
+    /// Summary persisted for an execution. Output data is stored separately.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ExecutionSummary {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,9 +44,12 @@ strict_struct! {
         pub error_code: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub effect_may_have_occurred: Option<bool>,
-        /// The producer returned only part of its output, even if that part is available.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        /// True for either a shortened stream or the loss of the entire result.
         pub truncated: bool,
+        pub stdout_truncated: bool,
+        pub stderr_truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub body_truncation_reason: Option<BodyTruncationReason>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub loss_reason: Option<ResultLossReason>,
     }
@@ -68,17 +84,18 @@ pub fn validate_error_message(message: Option<&str>) -> Result<(), ValidationErr
     Ok(())
 }
 
-pub(crate) fn validate_terminal_fields(
+pub fn validate_terminal_summary(
     state: TerminalExecutionState,
-    effect_may_have_occurred: bool,
-    error_code: Option<&str>,
-    loss_reason: Option<ResultLossReason>,
+    summary: &ExecutionSummary,
     has_result: bool,
-    truncated: bool,
 ) -> Result<(), ValidationError> {
     use TerminalExecutionState::{Cancelled, Failed, TimedOut, Unknown};
     use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
 
+    let Some(effect_may_have_occurred) = summary.effect_may_have_occurred else {
+        return Err(ValidationError::InvalidReceipt);
+    };
+    let error_code = summary.error_code.as_deref();
     let rejected = matches!(
         error_code,
         Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
@@ -88,12 +105,17 @@ pub(crate) fn validate_terminal_fields(
     {
         return Err(ValidationError::InvalidReceipt);
     }
-    if loss_reason.is_some()
-        && (has_result || (loss_reason != Some(ResultLossReason::StoragePressure) && !truncated))
+    if (summary.loss_reason.is_some() && has_result)
+        || summary.truncated
+            != (summary.stdout_truncated
+                || summary.stderr_truncated
+                || summary.loss_reason.is_some())
+        || summary.body_truncation_reason.is_some()
+            != (summary.http_status.is_some() && summary.stdout_truncated)
     {
         return Err(ValidationError::InvalidReceipt);
     }
-    let restarted = loss_reason == Some(ResultLossReason::NodeRestarted);
+    let restarted = summary.loss_reason == Some(ResultLossReason::NodeRestarted);
     if restarted != (error_code == Some(error_codes::NODE_RESTARTED))
         || (restarted && state != Unknown)
     {
@@ -102,67 +124,33 @@ pub(crate) fn validate_terminal_fields(
     validate_error_code(error_code)
 }
 
-pub fn validate_terminal_summary(
-    state: TerminalExecutionState,
-    summary: &ExecutionSummary,
-    has_result: bool,
-) -> Result<(), ValidationError> {
-    let Some(effect) = summary.effect_may_have_occurred else {
-        return Err(ValidationError::InvalidReceipt);
-    };
-    validate_terminal_fields(
-        state,
-        effect,
-        summary.error_code.as_deref(),
-        summary.loss_reason,
-        has_result,
-        summary.truncated,
-    )
-}
-
 strict_enum! {
     tag = "kind",
     decode = object,
     #[derive(Clone, PartialEq)]
     pub enum StoredResult {
-        Managed {
+        TextStreams {
             stdout: String,
             stderr: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            exit_code: Option<i32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            http_status: Option<u16>,
         },
-        UpstreamMcp {
-            result: UpstreamMcpResult,
+        Http {
+            body: String,
         },
-    }
-}
-
-impl StoredResult {
-    /// Enforce the raw byte limit before decoding the two streams independently.
-    pub fn managed_from_bytes(
-        stdout: &[u8],
-        stderr: &[u8],
-        exit_code: Option<i32>,
-        http_status: Option<u16>,
-        max_output_bytes: u32,
-    ) -> Result<Self, ValidationError> {
-        check_output_lengths(stdout.len(), stderr.len(), max_output_bytes)?;
-        Ok(Self::Managed {
-            stdout: String::from_utf8_lossy(stdout).into_owned(),
-            stderr: String::from_utf8_lossy(stderr).into_owned(),
-            exit_code,
-            http_status,
-        })
+        JsonValueAndStderr {
+            /// An explicit null is a value. A failed operation omits this field.
+            #[serde(default, deserialize_with = "crate::strict_json::deserialize_optional_value", skip_serializing_if = "Option::is_none")]
+            value: Option<Value>,
+            stderr: String,
+        },
     }
 }
 
 impl fmt::Debug for StoredResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            Self::Managed { .. } => "StoredResult::Managed",
-            Self::UpstreamMcp { .. } => "StoredResult::UpstreamMcp",
+            Self::TextStreams { .. } => "StoredResult::TextStreams",
+            Self::Http { .. } => "StoredResult::Http",
+            Self::JsonValueAndStderr { .. } => "StoredResult::JsonValueAndStderr",
         };
         f.debug_struct(name).finish_non_exhaustive()
     }
@@ -174,7 +162,7 @@ crate::wire::string_enum! {
     pub enum UpstreamMcpResultType { Complete => "complete" }
 }
 
-/// Compatibility contract for the CallToolResult value produced by the MCP SDK.
+/// The CallToolResult value produced by the MCP SDK.
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

@@ -28,9 +28,7 @@ use crate::vault::auth::refresh_api;
 
 type NodeWriteResult<T> = Result<T, WriteTxError<ApiError>>;
 
-// Charge catalog reference checks in the work batch budget so delete_node does
-// not stack 32 full scans into a single DbActor transaction.
-const DELETE_NODE_WORK_BYTES: usize = 256 * 1024;
+const MAX_DELETE_RECHECKS: usize = 2;
 
 pub(crate) fn routes() -> RouteGroups {
     RouteGroups {
@@ -285,46 +283,58 @@ async fn delete_node(
     ApiPath(node_id): ApiPath<NodeId>,
     _body: EmptyBody,
 ) -> ApiResult<StatusCode> {
-    // Reject active or still-referenced nodes on the read pool before entering
-    // the single-writer DbActor so repeated 409 retries cannot stall Hub writes.
-    let clock = Arc::clone(&state.clock);
-    let bridge = Arc::clone(&state.bridge);
     let history_id = *state.storage.history_id();
-    let caller = state
-        .storage
-        .read_snapshot(move |conn| -> ApiResult<_> {
-            let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
-            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
-            let stored = stored_node(conn, node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
-            authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            stored.require_history(history_id)?;
-            if references::node_in_use(conn, bridge.as_ref(), &stored)? {
-                return Err(ApiError::conflict(error_codes::RESOURCE_IN_USE));
-            }
-            Ok(caller)
-        })
-        .await?;
+    for _ in 0..=MAX_DELETE_RECHECKS {
+        let credential = caller.credential.clone();
+        let clock = Arc::clone(&state.clock);
+        let bridge = Arc::clone(&state.bridge);
+        let (proof, credential) = state
+            .storage
+            .read_snapshot(move |conn| -> ApiResult<_> {
+                let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
+                let proof = references::Revocation::check(
+                    conn,
+                    &ctx,
+                    bridge.as_ref(),
+                    node_id,
+                    history_id,
+                )?;
+                proof.check_revisions(conn)?;
+                Ok((proof, credential))
+            })
+            .await?;
 
-    state
-        .storage
-        .execute_work(DELETE_NODE_WORK_BYTES, move |tx| -> NodeWriteResult<()> {
-            require_live(tx)?;
-            let conn = tx.conn();
-            let ctx = refresh_api(conn, &caller.credential, tx.now_ms())?;
-            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
-            let stored = stored_node(conn, node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
-            authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            stored.require_history(tx.history_id)?;
-            if references::node_in_use(conn, state.bridge.as_ref(), &stored)? {
-                return Err(ApiError::conflict(error_codes::RESOURCE_IN_USE).into());
-            }
-            conn.prepare_cached("DELETE FROM nodes WHERE node_id = ?1")?
-                .execute([node_id.to_string()])?;
-            tx.bump_access_revision()?;
-            Ok(())
-        })
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+        // Stage cannot add a reference to a continuously revoked registration.
+        // Re-enrollment changes the epoch even if both revocations share a timestamp.
+        let bridge = Arc::clone(&state.bridge);
+        let bytes = size_of_val(&proof) + credential.verifier().len();
+        let deleted = state
+            .storage
+            .execute_work(bytes, move |tx| -> NodeWriteResult<bool> {
+                require_live(tx)?;
+                let conn = tx.conn();
+                let ctx = refresh_api(conn, &credential, tx.now_ms())?;
+                let current = references::Revocation::check(
+                    conn,
+                    &ctx,
+                    bridge.as_ref(),
+                    node_id,
+                    tx.history_id,
+                )?;
+                if current != proof {
+                    return Ok(false);
+                }
+                conn.prepare_cached("DELETE FROM nodes WHERE node_id = ?1")?
+                    .execute([node_id.to_string()])?;
+                tx.bump_access_revision()?;
+                Ok(true)
+            })
+            .await?;
+        if deleted {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
+    Err(ApiError::overloaded())
 }
 
 #[cfg(test)]

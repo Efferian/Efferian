@@ -327,7 +327,7 @@ pub(super) struct PrincipalPutResponse {
 
 impl PrincipalPutResponse {
     pub(super) const fn status(&self) -> StatusCode {
-        self.outcome.status()
+        crate::http::outcome_status(self.outcome)
     }
 }
 

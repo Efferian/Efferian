@@ -1,0 +1,440 @@
+use efferian_protocol::{
+    BridgeMessage, BridgeReceiver, ExecuteResPayload, OutputLossReason, RequestId,
+    TerminalExecutionState, ToolTestRequest, decode_bridge_frame, encode_execute_res_frame,
+};
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use super::*;
+use crate::{
+    execution::{
+        admission::fixture::Fixture,
+        results::{NodeReceiptError, apply_node_result},
+    },
+    storage::StorageError,
+    test_support::{TestResult, pause_writer},
+};
+
+const SHORT: Duration = Duration::from_secs(3);
+
+impl Fixture {
+    async fn accepted_id(&self) -> TestResult<ExecutionId> {
+        let (status, record) = self.post(&self.request).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{record}");
+        assert_eq!(record["access"], "none");
+        Ok(serde_json::from_value(record["execution_id"].clone())?)
+    }
+
+    async fn lookup(&self, id: ExecutionId, query: &str) -> TestResult<Value> {
+        let path = format!("/v1/executions/{id}{query}");
+        let (status, body) = self.hub.request_admin(Method::GET, &path, None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(body)
+    }
+
+    async fn wait_for_observers(&self, count: usize) -> TestResult {
+        let state = &self.hub.state;
+        timeout(SHORT, async {
+            while state.config.max_concurrent_waiters - state.waiters.available_permits() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    fn result(&self, execution_id: ExecutionId, stdout: &[u8]) -> TestResult<ExecuteResPayload> {
+        let receipt = ExecuteResPayload {
+            execution_id,
+            request_key: self.request.request_key(),
+            state: TerminalExecutionState::Succeeded,
+            effect_may_have_occurred: true,
+            exit_code: Some(0),
+            http_status: None,
+            error_code: None,
+            error_message: Some("private diagnostic".to_owned()),
+            stdout_b64: None,
+            stderr_b64: None,
+            truncated: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            body_truncation_reason: None,
+            loss_reason: None,
+            finished_at_ms: self.request.request_id.timestamp_ms(),
+        };
+        let bytes = encode_execute_res_frame(1, &receipt, Some(stdout), Some(b"debug text"))?;
+        match decode_bridge_frame(&bytes, BridgeReceiver::Hub)?.message {
+            BridgeMessage::ExecuteRes(result) => Ok(result),
+            _ => Err("expected receipt".into()),
+        }
+    }
+
+    async fn finish(&self, receipt: ExecuteResPayload) -> Result<(), NodeReceiptError> {
+        let state = &self.hub.state;
+        apply_node_result(
+            &state.storage,
+            &state.vault,
+            self.request.node_id,
+            1,
+            receipt,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn first_response_replay_and_authorized_read_share_one_verified_payload() -> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let request = ToolTestRequest {
+        wait_ms: Some(MAX_WAIT_MS),
+        ..f.request.clone()
+    };
+    let respond = async {
+        f.wait_for_observers(1).await?;
+        let id = f
+            .hub
+            .state
+            .storage
+            .read_snapshot(|conn| {
+                conn.query_row("SELECT execution_id FROM executions", [], |row| id(row, 0))
+                    .map_err(StorageError::from)
+            })
+            .await?;
+        for bytes in [&b"{} []"[..], b"{\"k\":1,\"k\":1}", &[b'x'; 3073]] {
+            let malformed = f.result(id, bytes)?;
+            assert_eq!(
+                f.finish(malformed).await,
+                Err(NodeReceiptError::InvalidPayload)
+            );
+            assert_eq!(f.lookup(id, "").await?["state"], "accepted");
+        }
+        let receipt = f.result(id, b"null")?;
+        f.finish(receipt.clone()).await?;
+        f.finish(receipt).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(id)
+    };
+    let ((status, body), id) =
+        timeout(SHORT, async { tokio::try_join!(f.post(&request), respond) }).await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "succeeded");
+    assert_eq!(body["access"], "available");
+    assert_eq!(body["revision"], 2);
+    assert_eq!(
+        body["output_budget"],
+        json!({"stdout_bytes":3072,"stderr_bytes":1024})
+    );
+    assert_eq!(
+        body["payload"],
+        json!({"kind":"json_value_and_stderr","value":null,"stderr":"debug text"})
+    );
+    assert_eq!(f.post(&f.request).await?, (status, body.clone()));
+    assert_eq!(f.lookup(id, "?sensitive=true&wait_ms=25000").await?, body);
+    let public = f.lookup(id, "").await?;
+    assert_eq!(public["access"], "withheld");
+    assert_eq!(public["summary"], body["summary"]);
+    assert!(public.get("payload").is_none());
+    assert!(!public.to_string().contains("debug text"));
+    assert!(!body.to_string().contains("private diagnostic"));
+    assert!(!body.to_string().contains("private-value"));
+    assert_eq!(body["account_kind"], "secret_kv");
+    assert_eq!(body["credential_version"], 1);
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_and_expiry_never_open_the_sealed_result() -> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let id = f.accepted_id().await?;
+    f.finish(f.result(id, b"true")?).await?;
+    let deadline = f.request.request_id.timestamp_ms() + 100;
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE executions SET result_expires_at_ms=?1,
+             sealed_result_blob=zeroblob(result_bytes) WHERE execution_id=?2",
+                params![deadline, id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    f.hub.clock.set(deadline - 1);
+    let meta = f.lookup(id, "").await?;
+    assert_eq!(meta["access"], "withheld");
+    let path = format!("/v1/executions/{id}?sensitive=true");
+    let (status, error) = f.hub.request_admin(Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!error.to_string().contains("Vault"));
+    f.hub.clock.set(deadline);
+    let expired = f.lookup(id, "?sensitive=true").await?;
+    assert_eq!(expired["state"], "succeeded");
+    assert_eq!(expired["access"], "expired");
+    assert!(expired.get("payload").is_none());
+    assert_eq!(f.post(&f.request).await?, (StatusCode::OK, expired));
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_output_cannot_be_restored_by_a_duplicate_receipt() -> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let id = f.accepted_id().await?;
+    let mut lost = f.result(id, b"true")?;
+    lost.stdout_b64 = None;
+    lost.stderr_b64 = None;
+    lost.loss_reason = Some(OutputLossReason::RamCap);
+    lost.truncated = true;
+    f.finish(lost).await?;
+    f.finish(f.result(id, b"true")?).await?;
+    let body = f.lookup(id, "?sensitive=true").await?;
+    assert_eq!(body["access"], "lost");
+    assert_eq!(body["summary"]["loss_reason"], "ram_cap");
+    assert_eq!(body["state"], "succeeded");
+    assert!(body.get("payload").is_none());
+    assert_eq!(f.post(&f.request).await?, (StatusCode::OK, body));
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn saturation_returns_a_snapshot_for_get_replay_and_new_posts_without_cancelling()
+-> TestResult {
+    for (global, per_principal) in [(1, 2), (2, 1)] {
+        let mut config = Config::default();
+        config.max_concurrent_waiters = global;
+        config.max_concurrent_waiters_per_principal = per_principal;
+        let f = Fixture::start_with(config, 8).await?;
+        let id = f.accepted_id().await?;
+        let replay = ToolTestRequest {
+            wait_ms: Some(MAX_WAIT_MS),
+            ..f.request.clone()
+        };
+        let next = ToolTestRequest {
+            request_id: RequestId::new(),
+            ..replay.clone()
+        };
+        // Drop the first observer exactly as a disconnect drops an HTTP future.
+        timeout(SHORT, async {
+            tokio::select! {
+                response = f.lookup(id, "?wait_ms=25000") => {
+                    Err(format!("observer returned early: {response:?}").into())
+                }
+                result = async {
+                    f.wait_for_observers(1).await?;
+                    let actual = f.lookup(id, "?wait_ms=25000").await?;
+                    assert_eq!(actual["state"], "accepted");
+                    assert_eq!(f.post(&replay).await?, (StatusCode::ACCEPTED, actual));
+                    let (status, record) = f.post(&next).await?;
+                    assert_eq!(status, StatusCode::ACCEPTED, "{record}");
+                    assert_ne!(record["execution_id"], id.to_string());
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                } => result,
+            }
+        })
+        .await??;
+        assert_eq!(f.hub.state.waiters.available_permits(), global);
+        assert!(
+            f.hub
+                .state
+                .waiters
+                .per_principal
+                .reserve(f.hub.admin_id)
+                .is_ok()
+        );
+        let started = Instant::now();
+        let pending = timeout(SHORT, f.lookup(id, "?wait_ms=10")).await??;
+        assert!(started.elapsed() >= Duration::from_millis(10));
+        assert_eq!(pending["state"], "accepted");
+        assert_eq!(f.hub.state.waiters.available_permits(), global);
+        f.finish(f.result(id, b"false")?).await?;
+        assert_eq!(
+            f.lookup(id, "?sensitive=true").await?["payload"]["value"],
+            false
+        );
+        f.hub.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn observer_wakes_on_shutdown_even_while_subscribing_to_a_busy_writer() -> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let id = f.accepted_id().await?;
+    let (release, blocker) = pause_writer(&f.hub.state.storage).await?;
+    let stop = async {
+        f.wait_for_observers(1).await?;
+        f.hub.state.stop();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (record, ()) = timeout(SHORT, async {
+        tokio::try_join!(f.lookup(id, "?wait_ms=25000"), stop)
+    })
+    .await??;
+    assert_eq!(record["execution_id"], id.to_string());
+    assert_eq!(record["state"], "accepted");
+    release.send(()).map_err(|_| "writer stopped")?;
+    blocker.await?;
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn token_revocation_or_expiry_wakes_a_waiter_and_forbids_disclosure() -> TestResult {
+    for expire in [false, true] {
+        let f = Fixture::start(8, 8).await?;
+        let id = f.accepted_id().await?;
+        let deadline = f.request.request_id.timestamp_ms() + 100;
+        let (status, token) = f
+            .hub
+            .request_admin(
+                Method::POST,
+                "/v1/tokens",
+                Some(json!({
+                    "principal_id": f.hub.admin_id, "label": "observer",
+                    "expires_at_ms": expire.then_some(deadline),
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let bearer = token["token"].as_str().ok_or("missing token")?;
+        let token_id = token["token_id"].as_str().ok_or("missing token ID")?;
+        let path = format!("/v1/executions/{id}?wait_ms=25000&sensitive=true");
+        let invalidate = async {
+            f.wait_for_observers(1).await?;
+            if expire {
+                f.hub.clock.set(deadline);
+            } else {
+                let route = format!("/v1/tokens/{token_id}/revoke");
+                let (status, _) = f.hub.request_admin(Method::POST, &route, None).await?;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let ((status, body), ()) = timeout(SHORT, async {
+            tokio::try_join!(f.hub.request(Method::GET, &path, bearer, None), invalidate)
+        })
+        .await??;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body.get("payload").is_none());
+        assert_eq!(
+            f.hub.state.waiters.available_permits(),
+            f.hub.state.config.max_concurrent_waiters
+        );
+        f.finish(f.result(id, b"42")?).await?;
+        let (status, denied) = f.hub.request(Method::GET, &path, bearer, None).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(denied.get("payload").is_none());
+        assert_eq!(
+            f.lookup(id, "?sensitive=true").await?["payload"]["value"],
+            42
+        );
+        f.hub.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_or_already_terminal_waiter_triggers_an_immediate_fresh_read() -> TestResult {
+    use crate::vault::auth::{ParsedBearer, authenticate_api};
+    use efferian_protocol::ExecutionState;
+    use http::{HeaderMap, header::AUTHORIZATION};
+
+    let f = Fixture::start(8, 8).await?;
+    let execution_id = f.accepted_id().await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", f.hub.admin_token).parse()?,
+    );
+    let bearer = ParsedBearer::from_headers(&headers)?;
+    let now = f.request.request_id.timestamp_ms();
+    let state = &f.hub.state;
+    let vault = Arc::clone(&state.vault);
+    let auth = state
+        .storage
+        .read_snapshot(move |conn| authenticate_api(&vault, conn, bearer, now))
+        .await?;
+    let snapshot = ExecutionSnapshot {
+        state: ExecutionState::Accepted,
+        finished_at_ms: None,
+    };
+    for closed in [true, false] {
+        let (sender, receiver) = watch::channel(snapshot);
+        if closed {
+            drop(sender);
+        } else {
+            // The notification is just a wakeup, never the source of the response.
+            sender.send_replace(ExecutionSnapshot {
+                state: ExecutionState::Succeeded,
+                finished_at_ms: Some(now),
+            });
+        }
+        let outcome = InvokeOutcome {
+            execution_id,
+            snapshot,
+            waiter: Some(receiver),
+            replayed: false,
+        };
+        let observed = timeout(
+            SHORT,
+            after_admission(state, &auth.credential, outcome, MAX_WAIT_MS),
+        )
+        .await??;
+        assert_eq!(observed.execution_id, execution_id);
+        assert_eq!(observed.state, ExecutionState::Accepted);
+        assert_eq!(
+            state.waiters.available_permits(),
+            state.config.max_concurrent_waiters
+        );
+    }
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_replay_and_get_wake_on_failure_with_only_json_diagnostics() -> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let id = f.accepted_id().await?;
+    let replay = ToolTestRequest {
+        wait_ms: Some(MAX_WAIT_MS),
+        ..f.request.clone()
+    };
+    let respond = async {
+        f.wait_for_observers(2).await?;
+        let mut result = f.result(id, b"false")?;
+        result.state = TerminalExecutionState::Failed;
+        result.error_code = Some(efferian_protocol::error_codes::OUTPUT_TOO_LARGE.to_owned());
+        result.stdout_truncated = true;
+        result.truncated = true;
+        assert_eq!(
+            f.finish(result.clone()).await,
+            Err(NodeReceiptError::InvalidPayload)
+        );
+        result.stdout_b64 = None;
+        f.finish(result).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let ((status, body), detail, ()) = timeout(SHORT, async {
+        tokio::try_join!(
+            f.post(&replay),
+            f.lookup(id, "?wait_ms=25000&sensitive=true"),
+            respond
+        )
+    })
+    .await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(detail, body);
+    assert_eq!(body["state"], "failed");
+    assert_eq!(body["error_code"], "output_too_large");
+    assert_eq!(body["effect_may_have_occurred"], true);
+    assert_eq!(body["summary"]["exit_code"], 0);
+    assert_eq!(body["summary"]["stdout_truncated"], true);
+    assert_eq!(
+        body["payload"],
+        json!({"kind":"json_value_and_stderr","stderr":"debug text"})
+    );
+    assert_eq!(f.lookup(id, "").await?["access"], "withheld");
+    f.hub.shutdown().await;
+    Ok(())
+}

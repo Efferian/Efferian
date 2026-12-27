@@ -1,0 +1,324 @@
+use efferian_protocol::{TargetSelector, ToolDefinition, ToolId, canonical_json_sha256};
+use rusqlite::params;
+
+use super::*;
+use crate::{
+    storage::bump_access_revision,
+    test_support::{pause_writer, wait_for_queue},
+};
+
+async fn stored(hub: &TestHub) -> TestResult<Vec<(u64, String, String, i64, i64)>> {
+    Ok(hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            let mut query = conn.prepare(
+            "SELECT version, definition_digest, definition_json, created_at_ms, stage_expires_at_ms
+             FROM tool_revisions ORDER BY version",
+        ).map_err(StorageError::from)?;
+            query
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .map_err(StorageError::from)?
+                .collect::<Result<_, _>>()
+                .map_err(StorageError::from)
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn writes_canonical_fixed_revisions_and_reuses_only_the_current_body() -> TestResult {
+    let (hub, a) = fixture(Config::default()).await?;
+    let b = enroll(&hub, "worker-b", "blue").await?;
+    let mut ids = vec![b, a];
+    ids.sort_unstable();
+    let mut candidate = script("printf '{}'");
+    let before = counts(&hub).await?;
+    let first = plan(&hub, &candidate).await?;
+    assert_eq!(first["pins"]["node_ids"], json!(ids));
+    assert_eq!(first["proposed_version"], 1);
+    assert_eq!(first["change"], "created");
+    assert_eq!(
+        first["output_budget"],
+        json!({"stdout_bytes":3072,"stderr_bytes":1024})
+    );
+    assert_eq!(counts(&hub).await?, before);
+
+    let one = stage_request(&candidate, &first);
+    let (status, created) = put(&hub, &one).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["tool_version"], 1);
+    let rows = stored(&hub).await?;
+    assert_eq!(rows.len(), 1);
+    let (_, digest, body, created_ms, expiry) = &rows[0];
+    assert_eq!(expiry - created_ms, 86_400_000);
+    let saved: ToolDefinition = serde_json::from_str(body)?;
+    assert_eq!(
+        saved.spec.target_selector(),
+        Some(&TargetSelector::Fixed {
+            node_ids: ids.clone()
+        })
+    );
+    assert_eq!(
+        digest,
+        &canonical_json_sha256(&serde_json::to_value(saved)?)?
+    );
+    assert_eq!(first["definition_digest"], *digest);
+    assert_eq!(created["definition_digest"], *digest);
+
+    // A timestamp never evicts a retained revision or renews its TTL.
+    hub.clock.set(expiry + 1);
+    let (status, replay) = put(&hub, &one).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["outcome"], "unchanged");
+    assert_eq!(replay["tool_id"], created["tool_id"]);
+    assert_eq!(replay["tool_version"], 1);
+    candidate["example"] = json!({"item":false});
+    ids.reverse();
+    candidate["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":ids});
+    let equal = plan(&hub, &candidate).await?;
+    assert_eq!(equal["change"], "unchanged");
+    assert_eq!(equal["output_budget"], first["output_budget"]);
+    assert_eq!(
+        put(&hub, &stage_request(&candidate, &equal)).await?.1["outcome"],
+        "unchanged"
+    );
+    assert_eq!(stored(&hub).await?, rows);
+
+    let mut wrong_id = stage_request(&candidate, &equal);
+    wrong_id["expected"]["tool_id"] = json!(ToolId::new());
+    assert_conflict(put(&hub, &wrong_id).await?);
+    let mut wrong_pins = stage_request(&candidate, &equal);
+    wrong_pins["pins"]["node_ids"] = json!([NodeId::new()]);
+    assert_conflict(put(&hub, &wrong_pins).await?);
+    let mut changed_kind = candidate.clone();
+    changed_kind["definition"]["spec"] = json!({
+        "kind":"command","program":"echo","cwd":"/work","args":[],"env":{},"io":"json",
+        "target_selector":{"kind":"tag","tag":"blue"},"runtime_ms":10000,"max_output_bytes":4096,
+    });
+    assert_conflict(put(&hub, &stage_request(&changed_kind, &equal)).await?);
+    assert_eq!(stored(&hub).await?, rows);
+    candidate["definition"]["spec"]["cwd"] = json!("/elsewhere");
+    let changed = stage_request(&candidate, &equal);
+    let (status, changed_result) = put(&hub, &changed).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed_result["tool_version"], 2);
+    assert_ne!(
+        changed_result["definition_digest"],
+        created["definition_digest"]
+    );
+    assert_conflict(put(&hub, &one).await?);
+
+    // Reclaimed catalog bodies leave the last assigned number behind.
+    hub.write(|conn| {
+        conn.execute("DELETE FROM tool_revisions WHERE version = 2", [])?;
+        Ok(())
+    })
+    .await?;
+    let restage = plan(&hub, &candidate).await?;
+    assert_eq!(restage["proposed_version"], 3);
+    assert_eq!(restage["change"], "updated");
+    let (status, response) = put(&hub, &stage_request(&candidate, &restage)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["tool_version"], 3);
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE tools SET deleted_at_ms = 10, disabled_at_ms = 10",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert_conflict(put(&hub, &stage_request(&candidate, &restage)).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_matching_digest_alone_cannot_replay_a_different_body() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let candidate = script("first");
+    let request = stage_request(&candidate, &plan(&hub, &candidate).await?);
+    assert_eq!(put(&hub, &request).await?.0, StatusCode::CREATED);
+    hub.write(|conn| {
+        conn.execute("UPDATE tool_revisions SET definition_json = replace(definition_json, 'first', 'other')", [])?;
+        Ok(())
+    }).await?;
+    let before = stored(&hub).await?;
+    assert_conflict(put(&hub, &request).await?);
+    assert_eq!(stored(&hub).await?, before);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn racing_author_updates_create_exactly_one_next_version() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let initial = script("first");
+    let base = plan(&hub, &initial).await?;
+    let create = stage_request(&initial, &base);
+    let (a, b) = tokio::try_join!(put(&hub, &create), put(&hub, &create))?;
+    assert_eq!(a.1["tool_id"], b.1["tool_id"]);
+    assert_eq!(a.1["tool_version"], 1);
+    assert_eq!(b.1["tool_version"], 1);
+    assert!(matches!(
+        (a.0, b.0),
+        (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)
+    ));
+
+    let v1 = plan(&hub, &initial).await?;
+    let a = stage_request(&script("second"), &v1);
+    let b = stage_request(&script("other"), &v1);
+    let (left, right) = tokio::try_join!(put(&hub, &a), put(&hub, &b))?;
+    let (winner, loser, request) = if left.0 == StatusCode::OK {
+        (left, right, a)
+    } else {
+        (right, left, b)
+    };
+    assert_conflict(loser);
+    assert_eq!(winner.1["tool_version"], 2);
+    assert_eq!(put(&hub, &request).await?.1["outcome"], "unchanged");
+    assert_eq!(stored(&hub).await?.len(), 2);
+
+    let same = stage_request(&script("third"), &plan(&hub, &initial).await?);
+    let (a, b) = tokio::try_join!(put(&hub, &same), put(&hub, &same))?;
+    assert_eq!(a.1["tool_version"], 3);
+    assert_eq!(b.1["tool_version"], 3);
+    assert_ne!(a.1["outcome"], b.1["outcome"]);
+    assert_eq!(stored(&hub).await?.len(), 3);
+    hub.shutdown().await;
+    Ok(())
+}
+
+/// Queue both commands behind a paused writer. The stage must rely on facts
+/// rechecked by its savepoint rather than just its earlier read snapshot.
+pub(super) async fn after_mutation<T>(
+    hub: &TestHub,
+    request: &Value,
+    mutation: impl Future<Output = TestResult<T>>,
+) -> TestResult<(StatusCode, Value)> {
+    let storage = &hub.state.storage;
+    let (release, blocker) = pause_writer(storage).await?;
+    let stage = async {
+        wait_for_queue(storage, 1).await?;
+        put(hub, request).await
+    };
+    let resume = async {
+        wait_for_queue(storage, 2).await?;
+        release.send(()).map_err(|_| "paused writer stopped")?;
+        blocker.await?;
+        TestResult::Ok(())
+    };
+    let (_, response, _) = tokio::try_join!(mutation, stage, resume)?;
+    Ok(response)
+}
+
+#[tokio::test]
+async fn tag_expansion_is_checked_after_the_last_registration_in_the_batch() -> TestResult {
+    let (hub, a) = fixture(Config::default()).await?;
+    let candidate = script("first");
+    let base = plan(&hub, &candidate).await?;
+    let write = stage_request(&candidate, &base);
+    let unrelated = ticket(&hub, "other", "green").await?;
+    let mutation = exchange(&hub, &unrelated);
+    let created = after_mutation(&hub, &write, mutation).await?;
+    assert_eq!(created.0, StatusCode::CREATED);
+    assert_eq!(created.1["pins"]["node_ids"], json!([a]));
+
+    // A changed target set blocks even a replay of an equal definition.
+    let matched = ticket(&hub, "matching", "blue").await?;
+    assert_conflict(after_mutation(&hub, &write, exchange(&hub, &matched)).await?);
+    assert_conflict(put(&hub, &write).await?);
+    let mut pinned = candidate.clone();
+    pinned["pinned_node_ids"] = json!([a]);
+    let pinned_write = stage_request(&pinned, &base);
+    let another = ticket(&hub, "another", "blue").await?;
+    let replay = after_mutation(&hub, &pinned_write, exchange(&hub, &another)).await?;
+    assert_eq!(replay.1["outcome"], "unchanged");
+    assert_eq!(stored(&hub).await?.len(), 1);
+    let (status, _) = hub
+        .request_admin(Method::POST, &format!("/v1/nodes/{a}/revoke"), None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_conflict(put(&hub, &pinned_write).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_expansion_stops_at_sixty_five_and_explicit_ids_still_work() -> TestResult {
+    let (hub, a) = fixture(Config::default()).await?;
+    hub.write(|conn| {
+        let mut insert = conn.prepare(
+            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, tags_json,
+                                created_at_ms, updated_at_ms)
+             SELECT ?1, ?1, history_id, ?1, '[\"blue\"]', 1, 1 FROM hub_meta",
+        )?;
+        for _ in 1..64 {
+            insert.execute(params![NodeId::new().to_string()])?;
+        }
+        bump_access_revision(conn, 1000)?;
+        Ok(())
+    })
+    .await?;
+    let mut candidate = script("first");
+    let full = plan(&hub, &candidate).await?;
+    assert_eq!(
+        full["pins"]["node_ids"]
+            .as_array()
+            .ok_or("missing ids")?
+            .len(),
+        64
+    );
+    // The compact candidate fits but the expanded definition itself does not.
+    let huge =
+        json!({"candidate":script(&"x".repeat(efferian_protocol::MAX_API_BODY_BYTES - 1024))});
+    assert!(serde_json::to_vec(&huge)?.len() < efferian_protocol::MAX_API_BODY_BYTES);
+    let (status, error) = hub.request_admin(Method::POST, PLAN, Some(huge)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["extensions"]["path"], "/candidate/definition");
+    let b = enroll(&hub, "extra", "blue").await?;
+    assert_conflict(put(&hub, &stage_request(&candidate, &full)).await?);
+    assert_conflict(
+        hub.request_admin(Method::POST, PLAN, Some(json!({"candidate":candidate})))
+            .await?,
+    );
+    candidate["pinned_node_ids"] = json!([a]);
+    let pinned = plan(&hub, &candidate).await?;
+    assert_eq!(pinned["pins"]["node_ids"], json!([a]));
+    candidate["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[b]});
+    assert_conflict(put(&hub, &stage_request(&candidate, &pinned)).await?);
+    candidate["pinned_node_ids"] = json!([b, b]);
+    assert_eq!(
+        put(&hub, &stage_request(&candidate, &pinned)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(stored(&hub).await?.is_empty());
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_after_read_validation_prevents_the_catalog_write() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let candidate = script("first");
+    let request = stage_request(&candidate, &plan(&hub, &candidate).await?);
+    let before = counts(&hub).await?;
+    let revoke = hub.write(|conn| {
+        conn.execute("UPDATE auth_tokens SET revoked_at_ms = 1000", [])?;
+        Ok(())
+    });
+    let (status, error) = after_mutation(&hub, &request, revoke).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error["code"], error_codes::UNAUTHENTICATED);
+    assert_eq!(counts(&hub).await?, before);
+    hub.shutdown().await;
+    Ok(())
+}

@@ -32,10 +32,41 @@ pub enum ValidationError {
     DefinitionLimit,
     #[error("resolved action exceeds the byte limit")]
     ActionLimit,
+    #[error("API body exceeds the byte limit")]
+    BodyLimit,
     #[error("invalid JSON encoding")]
     InvalidJson,
     #[error("the upstream discovery snapshot does not match the referenced tool")]
     MissingUpstreamTool,
     #[error(transparent)]
     Egress(#[from] SsrfError),
+}
+
+/// Input diagnostics are relative to the definition, never the substituted value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{path}: {error}")]
+pub struct ToolValidationError {
+    pub path: String,
+    pub error: ValidationError,
+}
+
+impl ToolValidationError {
+    pub(crate) fn new(path: impl Into<String>, error: ValidationError) -> Self {
+        Self {
+            path: path.into(),
+            error,
+        }
+    }
+
+    pub(crate) fn under(self, key: &str) -> Self {
+        Self::new(format!("/{}{}", pointer_key(key), self.path), self.error)
+    }
+}
+
+pub(crate) fn at(path: &'static str) -> impl FnOnce(ValidationError) -> ToolValidationError {
+    move |error| ToolValidationError::new(path, error)
+}
+
+pub(crate) fn pointer_key(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
 }

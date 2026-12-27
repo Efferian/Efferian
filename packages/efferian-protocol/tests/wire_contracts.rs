@@ -61,6 +61,9 @@ fn receipt() -> ExecuteResPayload {
         stdout_b64: Some(STANDARD.encode("output-marker")),
         stderr_b64: None,
         truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
         loss_reason: None,
         finished_at_ms: 100,
     }
@@ -327,9 +330,13 @@ fn bridge_checks_roster_limits_on_encode_and_decode() -> Result {
 
 #[test]
 fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
-    let active: ExecutionSummary = serde_json::from_str("{}")?;
+    let active = ExecutionSummary::default();
     assert_eq!(active.effect_may_have_occurred, None);
-    assert_eq!(json!(active), json!({}));
+    assert_eq!(
+        json!(active),
+        json!({"truncated":false, "stdout_truncated":false, "stderr_truncated":false})
+    );
+    assert!(serde_json::from_str::<ExecutionSummary>("{}").is_err());
 
     let mut receipt = receipt();
     receipt.stdout_b64 = None;
@@ -409,21 +416,12 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
         receipt.decode_and_validate_output(3).unwrap_err(),
         ValidationError::OutputLimit
     );
-    assert_eq!(
-        json!(StoredResult::managed_from_bytes(
-            &out.stdout,
-            &out.stderr,
-            None,
-            None,
-            4
-        )?),
-        json!({"kind":"managed","stdout":"�","stderr":"���"})
-    );
     for invalid in ["💣", "xxx", "xxx&", "8B==", "====", "____"] {
         let bytes = serde_json::to_vec(&json!({
             "v":2, "epoch":7, "kind":"execute_res", "payload":{
                 "execution_id":receipt.execution_id, "request_key":receipt.request_key, "state":"succeeded", "finished_at_ms":7,
-                "effect_may_have_occurred":true, "truncated":false, "stdout_b64":invalid
+                "effect_may_have_occurred":true, "truncated":false, "stdout_b64":invalid,
+                "stdout_truncated":false, "stderr_truncated":false
             }
         }))?;
         assert_eq!(
@@ -479,7 +477,8 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
         })
     };
     assert!(serde_json::from_value::<EventStreamFrame>(make_event_json(&max_code)).is_ok());
-    assert!(serde_json::from_value::<ExecutionSummary>(json!({"error_code": max_code})).is_ok());
+    let summary_wire = json!(summary);
+    assert!(serde_json::from_value::<ExecutionSummary>(summary_wire.clone()).is_ok());
     for bad_code in [
         String::new(),
         "has space".to_owned(),
@@ -510,9 +509,9 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
         assert!(
             validate_terminal_summary(TerminalExecutionState::Failed, &bad_summary, false).is_err()
         );
-        assert!(
-            serde_json::from_value::<ExecutionSummary>(json!({"error_code": bad_code})).is_err()
-        );
+        let mut bad_summary_wire = summary_wire.clone();
+        bad_summary_wire["error_code"] = json!(bad_code);
+        assert!(serde_json::from_value::<ExecutionSummary>(bad_summary_wire).is_err());
         assert!(serde_json::from_value::<EventStreamFrame>(make_event_json(&bad_code)).is_err());
     }
     assert!(
@@ -542,10 +541,14 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
     receipt.error_code = None;
 
     let mut raw = vec![0; MAX_OUTPUT_BYTES as usize];
-    let stored = StoredResult::managed_from_bytes(&raw, &[], None, None, MAX_OUTPUT_BYTES)?;
+    let stored = StoredResult::TextStreams {
+        stdout: String::from_utf8(raw.clone())?,
+        stderr: String::new(),
+    };
     let encoded = STANDARD.encode(&raw);
     assert_eq!(encoded.len(), 1_398_104);
-    assert_eq!(serde_json::to_vec(&stored)?.len(), 6_291_498);
+    let overhead = r#"{"kind":"text_streams","stdout":"","stderr":""}"#.len();
+    assert_eq!(serde_json::to_vec(&stored)?.len(), raw.len() * 6 + overhead);
     receipt.stdout_b64 = Some(encoded);
     receipt.stderr_b64 = None;
     receipt.error_message = None;
@@ -557,13 +560,16 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
         raw.len()
     );
     raw.push(0);
+    receipt.stdout_b64 = Some(STANDARD.encode(&raw));
     assert_eq!(
-        StoredResult::managed_from_bytes(&raw, &[], None, None, MAX_OUTPUT_BYTES),
-        Err(ValidationError::OutputLimit)
+        receipt
+            .decode_and_validate_output(MAX_OUTPUT_BYTES)
+            .unwrap_err(),
+        ValidationError::OutputLimit
     );
     assert!(
         serde_json::from_value::<StoredResult>(
-            json!({"kind":"managed","stdout":"","stderr":"","foreign":1})
+            json!({"kind":"text_streams","stdout":"","stderr":"","foreign":1})
         )
         .is_err()
     );
@@ -572,7 +578,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
 
 #[test]
 fn upstream_results_round_trip_sdk_wire_values() -> Result {
-    let legacy = json!({"content":[{"type":"text","text":"hello"}]});
+    let text = json!({"content":[{"type":"text","text":"hello"}]});
     let complete = json!({
         "resultType":"complete", "structuredContent":null, "isError":false,
         "_meta":{"progressToken":"p1"},
@@ -583,16 +589,11 @@ fn upstream_results_round_trip_sdk_wire_values() -> Result {
         json!({"resultType":"complete","content":[],"structuredContent":{"list":[1,null]}});
     let error_flag = json!({"content":[],"isError":false});
     let empty = json!({"content":[]});
-    for sdk in [&legacy, &complete, &structured, &error_flag, &empty] {
+    for sdk in [&text, &complete, &structured, &error_flag, &empty] {
         let decoded: UpstreamMcpResult = serde_json::from_value(sdk.clone())?;
-        let stored = StoredResult::UpstreamMcp { result: decoded };
-        let round_trip: StoredResult = serde_json::from_slice(&serde_json::to_vec(&stored)?)?;
-        let back = json!(round_trip);
-        assert_eq!(back["result"], *sdk);
-        assert_eq!(
-            back["result"].get("structuredContent"),
-            sdk.get("structuredContent")
-        );
+        let back = json!(decoded);
+        assert_eq!(back, *sdk);
+        assert_eq!(back.get("structuredContent"), sdk.get("structuredContent"));
     }
     let null_only: UpstreamMcpResult =
         serde_json::from_value(json!({"structuredContent":null,"future":1}))?;
@@ -648,7 +649,7 @@ fn wire_discriminators_require_json_strings() -> Result {
 fn tagged_wire_objects_reject_positional_arrays() -> Result {
     assert!(serde_json::from_str::<EventStreamFrame>(r#"["ping"]"#).is_err());
     assert!(serde_json::from_str::<GrantEntry>(r#"["admin"]"#).is_err());
-    assert!(serde_json::from_str::<StoredResult>(r#"["managed","a","b",null,null]"#).is_err());
+    assert!(serde_json::from_str::<StoredResult>(r#"["text_streams","a","b"]"#).is_err());
     assert!(serde_json::from_str::<ArgBinding>(r#"["literal","value"]"#).is_err());
     let mut payload = json!(request());
     payload["action"] = json!(["command", "/bin/true", [], "/work", {}]);
@@ -1016,12 +1017,14 @@ fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Resu
             "error_code":"node_restarted",
             "effect_may_have_occurred":true,
             "truncated":true,
+            "stdout_truncated":false,
+            "stderr_truncated":false,
             "loss_reason":"node_restarted"
         })
     );
-    assert!(
-        serde_json::from_value::<ExecutionSummary>(json!({"error_message":"private"})).is_err()
-    );
+    let mut leaking = json!(summary);
+    leaking["error_message"] = json!("private");
+    assert!(serde_json::from_value::<ExecutionSummary>(leaking).is_err());
 
     let wire: Value = serde_json::from_slice(&encoded)?;
     for (field, invalid) in [
@@ -1043,6 +1046,9 @@ fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Resu
     }
     let pressure: ExecutionSummary = serde_json::from_value(json!({
         "effect_may_have_occurred":true,
+        "truncated":true,
+        "stdout_truncated":false,
+        "stderr_truncated":false,
         "loss_reason":"storage_pressure"
     }))?;
     assert_eq!(
@@ -1050,5 +1056,281 @@ fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Resu
         Some(ResultLossReason::StoragePressure)
     );
     assert!(validate_terminal_summary(TerminalExecutionState::Succeeded, &pressure, false).is_ok());
+    Ok(())
+}
+
+#[test]
+fn stored_results_preserve_null_and_reject_superseded_payloads() -> Result {
+    #[cfg(feature = "openapi")]
+    let schema = support::schema_validator::<StoredResult>()?;
+    for wire in [
+        json!({"kind":"text_streams", "stdout":"marker", "stderr":""}),
+        json!({"kind":"http", "body":"marker"}),
+    ] {
+        #[cfg(feature = "openapi")]
+        assert!(schema.is_valid(&wire));
+        let payload = serde_json::from_value::<StoredResult>(wire.clone())?;
+        assert!(!format!("{payload:?}").contains("marker"));
+        assert_eq!(json!(payload), wire);
+    }
+    for value in [
+        None,
+        Some(Value::Null),
+        Some(json!(0)),
+        Some(json!(false)),
+        Some(json!("marker")),
+        Some(json!([1, 2, null])),
+        Some(json!({"items":[{"sku":"marker","quantity":2}]})),
+    ] {
+        let payload = StoredResult::JsonValueAndStderr {
+            value: value.clone(),
+            stderr: "stderr-marker".to_owned(),
+        };
+        let wire = json!(payload);
+        assert_eq!(wire.get("value"), value.as_ref());
+        assert_eq!(wire["kind"], "json_value_and_stderr");
+        assert!(!format!("{payload:?}").contains("marker"));
+        #[cfg(feature = "openapi")]
+        assert!(
+            schema.is_valid(&wire),
+            "{wire:?} failed {:?}",
+            schema.validate(&wire)
+        );
+        assert_eq!(serde_json::from_value::<StoredResult>(wire)?, payload);
+    }
+    for wire in [
+        json!({"kind":"managed","stdout":"", "stderr":""}),
+        json!({"kind":"upstream_mcp","result":{"content":[]}}),
+        json!({"kind":"http","body":"", "stderr":""}),
+        json!({"kind":"json_value_and_stderr","stdout":"", "stderr":""}),
+        json!({"kind":"json_value_and_stderr","value":false}),
+        json!({"kind":"text_streams","stdout":"", "stderr":"", "exit_code":0}),
+    ] {
+        #[cfg(feature = "openapi")]
+        assert!(!schema.is_valid(&wire));
+        assert!(serde_json::from_value::<StoredResult>(wire).is_err());
+    }
+    for bad in [
+        r#"{"kind":"json_value_and_stderr","value":null,"value":null,"stderr":""}"#,
+        r#"{"kind":"json_value_and_stderr","value":[{"k":true,"k":false}],"stderr":""}"#,
+    ] {
+        assert!(serde_json::from_str::<StoredResult>(bad).is_err());
+    }
+    for depth in [64, 65] {
+        let encoded = format!(
+            r#"{{"kind":"json_value_and_stderr","value":{}null{},"stderr":""}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        assert_eq!(
+            serde_json::from_str::<StoredResult>(&encoded).is_ok(),
+            depth == 64
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn receipt_flags_are_required_and_match_the_source_of_truncation() -> Result {
+    let mut res = receipt();
+    for field in ["truncated", "stdout_truncated", "stderr_truncated"] {
+        let mut wire = json!(res);
+        wire.as_object_mut().ok_or("receipt")?.remove(field);
+        assert!(serde_json::from_value::<ExecuteResPayload>(wire).is_err());
+        let mut meta = json!(res.summary(None)?);
+        meta.as_object_mut().ok_or("summary")?.remove(field);
+        assert!(serde_json::from_value::<ExecutionSummary>(meta).is_err());
+    }
+    for stdout in [false, true] {
+        for stderr in [false, true] {
+            for truncated in [false, true] {
+                res.stdout_truncated = stdout;
+                res.stderr_truncated = stderr;
+                res.truncated = truncated;
+                assert_eq!(res.summary(None).is_ok(), truncated == (stdout || stderr));
+            }
+        }
+    }
+    res.exit_code = None;
+    res.truncated = true;
+    res.stdout_truncated = true;
+    res.stderr_truncated = false;
+    res.body_truncation_reason = Some(BodyTruncationReason::BodyLimit);
+    assert_eq!(res.summary(None), Err(ValidationError::InvalidReceipt));
+    res.http_status = Some(200);
+    for reason in [
+        BodyTruncationReason::BodyLimit,
+        BodyTruncationReason::BodyReadFailed,
+        BodyTruncationReason::DeadlineExceeded,
+        BodyTruncationReason::Cancelled,
+        BodyTruncationReason::NodeRevoked,
+    ] {
+        res.body_truncation_reason = Some(reason);
+        let frame = BridgeEnvelope {
+            epoch: 1,
+            message: BridgeMessage::ExecuteRes(res.clone()),
+        };
+        let summary = res.summary(Some(87))?;
+        assert_eq!(summary.body_truncation_reason, Some(reason));
+        assert!(summary.truncated && summary.stdout_truncated && !summary.stderr_truncated);
+        assert_eq!(
+            decode_bridge_frame(&encode_bridge_frame(&frame)?, BridgeReceiver::Hub)?,
+            frame
+        );
+    }
+    res.body_truncation_reason = None;
+    assert_eq!(res.summary(None), Err(ValidationError::InvalidReceipt));
+    res.stdout_truncated = false;
+    res.truncated = false;
+    res.body_truncation_reason = Some(BodyTruncationReason::DeadlineExceeded);
+    assert_eq!(res.summary(None), Err(ValidationError::InvalidReceipt));
+    Ok(())
+}
+
+#[test]
+fn raw_receipt_encoder_matches_wire_and_enforces_both_limits() -> Result {
+    let mut metadata = receipt();
+    assert!(encode_execute_res_frame(1, &metadata, None, None).is_err());
+    metadata.stdout_b64 = None;
+    metadata.error_message = Some("\n\"".repeat(256));
+    let large = vec![0xff; MAX_OUTPUT_BYTES as usize];
+    for (stdout, stderr) in [
+        (None, None),
+        (Some(&[][..]), Some(&[][..])),
+        (Some(&large[..1]), Some(&large[1..])),
+        (Some(&large[..2]), None),
+        (Some(&large[..3]), Some(&large[..4])),
+        (Some(&large[1..]), None),
+        (Some(&large[..]), None),
+    ] {
+        let payload = ExecuteResPayload {
+            stdout_b64: stdout.map(|s| STANDARD.encode(s)),
+            stderr_b64: stderr.map(|s| STANDARD.encode(s)),
+            ..metadata.clone()
+        };
+        let frame = BridgeEnvelope {
+            epoch: u64::MAX,
+            message: BridgeMessage::ExecuteRes(payload),
+        };
+        let actual = encode_execute_res_frame(frame.epoch, &metadata, stdout, stderr)?;
+        assert_eq!(actual, encode_bridge_frame(&frame)?);
+        assert!(actual.len() < MAX_BRIDGE_FRAME_BYTES);
+        assert_eq!(decode_bridge_frame(&actual, BridgeReceiver::Hub)?, frame);
+    }
+    assert_eq!(
+        encode_execute_res_frame(7, &metadata, Some(&large), Some(&[1])),
+        Err(BridgeCodecError::Validation(ValidationError::OutputLimit))
+    );
+    let mut oversized = json!({"v":2,"epoch":7,"kind":"execute_res","payload":metadata});
+    oversized["payload"]["stdout_b64"] = json!(STANDARD.encode(&large));
+    oversized["payload"]["stderr_b64"] = json!(STANDARD.encode([1]));
+    let encoded = serde_json::to_vec(&oversized)?;
+    assert!(encoded.len() < MAX_BRIDGE_FRAME_BYTES);
+    assert_eq!(
+        decode_bridge_frame(&encoded, BridgeReceiver::Hub),
+        Err(BridgeCodecError::Validation(ValidationError::OutputLimit))
+    );
+    metadata.truncated = true;
+    metadata.loss_reason = Some(OutputLossReason::RamCap);
+    assert_eq!(
+        encode_execute_res_frame(7, &metadata, None, Some(&[])),
+        Err(BridgeCodecError::Validation(
+            ValidationError::InvalidReceipt
+        ))
+    );
+    let mut padded = encode_execute_res_frame(7, &metadata, None, None)?;
+    padded.resize(MAX_BRIDGE_FRAME_BYTES, b' ');
+    assert!(decode_bridge_frame(&padded, BridgeReceiver::Hub).is_ok());
+    padded.push(b' ');
+    assert_eq!(
+        decode_bridge_frame(&padded, BridgeReceiver::Hub),
+        Err(BridgeCodecError::FrameTooLarge)
+    );
+    Ok(())
+}
+
+#[test]
+fn json_input_is_bounded_after_escaping_the_entire_bridge_frame() -> Result {
+    let mut req = request();
+    req.http_auth_headers.clear();
+    req.action = ResolvedAction::Command {
+        program: "worker".to_owned(),
+        cwd: "/work".to_owned(),
+        env: BTreeMap::new(),
+        io: ProcessInput::Json {
+            stdin_json: SecretString::new(r#"{"k":""}"#),
+        },
+    };
+    let mut frame = BridgeEnvelope {
+        epoch: u64::MAX,
+        message: BridgeMessage::ExecuteReq(req),
+    };
+    let overhead = encode_bridge_frame(&frame)?.len();
+    for size in [
+        MAX_BRIDGE_FRAME_BYTES - 1,
+        MAX_BRIDGE_FRAME_BYTES,
+        MAX_BRIDGE_FRAME_BYTES + 1,
+    ] {
+        let BridgeMessage::ExecuteReq(req) = &mut frame.message else {
+            return Err("wrong frame fixture".into());
+        };
+        let ResolvedAction::Command {
+            io: ProcessInput::Json { stdin_json },
+            ..
+        } = &mut req.action
+        else {
+            return Err("wrong input fixture".into());
+        };
+        // One quoted double-quote inside the input occupies four bytes on the bridge.
+        let available = size - overhead;
+        *stdin_json = SecretString::new(format!(
+            r#"{{"k":"{}{}"}}"#,
+            "\\\"".repeat(available / 4),
+            "x".repeat(available % 4)
+        ));
+        assert!(stdin_json.len() < MAX_BRIDGE_FRAME_BYTES);
+        let wire = encode_bridge_frame(&frame);
+        if size > MAX_BRIDGE_FRAME_BYTES {
+            assert_eq!(wire, Err(BridgeCodecError::FrameTooLarge));
+        } else {
+            let bytes = wire?;
+            assert_eq!(bytes.len(), size);
+            assert_eq!(decode_bridge_frame(&bytes, BridgeReceiver::Node)?, frame);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn api_encoder_enforces_the_measured_size_on_the_final_write() -> Result {
+    use serde::{Serialize, Serializer};
+    use std::cell::Cell;
+
+    struct ChangingLength(Cell<bool>);
+    impl Serialize for ChangingLength {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let shorten = self.0.get();
+            self.0.set(!shorten);
+            serializer.serialize_str(if shorten { "" } else { "x" })
+        }
+    }
+    for initial in [false, true] {
+        assert_eq!(
+            encode_api_body(&ChangingLength(Cell::new(initial))),
+            Err(ValidationError::InvalidJson)
+        );
+    }
+    for len in [
+        MAX_API_BODY_BYTES - 1,
+        MAX_API_BODY_BYTES,
+        MAX_API_BODY_BYTES + 1,
+    ] {
+        let wire = encode_api_body(&"x".repeat(len - 2));
+        if len <= MAX_API_BODY_BYTES {
+            assert_eq!(wire?.len(), len);
+        } else {
+            assert_eq!(wire, Err(ValidationError::BodyLimit));
+        }
+    }
     Ok(())
 }

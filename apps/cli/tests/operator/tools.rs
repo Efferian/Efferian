@@ -1,0 +1,843 @@
+use std::process::Stdio;
+
+use efferian_protocol::{
+    AccountId, ExecutionId, HistoryId, MAX_API_BODY_BYTES, RequestId, ToolId, canonical_json_sha256,
+};
+
+use super::*;
+
+const CODE: &str = "print('private-program-marker')\r\n";
+const INPUT: &str = "private-example-marker";
+
+struct Files {
+    hub: Harness,
+    node: NodeId,
+}
+
+impl Files {
+    fn new(slugs: &[&str]) -> TestResult<Self> {
+        let f = Self {
+            hub: Harness::new()?,
+            node: NodeId::new(),
+        };
+        for name in ["inputs", "review", "staged"] {
+            fs::create_dir(f.hub.directory.join(name))?;
+        }
+        let operations: Vec<_> = slugs.iter().map(|slug| format!("{slug}.yaml")).collect();
+        f.write("inputs/deploy.yaml", &json!({
+            "operations": operations, "node_ids": [f.node],
+            "bindings": {"work":"/srv/worker", "python":"/bin/python3", "reader":"report-reader"},
+        }))?;
+        for slug in slugs {
+            f.write(
+                &format!("inputs/{slug}.yaml"),
+                &json!({
+                    "name":slug, "description":"Summary", "input":"schema.json",
+                    "example":format!("{slug}.json"), "runtime_ms":1000, "max_output_bytes":4096,
+                    "script":{"interpreter":"python","file":"script.py","cwd":"work","io":"json"}
+                }),
+            )?;
+            f.write(
+                &format!("inputs/{slug}.json"),
+                &json!({"object":{"value":INPUT}}),
+            )?;
+        }
+        fs::write(f.path("inputs/script.py"), CODE)?;
+        f.write("inputs/schema.json", &json!({"type":"object"}))?;
+        Ok(f)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.hub.directory.join(name).display().to_string()
+    }
+
+    fn write(&self, name: &str, value: &Value) -> TestResult {
+        fs::write(self.path(name), serde_json::to_vec(value)?)?;
+        Ok(())
+    }
+
+    fn read(&self, name: &str) -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(self.path(name))?)?)
+    }
+
+    fn run(
+        &self,
+        args: &[&str],
+        mut handler: impl FnMut(&Request) -> TestResult<Reply> + Send + 'static,
+    ) -> TestResult<(Output, Vec<Request>)> {
+        let hub = self.hub.hub_id;
+        let history = self.hub.history_id;
+        let admin = identity(PrincipalKind::Admin, self.hub.principal_id, "admin");
+        self.hub.respond(args, &[], Stdio::piped(), move |request| {
+            match request.url.path() {
+                "/v1/info" => Reply::info(hub, history),
+                "/v1/me" => Reply::json("200 OK", &admin),
+                _ => handler(request),
+            }
+        })
+    }
+
+    fn plan(&self) -> TestResult<Value> {
+        let node = self.node;
+        let (output, requests) = self.run(
+            &[
+                "plan",
+                "-f",
+                &self.path("inputs/deploy.yaml"),
+                "--out",
+                &self.path("review/plan.json"),
+                "-o",
+                "json",
+            ],
+            move |request| plan_reply(request, &[node], None),
+        )?;
+        require_success(&output)?;
+        assert_eq!(requests[0].url.path(), "/v1/info");
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .all(|r| r.url.path().ends_with("/plan"))
+        );
+        self.verify_report(&output, "review/plan.json")
+    }
+
+    fn stage(
+        &self,
+        handler: impl FnMut(&Request) -> TestResult<Reply> + Send + 'static,
+    ) -> TestResult<(Output, Vec<Request>)> {
+        self.run(
+            &[
+                "stage",
+                "-f",
+                &self.path("inputs/deploy.yaml"),
+                "--plan",
+                &self.path("review/plan.json"),
+                "--out",
+                &self.path("staged/ready.json"),
+                "-o",
+                "json",
+            ],
+            handler,
+        )
+    }
+
+    fn prepare(&self) -> TestResult<Value> {
+        self.plan()?;
+        let node = self.node;
+        let (output, _) = self.stage(move |request| {
+            if request.method == "PUT" {
+                put_reply(request, ToolId::new(), "created")
+            } else {
+                plan_reply(request, &[node], None)
+            }
+        })?;
+        require_success(&output)?;
+        self.verify_report(&output, "staged/ready.json")
+    }
+
+    fn verify_report(&self, output: &Output, name: &str) -> TestResult<Value> {
+        let document = self.read(name)?;
+        assert_eq!(output_json(output)?, document);
+        assert_eq!(mode(Path::new(&self.path(name)))?, 0o600);
+        assert_eq!(document["deployment"], "../inputs/deploy.yaml");
+        assert_eq!(document["contract_version"], 2);
+        assert_eq!(document["hub_id"], json!(self.hub.hub_id));
+        assert_eq!(document["history_id"], json!(self.hub.history_id));
+        assert!(!document.to_string().contains("private-"));
+        assert!(!stderr(output).contains("private-"));
+        Ok(document)
+    }
+
+    fn test(
+        &self,
+        node: NodeId,
+        handler: impl FnMut(&Request) -> TestResult<Reply> + Send + 'static,
+    ) -> TestResult<(Output, Vec<Request>)> {
+        self.run(
+            &[
+                "test",
+                "-f",
+                &self.path("staged/ready.json"),
+                "--tool",
+                "summary",
+                "--node",
+                &node.to_string(),
+                "-o",
+                "json",
+            ],
+            handler,
+        )
+    }
+}
+
+fn slug(request: &Request) -> TestResult<&str> {
+    request
+        .url
+        .path()
+        .strip_prefix("/v1/tools/")
+        .map(|s| s.trim_end_matches("/plan").trim_end_matches("/test"))
+        .ok_or_else(|| "expected a tool operation".into())
+}
+
+fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> TestResult<Value> {
+    let candidate = &request.json()?["candidate"];
+    let mut definition = candidate["definition"].clone();
+    definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":nodes});
+    let expected = match existing {
+        None => json!({"kind":"absent"}),
+        Some(id) => json!({"kind":"existing","tool_id":id,"last_version":1}),
+    };
+    let mut pins = json!({"node_ids":nodes});
+    if let Some(account) = candidate.get("account") {
+        pins["account"] = account.clone();
+    }
+    Ok(json!({
+        "slug":slug(request)?, "expected":expected, "pins":pins,
+        "change": if existing.is_some() {"unchanged"} else {"created"},
+        "proposed_version":1, "definition_digest":canonical_json_sha256(&definition)?,
+        "runtime_ms":1000, "max_output_bytes":4096,
+        "output_budget":{"stdout_bytes":3072,"stderr_bytes":1024},
+    }))
+}
+
+fn plan_reply(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> TestResult<Reply> {
+    Reply::json("200 OK", &plan_value(request, nodes, existing)?)
+}
+
+fn put_reply(request: &Request, tool_id: ToolId, outcome: &str) -> TestResult<Reply> {
+    let body = request.json()?;
+    let mut definition = body["candidate"]["definition"].clone();
+    definition["spec"]["target_selector"] =
+        json!({"kind":"fixed","node_ids":body["pins"]["node_ids"]});
+    Reply::json(
+        if outcome == "created" {
+            "201 Created"
+        } else {
+            "200 OK"
+        },
+        &json!({
+            "outcome":outcome,"slug":slug(request)?,"tool_id":tool_id,"tool_version":1,
+            "definition_digest":canonical_json_sha256(&definition)?, "pins":body["pins"],
+        }),
+    )
+}
+
+#[test]
+fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot() -> TestResult {
+    let f = Files::new(&["summary", "second"])?;
+    let plan = f.plan()?;
+    assert_eq!(plan["kind"], "plan");
+    assert_eq!(plan["entries"][0]["proposed_version"], 1);
+    assert_eq!(plan["entries"][0]["summary"]["stdout_bytes"], 3072);
+    assert_eq!(
+        plan["entries"][0]["summary"]["action"]["code_digest"],
+        canonical_json_sha256(&json!(CODE))?
+    );
+    let node = f.node;
+    let first = ToolId::new();
+    let second = ToolId::new();
+    let code = f.path("inputs/script.py");
+    let (output, requests) =
+        f.stage(
+            move |request| match (request.method.as_str(), slug(request)?) {
+                ("POST", "summary") => {
+                    let code = code.clone();
+                    Ok(plan_reply(request, &[node], None)?
+                        .before_write(move || fs::write(code, "changed during planning")))
+                }
+                ("POST", "second") => plan_reply(request, &[node], None),
+                ("PUT", "summary") => put_reply(request, first, "created"),
+                ("PUT", "second") => Ok(put_reply(request, second, "created")?.interrupted()),
+                _ => Err("unexpected route".into()),
+            },
+        )?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(&first.to_string()));
+    assert!(stderr(&output).contains("position 2 (second)"));
+    assert!(!stderr(&output).contains("private-"));
+    assert_eq!(fs::read_dir(f.path("staged"))?.count(), 0);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "POST", "POST", "PUT", "PUT"]
+    );
+    for r in &requests[1..] {
+        assert_eq!(r.json()?["candidate"]["definition"]["spec"]["code"], CODE);
+    }
+
+    let (output, requests) = f.stage(|_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert!(stderr(&output).contains("deployment changed"));
+    fs::write(f.path("inputs/script.py"), CODE)?;
+    let (output, requests) = f.stage(move |request| {
+        let id = if slug(request)? == "summary" {
+            first
+        } else {
+            second
+        };
+        if request.method == "PUT" {
+            put_reply(request, id, "unchanged")
+        } else {
+            plan_reply(request, &[node], Some(id))
+        }
+    })?;
+    require_success(&output)?;
+    let prepared = f.verify_report(&output, "staged/ready.json")?;
+    assert_eq!(prepared["kind"], "prepared");
+    assert_eq!(prepared["entries"][0]["tool_id"], json!(first));
+    assert_eq!(prepared["entries"][1]["tool_id"], json!(second));
+    assert_eq!(prepared["entries"][1]["tool_version"], 1);
+    assert!(prepared["entries"][1].get("expected").is_none());
+    assert_eq!(requests.len(), 5);
+    for r in &requests[3..] {
+        assert_eq!(r.json()?["expected"], json!({"kind":"absent"}));
+        assert_eq!(r.json()?["pins"], json!({"node_ids":[node]}));
+    }
+    let (output, requests) = f.stage(|_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert!(stderr(&output).contains("already exists"));
+    assert_eq!(f.read("staged/ready.json")?, prepared);
+    Ok(())
+}
+
+#[test]
+fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
+    let f = Files::new(&["summary", "other"])?;
+    let document = f.prepare()?;
+    let (output, requests) = f.test(NodeId::new(), |_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    let other = Files::new(&["summary"])?;
+    fs::write(other.path("inputs/script.py"), "different program")?;
+    let foreign = other.prepare()?;
+    for (pointer, replacement) in [
+        ("/kind", json!("plan")),
+        ("/kind", json!({"prepared":null})),
+        ("/contract_version", json!(1)),
+        ("/hub_id", json!(HubId::new())),
+        ("/history_id", json!(HistoryId::new())),
+        ("/entries/0", foreign["entries"][0].clone()),
+        ("/entries/0/pins/node_ids", json!([f.node, NodeId::new()])),
+        ("/entries/0/tool_version", json!(0)),
+        ("/entries/0/definition_digest", json!("a".repeat(64))),
+        ("/entries/1/slug", json!("summary")),
+        ("/entries/1/example_digest", json!("b".repeat(64))),
+        ("/entries/0/summary/action/cwd", json!("/srv/other")),
+        ("/entries", json!([document["entries"][0]])),
+        (
+            "/entries",
+            json!([document["entries"][1], document["entries"][0]]),
+        ),
+    ] {
+        let mut bad = document.clone();
+        *bad.pointer_mut(pointer).ok_or("missing field")? = replacement;
+        f.write("staged/ready.json", &bad)?;
+        let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
+        assert!(!output.status.success(), "{pointer}");
+        assert!(requests.is_empty(), "{pointer}");
+        assert!(!stderr(&output).contains(INPUT));
+    }
+    for (field, value) in [("account", Value::Null), ("other", json!(1))] {
+        let mut bad = document.clone();
+        bad["entries"][0][field] = value;
+        f.write("staged/ready.json", &bad)?;
+        let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
+    }
+    f.write("staged/ready.json", &document)?;
+    for (path, replacement) in [
+        ("inputs/script.py", "updated code"),
+        ("inputs/summary.json", "{}"),
+        ("inputs/other.json", "{}"),
+    ] {
+        let original = fs::read(f.path(path))?;
+        fs::write(f.path(path), replacement)?;
+        let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
+        assert!(!output.status.success(), "{path}");
+        assert!(requests.is_empty());
+        fs::write(f.path(path), original)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_material() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let account_id = AccountId::new();
+    let secret = json!({"kind":"secret_kv","entries":{"token":"confidential-account-value"}});
+    f.write("key.json", &secret)?;
+    let source = format!("file:{}", f.path("key.json"));
+    let base = [
+        "account",
+        "put",
+        "reader",
+        "--secret-from",
+        &source,
+        "-o",
+        "json",
+    ];
+    let id = account_id.to_string();
+    for invalid in [
+        vec![],
+        vec!["--shared", "--account-id", id.as_str()],
+        vec!["--shared", "--secret-version", "1"],
+    ] {
+        let (output, requests) = f.hub.run(&[base.as_slice(), &invalid].concat(), vec![])?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
+    }
+    for (flags, kind, expected) in [
+        (vec!["--shared"], "created", json!({"kind":"absent"})),
+        (
+            vec![
+                "--shared",
+                "--account-id",
+                id.as_str(),
+                "--secret-version",
+                "1",
+            ],
+            "unchanged",
+            json!({"kind":"existing","account_id":account_id,"secret_version":1}),
+        ),
+    ] {
+        let account = json!({
+            "slug":"reader", "account_id":account_id, "kind":"secret_kv", "secret_version":1,
+            "available":true,
+        });
+        let (output, requests) = f.hub.run(
+            &[base.as_slice(), &flags].concat(),
+            vec![
+                f.hub.info()?,
+                Reply::json(
+                    if kind == "created" {
+                        "201 Created"
+                    } else {
+                        "200 OK"
+                    },
+                    &json!({"outcome":kind,"account":account}),
+                )?,
+            ],
+        )?;
+        require_success(&output)?;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].query()["visibility"], "shared");
+        assert_eq!(
+            requests[1].json()?,
+            json!({"expected":expected,"secret":secret})
+        );
+        assert_eq!(output_json(&output)?["account"], account);
+        assert!(!stderr(&output).contains("confidential-account-value"));
+    }
+    for bytes in [
+        r#"{"kind":"secret_kv","entries":{"a":"confidential-account-value","a":"same"}}"#
+            .to_owned(),
+        r#"{"kind":"secret_kv","entries":{"a":"confidential-account-value"},"extra":2}"#.to_owned(),
+        format!("{secret}{}", " ".repeat(MAX_API_BODY_BYTES)),
+    ] {
+        fs::write(f.path("key.json"), bytes)?;
+        let (output, requests) = f
+            .hub
+            .run(&[base.as_slice(), &["--shared"]].concat(), vec![])?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
+        assert!(!stderr(&output).contains("confidential-account-value"));
+        assert!(output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
+    let f = Files::new(&["summary", "other"])?;
+    for path in ["inputs/summary.yaml", "inputs/other.yaml"] {
+        let mut op = f.read(path)?;
+        op["account"] = json!("reader");
+        op["env"] = json!({"REPORT_TOKEN":{"kind":"secret","key":"token"}});
+        f.write(path, &op)?;
+    }
+    let id = AccountId::new();
+    let node = f.node;
+    let metadata = |account_id: AccountId, version: u64| {
+        Reply::json(
+            "200 OK",
+            &json!({
+                "slug":"report-reader", "account_id":account_id, "kind":"secret_kv",
+                "secret_version":version, "available":true,
+            }),
+        )
+    };
+    let handler = move |request: &Request| match request.url.path() {
+        "/v1/accounts/report-reader" => metadata(id, 1),
+        "/v1/tools/summary/plan" | "/v1/tools/other/plan" => plan_reply(request, &[node], None),
+        "/v1/tools/summary" | "/v1/tools/other" => put_reply(request, ToolId::new(), "created"),
+        _ => Err("unexpected route".into()),
+    };
+    let (output, requests) = f.run(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        handler,
+    )?;
+    require_success(&output)?;
+    assert_eq!(requests.len(), 4);
+    for request in &requests[2..] {
+        let candidate = &request.json()?["candidate"];
+        assert_eq!(candidate["account"]["account_id"], json!(id));
+        assert_eq!(candidate["definition"]["spec"]["account_id"], json!(id));
+    }
+    let (output, _) = f.stage(handler)?;
+    require_success(&output)?;
+    let doc = f.verify_report(&output, "staged/ready.json")?;
+    assert_eq!(doc["entries"][0]["pins"]["account"]["secret_version"], 1);
+    for (account_id, version) in [(id, 2), (AccountId::new(), 1)] {
+        let (output, requests) = f.test(node, move |_| metadata(account_id, version))?;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("prepared account changed"));
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method == "GET"));
+    }
+    Ok(())
+}
+
+#[test]
+fn expanded_tag_size_and_late_validation_errors_block_the_entire_batch() -> TestResult {
+    let f = Files::new(&["first", "summary"])?;
+    let mut deployment = f.read("inputs/deploy.yaml")?;
+    deployment
+        .as_object_mut()
+        .ok_or("deployment")?
+        .remove("node_ids");
+    f.write("inputs/deploy.yaml", &deployment)?;
+    for name in ["first", "summary"] {
+        let path = format!("inputs/{name}.yaml");
+        let mut op = f.read(&path)?;
+        op["selector"] = json!({"kind":"tag","tag":"workers"});
+        f.write(&path, &op)?;
+    }
+    f.write(
+        "inputs/summary.json",
+        &json!({"input":"x".repeat(MAX_API_BODY_BYTES - 1200)}),
+    )?;
+    let mut nodes: Vec<_> = (0..64).map(|_| NodeId::new()).collect();
+    nodes.sort();
+    let expanded = nodes.clone();
+    let (output, requests) = f.run(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| plan_reply(request, &expanded, None),
+    )?;
+    require_success(&output)?;
+    let last = requests.last().ok_or("plan")?.json()?;
+    assert!(serde_json::to_vec(&last)?.len() <= MAX_API_BODY_BYTES);
+    let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":nodes}});
+    assert!(serde_json::to_vec(&put)?.len() > MAX_API_BODY_BYTES);
+    let (output, requests) = f.stage(move |request| plan_reply(request, &nodes, None))?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("summary: stage request exceeds"));
+    assert_eq!(requests.len(), 3);
+    assert!(!requests.iter().any(|request| request.method == "PUT"));
+    assert_eq!(fs::read_dir(f.path("staged"))?.count(), 0);
+    Ok(())
+}
+
+fn execution(
+    request: &Request,
+    id: ExecutionId,
+    state: &str,
+    access: &str,
+    payload: Option<Value>,
+) -> TestResult<Reply> {
+    let mut body = request.json()?;
+    let fields = body.as_object_mut().ok_or("test request")?;
+    fields.remove("arguments");
+    fields.remove("wait_ms");
+    fields.insert("origin_history_id".to_owned(), fields["history_id"].clone());
+    let active = state == "accepted";
+    fields.extend(serde_json::from_value::<serde_json::Map<String, Value>>(
+        json!({
+            "execution_id":id, "invoke_kind":"tool_test", "public_name":"summary",
+            "runtime_ms":1000, "max_output_bytes":4096,
+            "output_budget":{"stdout_bytes":3072,"stderr_bytes":1024},
+            "revision":1,"state":state,"access":access,"preview_truncated":false,
+            "summary":{"truncated":false,"stdout_truncated":false,"stderr_truncated":false},
+        }),
+    )?);
+    if !active {
+        body["summary"]["exit_code"] = json!(0);
+        body["summary"]["effect_may_have_occurred"] = json!(true);
+        body["effect_may_have_occurred"] = json!(true);
+    }
+    if state == "failed" {
+        body["error_code"] = json!("invalid_output");
+        body["summary"]["error_code"] = json!("invalid_output");
+    }
+    if access == "lost" {
+        body["summary"]["loss_reason"] = json!("ram_cap");
+        body["summary"]["truncated"] = json!(true);
+    }
+    if let Some(payload) = payload {
+        body["payload"] = payload;
+    }
+    Reply::json(if active { "202 Accepted" } else { "200 OK" }, &body)
+}
+
+#[test]
+fn explicit_test_sends_one_exact_example_and_distinguishes_null_from_absence() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let document = f.prepare()?;
+    let entry = &document["entries"][0];
+    let mut ids = std::collections::BTreeSet::new();
+    for (state, access, value, succeeds) in [
+        ("succeeded", "available", Some(Value::Null), true),
+        ("succeeded", "available", Some(json!(false)), true),
+        ("succeeded", "available", None, false),
+        ("succeeded", "none", None, false),
+        ("succeeded", "lost", None, false),
+        ("failed", "available", None, false),
+        ("accepted", "none", None, false),
+    ] {
+        let id = ExecutionId::new();
+        let mut payload = json!({"kind":"json_value_and_stderr","stderr":""});
+        if let Some(value) = value {
+            payload["value"] = value;
+        }
+        let (output, requests) = f.test(f.node, move |request| {
+            execution(
+                request,
+                id,
+                state,
+                access,
+                (access == "available").then(|| payload.clone()),
+            )
+        })?;
+        assert_eq!(output.status.success(), succeeds, "{}", stderr(&output));
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url.path(), "/v1/info");
+        assert_eq!(requests[1].url.path(), "/v1/me");
+        assert_eq!(requests[2].url.path(), "/v1/tools/summary/test");
+        assert_eq!(requests[2].method, "POST");
+        let body = requests[2].json()?;
+        assert!(ids.insert(serde_json::from_value::<RequestId>(
+            body["request_id"].clone()
+        )?));
+        assert_eq!(body["caller_principal_id"], json!(f.hub.principal_id));
+        assert_eq!(body["arguments"], json!({"object":{"value":INPUT}}));
+        assert_eq!(body["node_id"], json!(f.node));
+        assert_eq!(body["wait_ms"], 15000);
+        for key in ["tool_id", "tool_version", "definition_digest"] {
+            assert_eq!(body[key], entry[key]);
+        }
+        assert!(body.get("definition").is_none());
+        if state == "succeeded" && access == "available" && !succeeds {
+            // An available JSON success without a value violates the SDK contract.
+            assert!(output.stdout.is_empty());
+            assert!(stderr(&output).contains(body["request_id"].as_str().ok_or("request ID")?));
+            assert!(stderr(&output).contains("does not match"));
+            continue;
+        }
+        let reply = output_json(&output)?;
+        assert_eq!(reply["execution_id"], json!(id));
+        assert_eq!(reply["state"], state);
+        assert_eq!(reply["access"], access);
+        assert!(!reply.to_string().contains(INPUT));
+        if succeeds {
+            assert!(reply["payload"].get("value").is_some());
+        }
+        if state == "accepted" {
+            assert!(stderr(&output).contains(&format!("execution get {id} --sensitive")));
+        }
+    }
+
+    let (output, requests) = f.test(f.node, |request| {
+        Ok(execution(request, ExecutionId::new(), "accepted", "none", None)?.interrupted())
+    })?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 3);
+    assert!(
+        stderr(&output).contains(
+            requests[2].json()?["request_id"]
+                .as_str()
+                .ok_or("request ID")?
+        )
+    );
+    assert!(!stderr(&output).contains(INPUT));
+    Ok(())
+}
+
+#[test]
+fn example_test_size_is_checked_before_the_first_write_even_if_every_put_fits() -> TestResult {
+    for over in [0, 1] {
+        let f = Files::new(&["first", "summary"])?;
+        f.write(
+            "inputs/deploy.yaml",
+            &json!({
+                "operations":["first.yaml","summary.yaml"],
+                "bindings":{"work":"/srv/worker","python":"/bin/python3","program":"x"}
+            }),
+        )?;
+        for name in ["first", "summary"] {
+            let path = format!("inputs/{name}.yaml");
+            let mut op = f.read(&path)?;
+            op.as_object_mut().ok_or("operation")?.remove("script");
+            op["command"] = json!({"program":"program","cwd":"work","io":"json"});
+            op["selector"] = json!({"kind":"tag","tag":"workers"});
+            f.write(&path, &op)?;
+        }
+        let size_probe = json!({
+            "hub_id":f.hub.hub_id,"history_id":f.hub.history_id,"caller_principal_id":f.hub.principal_id,
+            "request_id":RequestId::new(),"tool_id":ToolId::new(),"tool_version":u64::MAX,
+            "definition_digest":"0".repeat(64),"node_id":f.node,"arguments":{"x":""},"wait_ms":15000
+        });
+        let length = MAX_API_BODY_BYTES - serde_json::to_vec(&size_probe)?.len() + over;
+        f.write("inputs/summary.json", &json!({"x":"x".repeat(length)}))?;
+        f.plan()?;
+        let node = f.node;
+        let (output, requests) = f.stage(move |request| {
+            if request.method == "PUT" {
+                put_reply(request, ToolId::new(), "created")
+            } else {
+                plan_reply(request, &[node], None)
+            }
+        })?;
+        let last = requests[2].json()?;
+        let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":[node]}});
+        assert!(serde_json::to_vec(&put)?.len() <= MAX_API_BODY_BYTES);
+        if over == 0 {
+            require_success(&output)?;
+            assert_eq!(requests.iter().filter(|r| r.method == "PUT").count(), 2);
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                stderr(&output).contains("summary: test request exceeds"),
+                "{}",
+                stderr(&output)
+            );
+            assert_eq!(requests.len(), 3);
+            assert!(!requests.iter().any(|request| request.method == "PUT"));
+            assert_eq!(fs::read_dir(f.path("staged"))?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_existing_tool_cannot_be_substituted_during_stage_or_while_replanning() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let node = f.node;
+    let original = ToolId::new();
+    let (output, _) = f.run(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| plan_reply(request, &[node], Some(original)),
+    )?;
+    require_success(&output)?;
+    for (substitute_in_plan, corrupt_digest) in [(true, false), (false, true), (false, false)] {
+        let (output, requests) = f.stage(move |request| {
+            if request.method == "PUT" {
+                put_reply(request, ToolId::new(), "unchanged")
+            } else {
+                let id = if substitute_in_plan {
+                    ToolId::new()
+                } else {
+                    original
+                };
+                let mut plan = plan_value(request, &[node], Some(id))?;
+                if corrupt_digest {
+                    plan["definition_digest"] = json!("f".repeat(64));
+                }
+                Reply::json("200 OK", &plan)
+            }
+        })?;
+        assert!(!output.status.success());
+        let reached_put = requests.iter().any(|r| r.method == "PUT");
+        assert_eq!(reached_put, !(substitute_in_plan || corrupt_digest));
+        assert_eq!(fs::read_dir(f.path("staged"))?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_does_not_replace_an_output_created_during_the_last_put() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    f.plan()?;
+    let node = f.node;
+    let id = ToolId::new();
+    let destination = f.path("staged/ready.json");
+    let (output, _) = f.stage(move |request| {
+        if request.method == "PUT" {
+            let path = destination.clone();
+            Ok(put_reply(request, id, "created")?
+                .before_write(move || fs::write(path, "other file")))
+        } else {
+            plan_reply(request, &[node], None)
+        }
+    })?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(&id.to_string()));
+    assert_eq!(
+        fs::read_to_string(f.path("staged/ready.json"))?,
+        "other file"
+    );
+    assert_eq!(fs::read_dir(f.path("staged"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn execution_get_reports_failed_tests_without_treating_the_read_as_a_failure() -> TestResult {
+    let h = Harness::new()?;
+    let id = ExecutionId::new();
+    let mut detail = json!({
+        "hub_id":h.hub_id,"history_id":h.history_id,"origin_history_id":h.history_id,
+        "caller_principal_id":h.principal_id,"request_id":RequestId::new(),"execution_id":id,
+        "invoke_kind":"tool_test","tool_id":ToolId::new(),"tool_version":1,
+        "definition_digest":"0".repeat(64),"public_name":"summary","node_id":NodeId::new(),
+        "runtime_ms":1000,"max_output_bytes":4096,
+        "output_budget":{"stdout_bytes":3072,"stderr_bytes":1024},
+        "revision":2,"state":"failed","error_code":"invalid_output",
+        "effect_may_have_occurred":true,"access":"withheld","preview_truncated":false,
+        "summary":{"truncated":false,"stdout_truncated":false,"stderr_truncated":false,
+            "exit_code":0,"error_code":"invalid_output","effect_may_have_occurred":true},
+    });
+    let text_id = id.to_string();
+    for sensitive in [false, true] {
+        let mut args = vec!["execution", "get", text_id.as_str(), "-o", "json"];
+        if sensitive {
+            args.push("--sensitive");
+            detail["access"] = json!("available");
+            detail["payload"] = json!({"kind":"json_value_and_stderr","stderr":"diagnostic"});
+        }
+        let (output, requests) = h.run(&args, vec![h.info()?, Reply::json("200 OK", &detail)?])?;
+        require_success(&output)?;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].query()["sensitive"], sensitive.to_string());
+        assert_eq!(output_json(&output)?, detail);
+    }
+    Ok(())
+}

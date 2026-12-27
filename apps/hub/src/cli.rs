@@ -14,7 +14,10 @@ use crate::http::{self, AppState};
 use crate::http_transport;
 use crate::node_bridge::LiveNodeBridge;
 use crate::operations;
-use crate::storage::{OpenMode, ShutdownReport, StorageClock, StorageRuntime, SystemStorageClock};
+use crate::storage::{
+    OpenMode, ShutdownReport, StorageClock, StorageError, StorageRuntime, SystemStorageClock,
+    WriteError, WriteTxError,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Run and administer an Efferian Hub")]
@@ -305,6 +308,7 @@ async fn serve_running(
         _ = interrupt.recv() => (true, None),
         _ = terminate.recv() => (true, None),
         result = &mut server => (true, Some(result)),
+        () = sweep_deadlines(&app), if app.storage.hub_mode() == HubMode::Live => (false, None),
     };
     app.stop();
     app.bridge.begin_shutdown();
@@ -325,6 +329,46 @@ async fn serve_running(
     server_result?;
     cleanup_result?;
     Ok(())
+}
+
+// The first tick handles missed deadlines after a restart. Each chunk returns
+// the writer to its normal scheduling loop, even with a large overdue backlog.
+async fn sweep_deadlines(app: &AppState) {
+    const BATCH: usize = 32;
+    let mut timer = tokio::time::interval(Duration::from_secs(10));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        while app.storage.has_active_executions() {
+            let stopping = app.shutdown_receiver();
+            let result = app
+                .storage
+                .execute_work(0, move |tx| {
+                    if *stopping.borrow() {
+                        return Ok(0);
+                    }
+                    tx.expire_deadlines(BATCH)
+                        .map_err(WriteTxError::<std::convert::Infallible>::from)
+                })
+                .await;
+            match result {
+                Ok(BATCH) => {}
+                Ok(_) => break,
+                Err(WriteError::Storage(
+                    StorageError::ActorStopped | StorageError::ShuttingDown,
+                )) => return,
+                // A short burst filling the work lane should not cost another
+                // entire ten-second interval. Keep the priority lane free.
+                Err(WriteError::Storage(StorageError::Overloaded)) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not settle expired executions");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn drain_bridge(app: &AppState, writer_healthy: bool) -> CommandResult {

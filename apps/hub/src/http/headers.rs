@@ -113,7 +113,11 @@ pub(super) fn is_mutation(method: &Method) -> bool {
 }
 
 pub(super) fn requires_pins(method: &Method, path: &str) -> bool {
-    is_mutation(method) || (*method == Method::GET && path == BRIDGE_PATH)
+    is_mutation(method)
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && (path == BRIDGE_PATH
+                || path.starts_with("/v1/accounts/")
+                || path.starts_with("/v1/executions/")))
 }
 
 fn verify_contract(headers: &HeaderMap, required: bool) -> ApiResult<()> {
