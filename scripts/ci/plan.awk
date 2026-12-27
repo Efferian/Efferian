@@ -41,12 +41,13 @@ function visit(group, target,     i,n,children) {
 # An intact recipe can still use a different component, loader or shell.
 NR == FNR { if (/^devkit_(loader|task) /) native[$0] = 1; next }
 /^devkit_(loader|task) / && ($0 in native) { matched++ }
-!files && / :$/ { pattern = $1 }
+/^SHELL :?= \/bin\/sh$/ { shell = 1 }
+/^[.]SHELLFLAGS :?= -c$/ { shellflags = 1 }
+/^[^[:space:]]+ :$/ { pattern = $1 }
 /^# Override / { patterns[pattern] = $3 }
 /^# Skipped commands or errors$/ { suppressed = 1 }
-/^# Files$/ { files = 1 }
-/^# Finished Make data base/ { complete = 1 }
-files && /^\t/ {
+/^vpath %[.]ci-plan-end scripts$/ { complete = 1 }
+/^\t/ {
     # Compare complete commands. A trailing pipeline can hide an earlier failure.
     sub(/^[[:space:]@]+/, "")
     sub(/[[:space:]]+$/, "")
@@ -54,22 +55,23 @@ files && /^\t/ {
     recipes[target] = recipes[target] (recipes[target] ? "\n" : "") $0
     next
 }
-files && /^[.[:alnum:]_\/-]+:/ && /=/ {
+/^[.[:alnum:]_\/-]+:/ && /=/ {
     target = substr($1, 1, length($1)-1)
     if ($2 == "DEVKIT_TARGET_COMPONENT" || $2 == "devkit_loader")
         bindings[target,$2] = substr($0, length($1)+2)
     else overrides[target] = $2
     next
 }
-files && /^[.[:alnum:]_\/-]+:/ {
+/^[.[:alnum:]_\/-]+:/ {
     target = $1
     sub(/:$/, "", target)
     $1 = ""
     rules[target] = $0
 }
 END {
-    if (!files || !complete || !apps || !packages) fail("incomplete or empty Make database")
+    if (!complete || !apps || !packages) fail("incomplete or empty Make database")
     if (matched != 2) fail("expected native DevKit task bindings")
+    if (!shell || !shellflags) fail("required commands must use the default shell and flags")
     if (suppressed || ".ONESHELL" in rules || (".IGNORE" in rules && !rules[".IGNORE"]))
         fail("each required command must run and propagate its own exit status")
     n = split(apps, names)
@@ -102,7 +104,7 @@ END {
            "exec sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- sh scripts/e2e_cli_hub.sh")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)")
-    expect("test-recovery", "test-hub doctor_ssh_e2e",
+    expect("test-recovery", "ci-plan test-hub doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh hub_cli $(SSH_TEST_IMAGE)")
     expect("gate_no_internal_leaks", "",
            "sh scripts/gate_no_internal_leaks.sh\nsh scripts/test_no_internal_leaks.sh")

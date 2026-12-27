@@ -6,31 +6,30 @@ validate() {
     awk -v apps="$apps" -v packages="$packages" -f scripts/ci/plan.awk .devkit/runtime/devkit.mk -
 }
 
-# Keep Make's built-ins and pass the requested goals. Enable database output
-# after reading the project so its conditions on MAKEFLAGS don't see -p.
-# Run an empty target and keep task bindings, never the environment dump.
+# Give Make the actual goals and environment. -o marks each goal as already
+# updated, so no task runs. Enable -p only after parsing the project.
+# Read Make syntax independently of localized headings. Make prints vpath
+# after all file rules, so we can detect a truncated database in any locale.
 read_rules() {
+    local goal options=()
+    for goal in $goals; do options+=(-o "$goal" "$goal"); done
     {
         printf 'MFLAGS = %s\n' "$flags"
-        LC_ALL=C MAKECMDGOALS="$goals" make -f Makefile -f /dev/stdin ci-database "$@" <<'RULES'
-.PHONY: ci-database
+        make -f Makefile -f /dev/stdin "${options[@]}" "$@" <<'RULES'
 override MAKEFLAGS += -p
+vpath %.ci-plan-end scripts
 RULES
     } | sed -nE '
+        /^define /,/^endef$/d
         /^MFLAGS = -[[:alpha:]]*[inqt]/ { s/.*/# Skipped commands or errors/p; d; }
-        /^devkit_(loader|task) /p
-        /^# Pattern-specific Variable Values$/,/^# Directories$/ {
-            / :$/p
-            s/^# (devkit_loader|devkit_task|DEVKIT_TARGET_COMPONENT|SHELL|[.]SHELLFLAGS) .*/# Override \1/p
-        }
-        /^# Files$/,/^# Finished Make data base/ {
-            /^# Files$/p
-            /^# Finished Make data base/p
-            /^\t/ { p; d; }
-            /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task|SHELL|[.]SHELLFLAGS) / { p; d; }
-            /=/d
-            /^[.[:alnum:]_\/-]*:/p
-        }'
+        /^(devkit_loader|devkit_task|SHELL|[.]SHELLFLAGS) /p
+        /^[^[:space:]]+ :$/p
+        s/^# (devkit_loader|devkit_task|DEVKIT_TARGET_COMPONENT|SHELL|[.]SHELLFLAGS) .*/# Override \1/p
+        /^vpath %[.]ci-plan-end scripts$/p
+        /^\t/ { p; d; }
+        /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task|SHELL|[.]SHELLFLAGS) / { p; d; }
+        /=/d
+        /^[.[:alnum:]_\/-]+:/p'
 }
 
 for goals in check test build 'check test build' ci-plan ci-checks ci-applications test-recovery; do
@@ -40,6 +39,8 @@ done
 
 # Exercise Make's own representation of options, special targets and bindings.
 for option in -i -n -t '--eval=.IGNORE: test_ssh_e2e' \
+    "--eval=test: \$(filter default,\$(origin MAKECMDGOALS))" \
+    "--eval=.SHELLFLAGS = \$(if \$@,-n) -c" \
     '--eval=test/packages/%: private devkit_task := true' \
     '--eval=e2e_cli_hub: private .SHELLFLAGS := -n -c' \
     '--eval=test-%: private SHELL := /bin/true'; do
@@ -58,7 +59,8 @@ reject() {
     fi
 }
 reject 'd'
-reject '/^# Finished/d'
+reject '/^vpath /d'
+reject '/^test-recovery:/s/ ci-plan//'
 reject '/^test:/s/$/ new_required_action/'
 reject '/^ci-applications:/s/ test-hub//'
 reject '/^ci-applications:/s/$/ unknown/'

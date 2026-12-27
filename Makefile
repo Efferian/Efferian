@@ -46,7 +46,7 @@ doctor_ssh_e2e:
 test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
 	@bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)
 
-test-recovery: test-hub doctor_ssh_e2e
+test-recovery: ci-plan test-hub doctor_ssh_e2e
 	@bash scripts/ci/isolated.sh hub_cli $(SSH_TEST_IMAGE)
 endif
 
