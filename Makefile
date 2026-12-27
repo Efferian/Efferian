@@ -17,8 +17,11 @@ ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(dev
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
+# Fail during Make expansion so .IGNORE cannot silence a rejected plan.
+ci_plan = $(if $(findstring i,$(firstword -$(MAKEFLAGS))),,\
+	$(shell bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" >&2 && echo ok))
 ci-plan:
-	@bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)"
+	@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan or ignored errors))
 
 ifeq ($(strip $(value app)$(value package)),)
 check: $(gates) report_loc_stats

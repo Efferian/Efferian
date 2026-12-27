@@ -6,7 +6,10 @@ usage() {
     exit 2
 }
 
-[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([^/]+)/(default|process|openapi)/([[:alnum:]_:#]+)$ ]] || usage
+# Accept UTF-8 bytes in Rust names independently of the caller's locale.
+export LC_ALL=C
+identifier=$'a-zA-Z0-9_\200-\377'
+[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([^/]+)/(default|process|openapi)/([${identifier}:#]+)$ ]] || usage
 crate=${BASH_REMATCH[1]}
 target=${BASH_REMATCH[2]}
 feature=${BASH_REMATCH[3]}
@@ -15,7 +18,7 @@ echo "Partial run only: $TEST_CASE"
 # An integration test named lib or bin is distinct from a unit test.
 if [[ $target == lib ]]; then
     selection=(--lib)
-elif [[ $target =~ ^(bin|test):([a-zA-Z0-9_-]+)$ ]]; then
+elif [[ $target =~ ^(bin|test):([${identifier}-]+)$ ]]; then
     selection=("--${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
 else
     usage
@@ -34,12 +37,17 @@ fi
 # Use the admitted image and keep Cargo's compiler hooks and fingerprints
 # consistent with the normal tests so the focused run reuses their target.
 make doctor
-jobs=$(make --no-print-directory exec toolchain=rust network=none write=0 prepare=0 command='printenv CARGO_BUILD_JOBS')
+limits=$(make --no-print-directory exec toolchain=rust network=none write=0 prepare=0 command='printenv CARGO_BUILD_JOBS RUST_TEST_THREADS')
+if [[ ! $limits =~ ^([1-9][0-9]*)$'\n'([1-9][0-9]*)$ ]]; then
+    echo "Expected the DevKit build and test thread limits." >&2
+    exit 1
+fi
+jobs=${BASH_REMATCH[1]} threads=${BASH_REMATCH[2]}
 exec 9<.devkit/state/task.lock
 flock --exclusive --timeout 120 9
 image=$(sed -nE 's/^ *"imageId": "(sha256:[0-9a-f]{64})",$/\1/p' .devkit/state/rust-image.json)
-if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ || ! $jobs =~ ^[1-9][0-9]*$ || -L target ]]; then
-    echo "Expected a prepared Rust image, a build job count and a local target directory." >&2
+if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ || -L target ]]; then
+    echo "Expected a prepared Rust image and a local target directory." >&2
     exit 1
 fi
 cache=${DEVKIT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/docouno/devkit}
@@ -56,7 +64,7 @@ docker run --rm --init --pull never --network none --read-only --cap-drop ALL \
     -e RUSTC=/usr/local/cargo/bin/rustc -e RUSTDOC=/usr/local/cargo/bin/rustdoc \
     -e RUSTC_WRAPPER= -e RUSTC_WORKSPACE_WRAPPER= -e CARGO_NET_GIT_FETCH_WITH_CLI=false \
     -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= -e RUSTDOCFLAGS= -e CARGO_ENCODED_RUSTDOCFLAGS= \
-    -e CARGO_BUILD_JOBS="$jobs" -e RUST_TEST_THREADS="$jobs" \
+    -e CARGO_BUILD_JOBS="$jobs" -e RUST_TEST_THREADS="$threads" \
     "$image" cargo test --locked --offline -p "$crate" "${selection[@]}" -- --exact "$name" | tee "$log"
 # A test can launch itself in a child process. The final summary belongs
 # to the requested harness, even when the child also printed a result.

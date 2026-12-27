@@ -3,10 +3,12 @@ function fail(reason) {
     print "CI plan: " reason > "/dev/stderr"
     exit 1
 }
-function recipe(target, body,     key) {
+function recipe(target, body, loader,     key) {
     key = " " target " "
     if (!index(" " rules[".PHONY"] " ", key)) fail(target " must be phony")
     if (index(" " rules[".IGNORE"] " ", key)) fail(target " must propagate errors")
+    if (overrides[target] || bindings[target,"devkit_loader"] != loader)
+        fail("unexpected task binding for " target)
     if (recipes[target] != body) fail("unexpected recipe for " target " (check scripts/ci/plan.awk)")
 }
 function expect(target, list, body,     i,n,names,seen) {
@@ -28,6 +30,11 @@ function visit(group, target,     i,n,children) {
     n = split(rules[target], children)
     for (i = 1; i <= n; i++) visit(group, children[i])
 }
+# Make can keep a recipe intact while changing the loader or its component.
+NR == FNR { if (/^devkit_(loader|task) /) native[$0] = 1; next }
+/^devkit_(loader|task) / && ($0 in native) { matched++ }
+/^DEVKIT_EXEC_/ { options[$0] = 1 }
+/^# Ignore errors$/ { suppressed = 1 }
 /^# Files$/ { files = 1 }
 /^# Finished Make data base/ { complete = 1 }
 files && /^\t/ {
@@ -38,7 +45,14 @@ files && /^\t/ {
     recipes[target] = recipes[target] (recipes[target] ? "\n" : "") $0
     next
 }
-files && /^[.[:alnum:]_\/-]+:/ && !/=/ {
+files && /^[.[:alnum:]_\/-]+:/ && /=/ {
+    target = substr($1, 1, length($1)-1)
+    if ($2 == "DEVKIT_TARGET_COMPONENT" || $2 == "devkit_loader")
+        bindings[target,$2] = substr($0, length($1)+2)
+    else overrides[target] = 1
+    next
+}
+files && /^[.[:alnum:]_\/-]+:/ {
     target = $1
     sub(/:$/, "", target)
     $1 = ""
@@ -46,7 +60,8 @@ files && /^[.[:alnum:]_\/-]+:/ && !/=/ {
 }
 END {
     if (!files || !complete || !apps || !packages) fail("incomplete or empty Make database")
-    if (".ONESHELL" in rules || (".IGNORE" in rules && !rules[".IGNORE"]))
+    if (matched != 2) fail("expected the native DevKit loader and task")
+    if (suppressed || ".ONESHELL" in rules || (".IGNORE" in rules && !rules[".IGNORE"]))
         fail("each required command must propagate its own exit status")
     n = split(apps, names)
     for (i = 1; i <= n; i++) {
@@ -76,6 +91,11 @@ END {
         fail("test-hub must build the CLI first")
     expect("e2e_cli_hub", "build-hub build-cli",
            "+@$(MAKE) exec toolchain=rust network=none write=0 prepare=0 command='sh scripts/e2e_cli_hub.sh'")
+    expect("exec", "", "exec sh $(devkit_loader) exec")
+    if (goals == "exec" && (!options["DEVKIT_EXEC_COMMAND := sh scripts/e2e_cli_hub.sh"] ||
+        !options["DEVKIT_EXEC_TOOLCHAIN := rust"] || !options["DEVKIT_EXEC_NETWORK := none"] ||
+        !options["DEVKIT_EXEC_WRITE := 0"] || !options["DEVKIT_EXEC_PREPARE := 0"]))
+        fail("expected the offline CLI check")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)")
     expect("test-recovery", "test-hub doctor_ssh_e2e",
@@ -83,14 +103,18 @@ END {
     expect("gate_no_internal_leaks", "",
            "sh scripts/gate_no_internal_leaks.sh\nsh scripts/test_no_internal_leaks.sh")
     expect("report_loc_stats", "", "-@sh scripts/report_loc_stats.sh")
-    expect("ci-plan", "", "bash scripts/ci/plan.sh \"$(devkit_apps)\" \"$(devkit_packages)\"")
+    expect("ci-plan", "", "$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan or ignored errors))")
     expect("doctor_ssh_e2e", "",
            "docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }")
     n = split(checks builds app_tests lib_tests, names)
     for (i = 1; i <= n; i++) {
         action = names[i]
         sub(/[-\/].*$/, "", action)
-        recipe(names[i], "$(devkit_task) " action)
+        loader = action == "test" ? "devkit_loader := scripts/ci/test-component.sh" : ""
+        recipe(names[i], "$(devkit_task) " action, loader)
+        dir = names[i] ~ /\/packages\// ? "packages" : "apps"
+        if (bindings[names[i],"DEVKIT_TARGET_COMPONENT"] != "DEVKIT_TARGET_COMPONENT = " dir "/$*")
+            fail("wrong component for " names[i])
     }
     n = split(checks builds app_tests lib_tests gates e2e " doctor_ssh_e2e", names)
     for (i = 1; i <= n; i++) known[names[i]] = 1

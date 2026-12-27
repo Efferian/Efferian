@@ -15,7 +15,8 @@ echo "Testing $component (default features)"
 } 3>&1 | tee "$log/results" || {
     status=$?
     echo "Failed component: $component (default features)" >&2
-    awk -v package="${component#packages/}" '
+    # Match the UTF-8 bytes of Rust names even with a byte-oriented awk.
+    LC_ALL=C awk -v package="${component#packages/}" '
         BEGIN { sub(/^apps\//, "efferian-", package) }
         function hint(pkg, target, features, name) {
             if (target) print "Rerun: make rerun case=" pkg "/" target "/" features "/" name
@@ -37,7 +38,7 @@ echo "Testing $component (default features)"
             count = 0
         }
         /^failures:/ { details = 1 }
-        /^test [[:alnum:]_:#]+( - should panic)? \.\.\. FAILED$/ {
+        /^test [[:alnum:]_:#\200-\377]+( - should panic)? \.\.\. FAILED$/ {
             if (details) inner[++count] = $2
             else hint(package, outer, "default", $2)
         }
@@ -58,12 +59,12 @@ if [[ -n $suite ]]; then
     (( expected > 0 ))
 fi
 # Only count complete harnesses. Some tests re-execute a filtered child.
-awk -v component="$component" -v expected="$expected" '
+LC_ALL=C awk -v component="$component" -v expected="$expected" '
     /^devkit: Rust native test cases: [1-9][0-9]* non-ignored, [0-9]+ ignored;/ {
         rows++; discovered = $6; ignored = $8
     }
     /^test result: ok\. .* 0 filtered out;/ { passed += $4; skipped += $8 }
-    /^test [[:alnum:]_:#]+ \.\.\. ok$/ { ran[$2]++ }
+    /^test [[:alnum:]_:#\200-\377]+ \.\.\. ok$/ { ran[$2]++ }
     END {
         n = split(ENVIRON["EFFERIAN_REQUIRED_TESTS"], required)
         for (i = 1; i <= n; i++)
