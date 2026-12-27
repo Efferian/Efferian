@@ -1,4 +1,4 @@
-# Read the expanded GNU Make database. Compare actions, not command strings.
+# Check the expanded GNU Make graph and the entry points of its actions.
 function fail(reason) {
     print "CI plan: " reason > "/dev/stderr"
     exit 1
@@ -21,9 +21,17 @@ function visit(group, target,     i,n,children) {
     n = split(rules[target], children)
     for (i = 1; i <= n; i++) visit(group, children[i])
 }
+function require_command(target, command) {
+    if (!index(recipes[target], "\n" command " ")) fail(target " must run " command)
+}
 /^# Files$/ { files = 1 }
 /^# Finished Make data base/ { complete = 1 }
-/^# recipe$/ { recipes[target] = 1 }
+files && /^\t/ {
+    # Keep '-' significant. Only the informational report can ignore errors.
+    sub(/^[[:space:]@+]+/, "")
+    recipes[target] = recipes[target] "\n" $0 " "
+    next
+}
 files && /^[[:alnum:]_\/-]+:/ && !/=/ {
     target = $1
     sub(/:$/, "", target)
@@ -60,10 +68,23 @@ END {
     expect("e2e_cli_hub", "build-hub build-cli")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e")
     expect("test-recovery", "test-hub doctor_ssh_e2e")
-    # A phony rule with all its prerequisites but no recipe succeeds silently.
-    n = split(checks builds app_tests lib_tests e2e " check test build ci-checks ci-plan test-recovery doctor_ssh_e2e gate_no_internal_leaks", names)
-    for (i = 1; i <= n; i++)
-        if (!(names[i] in recipes)) fail("missing recipe for " names[i])
+    # A phony rule with all its prerequisites but no command succeeds silently.
+    n = split(checks builds app_tests lib_tests, names)
+    for (i = 1; i <= n; i++) {
+        action = names[i]
+        sub(/[-\/].*$/, "", action)
+        require_command(names[i], "$(devkit_task) " action)
+    }
+    n = split("check test build ci-checks", names)
+    for (i = 1; i <= n; i++) require_command(names[i], "$(devkit_task) snapshot")
+    require_command("gate_no_internal_leaks", "sh scripts/gate_no_internal_leaks.sh")
+    require_command("gate_no_internal_leaks", "sh scripts/test_no_internal_leaks.sh")
+    require_command("report_loc_stats", "-@sh scripts/report_loc_stats.sh")
+    require_command("ci-plan", "bash scripts/ci/plan.sh")
+    require_command("e2e_cli_hub", "$(MAKE) exec")
+    require_command("doctor_ssh_e2e", "docker image inspect")
+    require_command("test_ssh_e2e", "bash scripts/ci/isolated.sh ssh_e2e")
+    require_command("test-recovery", "bash scripts/ci/isolated.sh hub_cli")
     n = split(checks builds app_tests lib_tests gates e2e " doctor_ssh_e2e", names)
     for (i = 1; i <= n; i++) known[names[i]] = 1
     visit("full", "check")
@@ -78,5 +99,4 @@ END {
         if (visited["libs",t] && visited["apps",t] && t !~ /^build\/packages\//)
             fail("two owners for " t)
     }
-    print "CI plan covers the full Make graph"
 }

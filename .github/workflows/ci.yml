@@ -12,7 +12,7 @@ permissions:
 concurrency:
   group: >-
     ${{ github.event_name == 'pull_request' && github.run_attempt == '1'
-        && format('ci-pr-{0}', github.event.pull_request.number)
+        && format('ci-pr-{0}', github.ref)
         || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 

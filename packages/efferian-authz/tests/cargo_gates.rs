@@ -411,11 +411,10 @@ fn run_component_gate(component: &str, name: &str) -> Result {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(format!(
-            "{component} {name} gate failed ({}):\n{stdout}\n{stderr}",
-            output.status
-        )
-        .into());
+        // A returned String error escapes newlines in libtest. Keep Cargo's
+        // diagnostics intact so the failed inner case can be rerun directly.
+        eprintln!("{stdout}\n{stderr}");
+        return Err(format!("{component} {name} gate failed ({})", output.status).into());
     }
     let passed = stdout
         .lines()

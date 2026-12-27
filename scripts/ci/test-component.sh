@@ -37,7 +37,7 @@ echo "Testing $component (default features)"
             count = 0
         }
         /^failures:/ { details = 1 }
-        /^test [[:alnum:]_:]+ \.\.\. FAILED$/ {
+        /^test [[:alnum:]_:]+( - should panic)? \.\.\. FAILED$/ {
             if (details) inner[++count] = $2
             else hint(package, outer, "default", $2)
         }
@@ -86,7 +86,8 @@ if [[ ! -f $binary || ! -x $binary || $binary == *$'\n'* ]]; then
     echo "$component: missing or ambiguous $suite test executable" >&2
     exit 1
 fi
-make --no-print-directory exec app= package= component= toolchain=rust command="/workspace/$binary --ignored --list --format=terse" |
+make --no-print-directory exec app= package= component= toolchain=rust network=none write=0 prepare=0 \
+    command="/workspace/$binary --ignored --list --format=terse" |
     sed 's/: test$//' | LC_ALL=C sort | diff -u "scripts/ci/$suite.tests" -
 printf '%s %s\n' "${EFFERIAN_TEST_RUN:?}" "$binary" > "$log/path"
 mv -T -- "$log/path" ".artifacts/ci/$suite"

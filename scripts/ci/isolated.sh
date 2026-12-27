@@ -15,8 +15,14 @@ read -r run binary < ".artifacts/ci/$suite"
 
 work=$(mktemp -d .artifacts/ci/"$suite".XXXXXXXX)
 container=
+owner=
 cleanup() {
     status=$? cleanup_failed=0
+    trap '' HUP INT TERM
+    # The daemon may have created our container even if the CLI never got its ID.
+    if [[ -n $owner && ! $container =~ ^[0-9a-f]{64}$ ]]; then
+        container=$(docker container ls --all --quiet --no-trunc --filter "label=$owner") || cleanup_failed=1
+    fi
     if [[ -n $container ]]; then
         docker container rm --force "$container" >/dev/null || cleanup_failed=1
     fi
@@ -49,7 +55,9 @@ esac
 
 echo "Isolated run: $suite ($binary)"
 mapfile -t tests < "scripts/ci/$suite.tests"
-container=$(docker create "${options[@]}" "$image" "/workspace/$binary" --ignored --exact "${tests[@]}")
+owner="efferian.test=$run-${work##*/}"
+container=$(docker create --label "$owner" "${options[@]}" "$image" "/workspace/$binary" --ignored --exact "${tests[@]}")
+[[ $container =~ ^[0-9a-f]{64}$ ]] || fail "missing container ID"
 timeout --kill-after=20s 15m docker start --attach "$container" | tee "$work/output"
 sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$work/output" | LC_ALL=C sort |
     diff -u "scripts/ci/$suite.tests" -

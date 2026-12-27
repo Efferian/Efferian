@@ -62,7 +62,7 @@ test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN 
 test-hub: build-cli
 
 e2e_cli_hub: build-hub build-cli
-	+@$(MAKE) exec toolchain=rust command='sh scripts/e2e_cli_hub.sh'
+	+@$(MAKE) exec toolchain=rust network=none write=0 prepare=0 command='sh scripts/e2e_cli_hub.sh'
 
 rerun: private export TEST_CASE := $(value case)
 rerun:

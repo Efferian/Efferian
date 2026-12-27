@@ -28,7 +28,6 @@ fn openapi_contracts_pass_with_the_feature_enabled() -> Result<(), Box<dyn Error
             "--no-default-features",
             "--features",
             "openapi",
-            "--tests",
         ])
         .output()?;
     let stdout = String::from_utf8(output.stdout)?;

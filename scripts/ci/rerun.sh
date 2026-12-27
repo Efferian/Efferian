@@ -34,7 +34,7 @@ fi
 # Use the admitted image and keep Cargo's compiler hooks and fingerprints
 # consistent with the normal tests so the focused run reuses their target.
 make doctor
-jobs=$(make --no-print-directory exec toolchain=rust command='printenv CARGO_BUILD_JOBS')
+jobs=$(make --no-print-directory exec toolchain=rust network=none write=0 prepare=0 command='printenv CARGO_BUILD_JOBS')
 exec 9<.devkit/state/task.lock
 flock --exclusive --timeout 120 9
 image=$(sed -nE 's/^ *"imageId": "(sha256:[0-9a-f]{64})",$/\1/p' .devkit/state/rust-image.json)
@@ -60,7 +60,7 @@ docker run --rm --init --pull never --network none --read-only --cap-drop ALL \
     "$image" cargo test --locked --offline -p "$crate" "${selection[@]}" -- --exact "$name" | tee "$log"
 # A test can launch itself in a child process. The final summary belongs
 # to the requested harness, even when the child also printed a result.
-if ! grep -Fxq "test $name ... ok" "$log" ||
+if ! grep -Fxq -e "test $name ... ok" -e "test $name - should panic ... ok" "$log" ||
     [[ $(grep '^test result:' "$log" | tail -1) != 'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]]; then
     echo "Expected exactly one passing test for $TEST_CASE. Check the name, features and ignored cases." >&2
     exit 1
