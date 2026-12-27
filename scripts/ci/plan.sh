@@ -1,6 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 
+# GNU Make 4.4 passes project exports to $(shell ...). Inspect before any of them.
+if [[ $(grep -m1 -vE '^[[:space:]]*(#|$)' Makefile) != 'include scripts/ci/plan.mk' ]]; then
+    echo 'CI plan: include scripts/ci/plan.mk before all other Makefile directives' >&2
+    exit 1
+fi
+
+# Remove Bash's additions after exec has adjusted the shell depth.
+unset_args=()
+for name; do unset_args+=(-u "$name"); done
+
 validate() {
     awk -f scripts/ci/plan.awk .devkit/project.mk .devkit/runtime/devkit.mk -
 }
@@ -12,7 +22,7 @@ validate() {
 read_rules() {
     local goal options=()
     for goal in $goals; do options+=(-o "$goal" "$goal"); done
-    EFFERIAN_CI_INSPECT=1 make -f Makefile -f /dev/stdin "${options[@]}" "$@" <<'RULES' |
+    EFFERIAN_CI_INSPECT=1 exec env "${unset_args[@]}" make -f Makefile -f /dev/stdin "${options[@]}" "$@" <<'RULES' |
 override MAKEFLAGS += -p
 vpath %.ci-plan-end scripts
 RULES
@@ -71,3 +81,5 @@ reject '/isolated.sh ssh_e2e/s/^\t/\t-/'
 reject '/isolated.sh ssh_e2e/s/$/ 2>\&1 | tee ssh.log/'
 reject 's|sh scripts/e2e_cli_hub.sh|true|'
 reject '/sh scripts\/gate_no_internal_leaks.sh/d'
+
+echo ok

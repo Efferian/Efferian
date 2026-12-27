@@ -1,19 +1,4 @@
-ifneq ($(filter ci-% test-recovery test_ssh_e2e e2e_cli_hub rerun,$(MAKECMDGOALS)),)
-ifneq ($(strip $(value app)$(value package)$(value component)),)
-$(error CI and isolated targets do not accept component selectors)
-endif
-endif
-
-# Read each graph with the caller's environment, before project exports can
-# change what Make sees. The inspection itself must not start another one.
-ifneq ($(filter ci-% test-recovery,$(MAKECMDGOALS)),)
-ifndef EFFERIAN_CI_INSPECT
-ifneq ($(shell MAKELEVEL=$(MAKELEVEL) bash scripts/ci/plan.sh >&2 && echo ok),ok)
-$(error Invalid CI plan)
-endif
-endif
-endif
-
+include scripts/ci/plan.mk
 include .devkit/runtime/devkit.mk
 
 # Run the local test images on the Docker host's architecture, as DevKit does.
@@ -22,22 +7,13 @@ unexport DOCKER_DEFAULT_PLATFORM
 cargo_gates := gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift
 gates := gate_no_internal_leaks $(cargo_gates) gate_unsafe_and_clippy
 end_to_end := e2e_cli_hub test_ssh_e2e
-.PHONY: $(gates) report_loc_stats $(end_to_end) ci-plan ci-checks ci-applications test-recovery rerun
+.PHONY: $(gates) report_loc_stats $(end_to_end) ci-checks ci-applications test-recovery rerun
 
 # Each group runs in one Make process so shared prerequisites run only once.
 ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(devkit_packages))
 	@$(devkit_task) snapshot
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
-
-# Make finishes normalizing MFLAGS after parsing. Check only the leading
-# compact switches. The "t" in -Otarget belongs to the option's argument.
-# Force expansion even in touch mode and fail before .IGNORE can mask it.
-ci_flags = $(filter-out --% -I% -j% -l% -O%,$(firstword $(MFLAGS)))
-ci_skip = $(strip $(foreach mode,i n q t,$(findstring $(mode),$(ci_flags))))
-ci-plan:
-	+@$(if $(or $(EFFERIAN_CI_INSPECT),$(ci_skip)),$(error CI must run all commands and propagate errors))
-	@echo 'CI plan covers the full Make graph'
 
 ifeq ($(strip $(value app)$(value package)),)
 check: $(gates) report_loc_stats
