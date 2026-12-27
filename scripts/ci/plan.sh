@@ -33,8 +33,8 @@ for goals in check test build 'check test build' ci-plan ci-checks ci-applicatio
     validate <<<"$rules" || { echo "Invalid graph for make $goals" >&2; exit 1; }
 done
 
-# Exercise Make's own representation of options and pattern-specific bindings.
-for option in -i -n -t '--eval=test/packages/%: private devkit_task := true'; do
+# Exercise Make's own representation of options, special targets and bindings.
+for option in -i -n -t '--eval=.IGNORE: test_ssh_e2e' '--eval=test/packages/%: private devkit_task := true'; do
     invalid=$(read_rules "$option")
     if validate <<<"$invalid" >/dev/null 2>&1; then
         echo "CI plan accepted an invalid Make option: $option" >&2
@@ -63,6 +63,5 @@ reject '/isolated.sh ssh_e2e/s/^\t/\t# /'
 reject '/isolated.sh ssh_e2e/s/^\t/\t-/'
 reject '/isolated.sh ssh_e2e/s/$/ 2>\&1 | tee ssh.log/'
 reject 's|sh scripts/e2e_cli_hub.sh|true|'
-reject '/^# Files$/a .IGNORE: test_ssh_e2e'
 reject '/sh scripts\/gate_no_internal_leaks.sh/d'
 echo 'CI plan covers the full Make graph'

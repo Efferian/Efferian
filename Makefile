@@ -20,9 +20,9 @@ ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(dev
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
-# MFLAGS contains Make's normalized switches. Force expansion even in touch
-# mode and fail inside Make so .IGNORE cannot silence a rejected plan.
-ci_plan = $(shell bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" "$(firstword $(MFLAGS))" >&2 && echo ok)
+# Inspect rules at the calling Make's depth with its normalized switches.
+# Force expansion even in touch mode and fail before .IGNORE can mask it.
+ci_plan = $(shell MAKELEVEL=$(MAKELEVEL) bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)" "$(firstword $(MFLAGS))" >&2 && echo ok)
 ci-plan:
 	+@$(if $(filter ok,$(ci_plan)),:,$(error Invalid CI plan))
 
