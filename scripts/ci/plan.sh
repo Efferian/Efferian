@@ -6,12 +6,16 @@ validate() {
     awk -v apps="$apps" -v packages="$packages" -f scripts/ci/plan.awk .devkit/runtime/devkit.mk -
 }
 
-# Use an empty target so Make can report the real options for each goal
-# without running its recipes. Keep task bindings, never the environment dump.
+# Keep Make's built-ins and pass the requested goals. Enable database output
+# after reading the project so its conditions on MAKEFLAGS don't see -p.
+# Run an empty target and keep task bindings, never the environment dump.
 read_rules() {
     {
         printf 'MFLAGS = %s\n' "$flags"
-        LC_ALL=C make --no-print-directory -rRp --eval='.PHONY: ci-database' ci-database MAKECMDGOALS="$goals" "$@"
+        LC_ALL=C MAKECMDGOALS="$goals" make -f Makefile -f /dev/stdin ci-database "$@" <<'RULES'
+.PHONY: ci-database
+override MAKEFLAGS += -p
+RULES
     } | sed -nE '
         /^MFLAGS = -[[:alpha:]]*[inqt]/ { s/.*/# Skipped commands or errors/p; d; }
         /^devkit_(loader|task) /p
