@@ -135,7 +135,9 @@ impl PendingAckMap {
         self.entries
             .iter()
             .filter_map(|(&id, receipt)| {
-                (receipt.expires_at_ms <= now).then_some((id, receipt.backing.is_durable()))
+                receipt
+                    .is_expired(now)
+                    .then_some((id, receipt.backing.is_durable()))
             })
             .collect()
     }

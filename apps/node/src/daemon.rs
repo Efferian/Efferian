@@ -204,8 +204,9 @@ impl<'a> Runtime<'a> {
                                             .await;
                                     }
                                     Stop::Shutdown | Stop::Cancel | Stop::Running => {
-                                        drop(link);
-                                        return self.shutdown(None).await;
+                                        let channel =
+                                            window.started.then_some((link, epoch, window));
+                                        return self.shutdown(channel).await;
                                     }
                                 }
                             }
@@ -383,7 +384,7 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         if let Some(receipt) = self.pending.get(id) {
-            if receipt.result.metadata.request_key == key {
+            if receipt.result.metadata.request_key == key && !receipt.is_expired(now_ms()) {
                 window.replay(link, epoch, &receipt.result)?;
             }
             return Ok(());
@@ -719,20 +720,22 @@ impl<'a> Runtime<'a> {
     }
 
     async fn persist_acks(&mut self, window: &mut Window) -> Result<(), Error> {
-        // Keep the IDs in the window if shutdown interrupts the await.
-        // The worker still owns this batch and a flush must not queue it twice.
+        // Reserve a Store queue slot before taking metadata so cancellation
+        // (including Tokio coop yielding) before enqueueing cannot drop ACKs.
+        if !window.acknowledged.values().any(Option::is_some) {
+            return Ok(());
+        }
+        let permit = self.store.reserve().await?;
         let receipts: Vec<_> = window
             .acknowledged
             .values_mut()
             .filter_map(Option::take)
             .collect();
-        if receipts.is_empty() {
-            return Ok(());
-        }
         let committed: Vec<_> = receipts.iter().map(|r| r.execution_id).collect();
-        self.store
-            .call(move |conn| storage::acknowledge(conn, &receipts))
-            .await?;
+        let reply = permit.send(move |conn| storage::acknowledge(conn, &receipts));
+        reply
+            .await
+            .map_err(|_| Error::Invalid("Node database worker stopped"))??;
         for id in committed {
             window.acknowledged.remove(&id);
             self.pending.remove(id);

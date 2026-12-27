@@ -70,18 +70,22 @@ impl Store {
         self.queue.try_send(Box::new(operation)).is_ok()
     }
 
+    pub async fn reserve(&self) -> Result<StorePermit<'_>, Error> {
+        let permit = self
+            .queue
+            .reserve()
+            .await
+            .map_err(|_| Error::Invalid("Node database worker stopped"))?;
+        Ok(StorePermit { permit })
+    }
+
     pub async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let (reply, result) = oneshot::channel();
-        self.queue
-            .send(Box::new(move |conn| {
-                let _ = reply.send(operation(conn));
-            }))
-            .await
-            .map_err(|_| Error::Invalid("Node database worker stopped"))?;
-        result
+        self.reserve()
+            .await?
+            .send(operation)
             .await
             .map_err(|_| Error::Invalid("Node database worker stopped"))?
     }
@@ -92,6 +96,23 @@ impl Store {
             .await
             .map_err(|_| Error::Invalid("cannot join Node database worker"))?
             .map_err(|_| Error::Invalid("Node database worker panicked"))?
+    }
+}
+
+pub(crate) struct StorePermit<'a> {
+    permit: mpsc::Permit<'a, Operation>,
+}
+
+impl StorePermit<'_> {
+    pub fn send<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    ) -> oneshot::Receiver<Result<T, Error>> {
+        let (reply, result) = oneshot::channel();
+        self.permit.send(Box::new(move |conn| {
+            let _ = reply.send(operation(conn));
+        }));
+        result
     }
 }
 
