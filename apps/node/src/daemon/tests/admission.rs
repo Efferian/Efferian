@@ -747,8 +747,11 @@ async fn clean_reconnect_drains_queued_receipt_ack_before_dropping_link() -> Tes
         hub,
         executor,
     } = Fixture::start().await?;
-    let (req_a, marker_a) = reservation_request(&temp, &identity)?;
-    let (req_b, marker_b) = reservation_request(&temp, &identity)?;
+    let cwd = temp.0.join("work/cwd");
+    let marker_a = temp.0.join("work/marker-a");
+    let marker_b = temp.0.join("work/marker-b");
+    let req_a = request(identity.history_id, &cwd, &marker_a, "printf a > {path}")?;
+    let req_b = request(identity.history_id, &cwd, &marker_b, "printf b > {path}")?;
     let id_a = req_a.execution_id;
     let id_b = req_b.execution_id;
     let key_b = req_b.request_key;
@@ -805,6 +808,680 @@ async fn clean_reconnect_drains_queued_receipt_ack_before_dropping_link() -> Tes
     assert_eq!(
         store
             .call(move |conn| storage::lookup(conn, id_b, key_b, now_ms()))
+            .await?,
+        Lookup::Known
+    );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_collect_and_capacity_preserve_in_flight_terminal_receipt() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        store,
+        executor,
+        ..
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 2);
+    let terminal_exec = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let settled_exec = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let expired_at = now_ms() - storage::UNACKED_TTL_MS - 5_000;
+    let mut terminal = Completed::failure(terminal_exec, error_codes::NODE_BUSY, false);
+    terminal.metadata.finished_at_ms = expired_at;
+    let mut settled = Completed::failure(settled_exec, error_codes::NODE_SPAWN_FAILED, false);
+    settled.metadata.finished_at_ms = expired_at;
+    let t_meta = terminal.metadata.clone();
+    let s_meta = settled.metadata.clone();
+    store
+        .call(move |conn| {
+            storage::reject(conn, &t_meta)?;
+            storage::insert_running(conn, settled_exec.id, settled_exec.key, expired_at)?;
+            storage::reject_running(conn, &s_meta)?;
+            Ok(())
+        })
+        .await?;
+    let t_flight = terminal.metadata.clone();
+    let s_flight = settled.metadata.clone();
+    assert!(
+        runtime
+            .pending
+            .insert(terminal, Backing::Terminal, expired_at)
+    );
+    assert!(
+        runtime
+            .pending
+            .insert(settled, Backing::Running, expired_at)
+    );
+    runtime.pending.mark_settled(settled_exec.id);
+
+    let mut window = Window::default();
+    for (id, metadata) in [(terminal_exec.id, t_flight), (settled_exec.id, s_flight)] {
+        window.in_flight.insert(
+            id,
+            Flight {
+                frames: 1,
+                metadata,
+                durable: true,
+                sent_at: MonotonicClock::now()?,
+            },
+        );
+    }
+
+    // Run full Runtime::collect (expire_pending + storage::collect) and capacity check.
+    runtime.collect(Some(&window)).await;
+    let protected = Runtime::protected_ids(Some(&window));
+    assert!(
+        store
+            .call(move |conn| storage::has_receipt_capacity(conn, &protected))
+            .await?
+    );
+    assert!(runtime.pending.get(terminal_exec.id).is_some());
+    assert!(runtime.pending.get(settled_exec.id).is_some());
+
+    // Both protected rows must remain on disk so the ACK batch commits cleanly.
+    runtime.stage_acks(
+        &mut window,
+        ReceiptAckPayload {
+            execution_ids: vec![terminal_exec.id, settled_exec.id],
+        },
+    );
+    runtime.persist_acks(&mut window).await?;
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, terminal_exec.id, terminal_exec.key, now_ms()))
+            .await?,
+        Lookup::Known
+    );
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, settled_exec.id, settled_exec.key, now_ms()))
+            .await?,
+        Lookup::Known
+    );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_start_failures_above_rejection_limit_do_not_drop_session() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let cwd = temp.0.join("work/cwd");
+    let marker = temp.0.join("work/never");
+    let mut requests = Vec::new();
+    for _ in 0..66 {
+        let mut req = request(identity.history_id, &cwd, &marker, "true")?;
+        req.action = ResolvedAction::Command {
+            program: "/nonexistent-efferian-binary-for-burst-test".to_owned(),
+            args: vec![],
+            cwd: cwd.to_string_lossy().into_owned(),
+            env: Default::default(),
+        };
+        requests.push(req);
+    }
+    let (control, _) = watch::channel(Stop::Running);
+    // Concurrency >= 66 ensures all 66 requests are admitted (not NODE_BUSY)
+    // and settle simultaneously in `PendingAckMap` as `Backing::Settled`,
+    // exceeding REJECTION_LIMIT = 64 without disconnecting the live session.
+    let runtime = Runtime::new(&store, executor, 66);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        let mut expected = std::collections::HashSet::new();
+        for req in requests {
+            expected.insert(req.execution_id);
+            send(&mut socket, BridgeMessage::ExecuteReq(req)).await?;
+        }
+        let mut acks = 0usize;
+        let mut results = std::collections::HashSet::new();
+        let mut pending_acks = Vec::new();
+        // Wait for all 66 ExecuteAcks and the first full RECEIPT_WINDOW (3)
+        // before sending any ReceiptAck, so all 66 settle simultaneously in RAM.
+        while acks < 66 || results.len() < 3 {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteAck(_) => acks += 1,
+                BridgeMessage::ExecuteRes(res) => {
+                    assert_eq!(res.state, TerminalExecutionState::Failed);
+                    assert!(!res.effect_may_have_occurred);
+                    assert_eq!(
+                        res.error_code.as_deref(),
+                        Some(error_codes::NODE_SPAWN_FAILED)
+                    );
+                    results.insert(res.execution_id);
+                    pending_acks.push(res.execution_id);
+                }
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(
+            &mut socket,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: std::mem::take(&mut pending_acks),
+            }),
+        )
+        .await?;
+        while results.len() < 66 {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteRes(res) => {
+                    assert_eq!(res.state, TerminalExecutionState::Failed);
+                    assert!(!res.effect_may_have_occurred);
+                    assert_eq!(
+                        res.error_code.as_deref(),
+                        Some(error_codes::NODE_SPAWN_FAILED)
+                    );
+                    results.insert(res.execution_id);
+                    acknowledge(&mut socket, res.execution_id).await?;
+                }
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        assert_eq!(results, expected);
+        revoke(&mut socket).await
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_start_failure_during_syncing_does_not_skip_recovered_disk_receipt() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 4);
+    let now = now_ms();
+    // Row A has a smaller rowid than recovered disk receipt B.
+    let exec_a = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let exec_b = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let receipt_b = Completed::failure(exec_b, error_codes::NODE_BUSY, false).metadata;
+    let b_copy = receipt_b.clone();
+    store
+        .call(move |conn| {
+            storage::insert_running(conn, exec_a.id, exec_a.key, now)?;
+            storage::reject(conn, &b_copy)?;
+            Ok(())
+        })
+        .await?;
+    // Seed 3 RAM receipts so Syncing fills RECEIPT_WINDOW=3 before scanning disk.
+    let mut ram_ids = Vec::new();
+    for _ in 0..3 {
+        let exec = ExecutionIdentity {
+            id: ExecutionId::new(),
+            key: fixture_key(identity.history_id),
+        };
+        store
+            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+            .await?;
+        assert!(runtime.pending.insert(
+            Completed::new(exec, TerminalExecutionState::Succeeded, true, None),
+            Backing::Running,
+            now.saturating_add(storage::UNACKED_TTL_MS),
+        ));
+        ram_ids.push(exec.id);
+    }
+    // Register active job A whose pre-start failure completes while Syncing is in progress.
+    let trigger_a = std::sync::Arc::new(tokio::sync::Notify::new());
+    let trigger_a_task = std::sync::Arc::clone(&trigger_a);
+    let (stop_tx, _stop_rx) = watch::channel(Stop::Running);
+    let (_started_tx, started_rx) = oneshot::channel();
+    runtime.active.insert(
+        exec_a.id,
+        Active {
+            key: exec_a.key,
+            started_at_ms: now,
+            stop: stop_tx,
+            started: started_rx,
+        },
+    );
+    runtime.jobs.spawn(async move {
+        trigger_a_task.notified().await;
+        Completed::failure(exec_a, error_codes::NODE_SPAWN_FAILED, false)
+    });
+
+    let (control, _) = watch::channel(Stop::Running);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        let BridgeMessage::RosterSync(roster) = pull(&mut socket).await? else {
+            return Err("expected RosterSync".into());
+        };
+        assert_eq!(roster.pending_receipt_count, 4);
+        assert_eq!(roster.active_execution_ids, vec![exec_a.id]);
+        for _ in 0..3 {
+            let BridgeMessage::ExecuteRes(res) = pull(&mut socket).await? else {
+                return Err("expected RAM receipt".into());
+            };
+            assert!(ram_ids.contains(&res.execution_id));
+        }
+        // Let A fail pre-start and run reject_running while Syncing still has B pending.
+        trigger_a.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send(
+            &mut socket,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: ram_ids,
+            }),
+        )
+        .await?;
+        // Disk scan must skip A and deliver B before SyncComplete.
+        let BridgeMessage::ExecuteRes(got_b) = pull(&mut socket).await? else {
+            return Err("expected recovered disk receipt B before SyncComplete".into());
+        };
+        assert_eq!(got_b.execution_id, exec_b.id);
+        acknowledge(&mut socket, exec_b.id).await?;
+        assert!(matches!(
+            pull(&mut socket).await?,
+            BridgeMessage::SyncComplete(_)
+        ));
+        // After SyncComplete, A is delivered as a live completion in Ready.
+        let BridgeMessage::ExecuteRes(got_a) = pull(&mut socket).await? else {
+            return Err("expected live receipt A after SyncComplete".into());
+        };
+        assert_eq!(got_a.execution_id, exec_a.id);
+        assert_eq!(
+            got_a.error_code.as_deref(),
+            Some(error_codes::NODE_SPAWN_FAILED)
+        );
+        acknowledge(&mut socket, exec_a.id).await?;
+        revoke(&mut socket).await
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn while_offline_stops_immediately_on_fatal_even_while_reject_running_waits() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 2);
+    let now = now_ms();
+    let exec = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+        .await?;
+    let trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+    let trigger_task = std::sync::Arc::clone(&trigger);
+    let (stop_tx, _stop_rx) = watch::channel(Stop::Running);
+    let (_started_tx, started_rx) = oneshot::channel();
+    runtime.active.insert(
+        exec.id,
+        Active {
+            key: exec.key,
+            started_at_ms: now,
+            stop: stop_tx,
+            started: started_rx,
+        },
+    );
+    runtime.jobs.spawn(async move {
+        trigger_task.notified().await;
+        Completed::failure(exec, error_codes::NODE_HTTP_CONNECT_FAILED, false)
+    });
+
+    let (control, _) = watch::channel(Stop::Running);
+    let exchange = async {
+        // Connect once, then close with 1001 so Node enters while_offline.
+        let mut first = enter(&peer, &identity).await?;
+        let _ = pull(&mut first).await?;
+        let _ = pull(&mut first).await?;
+        first
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "".into(),
+            })))
+            .await?;
+        // Wait for Node to echo Close(1001) and leave session() into while_offline.
+        handshake::assert_close(&mut first, u16::from(CloseCode::Away)).await?;
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Lock SQLite (5s busy timeout) and trigger pre-start failure while offline.
+        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        trigger.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Respond to Node's reconnect with HTTP 401 while SQLite is still locked.
+        let (mut info_sock, _) = peer.accept().await?;
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            buf.push(info_sock.read_u8().await?);
+        }
+        let info = serde_json::json!({
+            "hub_id": identity.hub_id,
+            "history_id": identity.history_id,
+            "contract_version": 2,
+            "version": "0.1.0"
+        })
+        .to_string();
+        info_sock
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    info.len(),
+                    info
+                )
+                .as_bytes(),
+            )
+            .await?;
+        drop(info_sock);
+
+        let (mut ws_sock, _) = peer.accept().await?;
+        let mut req_buf = Vec::new();
+        while !req_buf.ends_with(b"\r\n\r\n") {
+            req_buf.push(ws_sock.read_u8().await?);
+        }
+        let body = r#"{"status":401,"code":"unauthenticated","detail":"revoked","retryable":false,"trace_id":"tr_00000000000000000000000000"}"#;
+        ws_sock
+            .write_all(
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await?;
+        drop(ws_sock);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(blocker)
+    };
+
+    // Node must stop on 401 well under the 5-second SQLite busy timeout.
+    let (status, blocker) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    let blocker = blocker?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    blocker.execute_batch("ROLLBACK")?;
+    drop(blocker);
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_and_fatal_preserve_stopped_before_start_outcome() -> TestResult {
+    // 1. Fatal (Stop::Revoked) arriving before a spawned task runs persists Failed/false.
+    {
+        let Fixture {
+            temp,
+            state,
+            identity,
+            store,
+            executor,
+            ..
+        } = Fixture::start().await?;
+        let (req, marker) = reservation_request(&temp, &identity)?;
+        let id = req.execution_id;
+        let key = req.request_key;
+        let prepared = executor.prepare(req)?;
+        let now = now_ms();
+        store
+            .call(move |conn| storage::insert_running(conn, id, key, now))
+            .await?;
+        let (control, _) = watch::channel(Stop::Revoked);
+        let (stop_tx, stop_rx) = watch::channel(Stop::Running);
+        let (started_tx, started_rx) = oneshot::channel();
+        let mut runtime = Runtime::new(&store, executor, 1);
+        runtime.active.insert(
+            id,
+            Active {
+                key,
+                started_at_ms: now,
+                stop: stop_tx,
+                started: started_rx,
+            },
+        );
+        runtime
+            .jobs
+            .spawn(prepared.run(stop_rx, control.subscribe(), started_tx));
+        assert!(matches!(
+            runtime.fatal(&control, Error::Revoked).await,
+            Err(Error::Revoked)
+        ));
+        assert!(!marker.exists());
+        assert!(matches!(
+            store
+                .call(move |conn| storage::lookup(conn, id, key, now_ms()))
+                .await?,
+            Lookup::Pending(receipt, _)
+                if receipt.state == TerminalExecutionState::Failed
+                    && !receipt.effect_may_have_occurred
+                    && receipt.error_code.as_deref() == Some(error_codes::NODE_SHUTTING_DOWN)
+        ));
+        store.close().await?;
+        drop((state, temp));
+    }
+
+    // 2. Online Stop::Shutdown arriving before a spawned task starts sends Failed/false
+    // (not synthetic Unknown/true) and persists Failed/false if Hub closes without ACKing.
+    {
+        let Fixture {
+            temp,
+            state,
+            identity,
+            peer,
+            store,
+            hub,
+            executor,
+        } = Fixture::start().await?;
+        let (req, marker) = reservation_request(&temp, &identity)?;
+        let id = req.execution_id;
+        let key = req.request_key;
+        let prepared = executor.prepare(req)?;
+        let now = now_ms();
+        store
+            .call(move |conn| storage::insert_running(conn, id, key, now))
+            .await?;
+        let (control, _) = watch::channel(Stop::Running);
+        let (link, epoch) = {
+            let mut connector = Connector::new(&hub, 1);
+            let connect = connector.next(&control);
+            let accept = async {
+                let socket = enter(&peer, &identity).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(socket)
+            };
+            let (connected, socket) = tokio::join!(connect, accept);
+            let (link, epoch) = connected?.ok_or("missing link")?;
+            let socket = socket?;
+            (link, (epoch, socket))
+        };
+        let (epoch, mut socket) = epoch;
+        control.send_replace(Stop::Shutdown);
+        let (stop_tx, stop_rx) = watch::channel(Stop::Running);
+        let (started_tx, started_rx) = oneshot::channel();
+        let mut runtime = Runtime::new(&store, executor, 1);
+        runtime.active.insert(
+            id,
+            Active {
+                key,
+                started_at_ms: now,
+                stop: stop_tx,
+                started: started_rx,
+            },
+        );
+        runtime
+            .jobs
+            .spawn(prepared.run(stop_rx, control.subscribe(), started_tx));
+
+        let peer_task = async {
+            let BridgeMessage::ExecuteRes(res) = pull(&mut socket).await? else {
+                return Err("expected pre-start shutdown receipt".into());
+            };
+            assert_eq!(res.execution_id, id);
+            assert_eq!(res.state, TerminalExecutionState::Failed);
+            assert!(!res.effect_may_have_occurred);
+            assert_eq!(
+                res.error_code.as_deref(),
+                Some(error_codes::NODE_SHUTTING_DOWN)
+            );
+            // Close without ACKing to verify disk persistence of Failed/false.
+            socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "".into(),
+                })))
+                .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (shutdown_res, peer_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                runtime.shutdown(Some((link, epoch, Window::default()))),
+                peer_task
+            )
+        })
+        .await?;
+        peer_res?;
+        shutdown_res?;
+        assert!(!marker.exists());
+        assert!(matches!(
+            store
+                .call(move |conn| storage::lookup(conn, id, key, now_ms()))
+                .await?,
+            Lookup::Pending(receipt, _)
+                if receipt.state == TerminalExecutionState::Failed
+                    && !receipt.effect_may_have_occurred
+                    && receipt.error_code.as_deref() == Some(error_codes::NODE_SHUTTING_DOWN)
+        ));
+        store.close().await?;
+        drop((state, temp));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_hub_connection_exit_still_drains_queued_receipt_ack() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let cwd = temp.0.join("work/cwd");
+    let marker_a = temp.0.join("work/marker-a");
+    let marker_b = temp.0.join("work/marker-b");
+    let req_a = request(identity.history_id, &cwd, &marker_a, "printf a > {path}")?;
+    let req_b = request(identity.history_id, &cwd, &marker_b, "printf b > {path}")?;
+    let id_a = req_a.execution_id;
+    let key_a = req_a.request_key;
+    let id_b = req_b.execution_id;
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&store, executor, 2);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
+        let mut got_a = false;
+        while !got_a {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteAck(_) => {}
+                BridgeMessage::ExecuteRes(res) if res.execution_id == id_a => got_a = true,
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        // Hold SQLite so execute(B)'s insert_running blocks while ACK(A) + Close(1001) arrive.
+        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        acknowledge(&mut socket, id_a).await?;
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "".into(),
+            })))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        blocker.execute_batch("ROLLBACK")?;
+        drop(blocker);
+
+        // On reconnect, A must already be acknowledged (only B's refusal remains pending).
+        let mut second = enter(&peer, &identity).await?;
+        assert!(matches!(
+            pull(&mut second).await?,
+            BridgeMessage::RosterSync(roster) if roster.pending_receipt_count == 1
+        ));
+        let BridgeMessage::ExecuteRes(res_b) = pull(&mut second).await? else {
+            return Err("expected refusal receipt for B".into());
+        };
+        assert_eq!(res_b.execution_id, id_b);
+        assert_eq!(
+            res_b.error_code.as_deref(),
+            Some(error_codes::NODE_WS_BACKPRESSURE)
+        );
+        acknowledge(&mut second, id_b).await?;
+        assert!(matches!(
+            pull(&mut second).await?,
+            BridgeMessage::SyncComplete(_)
+        ));
+        revoke(&mut second).await
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    assert!(marker_a.exists() && !marker_b.exists());
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, id_a, key_a, now_ms()))
             .await?,
         Lookup::Known
     );

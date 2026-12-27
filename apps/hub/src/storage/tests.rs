@@ -760,6 +760,81 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
 }
 
 #[tokio::test]
+async fn soft_pressure_drops_oversized_result_blob_before_piercing_reserve() -> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let request = RequestId::new();
+    let accepted = handle.invoke(f.request(request)).await?;
+    // Fill into Soft pressure (~80-84%): below Hard (85%), but with fewer free
+    // pages remaining than the 160 KiB (~40-page) result blob below.
+    handle
+        .execute_work(0, |tx| {
+            let conn = tx.conn();
+            for id in 0..CAP {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                if (count - free) * 100 >= 80 * CAP {
+                    break;
+                }
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(2048)), 0, 0)",
+                    [id],
+                )?;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let status = handle.status_snapshot().await?;
+    assert_eq!(status.storage_pressure, StoragePressure::Soft);
+    assert!(status.used_percent >= 80 && status.used_percent < 85);
+
+    let mut receipt = f.receipt(
+        accepted.execution_id,
+        request,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 160 * 1024]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+    let (state, result_status, result_bytes, has_blob, summary_json): (
+        String,
+        String,
+        i64,
+        bool,
+        String,
+    ) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [accepted.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(state, "succeeded");
+    assert_eq!(result_status, "lost");
+    assert_eq!(result_bytes, 0);
+    assert!(!has_blob);
+    let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+    assert!(handle.revoke_token(ActorId::Hub(f.hub_id), f.token).await?);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_replay_uses_the_original_edition_after_publication_and_restart() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
@@ -1933,7 +2008,9 @@ async fn large_receipts_make_progress_at_the_soft_watermark_while_ttl_advances()
 
 #[tokio::test]
 async fn writer_samples_a_payload_batch_crossing_the_soft_watermark() -> TestResult {
-    check_receipt_pressure(4096, 74, 5000, 73..75).await
+    // Keep the 2.25 MiB (~550-page) first receipt squarely inside Soft (75..84%)
+    // rather than projecting past the 85% hard reserve threshold.
+    check_receipt_pressure(8192, 74, 5000, 73..75).await
 }
 
 async fn check_receipt_pressure(

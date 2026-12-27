@@ -6,9 +6,10 @@ use efferian_protocol::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header::HOST};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use tokio::sync::watch;
 
-use super::{Capture, Completed, ExecutionIdentity, MonotonicClock, Stop, deadline, stopped};
+use super::{
+    Capture, Completed, ExecutionIdentity, MonotonicClock, RunContext, Stop, deadline, stopped,
+};
 use crate::Error;
 
 pub(super) fn client(policy: EgressPolicy) -> Result<reqwest::Client, Error> {
@@ -121,12 +122,16 @@ fn insert_header(
 pub(super) async fn run(
     client: reqwest::Client,
     request: reqwest::Request,
-    execution: ExecutionIdentity,
-    runtime: Duration,
-    output_limit: usize,
-    mut stop: watch::Receiver<Stop>,
-    mut control: watch::Receiver<Stop>,
+    ctx: RunContext,
 ) -> Completed {
+    let RunContext {
+        execution,
+        runtime,
+        output_limit,
+        mut stop,
+        mut control,
+        started,
+    } = ctx;
     if *control.borrow() != Stop::Running {
         return Completed::stopped_before_start(execution, *control.borrow());
     }
@@ -136,6 +141,7 @@ pub(super) async fn run(
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
     };
+    let _ = started.send(());
     let mut capture = Capture::new(output_limit);
     let mut result = tokio::select! {
         biased;

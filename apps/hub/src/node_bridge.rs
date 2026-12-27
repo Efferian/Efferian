@@ -16,7 +16,10 @@ use efferian_protocol::{
 use futures_util::future::BoxFuture;
 use http::{
     HeaderMap, HeaderValue, StatusCode,
-    header::{SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE},
+    header::{
+        SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION,
+        UPGRADE,
+    },
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -176,7 +179,9 @@ async fn connect(
             let status = rejection.into_response().status();
             let attempted_upgrade = headers.contains_key(UPGRADE)
                 || headers.contains_key(SEC_WEBSOCKET_VERSION)
-                || headers.contains_key(SEC_WEBSOCKET_KEY);
+                || headers.contains_key(SEC_WEBSOCKET_KEY)
+                || headers.contains_key(SEC_WEBSOCKET_PROTOCOL)
+                || headers.contains_key(SEC_WEBSOCKET_EXTENSIONS);
             if status == StatusCode::UPGRADE_REQUIRED || !attempted_upgrade {
                 let mut response =
                     ApiError::new(StatusCode::UPGRADE_REQUIRED, error_codes::INVALID_INPUT)

@@ -11,7 +11,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use efferian_protocol::{EnrollmentId, HubMode, PrincipalId, PrincipalKind, error_codes};
+use efferian_protocol::{EnrollmentId, HubMode, PrincipalId, error_codes};
 use http::{Method, StatusCode};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -124,12 +124,12 @@ pub(super) async fn api(
         return Err(ApiError::admission_closed());
     }
     let principal_id = authenticated.principal_id;
-    let principal_kind = authenticated.principal_kind;
+    let is_global_admin = authenticated.is_global_admin;
     request.extensions_mut().insert(ApiCaller(authenticated));
 
     if matches!(lane, ApiLane::Control) {
         let principal = admission.control_per_principal.reserve(principal_id)?;
-        let non_admin = if principal_kind != PrincipalKind::Admin {
+        let non_admin = if !is_global_admin {
             admission
                 .control_non_admin
                 .as_ref()

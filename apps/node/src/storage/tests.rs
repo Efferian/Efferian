@@ -338,7 +338,7 @@ fn only_runtime_completed_ids_may_leave_running_on_ttl_expiry() -> TestResult {
             now - UNACKED_TTL_MS,
         )?;
     }
-    collect(&conn)?;
+    collect(&conn, &[])?;
     assert_eq!(
         lookup(&conn, completed.execution_id, completed.request_key, now)?,
         Lookup::Known
@@ -387,10 +387,10 @@ fn admission_reclaims_acknowledged_receipts_only_at_soft_pressure() -> TestResul
     };
 
     assert!(!pressure(&conn, 75)?);
-    assert!(has_receipt_capacity(&conn)?);
+    assert!(has_receipt_capacity(&conn, &[])?);
     assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Known);
     assert_eq!(lookup_receipt(&conn, &expired)?, Lookup::Known);
-    collect(&conn)?;
+    collect(&conn, &[])?;
     assert_eq!(lookup_receipt(&conn, &expired)?, Lookup::Missing);
     assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Known);
 
@@ -398,12 +398,47 @@ fn admission_reclaims_acknowledged_receipts_only_at_soft_pressure() -> TestResul
     fill_to_pressure(&db, &mut conn, 75)?;
     assert!(pressure(&conn, 75)? && !pressure(&conn, 85)?);
     let pending = recovered_count(&conn, now_ms())?;
-    assert!(has_receipt_capacity(&conn)?);
+    assert!(has_receipt_capacity(&conn, &[])?);
     assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Missing);
     assert_eq!(recovered_count(&conn, now_ms())?, pending);
     let next = db.rejection();
     insert_running(&conn, next.execution_id, next.request_key, now_ms())?;
     assert_eq!(lookup_receipt(&conn, &next)?, Lookup::Known);
+    Ok(())
+}
+
+#[test]
+fn collect_and_capacity_preserve_protected_expired_terminals() -> TestResult {
+    let db = Database::new()?;
+    let mut conn = db.open()?;
+    let mut protected = db.rejection();
+    protected.finished_at_ms -= UNACKED_TTL_MS + 1_000;
+    let mut unprotected = db.rejection();
+    unprotected.finished_at_ms -= UNACKED_TTL_MS + 1_000;
+    reject(&conn, &protected)?;
+    reject(&conn, &unprotected)?;
+
+    collect(&conn, &[protected.execution_id])?;
+    assert_eq!(
+        lookup(
+            &conn,
+            unprotected.execution_id,
+            unprotected.request_key,
+            now_ms()
+        )?,
+        Lookup::Missing
+    );
+    // Protected row remains on disk so an in-flight ACK batch can still commit.
+    acknowledge(&mut conn, std::slice::from_ref(&protected))?;
+    assert_eq!(
+        lookup(
+            &conn,
+            protected.execution_id,
+            protected.request_key,
+            now_ms()
+        )?,
+        Lookup::Known
+    );
     Ok(())
 }
 
@@ -415,12 +450,12 @@ fn reserve_protects_ack_writes_and_pressure_cleanup_preserves_the_roster() -> Te
     let ack = db.rejection();
     let expiring = db.rejection();
     let now = now_ms();
-    assert!(has_receipt_capacity(&conn)?);
+    assert!(has_receipt_capacity(&conn, &[])?);
     insert_running(&conn, active.execution_id, active.request_key, 0)?;
     reject(&conn, &ack)?;
     reject(&conn, &expiring)?;
     fill_to_pressure(&db, &mut conn, 85)?;
-    assert!(!has_receipt_capacity(&conn)?);
+    assert!(!has_receipt_capacity(&conn, &[])?);
     assert_eq!(
         lookup(&conn, active.execution_id, active.request_key, now)?,
         Lookup::Known
@@ -451,7 +486,7 @@ fn reserve_protects_ack_writes_and_pressure_cleanup_preserves_the_roster() -> Te
         "UPDATE execution_receipts SET acked_by_hub=1 WHERE state='unknown'",
         [],
     )?;
-    assert!(has_receipt_capacity(&conn)?);
+    assert!(has_receipt_capacity(&conn, &[])?);
     assert!(!pressure(&conn, 75)?);
     assert_eq!(
         lookup(&conn, active.execution_id, active.request_key, now)?,

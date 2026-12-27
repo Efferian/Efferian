@@ -46,7 +46,17 @@ impl HubClient {
         let response = self
             .send(request, RequestTimeout::Opening(send_budget))
             .await?;
-        let response = expect_status(response, &[StatusCode::SWITCHING_PROTOCOLS]).await?;
+        let status = response.status();
+        let response = if status == StatusCode::SWITCHING_PROTOCOLS {
+            response
+        } else {
+            tokio::time::timeout_at(
+                deadline,
+                expect_status(response, &[StatusCode::SWITCHING_PROTOCOLS]),
+            )
+            .await
+            .map_err(|_| ClientError::UnexpectedHttpStatus(status))??
+        };
         if response.version() != Version::HTTP_11
             || !valid_upgrade(response.headers(), &derive_accept_key(nonce.as_bytes()))
         {

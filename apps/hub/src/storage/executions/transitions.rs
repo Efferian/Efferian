@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, json_write_error, opt_id, scalar, scalar_text};
-use super::super::{StorageError, StoragePressure, WriteError, next_revision};
+use super::super::{StorageError, WriteError, next_revision};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
 pub(crate) struct ReceiptTarget {
@@ -351,11 +351,11 @@ impl WriteTx<'_> {
         blob: Option<&[u8]>,
         receipt_seen: bool,
     ) -> Result<(), StorageError> {
-        // Under hard storage pressure, drop the result blob inline rather than
-        // risking SQLITE_FULL and stalling execution finalization / ReceiptAck.
+        // Drop the result blob inline whenever current or projected usage would
+        // enter the 85% hard reserve, avoiding SQLITE_FULL and stalled ReceiptAck.
         let blob = match blob {
             Some(bytes) => {
-                if self.observe_storage_pressure()? == StoragePressure::Hard {
+                if self.would_hit_hard_pressure(bytes.len())? {
                     summary.loss_reason = Some(ResultLossReason::StoragePressure);
                     None
                 } else {

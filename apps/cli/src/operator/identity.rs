@@ -162,7 +162,7 @@ impl TokenCommand {
                 let result = client.mint_token(&args.request()?).await?;
                 write_token(result.token.expose_secret()).map_err(|error| {
                     CliError::message(format!(
-                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}' using the same --config-dir and --context. {error}",
+                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}' using the same --config-dir and --context (or an unrestricted authorized operator token for the same installation if the current token is narrowed). {error}",
                         result.token_id, result.token_id
                     ))
                 })?;

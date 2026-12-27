@@ -19,7 +19,8 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Capture, Completed, ExecutionIdentity, Executor, MonotonicClock, Stop, deadline, stopped,
+    Capture, Completed, ExecutionIdentity, Executor, MonotonicClock, RunContext, Stop, deadline,
+    stopped,
 };
 
 const GRACE: Duration = Duration::from_secs(5);
@@ -224,14 +225,15 @@ fn ssh_literal(path: &Path) -> Result<&str, &'static str> {
     Ok(path)
 }
 
-pub(super) async fn run(
-    mut prepared: PreparedProcess,
-    execution: ExecutionIdentity,
-    runtime: Duration,
-    output_limit: usize,
-    mut stop: watch::Receiver<Stop>,
-    mut control: watch::Receiver<Stop>,
-) -> Completed {
+pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Completed {
+    let RunContext {
+        execution,
+        runtime,
+        output_limit,
+        mut stop,
+        mut control,
+        started,
+    } = ctx;
     if *control.borrow() != Stop::Running {
         return Completed::stopped_before_start(execution, *control.borrow());
     }
@@ -245,6 +247,7 @@ pub(super) async fn run(
         Ok(handle) => handle,
         Err(error) => return spawn_failure(execution, &error),
     };
+    let _ = started.send(());
     drop(prepared.command);
     let stdout = handle.take_stdout();
     let stderr = handle.take_stderr();

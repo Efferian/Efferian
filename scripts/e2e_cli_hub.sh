@@ -266,6 +266,8 @@ if [ -c /dev/full ]; then
     if eff token create "$principal_id" --label unwritable --ttl 15m >/dev/full 2>"$work/write-error"; then
         fail "Expected an output error for the issued token"
     fi
+    contains "$work/write-error" '--config-dir and --context'
+    contains "$work/write-error" 'unrestricted authorized operator token'
     lost_id=$(sed -n "s/.*efferian token revoke \(tok_[a-z0-9]*\)'.*/\1/p" "$work/write-error")
     [ -n "$lost_id" ] || fail "Missing revocation ID after credential output failed"
     eff token revoke "$lost_id" >/dev/null

@@ -487,11 +487,26 @@ fn write_atomic(
     sync_parent(&directory).map_err(|error| PlatformError::io("sync_published_parent", &dir, error))
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn open_sync_parent(parent: &Path) -> Result<File, PlatformError> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent.join("."))
+        .map_err(|error| PlatformError::io("open_parent_directory", parent, error))
+}
+
 /// Operations for private state and operator-managed paths.
 pub struct PrivateFs;
 
 impl PrivateFs {
-    /// Create a private directory and return its canonical path.
+    /// Create a private directory and return its canonical path, syncing each
+    /// newly created entry's parent directory.
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
         let path = checked_path(path, true)?;
         let mut missing = Vec::new();
@@ -502,8 +517,15 @@ impl PrivateFs {
             missing.push(ancestor);
         }
         for directory in missing.into_iter().rev() {
+            let parent = parent_dir(directory);
+            let parent_handle = open_sync_parent(parent)?;
             match mkdir_private(directory) {
-                Ok(()) => restore_owned_directory_mode(directory)?,
+                Ok(()) => {
+                    restore_owned_directory_mode(directory)?;
+                    parent_handle.sync_all().map_err(|error| {
+                        PlatformError::io("sync_parent_directory", parent, error)
+                    })?;
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(PlatformError::io(
@@ -514,6 +536,23 @@ impl PrivateFs {
                 }
             }
         }
+        let (canonical, _) = verified_dir(path)?;
+        Ok(canonical)
+    }
+
+    /// Exclusively create a new private directory (mode 0700), failing with
+    /// `AlreadyExists` if the entry already exists, and sync its parent before
+    /// returning its canonical path.
+    pub fn create_exclusive_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
+        let path = checked_path(path, true)?;
+        let parent = parent_dir(path);
+        let parent_handle = open_sync_parent(parent)?;
+        mkdir_private(path)
+            .map_err(|error| PlatformError::io("create_private_directory", path, error))?;
+        restore_owned_directory_mode(path)?;
+        parent_handle
+            .sync_all()
+            .map_err(|error| PlatformError::io("sync_parent_directory", parent, error))?;
         let (canonical, _) = verified_dir(path)?;
         Ok(canonical)
     }

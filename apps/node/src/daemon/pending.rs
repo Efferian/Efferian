@@ -11,10 +11,27 @@ const REJECTION_LIMIT: usize = 64;
 pub(super) enum Backing {
     // The local reservation is still running until the Hub accepts the outcome.
     Running,
-    // A pre-start refusal or recovered terminal is already replayable on disk.
+    // An admitted execution whose pre-start failure is already persisted on disk.
+    // Counts against reserved capacity (`pending_limit`), not `REJECTION_LIMIT`.
+    Settled,
+    // A pre-admission refusal or recovered terminal is already replayable on disk.
     Terminal,
     // Storage pressure or a failed write leaves only this in-memory receipt.
     Volatile,
+}
+
+impl Backing {
+    pub(super) const fn is_reserved(self) -> bool {
+        matches!(self, Self::Running | Self::Settled)
+    }
+
+    pub(super) const fn is_disk_terminal(self) -> bool {
+        matches!(self, Self::Settled | Self::Terminal)
+    }
+
+    pub(super) const fn is_durable(self) -> bool {
+        !matches!(self, Self::Volatile)
+    }
 }
 
 #[derive(Default)]
@@ -37,13 +54,12 @@ impl PendingAckMap {
         let id = result.metadata.execution_id;
         if self.entries.contains_key(&id)
             || self.by_request.contains_key(&result.metadata.request_key)
-            || (backing != Backing::Running
-                && self.entries.len() - self.reserved >= REJECTION_LIMIT)
+            || (!backing.is_reserved() && self.entries.len() - self.reserved >= REJECTION_LIMIT)
         {
             return false;
         }
         self.raw_output_bytes += result.output_size();
-        self.reserved += usize::from(backing == Backing::Running);
+        self.reserved += usize::from(backing.is_reserved());
         self.by_request.insert(result.metadata.request_key, id);
         self.entries.insert(
             id,
@@ -79,10 +95,19 @@ impl PendingAckMap {
         self.by_request.contains_key(&key)
     }
 
+    pub fn mark_settled(&mut self, id: ExecutionId) {
+        if let Some(receipt) = self.entries.get_mut(&id)
+            && receipt.backing == Backing::Running
+        {
+            // Both Running and Settled count toward `reserved`.
+            receipt.backing = Backing::Settled;
+        }
+    }
+
     pub fn remove(&mut self, id: ExecutionId) {
         if let Some(receipt) = self.entries.remove(&id) {
             self.raw_output_bytes -= receipt.result.output_size();
-            self.reserved -= usize::from(receipt.backing == Backing::Running);
+            self.reserved -= usize::from(receipt.backing.is_reserved());
             self.by_request.remove(&receipt.result.metadata.request_key);
             self.order.retain(|&stored| stored != id);
         }
@@ -96,7 +121,7 @@ impl PendingAckMap {
     // source during synchronization, even when they are also in RAM.
     pub fn replay_ids(&self) -> VecDeque<ExecutionId> {
         self.ids()
-            .filter(|id| self.entries[id].backing != Backing::Terminal)
+            .filter(|id| !self.entries[id].backing.is_disk_terminal())
             .collect()
     }
 
@@ -104,7 +129,7 @@ impl PendingAckMap {
         self.entries
             .iter()
             .filter_map(|(&id, receipt)| {
-                (receipt.expires_at_ms <= now).then_some((id, receipt.backing != Backing::Volatile))
+                (receipt.expires_at_ms <= now).then_some((id, receipt.backing.is_durable()))
             })
             .collect()
     }
@@ -185,5 +210,29 @@ mod tests {
         assert!(pending.insert(fixture(ExecutionId::new(), 0), Backing::Volatile, i64::MAX));
         assert_eq!(pending.reserved_len(), 1);
         assert_eq!(pending.len(), REJECTION_LIMIT + 1);
+    }
+
+    #[test]
+    fn settled_admitted_entries_count_as_reserved_and_bypass_rejection_limit() {
+        let mut pending = PendingAckMap::default();
+        for _ in 0..REJECTION_LIMIT {
+            assert!(pending.insert(fixture(ExecutionId::new(), 0), Backing::Volatile, i64::MAX));
+        }
+        // Admitted jobs that settle on disk must not consume REJECTION_LIMIT,
+        // must still count toward reserved_len(), and must be excluded from replay_ids().
+        let mut settled_ids = Vec::new();
+        for _ in 0..(REJECTION_LIMIT + 10) {
+            let id = ExecutionId::new();
+            assert!(pending.insert(fixture(id, 0), Backing::Running, i64::MAX));
+            pending.mark_settled(id);
+            settled_ids.push(id);
+        }
+        assert_eq!(pending.reserved_len(), REJECTION_LIMIT + 10);
+        assert_eq!(pending.replay_ids().len(), REJECTION_LIMIT);
+        for id in settled_ids {
+            assert!(!pending.replay_ids().contains(&id));
+            pending.remove(id);
+        }
+        assert_eq!(pending.reserved_len(), 0);
     }
 }

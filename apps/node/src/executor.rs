@@ -12,7 +12,7 @@ use efferian_protocol::{
     ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputLossReason, RequestKey,
     ResolvedAction, TerminalExecutionState, ValidationError, error_codes,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::{Error, config::Settings, now_ms};
@@ -126,36 +126,33 @@ impl Executor {
     }
 }
 
+pub(super) struct RunContext {
+    pub execution: ExecutionIdentity,
+    pub runtime: Duration,
+    pub output_limit: usize,
+    pub stop: watch::Receiver<Stop>,
+    pub control: watch::Receiver<Stop>,
+    pub started: oneshot::Sender<()>,
+}
+
 impl Prepared {
     pub async fn run(
         self,
         stop: watch::Receiver<Stop>,
         control: watch::Receiver<Stop>,
+        started: oneshot::Sender<()>,
     ) -> Completed {
+        let ctx = RunContext {
+            execution: self.execution,
+            runtime: self.runtime,
+            output_limit: self.output_limit,
+            stop,
+            control,
+            started,
+        };
         match self.operation {
-            Operation::Process(process) => {
-                process::run(
-                    *process,
-                    self.execution,
-                    self.runtime,
-                    self.output_limit,
-                    stop,
-                    control,
-                )
-                .await
-            }
-            Operation::Http(client, request) => {
-                http::run(
-                    client,
-                    *request,
-                    self.execution,
-                    self.runtime,
-                    self.output_limit,
-                    stop,
-                    control,
-                )
-                .await
-            }
+            Operation::Process(process) => process::run(*process, ctx).await,
+            Operation::Http(client, request) => http::run(client, *request, ctx).await,
         }
     }
 }

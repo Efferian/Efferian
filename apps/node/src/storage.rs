@@ -1,6 +1,6 @@
 mod lifecycle;
 
-use std::thread;
+use std::{collections::HashSet, thread};
 
 use efferian_protocol::{
     ExecuteResPayload, ExecutionId, HistoryId, HubId, NodeId, OutputLossReason, RequestKey,
@@ -51,7 +51,7 @@ impl Store {
                      WHERE acked_by_hub=0 AND state='running'",
                     params![error_codes::NODE_RESTARTED, now_ms()],
                 )?;
-                collect(&conn)?;
+                collect(&conn, &[])?;
                 let _ = ready.send(());
                 while let Some(operation) = commands.blocking_recv() {
                     operation(&mut conn);
@@ -143,9 +143,12 @@ fn receipt_ids(id: ExecutionId, key: RequestKey) -> [String; 4] {
     ]
 }
 
-pub(crate) fn has_receipt_capacity(conn: &Connection) -> Result<bool, Error> {
+pub(crate) fn has_receipt_capacity(
+    conn: &Connection,
+    protected: &[ExecutionId],
+) -> Result<bool, Error> {
     if pressure(conn, 75)? {
-        collect(conn)?;
+        collect(conn, protected)?;
         return Ok(!pressure(conn, 85)?);
     }
     Ok(true)
@@ -224,20 +227,21 @@ fn rejection_code(result: &ExecuteResPayload) -> Result<&str, Error> {
 
 pub(crate) fn reject_running(conn: &Connection, result: &ExecuteResPayload) -> Result<(), Error> {
     let [id, history, caller, request] = receipt_ids(result.execution_id, result.request_key);
-    let changed = conn.execute(
-        "UPDATE execution_receipts
-         SET state='failed', error_code=?5, effect_may_have_occurred=0, finished_at_ms=?6
-         WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
-             AND request_id=?4 AND state='running'",
-        params![
+    let changed = conn
+        .prepare_cached(
+            "UPDATE execution_receipts
+             SET state='failed', error_code=?5, effect_may_have_occurred=0, finished_at_ms=?6
+             WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
+                 AND request_id=?4 AND state='running'",
+        )?
+        .execute(params![
             id,
             history,
             caller,
             request,
             rejection_code(result)?,
             result.finished_at_ms
-        ],
-    )?;
+        ])?;
     if changed != 1 {
         return Err(Error::Invalid("no matching running reservation"));
     }
@@ -402,13 +406,43 @@ fn maintain_after_commit(conn: &Connection) {
     }
 }
 
-pub(crate) fn collect(conn: &Connection) -> Result<(), Error> {
-    conn.execute(
-        "DELETE FROM execution_receipts WHERE execution_id IN (
-            SELECT execution_id FROM execution_receipts WHERE expires_at_ms<=?1 AND state!='running'
-            ORDER BY expires_at_ms LIMIT 500)",
-        [now_ms()],
-    )?;
+pub(crate) fn collect(conn: &Connection, protected: &[ExecutionId]) -> Result<(), Error> {
+    let now = now_ms();
+    if protected.is_empty() {
+        conn.prepare_cached(
+            "DELETE FROM execution_receipts WHERE execution_id IN (
+                SELECT execution_id FROM execution_receipts
+                WHERE expires_at_ms<=?1 AND state!='running'
+                ORDER BY expires_at_ms LIMIT 500)",
+        )?
+        .execute([now])?;
+    } else {
+        // Keep expired terminal rows that currently hold wire credit or a
+        // pending ACK write so GC cannot break an in-flight ACK batch.
+        let limit = 500usize.saturating_add(protected.len());
+        let mut select = conn.prepare_cached(
+            "SELECT execution_id FROM execution_receipts
+             WHERE expires_at_ms<=?1 AND state!='running'
+             ORDER BY expires_at_ms LIMIT ?2",
+        )?;
+        let candidates: Vec<String> = select
+            .query_map(
+                params![now, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let protected_ids: HashSet<String> = protected.iter().map(ToString::to_string).collect();
+        let mut delete = conn.prepare_cached(
+            "DELETE FROM execution_receipts WHERE execution_id=?1 AND state!='running'",
+        )?;
+        for id in candidates
+            .into_iter()
+            .filter(|id| !protected_ids.contains(id))
+            .take(500)
+        {
+            delete.execute([id])?;
+        }
+    }
     if pressure(conn, 75)? {
         // Include older ACKs even if the wall clock moved backwards.
         purge_acknowledged(conn, i64::MAX)?;

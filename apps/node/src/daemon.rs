@@ -2,7 +2,7 @@ mod link;
 mod pending;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -13,7 +13,7 @@ use efferian_protocol::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, Interval},
 };
@@ -112,6 +112,7 @@ struct Active {
     key: RequestKey,
     started_at_ms: i64,
     stop: watch::Sender<Stop>,
+    started: oneshot::Receiver<()>,
 }
 
 impl<'a> Runtime<'a> {
@@ -170,12 +171,52 @@ impl<'a> Runtime<'a> {
                     return self.shutdown(channel).await;
                 }
                 Stop::Revoked => return self.fatal(&control, Error::Revoked).await,
-                Stop::Running => drop(link),
+                Stop::Running => {
+                    // A clean reconnect (such as Hub shutdown 1001) may have queued final
+                    // ReceiptAcks before the close frame while SQLite was busy, even when
+                    // session() exited early with Err(HubConnection).
+                    if matches!(link.outcome(), Some(link::End::Reconnect)) {
+                        self.drain_acks(&mut link, epoch, &mut window);
+                        let drained = tokio::select! {
+                            biased;
+                            _ = control_end(&mut stop) => None,
+                            result = self.persist_acks(&mut window) => Some(result),
+                        };
+                        match drained {
+                            None => {
+                                let stop_reason = *control.borrow();
+                                match stop_reason {
+                                    Stop::Shutdown | Stop::Cancel => {
+                                        drop(link);
+                                        return self.shutdown(None).await;
+                                    }
+                                    Stop::Revoked => {
+                                        return self.fatal(&control, Error::Revoked).await;
+                                    }
+                                    Stop::Running => {}
+                                }
+                            }
+                            Some(Err(error))
+                                if matches!(error, Error::Fatal(_) | Error::Revoked) =>
+                            {
+                                return self.fatal(&control, error).await;
+                            }
+                            Some(Err(error)) => {
+                                diagnostic!("Node reconnect ACK persistence failed: {error}");
+                            }
+                            Some(Ok(())) => {}
+                        }
+                    }
+                    drop(link);
+                }
             }
             if connected_at.elapsed() >= ACK_TIMEOUT {
                 connections.reset_backoff();
             }
-            session = match self.while_offline(connections.next(&control)).await {
+            session = match self
+                .while_offline(&control, connections.next(&control))
+                .await
+            {
                 Ok(Some(session)) => session,
                 Ok(None) => return self.shutdown(None).await,
                 Err(error) => return self.fatal(&control, error).await,
@@ -183,14 +224,41 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    async fn while_offline<T>(&mut self, op: impl Future<Output = T>) -> T {
+    async fn while_offline<T>(
+        &mut self,
+        control: &watch::Sender<Stop>,
+        op: impl Future<Output = Result<Option<T>, Error>>,
+    ) -> Result<Option<T>, Error> {
         tokio::pin!(op);
+        let mut stop = control.subscribe();
         loop {
             tokio::select! {
                 biased;
                 result = &mut op => return result,
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    let _ = self.completed(result).await;
+                    let save = self.completed(result, None);
+                    tokio::pin!(save);
+                    tokio::select! {
+                        biased;
+                        outcome = &mut op => match outcome {
+                            Ok(Some(session)) => {
+                                // Finish updating Backing::Settled before roster() runs so
+                                // disk and RAM agree, while still honoring urgent stop signals.
+                                tokio::select! {
+                                    biased;
+                                    _ = control_end(&mut stop) => {
+                                        return match *control.borrow() {
+                                            Stop::Revoked => Err(Error::Revoked),
+                                            _ => Ok(None),
+                                        };
+                                    }
+                                    () = &mut save => return Ok(Some(session)),
+                                }
+                            }
+                            other => return other,
+                        },
+                        () = &mut save => {},
+                    }
                 }
                 _ = self.gc.tick() => tokio::select! {
                     biased;
@@ -224,6 +292,7 @@ impl<'a> Runtime<'a> {
             now,
             recovered_cursor: i64::MIN,
             recovered,
+            skip_ids: HashSet::new(),
         })
     }
 
@@ -257,16 +326,10 @@ impl<'a> Runtime<'a> {
                     self.handle(link, epoch, window, received.frame.message, control).await?;
                 }
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    self.completed(result).await?;
+                    self.completed(result, window.snapshot.as_mut()).await;
                 }
                 _ = self.gc.tick(), if window.snapshot.is_none() => self.collect(Some(window)).await,
             }
-        }
-        // A clean reconnect (such as Hub shutdown 1001) may have queued final
-        // ReceiptAcks before the close frame while SQLite was busy.
-        if matches!(link.outcome(), Some(link::End::Reconnect)) {
-            self.drain_acks(link, epoch, window);
-            self.persist_acks(window).await?;
         }
         Ok(())
     }
@@ -329,11 +392,13 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
 
+        let protected = Self::protected_ids(Some(window));
         let admission = self
             .store
             .call(move |conn| {
                 let existing = storage::lookup(conn, id, key, now_ms())?;
-                let pressure = existing == Lookup::Missing && !storage::has_receipt_capacity(conn)?;
+                let pressure = existing == Lookup::Missing
+                    && !storage::has_receipt_capacity(conn, &protected)?;
                 Ok((existing, pressure))
             })
             .await;
@@ -402,15 +467,18 @@ impl<'a> Runtime<'a> {
         }
         self.reserving = None;
         let (stop, receiver) = watch::channel(Stop::Running);
+        let (started_tx, started_rx) = oneshot::channel();
         self.active.insert(
             id,
             Active {
                 key,
                 started_at_ms,
                 stop,
+                started: started_rx,
             },
         );
-        self.jobs.spawn(prepared.run(receiver, control.subscribe()));
+        self.jobs
+            .spawn(prepared.run(receiver, control.subscribe(), started_tx));
         Ok(())
     }
 
@@ -472,46 +540,72 @@ impl<'a> Runtime<'a> {
     async fn completed(
         &mut self,
         result: Result<Completed, tokio::task::JoinError>,
-    ) -> Result<(), Error> {
+        snapshot: Option<&mut Snapshot>,
+    ) {
         match result {
             Ok(result) => {
                 let id = result.metadata.execution_id;
                 if let Some(active) = self.active.remove(&id) {
                     let expires = active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS);
-                    let backing = if result.metadata.state == TerminalExecutionState::Failed
-                        && !result.metadata.effect_may_have_occurred
-                        && result.metadata.error_code.is_some()
-                    {
-                        let receipt = result.metadata.clone();
+                    let receipt =
+                        is_pre_start_failure(&result.metadata).then(|| result.metadata.clone());
+                    // Insert into `pending` before awaiting SQLite so cancellation
+                    // cannot discard the outcome during shutdown or reconnect.
+                    let _ = self.pending.insert(result, Backing::Running, expires);
+                    if let Some(receipt) = receipt {
                         match self
                             .store
                             .call(move |conn| storage::reject_running(conn, &receipt))
                             .await
                         {
-                            Ok(()) => Backing::Terminal,
+                            Ok(()) => {
+                                self.pending.mark_settled(id);
+                                if let Some(snapshot) = snapshot {
+                                    snapshot.skip_ids.insert(id);
+                                }
+                            }
                             Err(error) => {
                                 diagnostic!("Node pre-start outcome could not be saved: {error}");
-                                Backing::Running
                             }
                         }
-                    } else {
-                        Backing::Running
-                    };
-                    if !self.pending.insert(result, backing, expires) {
-                        return Err(Error::Invalid("Node pending refusals exceeded the limit"));
                     }
                 }
             }
             Err(error) => diagnostic!("Node action task stopped: {error}"),
         }
-        Ok(())
+    }
+
+    async fn persist_pre_start_failure(&self, receipt: ExecuteResPayload) {
+        if let Err(error) = self
+            .store
+            .call(move |conn| storage::reject_running(conn, &receipt))
+            .await
+        {
+            diagnostic!("Node pre-start outcome could not be saved: {error}");
+        }
+    }
+
+    fn protected_ids(window: Option<&Window>) -> Vec<ExecutionId> {
+        window.map_or_else(Vec::new, |window| {
+            window
+                .in_flight
+                .keys()
+                .chain(window.acknowledged.keys())
+                .copied()
+                .collect()
+        })
     }
 
     async fn collect(&mut self, window: Option<&Window>) {
         if let Err(error) = self.expire_pending(now_ms(), window).await {
             diagnostic!("Node receipt expiry failed: {error}");
         }
-        if let Err(error) = self.store.call(|conn| storage::collect(conn)).await {
+        let protected = Self::protected_ids(window);
+        if let Err(error) = self
+            .store
+            .call(move |conn| storage::collect(conn, &protected))
+            .await
+        {
             diagnostic!("Node receipt GC failed: {error}");
         }
     }
@@ -594,12 +688,7 @@ impl<'a> Runtime<'a> {
             if let Some(snapshot) = window.snapshot.as_mut() {
                 if let Some(id) = snapshot.memory.pop_front() {
                     if let Some(receipt) = self.pending.get(id) {
-                        window.push(
-                            link,
-                            epoch,
-                            &receipt.result,
-                            receipt.backing != Backing::Volatile,
-                        )?;
+                        window.push(link, epoch, &receipt.result, receipt.backing.is_durable())?;
                     }
                     continue;
                 }
@@ -611,13 +700,16 @@ impl<'a> Runtime<'a> {
                         .call(move |conn| storage::recovered_after(conn, cursor, now))
                         .await?
                         .ok_or(Error::Invalid("incomplete Node receipt snapshot"))?;
+                    snapshot.recovered_cursor = row;
+                    if snapshot.skip_ids.remove(&receipt.execution_id) {
+                        continue;
+                    }
                     if let Some(cached) = self.pending.get(receipt.execution_id)
-                        && (cached.backing != Backing::Terminal
+                        && (!cached.backing.is_disk_terminal()
                             || cached.result.metadata.request_key != receipt.request_key)
                     {
                         return Err(Error::Invalid("conflicting Node receipt identities"));
                     }
-                    snapshot.recovered_cursor = row;
                     snapshot.recovered -= 1;
                     window.push(link, epoch, &Completed::from_metadata(receipt), true)?;
                     continue;
@@ -635,19 +727,20 @@ impl<'a> Runtime<'a> {
             let Some(receipt) = next.and_then(|id| self.pending.get(id)) else {
                 break;
             };
-            window.push(
-                link,
-                epoch,
-                &receipt.result,
-                receipt.backing != Backing::Volatile,
-            )?;
+            window.push(link, epoch, &receipt.result, receipt.backing.is_durable())?;
         }
         Ok(())
     }
 
     async fn fatal(mut self, control: &watch::Sender<Stop>, error: Error) -> Result<(), Error> {
         control.send_replace(Stop::Revoked);
-        while self.jobs.join_next().await.is_some() {}
+        while let Some(result) = self.jobs.join_next().await {
+            if let Ok(completed) = result
+                && is_pre_start_failure(&completed.metadata)
+            {
+                self.persist_pre_start_failure(completed.metadata).await;
+            }
+        }
         let _ = self
             .abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
             .await;
@@ -655,23 +748,66 @@ impl<'a> Runtime<'a> {
     }
 
     async fn shutdown(mut self, connection: Option<(Link, u64, Window)>) -> Result<(), Error> {
-        for (&id, active) in &self.active {
-            self.pending.insert(
-                Completed::new(
-                    ExecutionIdentity {
-                        id,
-                        key: active.key,
-                    },
-                    TerminalExecutionState::Unknown,
-                    true,
-                    Some(error_codes::NODE_SHUTTING_DOWN),
-                ),
-                Backing::Running,
-                active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
-            );
+        let had_connection = connection.is_some();
+        let active = std::mem::take(&mut self.active);
+        let mut pre_start_failures = Vec::new();
+        if had_connection {
+            let mut awaiting_pre_start = HashMap::new();
+            for (id, entry) in active {
+                // Tasks that already passed their pre-start gate sent on `started`;
+                // tasks that returned `stopped_before_start` or failed spawn dropped it.
+                if entry.started.await.is_ok() {
+                    let _ = self.pending.insert(
+                        Completed::new(
+                            ExecutionIdentity { id, key: entry.key },
+                            TerminalExecutionState::Unknown,
+                            true,
+                            Some(error_codes::NODE_SHUTTING_DOWN),
+                        ),
+                        Backing::Running,
+                        entry.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                    );
+                } else {
+                    awaiting_pre_start.insert(id, entry.started_at_ms);
+                }
+            }
+            let mut remaining_pre_start = awaiting_pre_start.len();
+            while remaining_pre_start > 0 {
+                let Some(result) = self.jobs.join_next().await else {
+                    break;
+                };
+                match result {
+                    Ok(completed) => {
+                        let id = completed.metadata.execution_id;
+                        if let Some(started_at_ms) = awaiting_pre_start.remove(&id) {
+                            remaining_pre_start -= 1;
+                            if is_pre_start_failure(&completed.metadata) {
+                                pre_start_failures.push(completed.metadata.clone());
+                            }
+                            let _ = self.pending.insert(
+                                completed,
+                                Backing::Running,
+                                started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                            );
+                        } else if is_pre_start_failure(&completed.metadata) {
+                            pre_start_failures.push(completed.metadata.clone());
+                            self.pending.remove(id);
+                            let _ = self.pending.insert(
+                                completed,
+                                Backing::Running,
+                                now_ms().saturating_add(storage::UNACKED_TTL_MS),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        diagnostic!("Node action task stopped during shutdown: {error}");
+                        remaining_pre_start -= 1;
+                    }
+                }
+            }
         }
         let mut jobs = std::mem::take(&mut self.jobs);
-        let (outcome, ()) = tokio::join!(
+        let (outcome, extra_pre_start) = tokio::join!(
             async {
                 if let Some((link, epoch, window)) = connection {
                     self.finish_connection(link, epoch, window).await
@@ -682,9 +818,24 @@ impl<'a> Runtime<'a> {
             async {
                 // The executor owns its process group and temporary files
                 // until cleanup finishes, while the socket flushes in parallel.
-                while jobs.join_next().await.is_some() {}
+                let mut failures = Vec::new();
+                while let Some(result) = jobs.join_next().await {
+                    if let Ok(completed) = result
+                        && is_pre_start_failure(&completed.metadata)
+                    {
+                        failures.push(completed.metadata);
+                    }
+                }
+                failures
             },
         );
+        pre_start_failures.extend(extra_pre_start);
+        for receipt in pre_start_failures {
+            // Skip receipts already acknowledged and persisted by finish_connection.
+            if !had_connection || self.pending.get(receipt.execution_id).is_some() {
+                self.persist_pre_start_failure(receipt).await;
+            }
+        }
         let _ = self
             .abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
             .await;
@@ -770,11 +921,18 @@ async fn ack_timeout(oldest: Option<(ExecutionId, MonoInstant)>) {
     }
 }
 
+fn is_pre_start_failure(metadata: &ExecuteResPayload) -> bool {
+    metadata.state == TerminalExecutionState::Failed
+        && !metadata.effect_may_have_occurred
+        && metadata.error_code.is_some()
+}
+
 struct Snapshot {
     memory: VecDeque<ExecutionId>,
     now: i64,
     recovered_cursor: i64,
     recovered: u32,
+    skip_ids: HashSet<ExecutionId>,
 }
 
 struct Flight {

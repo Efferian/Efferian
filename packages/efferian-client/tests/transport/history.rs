@@ -204,29 +204,63 @@ async fn concurrent_writes_share_only_their_own_transport_check() -> TestResult 
 async fn json_timeout_includes_waiting_for_a_shared_identity_check() -> TestResult {
     let budget = Duration::from_millis(400);
     let (listener, client) = setup_with_timeout(Pins::new(), budget).await?;
-    // No answer to the first anonymous GET. Waiters must not take turns
-    // spending an entire request timeout on a fresh GET.
-    let writes = (0..8).map(|_| client.revoke_node(NodeId::new()));
-    let stalled = async {
-        let (mut socket, _) = listener.accept().await?;
-        let request = read_request(&mut socket).await?;
-        assert!(request.starts_with("GET /v1/info "));
-        assert!(request_header(&request, "Authorization").is_err());
-        Ok::<_, Box<dyn Error + Send + Sync>>(socket)
-    };
-    let (results, socket) = timeout(budget * 3, async {
-        tokio::join!(futures_util::future::join_all(writes), stalled)
-    })
-    .await?;
-    drop(socket?);
+    // Stagger 8 callers across 140ms while the Hub never answers /v1/info.
+    // All callers must fail within their own budget (never 8x serial waits),
+    // sharing one probe for the initial window and never cascading O(N) probes.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let accept_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        let mut first_accepted_at = None;
+        let mut count_during_first_window = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut done_rx => break,
+                accepted = listener.accept() => {
+                    let (mut socket, _) = accepted?;
+                    let request = read_request(&mut socket).await?;
+                    assert!(request.starts_with("GET /v1/info "));
+                    assert!(request_header(&request, "Authorization").is_err());
+                    let now = tokio::time::Instant::now();
+                    let first = *first_accepted_at.get_or_insert(now);
+                    if now.duration_since(first) < budget.saturating_sub(Duration::from_millis(60)) {
+                        count_during_first_window += 1;
+                    }
+                    sockets.push(socket);
+                }
+            }
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>((sockets, count_during_first_window))
+    });
+    let started = tokio::time::Instant::now();
+    let writes = (0..8).map(|index| {
+        let client = client.clone();
+        async move {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(index * 20)).await;
+            }
+            client.revoke_node(NodeId::new()).await
+        }
+    });
+    let results = timeout(budget * 3, futures_util::future::join_all(writes)).await?;
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    let (sockets, count_during_first_window) = accept_task.await??;
+    let total_probes = sockets.len();
+    drop(sockets);
     for result in results {
         assert!(matches!(result, Err(error) if error.is_transport()));
     }
-    // Waiters must share the single in-flight probe without cascading extra /v1/info requests.
-    let extra = timeout(Duration::from_millis(80), listener.accept()).await;
     assert!(
-        extra.is_err(),
-        "skewed waiters must not open extra /v1/info probes"
+        elapsed < budget * 2,
+        "shared identity check should not serialize 8 caller budgets (elapsed {elapsed:?})"
+    );
+    assert_eq!(
+        count_during_first_window, 1,
+        "all waiters arriving within the initial probe window must share 1 /v1/info probe"
+    );
+    assert!(
+        total_probes <= 2,
+        "staggered waiters must stay O(1) per json_timeout window, saw {total_probes} probes"
     );
     Ok(())
 }
@@ -336,6 +370,43 @@ async fn bridge_connect_uses_handshake_timeout_instead_of_json_timeout() -> Test
     let res = exchange(serve, zero_json.bridge_connect(&node)).await?;
     let err = res.err().ok_or("expected 503 rejection")?;
     assert_eq!(err.status().map(|s| s.as_u16()), Some(503));
+
+    // 3. A stalled problem+json body on a 426 rejection is bounded by handshake_timeout
+    // rather than PROBLEM_READ_TIMEOUT (10s), and preserves HTTP status 426.
+    let short_handshake = HubClient::builder(format!("http://{}", listener.local_addr()?))
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .json_timeout(Duration::from_secs(10))
+        .handshake_timeout(Duration::from_millis(250))
+        .build()?;
+    let started = tokio::time::Instant::now();
+    let stalled_problem = async {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let req = read_request(&mut stream).await?;
+        assert!(req.starts_with("GET /v1/bridge/connect "));
+        use tokio::io::AsyncWriteExt;
+        stream
+            .write_all(
+                b"HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/problem+json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"code\":",
+            )
+            .await?;
+        stream.flush().await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(stream)
+    };
+    let (res, held_stream) = timeout(Duration::from_secs(2), async {
+        tokio::join!(short_handshake.bridge_connect(&node), stalled_problem)
+    })
+    .await?;
+    drop(held_stream?);
+    assert!(matches!(
+        res,
+        Err(ClientError::UnexpectedHttpStatus(status)) if status == reqwest::StatusCode::UPGRADE_REQUIRED
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stalled 426 problem body must be bounded by handshake_timeout"
+    );
     Ok(())
 }
 

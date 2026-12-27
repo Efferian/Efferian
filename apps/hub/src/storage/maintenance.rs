@@ -147,6 +147,26 @@ impl WriteTx<'_> {
         Ok(current)
     }
 
+    /// Check whether current page usage or writing `extra_bytes` of overflow
+    /// payload would reach the 85% hard reserve threshold.
+    pub(super) fn would_hit_hard_pressure(
+        &mut self,
+        extra_bytes: usize,
+    ) -> Result<bool, StorageError> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        let current = pressure(pages.percent(cap));
+        self.note_pressure_observation(current);
+        if current == StoragePressure::Hard {
+            return Ok(true);
+        }
+        // Each SQLite overflow page stores PAGE_SIZE - 4 payload bytes (4-byte next pointer).
+        let extra_pages = (extra_bytes as u64).div_ceil(u64::from(PAGE_SIZE - 4));
+        let used = u64::from(pages.count.saturating_sub(pages.free));
+        let projected = used.saturating_add(extra_pages).saturating_mul(100) / u64::from(cap);
+        Ok(projected >= 85)
+    }
+
     /// Read the current transaction's page usage after the replay lookup.
     pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
         if self.observe_storage_pressure()? == StoragePressure::Hard {

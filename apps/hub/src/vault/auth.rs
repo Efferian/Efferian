@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use efferian_authz::{AuthContext, AuthzError, TokenScope, check_active};
+use efferian_authz::{AuthContext, AuthzError, TokenScope, authorize_admin, check_active};
 use efferian_protocol::{
     AccessCapability, Capability, EditionSelector, EnrollmentId, GrantEntry, Limit, NodeId,
     PrincipalId, PrincipalKind, Target, TokenId,
@@ -78,7 +78,7 @@ impl<Id: fmt::Debug> fmt::Debug for VerifiedCredential<Id> {
 #[derive(Clone)]
 pub struct AuthenticatedApi {
     pub principal_id: PrincipalId,
-    pub principal_kind: PrincipalKind,
+    pub is_global_admin: bool,
     pub credential: VerifiedCredential<TokenId>,
 }
 
@@ -157,9 +157,10 @@ pub fn authenticate_api(
         |r| (r.key_id, &r.verifier),
     )?;
     let context = api_context(conn, token_id, &row, now_ms)?;
+    let is_global_admin = authorize_admin(&context).is_ok();
     Ok(AuthenticatedApi {
         principal_id: context.caller.principal_id,
-        principal_kind: context.caller.kind,
+        is_global_admin,
         credential: VerifiedCredential {
             id: token_id,
             key_id: ACTIVE_KEY_ID,

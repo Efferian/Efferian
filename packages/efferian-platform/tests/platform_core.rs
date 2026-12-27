@@ -159,6 +159,14 @@ fn created_objects_have_exact_modes_under_restrictive_umask() -> TestResult {
         let leaf = PrivateFs::ensure_private_dir(&parent.join("leaf"))?;
         assert_eq!(mode(&parent)?, 0o700);
         assert_eq!(mode(&leaf)?, 0o700);
+        let exclusive = PrivateFs::create_exclusive_private_dir(&base.join("exclusive"))?;
+        assert_eq!(mode(&exclusive)?, 0o700);
+        assert!(matches!(
+            PrivateFs::create_exclusive_private_dir(&base.join("exclusive")),
+            Err(PlatformError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(mode(&exclusive)?, 0o700);
         let lock = FileLock::acquire_exclusive(&leaf.join("hub.lock"))?;
         assert_eq!(mode(lock.path())?, 0o600);
         let ephemeral = PrivateFs::create_ephemeral_dir(&leaf, "temporary")?;

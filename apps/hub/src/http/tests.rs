@@ -1417,6 +1417,57 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
         member_bearers.push(bearer);
     }
 
+    // Seed two non-global-admin callers that still carry PrincipalKind::Admin:
+    // one without a global admin grant, and one whose token is narrowed (`limits=[]`).
+    let mut non_global_admin_bearers = Vec::new();
+    for (name, with_grant, limits_json) in [
+        ("admin-no-grant", false, None::<&str>),
+        ("admin-narrowed", true, Some("[]")),
+    ] {
+        let principal = PrincipalId::new_for_kind(PrincipalKind::Admin);
+        let token_id = TokenId::new_for_kind(PrincipalKind::Admin);
+        let issued = fixture.state.vault.issue_token(token_id).unwrap();
+        let verifier = issued.verifier.as_str().to_owned();
+        let name = name.to_owned();
+        let limits = limits_json.map(str::to_owned);
+        fixture
+            .state
+            .storage
+            .execute_work(0, move |tx| {
+                tx.conn().execute(
+                    "INSERT INTO principals(principal_id, name, kind, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 'admin', ?3, ?3)",
+                    params![principal.to_string(), name, now],
+                )?;
+                if with_grant {
+                    let grant_id = efferian_protocol::GrantId::new();
+                    tx.conn().execute(
+                        "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+                         VALUES (?1, ?2, 'admin', ?2, ?3)",
+                        params![grant_id.to_string(), principal.to_string(), now],
+                    )?;
+                }
+                tx.conn().execute(
+                    "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, limits_json, created_at_ms)
+                     VALUES (?1, ?2, ?2, 'ctl-test', ?3, ?4, ?5)",
+                    params![
+                        token_id.to_string(),
+                        principal.to_string(),
+                        verifier,
+                        limits,
+                        now
+                    ],
+                )?;
+                Ok::<_, crate::storage::WriteTxError<Infallible>>(())
+            })
+            .await
+            .unwrap();
+        let mut bearer =
+            HeaderValue::from_str(&format!("Bearer {}", issued.secret.expose_secret())).unwrap();
+        bearer.set_sensitive(true);
+        non_global_admin_bearers.push(bearer);
+    }
+
     let mut state = fixture.state.clone();
     let cfg = Arc::make_mut(&mut state.config);
     cfg.max_control_requests = 4; // per_principal = 1, non_admin = 2, 2 reserved for Admin
@@ -1466,8 +1517,9 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     )
     .await;
 
-    // Member 2 fills the 2nd (and final) non-admin control slot; Member 3 is rejected,
-    // while Admin still passes through its reserved control capacity.
+    // Member 2 fills the 2nd (and final) non-admin control slot; Member 3, an
+    // Admin without a global admin grant, and an Admin with narrowed limits=[]
+    // are all rejected, while an unrestricted global Admin passes through.
     let held_b = tokio::spawn(send(
         router.clone(),
         fixture.request(
@@ -1480,21 +1532,23 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     tokio::time::timeout(Duration::from_secs(5), gate_b.entered.notified())
         .await
         .unwrap();
-    problem(
-        send(
-            router.clone(),
-            fixture.request(
-                Method::POST,
-                "/v1/test/ctl-ok",
-                Some(&member_bearers[2]),
-                Body::empty(),
-            ),
+    for rejected in std::iter::once(&member_bearers[2]).chain(non_global_admin_bearers.iter()) {
+        problem(
+            send(
+                router.clone(),
+                fixture.request(
+                    Method::POST,
+                    "/v1/test/ctl-ok",
+                    Some(rejected),
+                    Body::empty(),
+                ),
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::OVERLOADED,
         )
-        .await,
-        StatusCode::SERVICE_UNAVAILABLE,
-        code::OVERLOADED,
-    )
-    .await;
+        .await;
+    }
     assert_eq!(
         send(
             router,

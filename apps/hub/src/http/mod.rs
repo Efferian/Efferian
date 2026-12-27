@@ -22,7 +22,7 @@ use utoipa_axum::router::OpenApiRouter;
 use crate::{
     config::Config,
     node_bridge::NodeDispatcher,
-    storage::{StorageClock, StorageHandle, WriteTx},
+    storage::{StorageClock, StorageHandle, WriteTx, WriteTxError},
     vault::Vault,
 };
 
@@ -81,14 +81,13 @@ impl AppState {
 }
 
 /// Recheck operational admission inside the write transaction.
-pub(crate) fn require_live(tx: &WriteTx<'_>) -> ApiResult<()> {
+pub(crate) fn require_live(tx: &WriteTx<'_>) -> Result<(), WriteTxError<ApiError>> {
     let live: bool = tx
         .conn()
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")
-        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
-        .map_err(|_| ApiError::internal())?;
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")?
+        .query_row([], |row| row.get(0))?;
     if !live {
-        return Err(ApiError::admission_closed());
+        return Err(WriteTxError::Domain(ApiError::admission_closed()));
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -88,34 +88,121 @@ pub(crate) enum RequestTimeout {
 type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send>>;
 
 #[derive(Default)]
+struct ProbeState {
+    waiters: usize,
+    probe: Option<ProbeFuture>,
+}
+
+#[derive(Default)]
 struct IdentityCheck {
     verified: AtomicBool,
-    waiters: AtomicUsize,
-    in_flight: Mutex<Option<ProbeFuture>>,
+    poller: Mutex<()>,
+    state: std::sync::Mutex<ProbeState>,
+}
+
+impl IdentityCheck {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn run(
+        &self,
+        deadline: Instant,
+        make_probe: impl FnOnce() -> ProbeFuture,
+    ) -> Result<(), ClientError> {
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let elapsed = || ClientError::Timeout("checking the Hub identity");
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(elapsed)
+        };
+        {
+            let mut state = self.lock_state();
+            state.waiters += 1;
+        }
+        // Drop order matters: `lease` hands off or discards the probe before
+        // `_turn` wakes the next waiter, and `_waiter` clears any orphan if
+        // the last waiter leaves concurrently.
+        let _waiter = ActiveWaiter(self);
+        let _turn = tokio::time::timeout(remaining()?, self.poller.lock())
+            .await
+            .map_err(|_| elapsed())?;
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let existing = self.lock_state().probe.take();
+        let probe = match existing {
+            Some(probe) => probe,
+            None => {
+                remaining()?;
+                make_probe()
+            }
+        };
+        let mut lease = ProbeLease {
+            probe: Some(probe),
+            check: self,
+        };
+        let Some(fut) = lease.probe.as_mut() else {
+            return Err(elapsed());
+        };
+        match tokio::time::timeout(remaining()?, fut.as_mut()).await {
+            Ok(Ok(())) => {
+                lease.probe = None;
+                self.verified.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                lease.probe = None;
+                Err(error)
+            }
+            Err(_) => Err(elapsed()),
+        }
+    }
 }
 
 struct ActiveWaiter<'a>(&'a IdentityCheck);
 
 impl Drop for ActiveWaiter<'_> {
     fn drop(&mut self) {
-        if self.0.waiters.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Ok(mut slot) = self.0.in_flight.try_lock()
-            && self.0.waiters.load(Ordering::Acquire) == 0
-        {
-            *slot = None;
-        }
+        let orphaned = {
+            let mut state = self.0.lock_state();
+            state.waiters -= 1;
+            if state.waiters == 0 {
+                state.probe.take()
+            } else {
+                None
+            }
+        };
+        drop(orphaned);
     }
 }
 
-struct ProbeGuard<'a> {
-    slot: tokio::sync::MutexGuard<'a, Option<ProbeFuture>>,
+struct ProbeLease<'a> {
+    probe: Option<ProbeFuture>,
     check: &'a IdentityCheck,
 }
 
-impl Drop for ProbeGuard<'_> {
+impl Drop for ProbeLease<'_> {
     fn drop(&mut self) {
-        if self.check.waiters.load(Ordering::Acquire) == 1 {
-            *self.slot = None;
+        let Some(probe) = self.probe.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            drop(probe);
+            return;
+        }
+        let mut state = self.check.lock_state();
+        if state.waiters > 1 {
+            state.probe = Some(probe);
+        } else {
+            drop(state);
+            drop(probe);
         }
     }
 }
@@ -407,60 +494,20 @@ impl HubClient {
     }
 
     async fn ensure_api_verified(&self, deadline: Instant) -> Result<(), ClientError> {
-        if self.transport.identity.verified.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let elapsed = || ClientError::Timeout("checking the Hub identity");
-        let remaining = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(elapsed)
-        };
         self.transport
             .identity
-            .waiters
-            .fetch_add(1, Ordering::AcqRel);
-        let _waiter = ActiveWaiter(&self.transport.identity);
-        let slot = tokio::time::timeout(remaining()?, self.transport.identity.in_flight.lock())
-            .await
-            .map_err(|_| elapsed())?;
-        if self.transport.identity.verified.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut guard = ProbeGuard {
-            slot,
-            check: &self.transport.identity,
-        };
-        if guard.slot.is_none() {
-            remaining()?;
-        }
-        let probe = guard.slot.get_or_insert_with(|| {
-            let anon = HubClient {
-                transport: Arc::clone(&self.transport),
-                api_token: None,
-            };
-            Box::pin(async move {
-                anon.info_with_timeout(anon.transport.json_timeout)
-                    .await
-                    .map(drop)
+            .run(deadline, || {
+                let anon = HubClient {
+                    transport: Arc::clone(&self.transport),
+                    api_token: None,
+                };
+                Box::pin(async move {
+                    anon.info_with_timeout(anon.transport.json_timeout)
+                        .await
+                        .map(drop)
+                })
             })
-        });
-        match tokio::time::timeout(remaining()?, probe.as_mut()).await {
-            Ok(Ok(())) => {
-                *guard.slot = None;
-                self.transport
-                    .identity
-                    .verified
-                    .store(true, Ordering::Release);
-                Ok(())
-            }
-            Ok(Err(error)) => {
-                *guard.slot = None;
-                Err(error)
-            }
-            Err(_) => Err(elapsed()),
-        }
+            .await
     }
 
     pub(crate) fn json_timeout(&self) -> Duration {
@@ -729,5 +776,97 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_check_releases_probe_when_all_waiters_cancel() {
+        let check = Arc::new(IdentityCheck::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let probe_token = Arc::new(());
+        let weak_probe = Arc::downgrade(&probe_token);
+
+        let c1 = Arc::clone(&check);
+        let e1 = Arc::clone(&entered);
+        let tok1 = Some(probe_token);
+        let leader = tokio::spawn(async move {
+            let mut tok = tok1;
+            c1.run(Instant::now() + Duration::from_secs(5), move || {
+                let held = tok.take();
+                Box::pin(async move {
+                    let _held = held;
+                    e1.notify_one();
+                    std::future::pending::<Result<(), ClientError>>().await
+                })
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let c2 = Arc::clone(&check);
+        let follower = tokio::spawn(async move {
+            c2.run(Instant::now() + Duration::from_secs(5), || {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Abort both waiters concurrently; neither may leave an orphaned probe behind.
+        leader.abort();
+        follower.abort();
+        let _ = leader.await;
+        let _ = follower.await;
+
+        assert!(
+            weak_probe.upgrade().is_none(),
+            "probe future leaked after all waiters left"
+        );
+        let state = check.lock_state();
+        assert_eq!(state.waiters, 0);
+        assert!(state.probe.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic, reason = "test panic recovery in IdentityCheck")]
+    async fn identity_check_discards_panicking_probe_for_queued_follower() {
+        let check = Arc::new(IdentityCheck::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release_panic = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&check);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release_panic);
+        let leader = tokio::spawn(async move {
+            c1.run(Instant::now() + Duration::from_secs(5), move || {
+                Box::pin(async move {
+                    e1.notify_one();
+                    r1.notified().await;
+                    panic!("simulated probe panic");
+                })
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let c2 = Arc::clone(&check);
+        let follower = tokio::spawn(async move {
+            c2.run(Instant::now() + Duration::from_secs(5), || {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        release_panic.notify_one();
+        let leader_res = leader.await;
+        assert!(leader_res.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), follower)
+                .await
+                .is_ok_and(|res| res.is_ok_and(|inner| inner.is_ok())),
+            "queued follower must discard the panicked probe and run a fresh check"
+        );
     }
 }

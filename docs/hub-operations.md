@@ -24,7 +24,7 @@ Run the Hub, Node, CLI and SDK with the same contract. The HTTP prefix is `/v1`.
 - A missing or incompatible contract returns `426 incompatible_contract` and `Upgrade: efferian-v2`. Malformed headers and missing required pins return `400 invalid_input`. A different Hub or history returns `409 hub_identity_mismatch` or `409 history_changed`. Stop and verify the installation. Never substitute newly observed IDs automatically.
 - Use an API bearer token for `GET /v1/me`. An unrestricted human administrator with a global admin grant can use `GET /v1/admin/status` to check both IDs, `mode`, `access_revision`, `history_floor_seq`, event positions and storage pressure.
 
-At 85% of the SQLite page budget, the Hub reserves space for revocations and work already in progress. Creating principals, adding allowed Node tags, issuing tokens or tickets through the API and exchanging tickets return `503 storage_pressure`. A refused exchange leaves its ticket unspent. Check disk space and the configured `max_page_count` before retrying.
+At 85% of the SQLite page budget, the Hub reserves space for revocations and work already in progress. Creating principals, re-enabling disabled principals, adding allowed Node tags, issuing tokens or tickets through the API, exchanging tickets and new Node bridge registrations are refused (`503 storage_pressure`, or WebSocket close `1013` on the bridge). A refused exchange leaves its ticket unspent. Check disk space and the configured `max_page_count` before retrying.
 
 ## Configure access
 

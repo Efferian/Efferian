@@ -555,8 +555,11 @@ fn restore_exclusive_destination() -> TestResult {
         let second = two.join().map_err(|_| "second restore panicked")?;
         assert_ne!(first.is_ok(), second.is_ok());
         let lost = first.err().or_else(|| second.err());
-        assert!(matches!(lost, Some(OperationError::PathIo{ source, .. })
-                          if source.kind() == io::ErrorKind::AlreadyExists));
+        assert!(matches!(
+            lost,
+            Some(OperationError::Platform(PlatformError::Io { source, .. }))
+                if source.kind() == io::ErrorKind::AlreadyExists
+        ));
         Ok(())
     })?;
     let (opened, vault) = open_test(&fresh)?;
@@ -654,5 +657,48 @@ fn restore_crash_and_lost_output() -> TestResult {
         }
     }
     source.recover(&source.root.join("retry"))?;
+    Ok(())
+}
+
+#[test]
+fn restore_succeeds_under_setgid_parent_and_restrictive_umask() -> TestResult {
+    const UMASK_ROOT: &str = "EFFERIAN_TEST_RESTORE_UMASK_ROOT";
+    const UMASK_TARGET: &str = "EFFERIAN_TEST_RESTORE_UMASK_TARGET";
+    if let Some(root) = std::env::var_os(UMASK_ROOT) {
+        let root = PathBuf::from(root);
+        let state = PathBuf::from(std::env::var_os(UMASK_TARGET).ok_or("missing restore target")?);
+        restore(
+            Restore {
+                snapshot: &root.join("snapshot"),
+                master_key: &root.join("source").join(MASTER_KEY),
+                state_dir: &state,
+                recovery_admin_name: "recovery-admin",
+                admin_token_out: &state.join("admin.token"),
+            },
+            &StorageConfig::default(),
+            8,
+        )?;
+        assert_eq!(fs::metadata(&state)?.permissions().mode() & 0o7777, 0o700);
+        let (opened, _) = open_test(&state)?;
+        assert_eq!(opened.hub_mode(), HubMode::Recovery);
+        return Ok(());
+    }
+    let source = Installation::new()?;
+    let parent = source.root.join("setgid-parent");
+    fs::create_dir(&parent)?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2700))?;
+    let target = parent.join("restored");
+    let status = Command::new("/bin/sh")
+        .args(["-c", "umask 0777; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "operations::tests::recovery::restore_succeeds_under_setgid_parent_and_restrictive_umask",
+        ])
+        .env(UMASK_ROOT, &source.root.0)
+        .env(UMASK_TARGET, &target)
+        .status()?;
+    assert!(status.success());
+    assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o700);
     Ok(())
 }

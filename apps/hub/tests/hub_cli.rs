@@ -731,6 +731,20 @@ async fn enrollment_and_revocation_preserve_node_identity() {
     assert_eq!(plain_body["code"], "invalid_input");
     let malformed = json(handshake(old_node_token, "12"), StatusCode::BAD_REQUEST).await;
     assert_eq!(malformed["code"], "invalid_input");
+    for (header, value) in [
+        ("Sec-WebSocket-Protocol", "example"),
+        ("Sec-WebSocket-Extensions", "permessage-deflate"),
+    ] {
+        let partial = json(
+            pinned(client.get(server.url("bridge/connect")), &info)
+                .bearer_auth(old_node_token)
+                .header("Connection", "Upgrade")
+                .header(header, value),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(partial["code"], "invalid_input");
+    }
     let upgraded = handshake(old_node_token, "13").send().await.unwrap();
     assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
     drop(upgraded);

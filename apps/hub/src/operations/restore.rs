@@ -1,5 +1,4 @@
-use std::fs::{self, DirBuilder, File};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs;
 use std::path::Path;
 
 use efferian_platform::PrivateFs;
@@ -51,16 +50,7 @@ pub(crate) fn restore(
 
     // Only the creator of this directory may populate it. Never reuse a
     // partial installation, even if its process has already lost the lock.
-    let parent = parent_dir(args.state_dir);
-    let directory = File::open(parent.join("."))
-        .map_err(|error| path_io("open restore parent", parent, error))?;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(args.state_dir)
-        .map_err(|error| path_io("create new restore directory", args.state_dir, error))?;
-    directory
-        .sync_all()
-        .map_err(|error| path_io("sync restore parent", parent, error))?;
+    PrivateFs::create_exclusive_private_dir(args.state_dir)?;
     let mut lock = storage::acquire_state_lock(args.state_dir)?;
     let path = lock.path().to_owned();
     preflight_init(&path)?;
