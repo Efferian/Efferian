@@ -448,9 +448,6 @@ impl DbActor {
         if committed {
             self.catalog = probe.catalog;
         }
-        if probe.catalog_pressure {
-            self.maintenance.request_reclamation();
-        }
         let result = match (outcome, fatal_commit) {
             (BatchOutcome::Committed, _) => {
                 // Session registration and revocation hooks must have taken effect
@@ -484,8 +481,11 @@ impl DbActor {
             bytes,
             wrote_result_blob,
             appended,
-            probe.changed,
+            probe.changed || probe.catalog_pressure,
         )?;
+        if probe.catalog_pressure {
+            self.maintenance.request_reclamation();
+        }
         Ok(committed)
     }
 

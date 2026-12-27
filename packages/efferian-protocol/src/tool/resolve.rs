@@ -40,7 +40,28 @@ impl ToolDefinition {
         max_runtime_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<(), ToolValidationError> {
-        self.resolve_bound(arguments, account, max_runtime_ms, policy)
+        self.resolve_bound(arguments, account, max_runtime_ms, policy, true)
+            .map(drop)
+    }
+
+    /// Recheck size, selector, runtime, account, substitutions and egress after
+    /// `validate_source` has already verified the schema and field bindings.
+    pub fn validate_managed_example_after_source(
+        &self,
+        arguments: &Map<String, Value>,
+        account: Option<ManagedAccount<'_>>,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+    ) -> Result<(), ToolValidationError> {
+        super::validate_definition_size(self).map_err(at(""))?;
+        let selector = self.spec.target_selector().ok_or_else(|| {
+            ToolValidationError::new(
+                "/spec/kind",
+                ValidationError::InvalidField("managed tool kind"),
+            )
+        })?;
+        selector.validate().map_err(at("/spec/target_selector"))?;
+        self.resolve_bound(arguments, account, max_runtime_ms, policy, false)
             .map(drop)
     }
 
@@ -54,10 +75,54 @@ impl ToolDefinition {
         max_runtime_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<ExecuteReqPayload, ValidationError> {
+        self.resolve_managed_inner(
+            execution_id,
+            request_key,
+            arguments,
+            account,
+            max_runtime_ms,
+            policy,
+            true,
+        )
+    }
+
+    /// Resolve a managed definition whose source invariants have already been
+    /// verified by [`ToolDefinition::validate`].
+    pub fn resolve_managed_validated(
+        &self,
+        execution_id: ExecutionId,
+        request_key: RequestKey,
+        arguments: &Map<String, Value>,
+        account: Option<ManagedAccount<'_>>,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+    ) -> Result<ExecuteReqPayload, ValidationError> {
+        self.resolve_managed_inner(
+            execution_id,
+            request_key,
+            arguments,
+            account,
+            max_runtime_ms,
+            policy,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_managed_inner(
+        &self,
+        execution_id: ExecutionId,
+        request_key: RequestKey,
+        arguments: &Map<String, Value>,
+        account: Option<ManagedAccount<'_>>,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+        check_source: bool,
+    ) -> Result<ExecuteReqPayload, ValidationError> {
         let resolved = self
-            .resolve_bound(arguments, account, max_runtime_ms, policy)
+            .resolve_bound(arguments, account, max_runtime_ms, policy, check_source)
             .map_err(|issue| issue.error)?;
-        let request = ExecuteReqPayload {
+        Ok(ExecuteReqPayload {
             execution_id,
             request_key,
             action: resolved.action,
@@ -69,9 +134,7 @@ impl ToolDefinition {
                 .spec
                 .max_output_bytes()
                 .ok_or(ValidationError::InvalidField("managed tool kind"))?,
-        };
-        request.validate_resolved(max_runtime_ms, policy)?;
-        Ok(request)
+        })
     }
 
     fn resolve_bound(
@@ -80,9 +143,12 @@ impl ToolDefinition {
         account: Option<ManagedAccount<'_>>,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
+        check_source: bool,
     ) -> Result<ResolvedTool, ToolValidationError> {
         let expected = self.spec.account_id();
-        self.validate_source(expected.is_some())?;
+        if check_source {
+            self.validate_source(expected.is_some())?;
+        }
         if self.spec.runtime_ms() > max_runtime_ms {
             return Err(ToolValidationError::new(
                 "/spec/runtime_ms",

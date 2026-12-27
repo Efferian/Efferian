@@ -8,7 +8,7 @@ use std::{
 use crate::{
     EgressPolicy, ExecuteReqPayload, HttpMethod, IoMode, MAX_OUTPUT_BYTES, SecretString, ToolKind,
     ValidationError, digest::SortedObject, parse_strict_json, validate::*, validate_egress_url,
-    validate_ssh_private_key_pem, wire::encode_json,
+    validate_ssh_private_key_pem,
 };
 
 pub const MAX_RESOLVED_ACTION_BYTES: usize = 256 * 1024;
@@ -24,7 +24,7 @@ strict_struct! {
 }
 
 impl OutputBudget {
-    pub(crate) const fn for_tool(kind: ToolKind, io: Option<IoMode>, total: u32) -> Self {
+    pub const fn for_tool(kind: ToolKind, io: Option<IoMode>, total: u32) -> Self {
         let stderr_bytes = match (kind, io) {
             (ToolKind::Http, _) => 0,
             (_, Some(IoMode::Json)) => total / 4,
@@ -175,6 +175,9 @@ impl ExecuteReqPayload {
                 if !self.env_secrets.is_empty() || self.ssh_key_pem.is_some() {
                     return Err(ValidationError::InvalidAccount);
                 }
+                if url.len() > MAX_HTTP_URL_BYTES {
+                    return Err(ValidationError::InvalidField("HTTP URL length"));
+                }
                 spend_texts(
                     &mut remaining,
                     [url.as_str()].into_iter().chain(body.as_deref()),
@@ -275,9 +278,7 @@ impl ExecuteReqPayload {
                 let object = parsed
                     .as_object()
                     .ok_or(ValidationError::InvalidField("stdin object"))?;
-                let canonical = encode_json(&SortedObject(object), bytes.len())
-                    .map_err(|_| ValidationError::InvalidJson)?;
-                if canonical.as_slice() != bytes {
+                if !matches_canonical_object(object, bytes) {
                     return Err(ValidationError::InvalidField("canonical stdin"));
                 }
             }
@@ -297,6 +298,30 @@ impl ExecuteReqPayload {
         }
         Ok(())
     }
+}
+
+fn matches_canonical_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+    expected: &[u8],
+) -> bool {
+    struct SliceMatcher<'a>(&'a [u8]);
+
+    impl std::io::Write for SliceMatcher<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let Some(rest) = self.0.strip_prefix(buf) else {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            };
+            self.0 = rest;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut matcher = SliceMatcher(expected);
+    serde_json::to_writer(&mut matcher, &SortedObject(object)).is_ok() && matcher.0.is_empty()
 }
 
 fn spend_texts<'a>(

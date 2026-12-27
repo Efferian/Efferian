@@ -274,13 +274,25 @@ impl Maintenance {
         pressure(self.used_percent)
     }
 
-    /// A rejected forecast can leave actual usage below the soft watermark.
-    /// Recover expired data promptly without evicting live results early.
-    pub(super) fn request_reclamation(&mut self) {
-        for step in [GcStep::Results, GcStep::Executions] {
+    fn enqueue_scheduled(&mut self) {
+        for step in GcStep::SCHEDULED {
+            if step == GcStep::Agent && self.purge_pending {
+                continue;
+            }
             if !self.scheduled_steps.contains(&step) {
                 self.scheduled_steps.push_back(step);
             }
+        }
+    }
+
+    /// A rejected forecast can leave actual usage below the soft watermark.
+    /// Recover expired data promptly and wake soft reclamation when at >= 75%.
+    pub(super) fn request_reclamation(&mut self) {
+        self.enqueue_scheduled();
+        if self.used_percent >= 75 && matches!(self.soft, SoftState::Exhausted { .. }) {
+            self.soft = SoftState::Active {
+                defer_next_work: false,
+            };
         }
     }
 
@@ -392,14 +404,7 @@ impl Maintenance {
             self.next_gc = now.saturating_add(db.config.gc_interval);
             self.held_lanes = [false; GcLane::COUNT];
             self.purge_pending = purging_principal(&db.conn)?.is_some();
-            for step in GcStep::SCHEDULED {
-                if step == GcStep::Agent && self.purge_pending {
-                    continue;
-                }
-                if !self.scheduled_steps.contains(&step) {
-                    self.scheduled_steps.push_back(step);
-                }
-            }
+            self.enqueue_scheduled();
             self.periodic_vacuum_pending = true;
             self.sample(db)?;
             if matches!(self.soft, SoftState::Exhausted { .. }) {

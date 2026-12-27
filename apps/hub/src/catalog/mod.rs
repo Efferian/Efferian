@@ -14,7 +14,9 @@ use crate::{
     vault::auth::VerifiedCredential,
 };
 
-pub(crate) use accounts::{check_account, get_account, open_account, put_account};
+pub(crate) use accounts::{
+    check_account, decrypt_account, get_account, put_account, read_sealed_account,
+};
 pub(crate) use schema::SchemaCache;
 pub(crate) use tools::{plan_tool, put_tool};
 

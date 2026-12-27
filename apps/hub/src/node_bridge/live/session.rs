@@ -419,10 +419,31 @@ impl ActiveSession<'_> {
         let acks = Arc::new(Semaphore::new(ack_cap));
         let history_id = *self.shared.storage.history_id();
         let mut sync_complete = false;
+        const OFFLOAD_DECODE_BYTES: usize = 64 * 1024;
         while let Some(Ok(message)) = stream.next().await {
             let decoded = match message {
-                Message::Text(text) => decode(text.as_bytes(), self.epoch, history_id),
-                Message::Binary(data) => decode(&data, self.epoch, history_id),
+                Message::Text(text) => {
+                    let epoch = self.epoch;
+                    if text.len() >= OFFLOAD_DECODE_BYTES {
+                        tokio::task::spawn_blocking(move || {
+                            decode(text.as_bytes(), epoch, history_id)
+                        })
+                        .await
+                        .unwrap_or(Err(CLOSE_INTERNAL))
+                    } else {
+                        decode(text.as_bytes(), epoch, history_id)
+                    }
+                }
+                Message::Binary(data) => {
+                    let epoch = self.epoch;
+                    if data.len() >= OFFLOAD_DECODE_BYTES {
+                        tokio::task::spawn_blocking(move || decode(&data, epoch, history_id))
+                            .await
+                            .unwrap_or(Err(CLOSE_INTERNAL))
+                    } else {
+                        decode(&data, epoch, history_id)
+                    }
+                }
                 Message::Ping(_) => {
                     let _ = flush.try_send(());
                     seen.send_replace(Instant::now());

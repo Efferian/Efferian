@@ -397,7 +397,17 @@ async fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestR
             true,
             false,
         ),
-        (Cancelled, None, true, None, true, true),
+        (Cancelled, None, true, None, true, false),
+        (Failed, Some(code::CANCELLED), false, None, false, true),
+        (Failed, Some(code::NODE_REVOKED), false, None, false, true),
+        (
+            Failed,
+            Some(code::NODE_EGRESS_DENIED),
+            false,
+            None,
+            false,
+            true,
+        ),
         (
             Failed,
             Some(code::INPUT_DELIVERY_FAILED),

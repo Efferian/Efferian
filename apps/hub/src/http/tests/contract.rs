@@ -593,11 +593,19 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
     let fixture = Fixture::new();
     let hub = router(fixture.state.clone(), 8101).unwrap();
     let mut bearers = Vec::new();
-    for (name, spec) in [
-        ("member", json!({"kind":"member"})),
-        ("agent", json!({"kind":"agent"})),
-        ("service", json!({"kind":"service","is_orchestrator":true})),
-        ("narrow", Value::Null),
+    for (name, spec, expected_code) in [
+        (
+            "member",
+            json!({"kind":"member"}),
+            code::ADMIN_HUMAN_REQUIRED,
+        ),
+        ("agent", json!({"kind":"agent"}), code::ADMIN_HUMAN_REQUIRED),
+        (
+            "service",
+            json!({"kind":"service","is_orchestrator":true}),
+            code::ADMIN_HUMAN_REQUIRED,
+        ),
+        ("narrow", Value::Null, code::TOKEN_NARROWED),
     ] {
         let principal = if spec.is_null() {
             json!(fixture.admin_id)
@@ -622,7 +630,7 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
         let issued = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
         let mut bearer = value(&format!("Bearer {}", issued["token"].as_str().unwrap()));
         bearer.set_sensitive(true);
-        bearers.push(bearer);
+        bearers.push((bearer, expected_code));
     }
 
     for (method, path) in [
@@ -633,13 +641,13 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
         (Method::POST, "/v1/tools/stock/test"),
         (Method::GET, "/v1/executions/id?sensitive=true"),
     ] {
-        for bearer in &bearers {
+        for (bearer, expected_code) in &bearers {
             let (polls, body) = counted_body();
             let req = fixture.request(method.clone(), path, Some(bearer), body);
             problem(
                 send(hub.clone(), req).await,
                 StatusCode::FORBIDDEN,
-                code::FORBIDDEN,
+                expected_code,
             )
             .await;
             assert_eq!(polls.load(Ordering::Relaxed), 0);

@@ -223,15 +223,20 @@ impl ExecuteResPayload {
     pub fn summary(&self, duration_ms: Option<u64>) -> Result<ExecutionSummary, ValidationError> {
         self.checked_summary(
             duration_ms,
-            self.stdout_b64.is_some() || self.stderr_b64.is_some(),
+            self.stdout_b64.is_some(),
+            self.stderr_b64.is_some(),
         )
     }
 
     fn checked_summary(
         &self,
         duration_ms: Option<u64>,
-        has_output: bool,
+        has_stdout: bool,
+        has_stderr: bool,
     ) -> Result<ExecutionSummary, ValidationError> {
+        if self.http_status.is_some() && has_stderr {
+            return Err(ValidationError::InvalidReceipt);
+        }
         crate::result::validate_error_message(self.error_message.as_deref())?;
         // Bound the only string copied into the summary before cloning it.
         crate::result::validate_error_code(self.error_code.as_deref())?;
@@ -247,7 +252,7 @@ impl ExecuteResPayload {
             body_truncation_reason: self.body_truncation_reason,
             loss_reason: self.loss_reason.map(Into::into),
         };
-        validate_terminal_summary(self.state, &summary, has_output)?;
+        validate_terminal_summary(self.state, &summary, has_stdout || has_stderr)?;
         Ok(summary)
     }
 }
@@ -341,7 +346,12 @@ impl BridgeEnvelope {
             BridgeMessage::ExecuteReq(payload) => payload.validate_wire(),
             BridgeMessage::RosterSync(payload) => payload.validate_wire(),
             BridgeMessage::ExecuteRes(payload) => {
-                payload.decode_and_validate_output(MAX_OUTPUT_BYTES)?;
+                payload.summary(None)?;
+                crate::result::validate_output_encoding(
+                    payload.stdout_b64.as_deref(),
+                    payload.stderr_b64.as_deref(),
+                    MAX_OUTPUT_BYTES,
+                )?;
                 Ok(())
             }
             _ => Ok(()),
@@ -430,7 +440,7 @@ pub fn encode_execute_res_frame(
     if metadata.stdout_b64.is_some() || metadata.stderr_b64.is_some() {
         return Err(ValidationError::InvalidReceipt.into());
     }
-    metadata.checked_summary(None, stdout.is_some() || stderr.is_some())?;
+    metadata.checked_summary(None, stdout.is_some(), stderr.is_some())?;
     check_output_lengths(
         stdout.map_or(0, <[u8]>::len),
         stderr.map_or(0, <[u8]>::len),

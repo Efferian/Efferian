@@ -8,7 +8,7 @@ use efferian_protocol::{
     InvokeKind, MAX_WAIT_MS, ManagedAccount, NodeId, PreparedArgumentsDigest,
     RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId, ToolDefinition, ToolId,
     ToolKind, ToolTestRequest, ValidationError, canonical_json_sha256, compute_input_schema_sha256,
-    error_codes as code, validate_slug,
+    error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -50,9 +50,15 @@ struct Prepared {
     frame: ExecuteFrame,
 }
 
-enum Decision {
+enum Snapshot {
     Replay(InvokeOutcome),
-    New(Prepared),
+    Prepare(ApiResult<Preflight>),
+}
+
+struct Preflight {
+    revision: Revision,
+    sealed_account: ApiResult<Option<Vec<u8>>>,
+    node_epoch: ApiResult<u64>,
 }
 
 pub(crate) async fn admit(
@@ -75,48 +81,76 @@ pub(crate) async fn admit(
     }
     validate_slug(&slug)
         .map_err(|_| ApiError::bad_input().with_extension("path", "/slug".into()))?;
+    if !is_sha256_hex(&request.definition_digest) {
+        return Err(ApiError::bad_input().with_extension("path", "/definition_digest".into()));
+    }
+
+    let key = request.request_key();
+    let binding_ref = request
+        .account
+        .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
+        .transpose()
+        .map_err(|_| ApiError::internal())?;
+    let arguments = Value::Object(request.arguments);
+    let (prepared_arguments, arguments) = tokio::task::spawn_blocking(move || {
+        let prepared = arguments
+            .as_object()
+            .ok_or_else(ApiError::internal)
+            .and_then(|map| PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments()))?;
+        Ok::<_, ApiError>((prepared, arguments))
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+
+    let test = Test {
+        key,
+        slug,
+        tool_id: request.tool_id,
+        version: request.tool_version,
+        definition_digest: request.definition_digest,
+        node: request.node_id,
+        account: request.account,
+        binding_ref,
+        arguments: prepared_arguments,
+    };
 
     let reader = state.clone();
     let proof = credential.clone();
-    let (test, decision) = state
+    let (test, snapshot) = state
         .storage
         .read_snapshot(move |conn| {
             let now = reader.clock.wall_now_ms();
             let caller = refresh_admin(conn, &proof, now)?.caller.principal_id;
-            if request.caller_principal_id != caller {
+            if test.key.caller_principal_id != caller {
                 return Err(ApiError::forbidden());
             }
-            let test = Test {
-                key: request.request_key(),
-                slug,
-                tool_id: request.tool_id,
-                version: request.tool_version,
-                definition_digest: request.definition_digest,
-                node: request.node_id,
-                account: request.account,
-                binding_ref: request
-                    .account
-                    .map(|pin| {
-                        serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version))
-                    })
-                    .transpose()
-                    .map_err(|_| ApiError::internal())?,
-                arguments: PreparedArgumentsDigest::new(&request.arguments)
-                    .map_err(|_| invalid_arguments())?,
+            let snapshot = match test.replay(conn)? {
+                Some(original) => Snapshot::Replay(original),
+                None => Snapshot::Prepare(test.read_preflight(conn, now)),
             };
-            let decision = match test.replay(conn)? {
-                Some(original) => Ok(Decision::Replay(original)),
-                None => test
-                    .prepare(&reader, conn, now, &Value::Object(request.arguments))
-                    .map(Decision::New),
-            };
-            Ok::<_, ApiError>((test, decision))
+            Ok::<_, ApiError>((test, snapshot))
         })
         .await?;
 
+    let preflight = match snapshot {
+        Snapshot::Replay(original) => return Ok(original),
+        Snapshot::Prepare(result) => result,
+    };
+    let (test, decision) = match preflight {
+        Ok(preflight) => {
+            let prep_state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = test.prepare(&prep_state, preflight, &arguments);
+                (test, result)
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+        }
+        Err(error) => (test, Err(error)),
+    };
+
     let prepared = match decision {
-        Ok(Decision::Replay(original)) => return Ok(original),
-        Ok(Decision::New(prepared)) => prepared,
+        Ok(prepared) => prepared,
         Err(error) => {
             // A concurrent acceptance can itself make this preflight fail,
             // for example if its Node goes offline just after the first read.
@@ -198,46 +232,82 @@ impl Test {
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, code::REQUEST_ID_EXPIRED))
     }
 
-    fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
-        let epoch: u64 = conn
-            .prepare_cached(
-                "SELECT session_epoch FROM nodes WHERE node_id = ?1 AND history_id = ?2
-                AND revoked_at_ms IS NULL",
-            )?
-            .query_row(
-                params![
-                    self.node.to_string(),
-                    self.key.origin_history_id.to_string()
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(revision_conflict)?;
+    fn node_epoch(&self, conn: &Connection) -> ApiResult<u64> {
+        conn.prepare_cached(
+            "SELECT session_epoch FROM nodes WHERE node_id = ?1 AND history_id = ?2
+            AND revoked_at_ms IS NULL",
+        )?
+        .query_row(
+            params![
+                self.node.to_string(),
+                self.key.origin_history_id.to_string()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(revision_conflict)
+    }
+
+    fn check_ready(&self, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
+        if !state.is_accepting() {
+            return Err(ApiError::admission_closed());
+        }
         state
             .bridge
             .ready_node(self.node)
             .filter(|ready| ready.epoch == epoch && epoch > 0)
-            .ok_or_else(node_offline)
+            .ok_or_else(|| {
+                if !state.is_accepting() {
+                    ApiError::admission_closed()
+                } else {
+                    node_offline()
+                }
+            })
+    }
+
+    fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
+        let epoch = self.node_epoch(conn)?;
+        self.check_ready(epoch, state)
+    }
+
+    fn read_preflight(&self, conn: &Connection, now: i64) -> ApiResult<Preflight> {
+        self.check_freshness(now)?;
+        let revision = self.revision(conn, true)?;
+        let sealed_account = self
+            .account
+            .as_ref()
+            .map(|pin| catalog::read_sealed_account(conn, pin))
+            .transpose();
+        let node_epoch = self.node_epoch(conn);
+        Ok(Preflight {
+            revision,
+            sealed_account,
+            node_epoch,
+        })
     }
 
     fn prepare(
         &self,
         state: &AppState,
-        conn: &Connection,
-        now: i64,
+        preflight: Preflight,
         arguments: &Value,
     ) -> ApiResult<Prepared> {
-        self.check_freshness(now)?;
-        let revision = self.revision(conn, true)?;
+        let Preflight {
+            revision,
+            sealed_account,
+            node_epoch,
+        } = preflight;
         let raw = revision.body.ok_or_else(ApiError::internal)?;
-        let value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-        if canonical_json_sha256(&value).map_err(|_| ApiError::internal())?
-            != self.definition_digest
-        {
+        let definition: ToolDefinition =
+            serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+        let digest_matches = sha256_hex(raw.as_bytes()) == self.definition_digest
+            || serde_json::to_value(&definition)
+                .ok()
+                .and_then(|value| canonical_json_sha256(&value).ok())
+                .is_some_and(|digest| digest == self.definition_digest);
+        if !digest_matches {
             return Err(revision_conflict());
         }
-        let definition: ToolDefinition =
-            serde_json::from_value(value).map_err(|_| ApiError::internal())?;
         let schema = definition
             .input_schema
             .as_ref()
@@ -265,7 +335,9 @@ impl Test {
         let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
         let secret = self
             .account
-            .map(|pin| catalog::open_account(conn, &state.vault, &pin))
+            .as_ref()
+            .zip(sealed_account?)
+            .map(|(pin, sealed)| catalog::decrypt_account(&state.vault, pin, &sealed))
             .transpose()?;
         let account = self
             .account
@@ -277,14 +349,14 @@ impl Test {
             });
         let execution_id = ExecutionId::new();
         let action = definition
-            .resolve_managed(execution_id, self.key, arguments, account, maximum, &policy)
+            .resolve_managed_validated(execution_id, self.key, arguments, account, maximum, &policy)
             .map_err(|error| match error {
                 ValidationError::InvalidAccount
                 | ValidationError::MissingSecret
                 | ValidationError::HeaderCollision => revision_conflict(),
                 _ => invalid_arguments(),
             })?;
-        let epoch = self.ready(conn, state)?.epoch;
+        let epoch = self.check_ready(node_epoch?, state)?.epoch;
         let frame = ExecuteFrame::new(self.node, epoch, action).map_err(|_| invalid_arguments())?;
         Ok(Prepared {
             execution_id,
@@ -361,9 +433,12 @@ impl Test {
             .conn()
             .prepare_cached(
                 "SELECT count(*) FROM executions
-             WHERE node_id = ?1 AND state IN ('accepted','running')",
+             WHERE node_id = ?1 AND origin_history_id = ?2 AND state IN ('accepted','running')",
             )?
-            .query_row([self.node.to_string()], |row| row.get(0))?;
+            .query_row(
+                params![self.node.to_string(), tx.history_id.to_string()],
+                |row| row.get(0),
+            )?;
         let limit = state
             .config
             .max_node_concurrent_executions

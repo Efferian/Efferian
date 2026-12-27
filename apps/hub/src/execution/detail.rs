@@ -132,7 +132,7 @@ async fn wait(
     let deadline = match expiry {
         Some(expires_at) => {
             let remaining = expires_at.saturating_sub(state.clock.wall_now_ms()).max(0) as u64;
-            deadline.min(Instant::now() + Duration::from_millis(remaining))
+            deadline.min(Instant::now() + Duration::from_millis(remaining.min(u64::from(wait_ms))))
         }
         None => deadline,
     };

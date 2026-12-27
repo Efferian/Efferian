@@ -7,7 +7,7 @@ use efferian_protocol::{
 };
 use zeroize::Zeroizing;
 
-use crate::{CliError, Result, Runtime, support::read_file};
+use crate::{CliError, Result, Runtime, support::read_regular_file};
 
 #[derive(Subcommand)]
 pub(crate) enum AccountCommand {
@@ -79,7 +79,7 @@ fn read_secret(source: &str) -> Result<AccountSecretPayload> {
             .map_err(|_| CliError::message("missing or non-UTF-8 secret environment variable"))?
             .into_bytes(),
         Some(("file", path)) if !path.is_empty() => {
-            read_file(Path::new(path), MAX_API_BODY_BYTES as u64)?
+            read_regular_file(Path::new(path), MAX_API_BODY_BYTES as u64)?
         }
         _ => {
             return Err(CliError::message(

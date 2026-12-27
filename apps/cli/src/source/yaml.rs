@@ -10,8 +10,16 @@ use efferian_protocol::{
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::{Inputs, invalid};
+use super::{Inputs, invalid, resolve_relative};
 use crate::{Result, support::present};
+
+struct StrictYaml(Value);
+
+impl<'de> Deserialize<'de> for StrictYaml {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        efferian_protocol::deserialize_strict_json(deserializer).map(Self)
+    }
+}
 
 pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid(path, "expected UTF-8 YAML"))?;
@@ -30,12 +38,13 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
         with_snippet: false,
         emit_comments: false,
     };
-    let value: Value = serde_saphyr::from_str_with_options(text, options).map_err(|error| {
-        let location = error.location().map_or_else(String::new, |loc| {
-            format!(" at line {}, column {}", loc.line(), loc.column())
-        });
-        invalid(path, format!("invalid YAML{location}"))
-    })?;
+    let StrictYaml(value) =
+        serde_saphyr::from_str_with_options(text, options).map_err(|error| {
+            let location = error.location().map_or_else(String::new, |loc| {
+                format!(" at line {}, column {}", loc.line(), loc.column())
+            });
+            invalid(path, format!("invalid YAML{location}"))
+        })?;
     if !value.is_object() {
         return Err(invalid(path, "expected a YAML object"));
     }
@@ -67,11 +76,17 @@ fn template_path(value: &Value) -> Option<String> {
 }
 
 pub(super) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Result<T> {
+    use serde_path_to_error::Segment;
     serde_path_to_error::deserialize(value).map_err(|error| {
         let mut path = String::new();
         for segment in error.path() {
+            let key = match segment {
+                Segment::Seq { index } => index.to_string(),
+                Segment::Map { key } => pointer_key(key),
+                _ => break,
+            };
             path.push('/');
-            path.push_str(&pointer_key(&segment.to_string()));
+            path.push_str(&key);
         }
         invalid(&path, format!("invalid {context} field"))
     })
@@ -256,19 +271,22 @@ impl OperationFile {
                 runtime_ms,
                 max_output_bytes,
             }),
-            (None, Some(script), None, None) => Ok(ToolSpec::Script {
-                interpreter: deployment.resolve(&script.interpreter, "/script/interpreter")?,
-                code: String::from_utf8(inputs.read(&directory.join(script.file), "/script/file")?)
-                    .map_err(|_| invalid("/script/file", "expected UTF-8 script"))?,
-                io: script.io,
-                args: script.args,
-                cwd: deployment.resolve(&script.cwd, "/script/cwd")?,
-                env: self.env.unwrap_or_default(),
-                account_id: None,
-                target_selector,
-                runtime_ms,
-                max_output_bytes,
-            }),
+            (None, Some(script), None, None) => {
+                let script_path = resolve_relative(directory, &script.file, "/script/file")?;
+                Ok(ToolSpec::Script {
+                    interpreter: deployment.resolve(&script.interpreter, "/script/interpreter")?,
+                    code: String::from_utf8(inputs.read(&script_path, "/script/file")?)
+                        .map_err(|_| invalid("/script/file", "expected UTF-8 script"))?,
+                    io: script.io,
+                    args: script.args,
+                    cwd: deployment.resolve(&script.cwd, "/script/cwd")?,
+                    env: self.env.unwrap_or_default(),
+                    account_id: None,
+                    target_selector,
+                    runtime_ms,
+                    max_output_bytes,
+                })
+            }
             (None, None, Some(http), None) => Ok(ToolSpec::Http {
                 method: http.method,
                 base_url: deployment.resolve(&http.base_url, "/http/base_url")?,

@@ -438,3 +438,36 @@ async fn live_replay_and_get_wake_on_failure_with_only_json_diagnostics() -> Tes
     f.hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn wait_clamps_far_future_token_expiry_without_overflow() -> TestResult {
+    let f = Fixture::start(4, 4).await?;
+    let id = f.accepted_id().await?;
+    let (status, issued) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({
+                "principal_id": f.hub.admin_id,
+                "label": "far-future",
+                "expires_at_ms": i64::MAX
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let bearer = issued["token"].as_str().ok_or("missing token")?;
+    let (status, body) = f
+        .hub
+        .request(
+            Method::GET,
+            &format!("/v1/executions/{id}?wait_ms=20"),
+            bearer,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["execution_id"], id.to_string());
+    f.hub.shutdown().await;
+    Ok(())
+}

@@ -33,6 +33,10 @@ fn parse<const KEEP: bool>(bytes: &[u8]) -> Result<Value, ValidationError> {
     Ok(value)
 }
 
+pub fn deserialize_strict_json<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    deserialize_value(d)
+}
+
 pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     Json::<true>(MAX_JSON_DEPTH).deserialize(d)
 }
@@ -83,6 +87,10 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
         Ok(Value::Null)
     }
 
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
         Ok(value.into())
     }
@@ -106,7 +114,11 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        Ok(Value::String(value))
+        Ok(if KEEP {
+            Value::String(value)
+        } else {
+            Value::Null
+        })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {

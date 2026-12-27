@@ -5558,7 +5558,9 @@
                 },
                 "propertyNames": {
                   "type": "string"
-                }
+                },
+                "maxProperties": 128,
+                "minProperties": 1
               },
               "kind": {
                 "type": "string",
@@ -7407,13 +7409,6 @@
           "recovery"
         ]
       },
-      "InvokeKind": {
-        "type": "string",
-        "enum": [
-          "profile",
-          "tool_test"
-        ]
-      },
       "IoMode": {
         "type": "string",
         "enum": [
@@ -8401,34 +8396,19 @@
         "type": "object",
         "properties": {
           "destructive_hint": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "idempotent_hint": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "open_world_hint": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "read_only_hint": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "additionalProperties": false
@@ -8473,14 +8453,7 @@
         ],
         "properties": {
           "annotations": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ToolAnnotations"
-              }
-            ]
+            "$ref": "#/components/schemas/ToolAnnotations"
           },
           "description": {
             "type": "string",
@@ -8713,14 +8686,7 @@
             ],
             "properties": {
               "account_id": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/AccountId"
-                  }
-                ]
+                "$ref": "#/components/schemas/AccountId"
               },
               "args": {
                 "type": "array",
@@ -8786,14 +8752,7 @@
             ],
             "properties": {
               "account_id": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/AccountId"
-                  }
-                ]
+                "$ref": "#/components/schemas/AccountId"
               },
               "args": {
                 "type": "array",
@@ -8861,27 +8820,13 @@
             ],
             "properties": {
               "account_id": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/AccountId"
-                  }
-                ]
+                "$ref": "#/components/schemas/AccountId"
               },
               "base_url": {
                 "type": "string"
               },
               "body": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/HttpBodyBinding"
-                  }
-                ]
+                "$ref": "#/components/schemas/HttpBodyBinding"
               },
               "headers": {
                 "type": "object",
@@ -8950,14 +8895,7 @@
             ],
             "properties": {
               "account_id": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/AccountId"
-                  }
-                ]
+                "$ref": "#/components/schemas/AccountId"
               },
               "args": {
                 "type": "array",
@@ -8972,10 +8910,7 @@
                 "type": "string"
               },
               "identity_file": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "kind": {
                 "type": "string",
@@ -8995,7 +8930,8 @@
               "port": {
                 "type": "integer",
                 "format": "int32",
-                "minimum": 0
+                "maximum": 65535,
+                "minimum": 1
               },
               "runtime_ms": {
                 "type": "integer",

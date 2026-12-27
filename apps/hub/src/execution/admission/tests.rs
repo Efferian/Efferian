@@ -548,3 +548,71 @@ async fn replay_binds_the_slug_and_account_kind_but_accepts_a_new_admin_token() 
     f.hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn admission_validates_digest_isolates_history_slots_and_reports_shutdown() -> TestResult {
+    let f = Fixture::start(1, 1).await?;
+
+    // 1. Non-hex definition_digest fails input validation before revision lookup.
+    let mut bad_digest = f.request.clone();
+    bad_digest.definition_digest = "not-hex".into();
+    let (status, body) = f.post(&bad_digest).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], code::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "/definition_digest");
+
+    // 2. An active execution row from a different origin_history_id must not
+    // consume this installation history's Node concurrency slot.
+    let foreign_history = efferian_protocol::HistoryId::new();
+    let node_id = f.request.node_id;
+    let caller = f.hub.admin_id;
+    let tool_id = f.request.tool_id;
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO executions(
+                    execution_id, origin_history_id, caller_principal_id, caller_token_id,
+                    request_id, request_digest, invoke_kind, tool_id, tool_version, public_name,
+                    executor_kind, node_id, node_session_epoch, state, summary_json,
+                    created_at_ms, deadline_at_ms, result_expires_at_ms, expires_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'tool_test', ?7, 1, 'example', 'node', ?8, 1,
+                           'running', '{\"truncated\":false,\"stdout_truncated\":false,\"stderr_truncated\":false}',
+                           0, 60000, 60000, 120000)",
+                rusqlite::params![
+                    efferian_protocol::ExecutionId::new().to_string(),
+                    foreign_history.to_string(),
+                    caller.to_string(),
+                    efferian_protocol::TokenId::new_user_or_agent().to_string(),
+                    RequestId::new().to_string(),
+                    "0".repeat(64),
+                    tool_id.to_string(),
+                    node_id.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (status, accepted) = f.post(&f.request).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(f.bridge.frames().len(), 1);
+
+    // 3. Shutdown during preflight/writer reports non-retryable admission_closed
+    // instead of retryable node_offline.
+    let (paused, release) = f.bridge.pause_offline();
+    let mut shutting = f.request.clone();
+    shutting.request_id = RequestId::new();
+    let request_fut = f.post(&shutting);
+    let stop_fut = async {
+        paused.await.map_err(|_| "bridge did not pause")?;
+        f.hub.state.stop();
+        f.bridge.ready.store(false, Ordering::SeqCst);
+        let _ = release.send(());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let ((status, error), ()) = tokio::try_join!(request_fut, stop_fut)?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(error["code"], code::ADMISSION_CLOSED);
+    assert_eq!(error["retryable"], false);
+    f.hub.shutdown().await;
+    Ok(())
+}

@@ -87,7 +87,6 @@ impl WriteTx<'_> {
         };
         if next.bytes > self.config.max_catalog_bytes || next.slugs > self.config.max_catalog_slugs
         {
-            self.note_catalog_pressure();
             return Err(StorageError::StoragePressure);
         }
 

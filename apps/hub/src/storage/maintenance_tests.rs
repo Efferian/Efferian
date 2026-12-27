@@ -1224,3 +1224,34 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
     assert_eq!(Pages::read(conn2)?.free, 0);
     Ok(())
 }
+
+#[test]
+fn catalog_reclamation_wakes_all_scheduled_steps_and_exhausted_soft_lane() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 200,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f.set_wall_ms(100_000);
+    let db = f.open(OpenMode::Offline)?;
+    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    m.scheduled_steps.clear();
+    m.used_percent = 71;
+    m.soft = SoftState::Idle;
+    m.request_reclamation();
+    for step in GcStep::SCHEDULED {
+        assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
+    }
+    assert_eq!(m.soft, SoftState::Idle);
+
+    m.used_percent = 78;
+    m.soft = SoftState::Exhausted { at_hard: false };
+    m.request_reclamation();
+    assert_eq!(
+        m.soft,
+        SoftState::Active {
+            defer_next_work: false
+        }
+    );
+    Ok(())
+}

@@ -57,7 +57,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
                     operation.pointer("/requestBody/content/application~1json/schema")
                 {
                     assert!(
-                        closed_input(schema, &doc, &mut BTreeSet::new()),
+                        closed_input(schema, &doc, &mut BTreeSet::new(), None, None),
                         "open input schema for {method} {path}"
                     );
                 }
@@ -273,15 +273,42 @@ fn is_object_schema(schema: &Value) -> bool {
             .is_some_and(|types| types.iter().any(|t| t == "object"))
 }
 
-fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> bool {
+fn is_empty_schema(schema: &Value) -> bool {
+    schema.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn is_arbitrary_json_object_field(component: Option<&str>, field: Option<&str>) -> bool {
+    matches!(
+        (component, field),
+        (Some("ToolDefinition"), Some("input_schema"))
+            | (Some("ToolCandidate"), Some("example"))
+            | (Some("ToolTestRequest"), Some("arguments"))
+    )
+}
+
+fn is_arbitrary_json_value_field(component: Option<&str>, field: Option<&str>) -> bool {
+    matches!((component, field), (Some("HttpBodyBinding"), Some("value")))
+}
+
+fn closed_input(
+    schema: &Value,
+    doc: &Value,
+    visited: &mut BTreeSet<String>,
+    component: Option<&str>,
+    field: Option<&str>,
+) -> bool {
+    if is_empty_schema(schema) {
+        return is_arbitrary_json_value_field(component, field);
+    }
     if let Some(reference) = schema["$ref"].as_str() {
         if !visited.insert(reference.to_owned()) {
             return true;
         }
+        let target_component = reference.strip_prefix("#/components/schemas/");
         let ok = reference
             .strip_prefix('#')
             .and_then(|path| doc.pointer(path))
-            .is_some_and(|resolved| closed_input(resolved, doc, visited));
+            .is_some_and(|resolved| closed_input(resolved, doc, visited, target_component, None));
         visited.remove(reference);
         return ok;
     }
@@ -290,28 +317,31 @@ fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> 
             && (variants.is_empty()
                 || !variants
                     .iter()
-                    .all(|variant| closed_input(variant, doc, visited)))
+                    .all(|variant| closed_input(variant, doc, visited, component, field)))
         {
             return false;
         }
     }
     if let Some(items) = schema.get("items")
-        && !closed_input(items, doc, visited)
+        && !closed_input(items, doc, visited, component, None)
     {
         return false;
     }
     if is_object_schema(schema) {
-        let is_closed = schema["additionalProperties"] == false;
-        let is_typed_map = schema["additionalProperties"].is_object();
-        if !is_closed && !is_typed_map {
+        let additional = &schema["additionalProperties"];
+        let is_closed = *additional == false;
+        let is_allowed_arbitrary_object =
+            is_empty_schema(additional) && is_arbitrary_json_object_field(component, field);
+        let is_typed_map = additional.is_object() && !is_empty_schema(additional);
+        if !is_closed && !is_allowed_arbitrary_object && !is_typed_map {
             return false;
         }
-        if is_typed_map && !closed_input(&schema["additionalProperties"], doc, visited) {
+        if is_typed_map && !closed_input(additional, doc, visited, component, None) {
             return false;
         }
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for prop in properties.values() {
-                if !closed_input(prop, doc, visited) {
+            for (name, prop) in properties {
+                if !closed_input(prop, doc, visited, component, Some(name.as_str())) {
                     return false;
                 }
             }
@@ -321,27 +351,52 @@ fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> 
 }
 
 fn assert_schema_references(value: &Value, doc: &Value) {
-    match value {
-        Value::Object(map) => {
-            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                assert!(
-                    reference
+    fn collect_refs(value: &Value, doc: &Value, seen: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    let target = reference
                         .strip_prefix('#')
-                        .and_then(|path| doc.pointer(path))
-                        .is_some(),
-                    "unresolved OpenAPI reference {reference}"
-                );
+                        .and_then(|path| doc.pointer(path));
+                    assert!(target.is_some(), "unresolved OpenAPI reference {reference}");
+                    if let (Some(target), Some(name)) =
+                        (target, reference.strip_prefix("#/components/schemas/"))
+                        && seen.insert(name.to_owned())
+                    {
+                        collect_refs(target, doc, seen);
+                    }
+                }
+                for child in map.values() {
+                    collect_refs(child, doc, seen);
+                }
             }
-            for child in map.values() {
-                assert_schema_references(child, doc);
+            Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, doc, seen);
+                }
             }
+            _ => {}
         }
-        Value::Array(items) => {
-            for item in items {
-                assert_schema_references(item, doc);
-            }
-        }
-        _ => {}
+    }
+
+    let mut reachable = BTreeSet::new();
+    collect_refs(&doc["paths"], doc, &mut reachable);
+    // Also verify every reference inside components itself resolves.
+    let mut all_refs = reachable.clone();
+    collect_refs(value, doc, &mut all_refs);
+    if let Some(schemas) = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+    {
+        let unused: Vec<_> = schemas
+            .keys()
+            .filter(|name| !reachable.contains(*name))
+            .cloned()
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "unreachable OpenAPI component schemas: {unused:?}"
+        );
     }
 }
 
@@ -652,5 +707,59 @@ fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes()
     assert!(output.is_valid(&json!({"kind":"json_value_and_stderr","stderr":"diagnostics"})));
     assert!(!output.is_valid(&json!({"kind":"managed","stdout":"data","stderr":""})));
     assert!(!output.is_valid(&json!({"kind":"http","body":"","extra":0})));
+
+    // OpenAPI enforces static SSH port bounds, non-empty secret_kv entries, and
+    // rejects unlisted open objects or empty schemas in closed_input.
+    let secret = component(&doc, "AccountSecretPayload")?;
+    assert!(!secret.is_valid(&json!({"kind":"secret_kv","entries":{}})));
+    assert!(secret.is_valid(&json!({"kind":"secret_kv","entries":{"k":"v"}})));
+    let ssh_tool = component(&doc, "ToolDefinition")?;
+    let make_ssh = |port: u64| {
+        json!({
+            "description": "ssh",
+            "input_schema": {"type": "object"},
+            "spec": {
+                "kind": "ssh", "host": "example.com", "port": port, "user": "u",
+                "command": "echo", "args": [], "known_hosts_file": "/etc/hosts",
+                "identity_file": "/keys/id",
+                "target_selector": {"kind": "fixed", "node_ids": [NodeId::new()]},
+                "runtime_ms": 1000, "max_output_bytes": 1024
+            }
+        })
+    };
+    assert!(!ssh_tool.is_valid(&make_ssh(0)));
+    assert!(ssh_tool.is_valid(&make_ssh(22)));
+    assert!(ssh_tool.is_valid(&make_ssh(65_535)));
+    assert!(!ssh_tool.is_valid(&make_ssh(65_536)));
+    assert!(doc["components"]["schemas"].get("InvokeKind").is_none());
+
+    let fake_open_obj = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "leak": { "type": "object", "additionalProperties": {} }
+        }
+    });
+    assert!(!closed_input(
+        &fake_open_obj,
+        &doc,
+        &mut BTreeSet::new(),
+        Some("MintToken"),
+        None
+    ));
+    let fake_empty_field = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "any_value": {}
+        }
+    });
+    assert!(!closed_input(
+        &fake_empty_field,
+        &doc,
+        &mut BTreeSet::new(),
+        Some("PutPrincipal"),
+        None
+    ));
     Ok(())
 }

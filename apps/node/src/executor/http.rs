@@ -136,11 +136,19 @@ pub(super) async fn run(
     // `started` on entry and let shutdown collect the exact outcome (including
     // DNS/connect pre-start failures without synthesizing Unknown).
     drop(started);
+    let stop_before = |reason: Stop| {
+        let code = match reason {
+            Stop::Revoked => error_codes::NODE_REVOKED,
+            Stop::Shutdown => error_codes::NODE_SHUTTING_DOWN,
+            _ => error_codes::CANCELLED,
+        };
+        Completed::failure(execution, code, false)
+    };
     if *control.borrow() != Stop::Running {
-        return Completed::stopped_before_start(execution, *control.borrow());
+        return stop_before(*control.borrow());
     }
     if *stop.borrow() != Stop::Running {
-        return Completed::stopped_before_start(execution, *stop.borrow());
+        return stop_before(*stop.borrow());
     }
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
@@ -166,8 +174,12 @@ pub(super) async fn run(
     };
 
     // The final status fixes the outcome. A later interruption can only
-    // affect the completeness of the captured body.
+    // affect the completeness of the captured body. An informational 1xx
+    // response returned without a final status leaves the outcome unknown.
     let status = response.status();
+    if status.is_informational() {
+        return unknown(execution, error_codes::NODE_HTTP_REQUEST_FAILED);
+    }
     let mut capture = Capture::new(budget.stdout_bytes);
     let reason = tokio::select! {
         biased;
@@ -222,6 +234,9 @@ fn request_failed(execution: ExecutionIdentity, error: &reqwest::Error) -> Compl
         }
         current = source.source();
     }
+    if error.is_builder() {
+        return Completed::failure(execution, error_codes::NODE_INVALID_REQUEST, false);
+    }
     if error.is_connect() {
         Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false)
     } else {
@@ -241,6 +256,57 @@ mod tests {
         assert!(validate_answers(&[permitted], &policy).is_ok());
         assert!(validate_answers(&[], &policy).is_err());
         assert!(validate_answers(&[permitted, denied], &policy).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_revoked_http_before_start_report_failed_without_effect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use efferian_protocol::{
+            ExecutionId, HistoryId, OutputBudget, PrincipalId, RequestId, RequestKey,
+        };
+        use tokio::sync::{oneshot, watch};
+
+        for (stop_state, expected_code) in [
+            (Stop::Cancel, error_codes::CANCELLED),
+            (Stop::Revoked, error_codes::NODE_REVOKED),
+            (Stop::Shutdown, error_codes::NODE_SHUTTING_DOWN),
+        ] {
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let request = client.get("http://127.0.0.1:9/never").build()?;
+            let (_, stop) = watch::channel(Stop::Running);
+            let (_, control) = watch::channel(stop_state);
+            let (started, _rx) = oneshot::channel();
+            let completed = run(
+                client,
+                request,
+                RunContext {
+                    execution: ExecutionIdentity {
+                        id: ExecutionId::new(),
+                        key: RequestKey {
+                            origin_history_id: HistoryId::new(),
+                            caller_principal_id: PrincipalId::new_user(),
+                            request_id: RequestId::new(),
+                        },
+                    },
+                    runtime: Duration::from_secs(5),
+                    budget: OutputBudget {
+                        stdout_bytes: 1024,
+                        stderr_bytes: 0,
+                    },
+                    stop,
+                    control,
+                    started,
+                },
+            )
+            .await;
+            assert_eq!(completed.metadata.state, TerminalExecutionState::Failed);
+            assert!(!completed.metadata.effect_may_have_occurred);
+            assert_eq!(
+                completed.metadata.error_code.as_deref(),
+                Some(expected_code)
+            );
+        }
         Ok(())
     }
 }

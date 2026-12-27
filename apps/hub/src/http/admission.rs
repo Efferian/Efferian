@@ -124,7 +124,7 @@ pub(super) async fn api(
         return Err(ApiError::admission_closed());
     }
     let principal_id = authenticated.principal_id;
-    let is_global_admin = authenticated.is_global_admin;
+    let is_global_admin = authenticated.is_global_admin();
     request.extensions_mut().insert(ApiCaller(authenticated));
 
     if matches!(lane, ApiLane::Control) {

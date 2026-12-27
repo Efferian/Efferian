@@ -304,6 +304,38 @@ async fn http_interruptions_preserve_observed_status_without_retrying() {
         assert!(receipt.http_status.is_none() && receipt.body_truncation_reason.is_none());
         session.ack(&req).await;
     }
+    // Informational 101 without a final status leaves the HTTP outcome unknown,
+    // while 103 Early Hints followed by 200 succeeds normally.
+    for (raw, expected_state, expected_status, expected_code) in [
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n",
+            State::Unknown,
+            None,
+            Some(error_codes::NODE_HTTP_REQUEST_FAILED),
+        ),
+        (
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            State::Succeeded,
+            Some(200),
+            None,
+        ),
+    ] {
+        let req = peer.http(&url, 1024);
+        session.start(&req).await;
+        let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_headers(&mut stream).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let receipt = session.receipt(&req).await;
+        assert_eq!(receipt.state, expected_state);
+        assert_eq!(receipt.http_status, expected_status);
+        assert_eq!(receipt.error_code.as_deref(), expected_code);
+        assert!(receipt.effect_may_have_occurred);
+        session.ack(&req).await;
+    }
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
             .await

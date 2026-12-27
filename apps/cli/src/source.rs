@@ -4,19 +4,23 @@
 mod report;
 mod yaml;
 
-use std::{collections::BTreeSet, fmt, path::Path};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use efferian_protocol::{
-    MAX_API_BODY_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest, ToolSpec,
-    ToolValidationError, canonical_json_sha256, json_fits_byte_limit, parse_strict_json,
+    CanonicalHasher, MAX_API_BODY_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest,
+    ToolSpec, ToolValidationError, canonical_json_sha256, json_fits_byte_limit, parse_strict_json,
     validate_slug,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 pub(crate) use report::{SourceSummary, check};
 use yaml::{Deployment, OperationFile};
 
-use crate::{CliError, Result, support::read_file};
+use crate::{CliError, Result, support::read_regular_file};
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -46,10 +50,16 @@ pub(crate) fn load(path: &Path) -> Result<Source> {
     deployment.validate()?;
     let mut names = BTreeSet::new();
     let mut operations = Vec::new();
-    let mut sources = Vec::new();
+    let mut hasher = CanonicalHasher::new();
+    hasher.update_raw(br#"{"deployment":"#);
+    hasher
+        .update_value(&document)
+        .map_err(|_| CliError::message("could not hash deployment inputs"))?;
+    drop(document);
+    hasher.update_raw(br#","operations":["#);
     for (index, relative) in deployment.operations.iter().enumerate() {
-        let path = directory(path).join(relative);
         let pointer = format!("/operations/{index}");
+        let path = resolve_relative(directory(path), relative, &pointer)?;
         let bytes = inputs.read(&path, &pointer)?;
         let raw = yaml::document(&bytes, &pointer)?;
         let name = raw
@@ -79,24 +89,47 @@ pub(crate) fn load(path: &Path) -> Result<Source> {
             })?;
         // Bind the normalized authoring input as well as file contents. A change
         // of a binding name or a file reference must invalidate a reviewed plan.
-        let code = match &operation.definition.spec {
-            ToolSpec::Script { code, .. } => Some(code),
-            _ => None,
-        };
-        sources.push(json!({
-            "source": raw, "schema": operation.definition.input_schema,
-            "example": operation.example, "code": code,
-        }));
+        if index > 0 {
+            hasher.update_raw(b",");
+        }
+        hasher.update_raw(br#"{"code":"#);
+        match &operation.definition.spec {
+            ToolSpec::Script { code, .. } => hasher
+                .update_str(code)
+                .map_err(|_| CliError::message("could not hash deployment inputs"))?,
+            _ => hasher.update_raw(b"null"),
+        }
+        hasher.update_raw(br#","example":"#);
+        hasher
+            .update_object(&operation.example)
+            .map_err(|_| CliError::message("could not hash deployment inputs"))?;
+        hasher.update_raw(br#","schema":"#);
+        match &operation.definition.input_schema {
+            Some(schema) => hasher
+                .update_value(schema)
+                .map_err(|_| CliError::message("could not hash deployment inputs"))?,
+            None => hasher.update_raw(b"null"),
+        }
+        hasher.update_raw(br#","source":"#);
+        hasher
+            .update_value(&raw)
+            .map_err(|_| CliError::message("could not hash deployment inputs"))?;
+        hasher.update_raw(b"}");
         operations.push(operation);
     }
-    let fingerprint = digest(&Value::Object(Map::from_iter([
-        ("deployment".into(), document),
-        ("operations".into(), Value::Array(sources)),
-    ])))?;
+    hasher.update_raw(b"]}");
+    let fingerprint = hasher.finish();
     Ok(Source {
         fingerprint,
         operations,
     })
+}
+
+pub(super) fn resolve_relative(base: &Path, relative: &Path, pointer: &str) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty() || !relative.is_relative() {
+        return Err(invalid(pointer, "expected a relative file path"));
+    }
+    Ok(base.join(relative))
 }
 
 fn directory(path: &Path) -> &Path {
@@ -110,7 +143,7 @@ struct Inputs {
 impl Inputs {
     // Charge every reference, even if a different operation already read the file.
     fn read(&mut self, file: &Path, pointer: &str) -> Result<Vec<u8>> {
-        let bytes = read_file(file, self.remaining.min(MAX_FILE_BYTES))
+        let bytes = read_regular_file(file, self.remaining.min(MAX_FILE_BYTES))
             .map_err(|error| invalid(pointer, error))?;
         self.remaining -= bytes.len() as u64;
         Ok(bytes)
@@ -129,11 +162,11 @@ impl Inputs {
         let mut file: OperationFile = yaml::decode(raw, "operation")?;
         let (target, pinned_node_ids) = file.target(deployment)?;
         let account = deployment.account(file.account.as_deref())?;
-        let schema = self.json(
-            &directory.join(&file.input),
-            "/candidate/definition/input_schema",
-        )?;
-        let example = self.json(&directory.join(&file.example), "/candidate/example")?;
+        let schema_path =
+            resolve_relative(directory, &file.input, "/candidate/definition/input_schema")?;
+        let schema = self.json(&schema_path, "/candidate/definition/input_schema")?;
+        let example_path = resolve_relative(directory, &file.example, "/candidate/example")?;
+        let example = self.json(&example_path, "/candidate/example")?;
         let slug = std::mem::take(&mut file.name);
         let definition = ToolDefinition {
             description: Some(std::mem::take(&mut file.description)),

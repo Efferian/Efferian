@@ -19,6 +19,64 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
+/// Streams compact canonical JSON into `writer` without allocating an intermediate buffer.
+pub fn write_canonical_json(writer: &mut impl io::Write, value: &Value) -> Result<(), DigestError> {
+    serde_json::to_writer(writer, &SortedJson(value))?;
+    Ok(())
+}
+
+/// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.
+#[derive(Default)]
+pub struct CanonicalHasher(Sha256);
+
+impl CanonicalHasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn update_raw(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn update_value(&mut self, value: &Value) -> Result<(), DigestError> {
+        let mut writer = Sha256Writer {
+            hasher: &mut self.0,
+            written: 0,
+        };
+        serde_json::to_writer(&mut writer, &SortedJson(value))?;
+        Ok(())
+    }
+
+    pub fn update_object(&mut self, object: &Map<String, Value>) -> Result<(), DigestError> {
+        let mut writer = Sha256Writer {
+            hasher: &mut self.0,
+            written: 0,
+        };
+        serde_json::to_writer(&mut writer, &SortedObject(object))?;
+        Ok(())
+    }
+
+    pub fn update_str(&mut self, text: &str) -> Result<(), DigestError> {
+        let mut writer = Sha256Writer {
+            hasher: &mut self.0,
+            written: 0,
+        };
+        serde_json::to_writer(&mut writer, text)?;
+        Ok(())
+    }
+
+    pub fn finish(self) -> String {
+        let hash: [u8; 32] = self.0.finalize().into();
+        encode_hex_lower(&hash)
+    }
+}
+
+/// Lowercase hexadecimal SHA-256 of already-canonical bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    encode_hex_lower(&hash)
+}
+
 struct SortedJson<'a>(&'a Value);
 
 impl Serialize for SortedJson<'_> {
@@ -82,7 +140,7 @@ fn encode_hex_lower(bytes: &[u8; 32]) -> String {
     encoded
 }
 
-pub(crate) fn is_sha256_hex(value: &str) -> bool {
+pub fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

@@ -1,16 +1,14 @@
-use axum::Json;
-use axum::extract::{
-    FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection,
-};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use efferian_protocol::{NodeId, error_codes as code};
 use http::{
     HeaderMap, StatusCode,
-    header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+    header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
     request::Parts,
 };
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
 use crate::vault::auth::{AuthenticatedApi, AuthenticatedEnrollment, VerifiedCredential};
 
@@ -99,26 +97,54 @@ where
 {
     type Rejection = ApiError;
 
-    async fn from_request(request: Request, state: &S) -> ApiResult<Self> {
-        declared_length(request.headers(), body_limit(&request))?;
-        let Json(value) =
-            Json::from_request(request, state)
-                .await
-                .map_err(|error| match error {
-                    JsonRejection::MissingJsonContentType(_) => ApiError::new(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        code::UNSUPPORTED_MEDIA_TYPE,
-                    ),
-                    JsonRejection::BytesRejection(error)
-                        if error.status() == StatusCode::PAYLOAD_TOO_LARGE =>
-                    {
-                        ApiError::too_large()
-                    }
-                    JsonRejection::BytesRejection(error) => ApiError::body_error(&error),
-                    error => json_rejection(&error),
-                })?;
+    async fn from_request(request: Request, _: &S) -> ApiResult<Self> {
+        let limit = body_limit(&request);
+        check_json_content_type(request.headers())?;
+        let declared = declared_length(request.headers(), limit)?;
+        let capacity = declared.map_or(0, |len| len as usize).min(limit);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+        let mut body = request.into_body();
+        while !body.is_end_stream() {
+            let Some(frame) = body.frame().await else {
+                break;
+            };
+            let frame = frame.map_err(|error| ApiError::body_error(&error))?;
+            if let Some(data) = frame.data_ref() {
+                if bytes.len().saturating_add(data.len()) > limit {
+                    return Err(ApiError::too_large());
+                }
+                bytes.extend_from_slice(data);
+            }
+        }
+        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+        let value: Self = serde_path_to_error::deserialize(&mut decoder)
+            .map_err(|error| json_rejection(&error))?;
+        decoder.end().map_err(|error| json_rejection(&error))?;
         Ok(value)
     }
+}
+
+fn check_json_content_type(headers: &HeaderMap) -> ApiResult<()> {
+    let unsupported = || {
+        ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code::UNSUPPORTED_MEDIA_TYPE,
+        )
+    };
+    let value = super::single_header(headers, CONTENT_TYPE)?.ok_or_else(unsupported)?;
+    let essence = value.split(';').next().unwrap_or("").trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return Err(unsupported());
+    };
+    let is_json = kind.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+                !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+            }));
+    if !is_json {
+        return Err(unsupported());
+    }
+    Ok(())
 }
 
 // Axum wraps the Serde path in its rejection. Keep only the location and

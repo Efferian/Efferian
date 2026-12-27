@@ -101,11 +101,29 @@ impl Pagination {
 }
 
 pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
+}
+
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_file_with_flags(
+        path,
+        max_bytes,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+}
+
+fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(flags)
         .open(path)
-        .map_err(|error| CliError::message(format!("could not open {path:?}: {error}")))?;
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                CliError::message(format!("expected a regular file at {path:?}"))
+            } else {
+                CliError::message(format!("could not open {path:?}: {error}"))
+            }
+        })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(CliError::message(format!(

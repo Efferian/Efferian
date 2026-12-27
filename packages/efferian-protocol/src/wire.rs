@@ -6,6 +6,13 @@ use serde::{
 };
 use zeroize::Zeroizing;
 
+/// Decode an explicit optional field while rejecting JSON `null`.
+pub(crate) fn deserialize_present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Parse an already decoded wire tag with the enum's regular string decoder.
 pub(crate) fn parse_tag<'de, T: Deserialize<'de>>(
     value: &'de str,

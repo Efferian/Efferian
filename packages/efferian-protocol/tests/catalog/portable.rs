@@ -330,11 +330,22 @@ fn budgets_are_separate_and_action_limit_counts_stdin_and_secrets() -> Result {
             stderr_bytes: 0
         })
     );
-    let args = object(
-        json!({"path":" ".repeat(MAX_RESOLVED_ACTION_BYTES/3),"query":"q","header":"v","body":false}),
+    let encoded_url_overflow = object(
+        json!({"path":" ".repeat(MAX_HTTP_URL_BYTES / 3),"query":"q","header":"v","body":false}),
     )?;
     assert_eq!(
-        http.validate_example(&args).err().map(|issue| issue.error),
+        http.validate_example(&encoded_url_overflow)
+            .err()
+            .map(|issue| issue.error),
+        Some(ValidationError::InvalidField("HTTP URL length"))
+    );
+    let body_overflow = object(
+        json!({"path":"p","query":"q","header":"v","body":"x".repeat(MAX_RESOLVED_ACTION_BYTES)}),
+    )?;
+    assert_eq!(
+        http.validate_example(&body_overflow)
+            .err()
+            .map(|issue| issue.error),
         Some(ValidationError::ActionLimit)
     );
     for tool in [command(None), script(), ssh()] {
@@ -488,5 +499,122 @@ fn managed_openapi_types_require_io_and_enforce_static_ranges() -> Result {
     assert!(io.is_valid(&json!({"kind":"text","args":[]})));
     assert!(io.is_valid(&json!({"kind":"json","stdin_json":"{}"})));
     assert!(!io.is_valid(&json!({"kind":"json","stdin_json":"{}","args":[]})));
+    Ok(())
+}
+
+#[test]
+fn http_url_length_enforces_transport_limit() -> Result {
+    let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?;
+    let base = "http://127.0.0.1:8080/x";
+    let tool = ToolDefinition {
+        description: Some("Query limit".into()),
+        input_schema: Some(json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+        })),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url: base.into(),
+            path_segments: Vec::new(),
+            query: BTreeMap::from([("q".into(), ArgBinding::Arg { name: "q".into() })]),
+            headers: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: target(),
+            runtime_ms: 100,
+            max_output_bytes: 1024,
+        },
+    };
+    let prefix_len = format!("{base}?q=").len();
+    let max_value = MAX_HTTP_URL_BYTES - prefix_len;
+    let ok_args = object(json!({"q": "x".repeat(max_value)}))?;
+    let req = tool.resolve_managed(ExecutionId::new(), key(), &ok_args, None, 100, &policy)?;
+    req.validate_resolved(100, &policy)?;
+
+    let too_long_args = object(json!({"q": "x".repeat(max_value + 1)}))?;
+    assert!(tool.validate_example(&too_long_args).is_err());
+    assert!(
+        tool.resolve_managed(
+            ExecutionId::new(),
+            key(),
+            &too_long_args,
+            None,
+            100,
+            &policy
+        )
+        .is_err()
+    );
+    let mut bad = req;
+    if let ResolvedAction::Http { url, .. } = &mut bad.action {
+        url.push('x');
+    }
+    assert!(bad.validate_resolved(100, &policy).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_null_is_rejected_on_optional_tool_fields() -> Result {
+    let base = json!(command(None));
+    for (pointer, value) in [
+        ("/annotations", Value::Null),
+        ("/annotations", json!({"title": null})),
+        ("/annotations", json!({"read_only_hint": null})),
+        ("/description", Value::Null),
+        ("/spec/account_id", Value::Null),
+    ] {
+        let mut bad = base.clone();
+        if pointer == "/annotations" {
+            bad["annotations"] = value;
+        } else if pointer == "/description" {
+            bad["description"] = value;
+        } else {
+            bad["spec"]["account_id"] = value;
+        }
+        assert!(
+            serde_json::from_value::<ToolDefinition>(bad).is_err(),
+            "accepted null at {pointer}"
+        );
+    }
+    let mut http = json!(ToolDefinition {
+        description: Some("http".into()),
+        input_schema: Some(json!({"type":"object"})),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url: "https://example.com".into(),
+            path_segments: Vec::new(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: target(),
+            runtime_ms: 100,
+            max_output_bytes: 1024,
+        },
+    });
+    http["spec"]["body"] = Value::Null;
+    assert!(serde_json::from_value::<ToolDefinition>(http).is_err());
+    let mut ssh = json!(ToolDefinition {
+        description: Some("ssh".into()),
+        input_schema: Some(json!({"type":"object"})),
+        annotations: None,
+        spec: ToolSpec::Ssh {
+            host: "example.com".into(),
+            port: 22,
+            user: "worker".into(),
+            command: "echo".into(),
+            args: Vec::new(),
+            known_hosts_file: "/etc/ssh/known_hosts".into(),
+            account_id: None,
+            identity_file: Some("/keys/id".into()),
+            target_selector: target(),
+            runtime_ms: 100,
+            max_output_bytes: 1024,
+        },
+    });
+    ssh["spec"]["identity_file"] = Value::Null;
+    assert!(serde_json::from_value::<ToolDefinition>(ssh).is_err());
     Ok(())
 }

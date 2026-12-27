@@ -72,27 +72,51 @@ from pathlib import Path
 assert len(sys.argv) == 1
 tag = os.environ["TAG"]
 assert os.environ["TOKEN"] == "secret-" + tag
+pad_len = int(os.environ["PAD_LEN"])
 sizes = []
 for fd in (0, 1, 2):
     size = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
-    if size >= 131072:
+    if fd != 0 and size >= pad_len:
         size = fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, 65536)
-    assert size < 131072
+    assert size < pad_len, (fd, size, pad_len)
     sizes.append(str(size))
 Path("sizes").write_text(" ".join(sizes))
 with open("runs", "a") as runs:
     runs.write("x")
 # Write more than both pipe capacities before reading any input.
-sys.stdout.buffer.write(('"out-' + tag + '|' + 'o' * 131072 + '"').encode())
+sys.stdout.buffer.write(('"out-' + tag + '|' + 'o' * pad_len + '"').encode())
 sys.stdout.flush()
-sys.stderr.buffer.write(('err-' + tag + '|' + 'e' * 131072).encode())
+sys.stderr.buffer.write(('err-' + tag + '|' + 'e' * pad_len).encode())
 sys.stderr.flush()
-expected = '{"entry":{"arg":"in-' + tag + '","items":[1,2]},"pad":"' + 'i'*131072 + '"}'
+expected = '{"entry":{"arg":"in-' + tag + '","items":[1,2]},"pad":"' + 'i'*pad_len + '"}'
 assert sys.stdin.buffer.read() == expected.encode()
 Path("verified").touch()
 while not Path("complete").is_file():
     time.sleep(.01)
 "#;
+
+fn pipe_overflow_len() -> usize {
+    let output = std::process::Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import fcntl, os; r, w = os.pipe(); print(fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)); os.close(r); os.close(w)",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let pipe_cap: usize = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Stay strictly above the kernel pipe capacity and within the 256 KiB resolved-action limit.
+    let len = (pipe_cap + 65_536).max(131_072);
+    assert!(
+        len < 220_000,
+        "system pipe capacity {pipe_cap} leaves too little room under MAX_RESOLVED_ACTION_BYTES"
+    );
+    len
+}
 
 #[tokio::test]
 #[ignore = "requires Python and the production binaries in the offline test container"]
@@ -103,13 +127,14 @@ async fn json_command_and_script_transfer_one_object_through_eof_without_spoolin
     let program = peer.work.join("duplex");
     fs::write(&program, format!("#!/usr/bin/python3\n{DUPLEX}")).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let pad_len = pipe_overflow_len();
     let tag = ExecutionId::new().to_string();
     let input = format!(
         r#"{{"entry":{{"arg":"in-{tag}","items":[1,2]}},"pad":"{}"}}"#,
-        "i".repeat(131072)
+        "i".repeat(pad_len)
     );
-    let stdout = format!(r#""out-{tag}|{}""#, "o".repeat(131072));
-    let stderr = format!("err-{tag}|{}", "e".repeat(131072));
+    let stdout = format!(r#""out-{tag}|{}""#, "o".repeat(pad_len));
+    let stderr = format!("err-{tag}|{}", "e".repeat(pad_len));
     let secret = format!("secret-{tag}");
     let markers: Vec<String> = ["in", "out", "err", "secret"]
         .into_iter()
@@ -141,6 +166,8 @@ async fn json_command_and_script_transfer_one_object_through_eof_without_spoolin
             .insert("TOKEN".into(), SecretString::new(&secret));
         req.env_secrets
             .insert("TAG".into(), SecretString::new(&tag));
+        req.env_secrets
+            .insert("PAD_LEN".into(), SecretString::new(pad_len.to_string()));
         req.max_output_bytes = MAX_OUTPUT_BYTES;
         req.runtime_ms = 8_000;
         session.start(&req).await;
@@ -227,10 +254,11 @@ async fn json_output_requires_full_delivery_success_and_one_complete_value() {
         b"why\n"
     );
 
+    let pad_len = pipe_overflow_len();
     let closed = script(
         &peer,
         "import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.write(1,b'null'); os.close(0); os._exit(0)",
-        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(131072)),
+        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len)),
     );
     let receipt = session.run(&closed).await;
     assert_eq!(receipt.state, State::Failed);
@@ -240,6 +268,31 @@ async fn json_output_requires_full_delivery_success_and_one_complete_value() {
         Some(error_codes::INPUT_DELIVERY_FAILED)
     );
     assert!(receipt.effect_may_have_occurred && receipt.stdout_b64.is_none());
+
+    // A live process that closes stdin and keeps running must be terminated and reaped.
+    let mut closed_alive = script(
+        &peer,
+        r#"import os, time
+from pathlib import Path
+Path("alive.pid").write_text(str(os.getpid()))
+os.write(1, b"null")
+os.close(0)
+time.sleep(30)
+"#,
+        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len)),
+    );
+    closed_alive.runtime_ms = 10_000;
+    let start = Instant::now();
+    let receipt = session.run(&closed_alive).await;
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert_eq!(receipt.state, State::Failed);
+    assert_eq!(
+        receipt.error_code.as_deref(),
+        Some(error_codes::INPUT_DELIVERY_FAILED)
+    );
+    assert!(receipt.effect_may_have_occurred && receipt.stdout_b64.is_none());
+    let alive_pid = fs::read_to_string(peer.work.join("alive.pid")).unwrap();
+    assert!(!Path::new("/proc").join(alive_pid).exists());
 
     // A valid prefix from the leader is insufficient without EOF on stdout.
     let inherited = script(
@@ -312,18 +365,21 @@ async fn blocked_input(cause: State) {
     let mut peer = Peer::new().await;
     let mut node = peer.command().spawn().unwrap();
     let mut session = peer.connect(&[], 0).await;
+    let pad_len = pipe_overflow_len();
     let mut req = script(
         &peer,
-        r#"import os, signal, sys, time
+        &format!(
+            r#"import os, signal, sys, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-sys.stdout.buffer.write(b'0' * 131072)
-sys.stderr.buffer.write(b'e' * 131072)
+sys.stdout.buffer.write(b'0' * {pad_len})
+sys.stderr.buffer.write(b'e' * {pad_len})
 Path('pid').write_text(str(os.getpid()))
 Path('ready').touch()
 time.sleep(30)
-"#,
-        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(131072)),
+"#
+        ),
+        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len)),
     );
     if cause == State::TimedOut {
         req.runtime_ms = 1000;

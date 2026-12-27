@@ -1,18 +1,18 @@
 use std::{num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    ManagedAccount, NodeId, Outcome, OutputBudget, PrincipalId, TargetSelector, ToolCandidate,
-    ToolExpected, ToolId, ToolKind, ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest,
-    ToolPutResponse, ToolValidationError, canonical_json_bytes, canonical_json_sha256,
-    compute_input_schema_sha256, error_codes,
+    AccountId, ManagedAccount, NodeId, Outcome, OutputBudget, PrincipalId, TargetSelector,
+    ToolCandidate, ToolExpected, ToolId, ToolKind, ToolPins, ToolPlan, ToolPlanRequest,
+    ToolPutRequest, ToolPutResponse, ToolValidationError, canonical_json_bytes,
+    compute_input_schema_sha256, error_codes, sha256_hex,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use super::{
-    Credential, check_account, check_slug, conflict, invalid_input, next_version, open_account,
-    schema, targets::Selection,
+    Credential, check_account, check_slug, conflict, decrypt_account, invalid_input, next_version,
+    read_sealed_account, schema, targets::Selection,
 };
 use crate::{
     http::{ApiError, ApiResult, AppState, refresh_admin},
@@ -29,27 +29,19 @@ pub(crate) async fn plan_tool(
     request: ToolPlanRequest,
 ) -> ApiResult<ToolPlan> {
     check_slug(&slug)?;
-    let credential = credential.clone();
-    let snapshot = state.clone();
-    state
-        .storage
-        .read_snapshot(move |conn| {
-            refresh_admin(conn, &credential, snapshot.clock.wall_now_ms())?;
-            let (tool, _) = PreparedTool::prepare(conn, &snapshot, slug, request.candidate)?;
-            let decision = tool.assess(conn, None)?;
-            Ok(ToolPlan {
-                slug: tool.slug,
-                expected: decision.base,
-                pins: tool.pins,
-                proposed_version: decision.version,
-                change: decision.outcome,
-                definition_digest: tool.digest,
-                runtime_ms: tool.runtime_ms,
-                max_output_bytes: tool.max_output_bytes,
-                output_budget: tool.output_budget,
-            })
-        })
-        .await
+    let (tool, _, current) = prepare_tool(state, credential, slug, request.candidate, true).await?;
+    let decision = tool.decide(current, None)?;
+    Ok(ToolPlan {
+        slug: tool.slug,
+        expected: decision.base,
+        pins: tool.pins,
+        proposed_version: decision.version,
+        change: decision.outcome,
+        definition_digest: tool.digest,
+        runtime_ms: tool.runtime_ms,
+        max_output_bytes: tool.max_output_bytes,
+        output_budget: tool.output_budget,
+    })
 }
 
 /// A stage may retry a stale snapshot proof, never the mutation itself.
@@ -65,15 +57,7 @@ pub(crate) async fn put_tool(
         expected,
         pins,
     } = request;
-    let snapshot = state.clone();
-    let proof = credential.clone();
-    let (tool, mut selection) = state
-        .storage
-        .read_snapshot(move |conn| {
-            refresh_admin(conn, &proof, snapshot.clock.wall_now_ms())?;
-            PreparedTool::prepare(conn, &snapshot, slug, candidate)
-        })
-        .await?;
+    let (tool, mut selection, _) = prepare_tool(state, credential, slug, candidate, false).await?;
     if tool.pins != pins {
         return Err(conflict());
     }
@@ -141,18 +125,118 @@ fn definition_issue(issue: ToolValidationError) -> ApiError {
     invalid_input(format!("/candidate/definition{}", issue.path))
 }
 
+struct CurrentRevision {
+    tool_id: ToolId,
+    last_version: NonZeroU64,
+    kind: ToolKind,
+    active: bool,
+    digest: Option<String>,
+    schema_digest: Option<String>,
+    account_id: Option<AccountId>,
+    no_upstream: bool,
+    definition_json: Option<String>,
+}
+
+struct ToolSnapshot {
+    targets: Option<ApiResult<(Vec<NodeId>, Selection)>>,
+    sealed_account: Option<ApiResult<Vec<u8>>>,
+    current: Option<CurrentRevision>,
+}
+
+async fn prepare_tool(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    candidate: ToolCandidate,
+    load_current: bool,
+) -> ApiResult<(PreparedTool, Selection, Option<CurrentRevision>)> {
+    let selector = candidate.definition.spec.target_selector().cloned();
+    let pinned_node_ids = candidate.pinned_node_ids.clone();
+    let account = candidate.account;
+    let clock = state.clock.clone();
+    let proof = credential.clone();
+    let lookup_slug = slug.clone();
+    // Hold the SQLite read connection only for indexed lookups. Schema
+    // compilation, Vault decryption and JSON canonicalization run outside.
+    let snapshot = state
+        .storage
+        .read_snapshot(move |conn| {
+            refresh_admin(conn, &proof, clock.wall_now_ms())?;
+            let targets = selector
+                .filter(|selector| selector.validate().is_ok())
+                .map(|selector| Selection::resolve(conn, &selector, pinned_node_ids));
+            let sealed_account = account.as_ref().map(|pin| read_sealed_account(conn, pin));
+            let current = if load_current {
+                load_current_revision(conn, &lookup_slug)?
+            } else {
+                None
+            };
+            Ok::<_, ApiError>(ToolSnapshot {
+                targets,
+                sealed_account,
+                current,
+            })
+        })
+        .await?;
+
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let (tool, selection) = PreparedTool::finish(
+            &state,
+            slug,
+            candidate,
+            snapshot.targets,
+            snapshot.sealed_account,
+        )?;
+        Ok((tool, selection, snapshot.current))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+}
+
+fn load_current_revision(
+    conn: &Connection,
+    slug: &str,
+) -> rusqlite::Result<Option<CurrentRevision>> {
+    conn.prepare_cached(
+        "SELECT t.tool_id, t.last_version, t.kind,
+                t.deleted_at_ms IS NULL AND t.disabled_at_ms IS NULL,
+                r.definition_digest, r.input_schema_sha256, r.account_id,
+                r.upstream_id IS NULL, r.definition_json
+         FROM tools t LEFT JOIN tool_revisions r
+           ON r.tool_id = t.tool_id AND r.version = t.last_version
+         WHERE t.slug = ?1",
+    )?
+    .query_row([slug], |row| {
+        Ok(CurrentRevision {
+            tool_id: id(row, 0)?,
+            last_version: NonZeroU64::new(row.get(1)?)
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
+            kind: scalar(row, 2)?,
+            active: row.get(3)?,
+            digest: row.get(4)?,
+            schema_digest: row.get(5)?,
+            account_id: opt_id(row, 6)?,
+            no_upstream: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+            definition_json: row.get(8)?,
+        })
+    })
+    .optional()
+}
+
 impl PreparedTool {
-    fn prepare(
-        conn: &Connection,
+    fn finish(
         state: &AppState,
         slug: String,
         candidate: ToolCandidate,
+        targets: Option<ApiResult<(Vec<NodeId>, Selection)>>,
+        sealed_account: Option<ApiResult<Vec<u8>>>,
     ) -> ApiResult<(Self, Selection)> {
         let ToolCandidate {
             mut definition,
             example,
-            pinned_node_ids,
             account,
+            ..
         } = candidate;
         definition
             .validate_source(definition.spec.account_id().is_some())
@@ -176,11 +260,7 @@ impl PreparedTool {
             return Err(invalid_input("/candidate/account"));
         }
 
-        let selector = definition
-            .spec
-            .target_selector()
-            .ok_or_else(ApiError::internal)?;
-        let (node_ids, selection) = Selection::resolve(conn, selector, pinned_node_ids)?;
+        let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
         definition
             .spec
             .set_target_selector(TargetSelector::Fixed {
@@ -189,7 +269,8 @@ impl PreparedTool {
             .map_err(|_| ApiError::internal())?;
         let payload = account
             .as_ref()
-            .map(|pin| open_account(conn, &state.vault, pin))
+            .zip(sealed_account)
+            .map(|(pin, sealed)| decrypt_account(&state.vault, pin, &sealed?))
             .transpose()?;
         let managed = account
             .zip(payload.as_ref())
@@ -201,7 +282,7 @@ impl PreparedTool {
         // Recheck the expanded definition and the actual action, including
         // credential bytes, header collisions and installation egress policy.
         definition
-            .validate_managed_example(
+            .validate_managed_example_after_source(
                 arguments,
                 managed,
                 state.config.max_runtime_ms,
@@ -209,8 +290,8 @@ impl PreparedTool {
             )
             .map_err(definition_issue)?;
         let value = serde_json::to_value(&definition).map_err(|_| ApiError::internal())?;
-        let digest = canonical_json_sha256(&value).map_err(|_| ApiError::internal())?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
+        let digest = sha256_hex(&bytes);
         let definition_json = String::from_utf8(bytes).map_err(|_| ApiError::internal())?;
         Ok((
             Self {
@@ -243,6 +324,53 @@ impl PreparedTool {
             + self.pins.node_ids.capacity() * size_of::<NodeId>()
     }
 
+    fn decide(
+        &self,
+        current: Option<CurrentRevision>,
+        expected: Option<ToolExpected>,
+    ) -> ApiResult<Decision> {
+        let Some(current) = current else {
+            if matches!(expected, Some(ToolExpected::Existing { .. })) {
+                return Err(conflict());
+            }
+            return Ok(Decision {
+                base: ToolExpected::Absent {},
+                outcome: Outcome::Created,
+                version: NonZeroU64::MIN,
+            });
+        };
+        let active = current.active && current.kind == self.kind;
+        let identical = current.digest.as_deref() == Some(self.digest.as_str())
+            && current.schema_digest.as_deref() == Some(self.schema_digest.as_str())
+            && current.account_id == self.pins.account.map(|pin| pin.account_id)
+            && current.no_upstream
+            && current.definition_json.as_deref() == Some(self.definition_json.as_str());
+        let base = ToolExpected::Existing {
+            tool_id: current.tool_id,
+            last_version: current.last_version,
+        };
+        if !active
+            || matches!(expected, Some(ToolExpected::Existing { tool_id: id, .. }) if id != current.tool_id)
+        {
+            return Err(conflict());
+        }
+        if identical {
+            return Ok(Decision {
+                base,
+                outcome: Outcome::Unchanged,
+                version: current.last_version,
+            });
+        }
+        if expected.is_some_and(|expected| expected != base) {
+            return Err(conflict());
+        }
+        Ok(Decision {
+            base,
+            outcome: Outcome::Updated,
+            version: next_version(current.last_version)?,
+        })
+    }
+
     /// Planning and writing use the same comparison. A missing last body
     /// leaves its version reserved. Only the current body can be replayed.
     fn assess(&self, conn: &Connection, expected: Option<ToolExpected>) -> ApiResult<Decision> {
@@ -258,53 +386,21 @@ impl PreparedTool {
              WHERE t.slug = ?1",
             )?
             .query_row([&self.slug, &self.digest], |row| {
-                let tool_id: ToolId = id(row, 0)?;
-                let version = NonZeroU64::new(row.get(1)?)
-                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?;
-                let active = row.get::<_, bool>(3)? && scalar::<ToolKind>(row, 2)? == self.kind;
-                let identical = row.get_ref(4)?.as_str_or_null()? == Some(&self.digest)
-                    && row.get_ref(5)?.as_str()? == self.schema_digest
-                    && opt_id(row, 6)? == self.pins.account.map(|pin| pin.account_id)
-                    && row.get::<_, bool>(7)?
-                    && row.get_ref(8)?.as_str()? == self.definition_json;
-                Ok((tool_id, version, active, identical))
+                Ok(CurrentRevision {
+                    tool_id: id(row, 0)?,
+                    last_version: NonZeroU64::new(row.get(1)?)
+                        .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
+                    kind: scalar(row, 2)?,
+                    active: row.get(3)?,
+                    digest: row.get(4)?,
+                    schema_digest: row.get(5)?,
+                    account_id: opt_id(row, 6)?,
+                    no_upstream: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+                    definition_json: row.get(8)?,
+                })
             })
             .optional()?;
-
-        let Some((tool_id, last_version, active, identical)) = current else {
-            if matches!(expected, Some(ToolExpected::Existing { .. })) {
-                return Err(conflict());
-            }
-            return Ok(Decision {
-                base: ToolExpected::Absent {},
-                outcome: Outcome::Created,
-                version: NonZeroU64::MIN,
-            });
-        };
-        let base = ToolExpected::Existing {
-            tool_id,
-            last_version,
-        };
-        if !active
-            || matches!(expected, Some(ToolExpected::Existing { tool_id: id, .. }) if id != tool_id)
-        {
-            return Err(conflict());
-        }
-        if identical {
-            return Ok(Decision {
-                base,
-                outcome: Outcome::Unchanged,
-                version: last_version,
-            });
-        }
-        if expected.is_some_and(|expected| expected != base) {
-            return Err(conflict());
-        }
-        Ok(Decision {
-            base,
-            outcome: Outcome::Updated,
-            version: next_version(last_version)?,
-        })
+        self.decide(current, expected)
     }
 
     fn stage(

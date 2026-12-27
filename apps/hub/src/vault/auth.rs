@@ -78,8 +78,14 @@ impl<Id: fmt::Debug> fmt::Debug for VerifiedCredential<Id> {
 #[derive(Clone)]
 pub struct AuthenticatedApi {
     pub principal_id: PrincipalId,
-    pub is_global_admin: bool,
+    pub admin_authz: Result<(), efferian_authz::AuthzError>,
     pub credential: VerifiedCredential<TokenId>,
+}
+
+impl AuthenticatedApi {
+    pub fn is_global_admin(&self) -> bool {
+        self.admin_authz.is_ok()
+    }
 }
 
 #[derive(Clone)]
@@ -157,10 +163,10 @@ pub fn authenticate_api(
         |r| (r.key_id, &r.verifier),
     )?;
     let context = api_context(conn, token_id, &row, now_ms)?;
-    let is_global_admin = authorize_admin(&context).is_ok();
+    let admin_authz = authorize_admin(&context);
     Ok(AuthenticatedApi {
         principal_id: context.caller.principal_id,
-        is_global_admin,
+        admin_authz,
         credential: VerifiedCredential {
             id: token_id,
             key_id: ACTIVE_KEY_ID,

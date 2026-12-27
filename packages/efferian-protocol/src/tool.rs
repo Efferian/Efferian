@@ -50,28 +50,28 @@ impl TargetSelector {
 strict_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ToolAnnotations {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub title: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub read_only_hint: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub destructive_hint: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub idempotent_hint: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub open_world_hint: Option<bool>,
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub title: Option<String> => (nullable = false),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub read_only_hint: Option<bool> => (nullable = false),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub destructive_hint: Option<bool> => (nullable = false),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub idempotent_hint: Option<bool> => (nullable = false),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub open_world_hint: Option<bool> => (nullable = false),
     }
 }
 
 strict_struct! {
     #[derive(Clone, Debug, PartialEq)]
     pub struct ToolDefinition {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub description: Option<String>,
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub description: Option<String> => (nullable = false),
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::strict_json::deserialize_optional_value")]
         pub input_schema: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub annotations: Option<ToolAnnotations>,
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub annotations: Option<ToolAnnotations> => (nullable = false),
         pub spec: ToolSpec,
     }
 }
@@ -88,8 +88,8 @@ strict_enum! {
             cwd: String,
             #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
             env: BTreeMap<String, EnvBinding>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            account_id: Option<AccountId>,
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            account_id: Option<AccountId> => (nullable = false),
             target_selector: TargetSelector,
             runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
             max_output_bytes: u32 => (maximum = 1_048_576),
@@ -102,8 +102,8 @@ strict_enum! {
             cwd: String,
             #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
             env: BTreeMap<String, EnvBinding>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            account_id: Option<AccountId>,
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            account_id: Option<AccountId> => (nullable = false),
             target_selector: TargetSelector,
             runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
             max_output_bytes: u32 => (maximum = 1_048_576),
@@ -116,25 +116,25 @@ strict_enum! {
             query: BTreeMap<String, ArgBinding>,
             #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
             headers: BTreeMap<String, ArgBinding>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            body: Option<HttpBodyBinding>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            account_id: Option<AccountId>,
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            body: Option<HttpBodyBinding> => (nullable = false),
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            account_id: Option<AccountId> => (nullable = false),
             target_selector: TargetSelector,
             runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
             max_output_bytes: u32 => (maximum = 1_048_576),
         },
         Ssh {
             host: String,
-            port: u16,
+            port: u16 => (minimum = 1, maximum = 65_535),
             user: String,
             command: String,
             args: Vec<ArgBinding>,
             known_hosts_file: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            account_id: Option<AccountId>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            identity_file: Option<String>,
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            account_id: Option<AccountId> => (nullable = false),
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            identity_file: Option<String> => (nullable = false),
             target_selector: TargetSelector,
             runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
             max_output_bytes: u32 => (maximum = 1_048_576),

@@ -99,11 +99,14 @@ jq '.entries[] | {slug,tool_id,tool_version,pins}' a.prepared.json b.prepared.js
 
 ### Run the four explicit tests
 
-Check for `ready` before sending work. If a Node is still syncing, wait and check it again. The first pair below intentionally uses version 1 after version 2 was stored.
+Check for `ready` before sending work. The loop waits until both Nodes finish syncing. The first pair below intentionally uses version 1 after version 2 was stored.
 
 ```bash
-efferian node get "$a" -o json | jq -e '.live_status == "ready"'
-efferian node get "$b" -o json | jq -e '.live_status == "ready"'
+for node in "$a" "$b"; do
+  until efferian node get "$node" -o json | jq -e '.live_status == "ready"' >/dev/null; do
+    sleep 0.2
+  done
+done
 efferian test -f a.prepared.json --tool stock --node "$a" -o json >a.stock.json
 efferian test -f a.prepared.json --tool summary --node "$a" -o json >a.summary.json
 efferian test -f b.prepared.json --tool stock --node "$b" -o json >b.stock.json

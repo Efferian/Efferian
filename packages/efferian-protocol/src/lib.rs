@@ -67,7 +67,9 @@ pub use result::*;
 pub use secret::*;
 pub use ssh_key::*;
 pub use ssrf::*;
-pub use strict_json::{MAX_JSON_DEPTH, parse_strict_json, validate_strict_json};
+pub use strict_json::{
+    MAX_JSON_DEPTH, deserialize_strict_json, parse_strict_json, validate_strict_json,
+};
 pub use tool::*;
 pub use tools_api::*;
 pub use validate::*;

@@ -34,10 +34,6 @@ crate::wire::string_enum! {
     }
 }
 
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 fn managed<'de, D: Deserializer<'de>>(d: D) -> Result<ToolDefinition, D::Error> {
     let definition = ToolDefinition::deserialize(d)?;
     if definition.kind() == ToolKind::UpstreamRef {
@@ -101,9 +97,9 @@ strict_struct! {
         pub definition: ToolDefinition,
         #[serde(deserialize_with = "crate::strict_json::deserialize_arguments")]
         pub example: Map<String, Value> => (value_type = std::collections::BTreeMap<String, Value>),
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
         pub pinned_node_ids: Option<Vec<NodeId>> => (nullable = false, min_items = 1, max_items = 64),
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
         pub account: Option<AccountPin> => (nullable = false),
     }
 }
@@ -124,7 +120,7 @@ strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ToolPins {
         pub node_ids: Vec<NodeId> => (min_items = 1, max_items = 64),
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
         pub account: Option<AccountPin> => (nullable = false),
     }
 }
@@ -183,11 +179,11 @@ strict_struct! {
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
         pub node_id: NodeId,
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
         pub account: Option<AccountPin> => (nullable = false),
         #[serde(deserialize_with = "crate::strict_json::deserialize_arguments")]
         pub arguments: Map<String, Value> => (value_type = std::collections::BTreeMap<String, Value>),
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
         pub wait_ms: Option<u32> => (nullable = false, maximum = 25_000),
     }
 }

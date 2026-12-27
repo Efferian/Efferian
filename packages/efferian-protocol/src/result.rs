@@ -89,7 +89,7 @@ pub fn validate_terminal_summary(
     summary: &ExecutionSummary,
     has_result: bool,
 ) -> Result<(), ValidationError> {
-    use TerminalExecutionState::{Cancelled, Failed, TimedOut, Unknown};
+    use TerminalExecutionState::{Cancelled, Failed, Succeeded, TimedOut, Unknown};
     use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
 
     let Some(effect_may_have_occurred) = summary.effect_may_have_occurred else {
@@ -100,8 +100,14 @@ pub fn validate_terminal_summary(
         error_code,
         Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
     );
-    if (matches!(state, Unknown | Cancelled | TimedOut) && !effect_may_have_occurred)
+    if (matches!(state, Succeeded | Unknown | Cancelled | TimedOut) && !effect_may_have_occurred)
         || (rejected && (state != Failed || effect_may_have_occurred))
+        || (summary.exit_code.is_some() && summary.http_status.is_some())
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    if let Some(status) = summary.http_status
+        && (!(200..=999).contains(&status) || summary.stderr_truncated)
     {
         return Err(ValidationError::InvalidReceipt);
     }
@@ -117,7 +123,12 @@ pub fn validate_terminal_summary(
     }
     let restarted = summary.loss_reason == Some(ResultLossReason::NodeRestarted);
     if restarted != (error_code == Some(error_codes::NODE_RESTARTED))
-        || (restarted && state != Unknown)
+        || (restarted
+            && (state != Unknown
+                || summary.exit_code.is_some()
+                || summary.http_status.is_some()
+                || summary.stdout_truncated
+                || summary.stderr_truncated))
     {
         return Err(ValidationError::InvalidReceipt);
     }
@@ -235,6 +246,46 @@ impl fmt::Debug for DecodedOutput {
             .field("stderr_len", &self.stderr.len())
             .finish()
     }
+}
+
+pub(crate) fn validate_output_encoding(
+    stdout: Option<&str>,
+    stderr: Option<&str>,
+    max_output_bytes: u32,
+) -> Result<(), ValidationError> {
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
+    let stdout_len = decoded_base64_len(stdout)?;
+    let stderr_len = decoded_base64_len(stderr)?;
+    check_output_lengths(stdout_len, stderr_len, max_output_bytes)?;
+    validate_base64_stream(stdout)?;
+    validate_base64_stream(stderr)
+}
+
+fn validate_base64_stream(encoded: &str) -> Result<(), ValidationError> {
+    if !encoded.is_ascii() {
+        return Err(ValidationError::InvalidOutputEncoding);
+    }
+    const CHUNK_CHARS: usize = 4096;
+    let mut scratch = Zeroizing::new([0u8; CHUNK_CHARS / 4 * 3]);
+    let mut offset = 0;
+    while offset < encoded.len() {
+        let end = (offset + CHUNK_CHARS).min(encoded.len());
+        let chunk = &encoded[offset..end];
+        let expected = if end == encoded.len() {
+            decoded_base64_len(chunk)?
+        } else {
+            chunk.len() / 4 * 3
+        };
+        let actual = STANDARD
+            .decode_slice(chunk, &mut *scratch)
+            .map_err(|_| ValidationError::InvalidOutputEncoding)?;
+        if actual != expected {
+            return Err(ValidationError::InvalidOutputEncoding);
+        }
+        offset = end;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_output(

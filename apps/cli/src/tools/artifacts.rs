@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     CliError, Context, Result,
     source::{MAX_DEPLOYMENT_BYTES, Source, SourceSummary},
-    support::{present, read_file},
+    support::{present, read_regular_file},
 };
 
 pub(super) trait Entry {
@@ -132,7 +132,7 @@ impl<T: Entry> Document<T> {
     where
         T: DeserializeOwned,
     {
-        let bytes = read_file(path, MAX_DEPLOYMENT_BYTES as u64)?;
+        let bytes = read_regular_file(path, MAX_DEPLOYMENT_BYTES as u64)?;
         let mut decoder = serde_json::Deserializer::from_slice(&bytes);
         let document: Self = deserialize_object(&mut decoder)
             .and_then(|value| decoder.end().map(|()| value))
@@ -183,8 +183,7 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-// Resolve the directory only. A deployment symlink's siblings are relative
-// to the directory containing the link.
+// Resolve the parent directory so relative paths compare the same deployment file.
 fn absolute_name(path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()

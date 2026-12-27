@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use efferian_protocol::{
     BodyTruncationReason, ExecuteResPayload, ExecutionState, HubMode, IoMode, MAX_OUTPUT_BYTES,
-    NodeId, OutputBudget, StoredResult, TerminalExecutionState, ToolDefinition, ToolKind,
-    error_codes as code, parse_strict_json, validate_strict_json,
+    NodeId, OutputBudget, StoredResult, TerminalExecutionState, ToolKind, error_codes as code,
+    parse_strict_json, validate_strict_json,
 };
 use rusqlite::{Row, params};
 use zeroize::{Zeroize, Zeroizing};
@@ -50,11 +50,27 @@ pub(super) struct OutputSpec {
 
 impl OutputSpec {
     pub(super) fn read(row: &Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct OutputProjection {
+            spec: SpecProjection,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct SpecProjection {
+            kind: ToolKind,
+            #[serde(default)]
+            io: Option<IoMode>,
+            #[serde(default)]
+            runtime_ms: Option<u64>,
+            #[serde(default)]
+            max_output_bytes: Option<u32>,
+        }
+
         let kind: ToolKind = scalar(row, column)?;
-        let definition: ToolDefinition = json(row, column + 1)?;
+        let projected: OutputProjection = json(row, column + 1)?;
         let invalid = || invalid_text_msg(column, "invalid managed output definition");
-        let spec = &definition.spec;
-        let format = match (kind, spec.io_mode()) {
+        let spec = projected.spec;
+        let format = match (kind, spec.io) {
             (ToolKind::Command | ToolKind::Script, Some(IoMode::Json)) => Format::Json,
             (ToolKind::Command | ToolKind::Script, Some(IoMode::Text)) | (ToolKind::Ssh, None) => {
                 Format::Text
@@ -62,8 +78,12 @@ impl OutputSpec {
             (ToolKind::Http, None) => Format::Http,
             _ => return Err(invalid()),
         };
-        let max_output_bytes = spec.max_output_bytes().ok_or_else(invalid)?;
-        if kind != spec.kind()
+        let runtime_ms = spec
+            .runtime_ms
+            .filter(|&ms| (1..=efferian_protocol::MAX_RUNTIME_MS).contains(&ms))
+            .ok_or_else(invalid)?;
+        let max_output_bytes = spec.max_output_bytes.ok_or_else(invalid)?;
+        if kind != spec.kind
             || max_output_bytes > MAX_OUTPUT_BYTES
             || (format == Format::Json && max_output_bytes == 0)
         {
@@ -71,8 +91,8 @@ impl OutputSpec {
         }
         Ok(Self {
             format,
-            budget: spec.output_budget().ok_or_else(invalid)?,
-            runtime_ms: spec.runtime_ms(),
+            budget: OutputBudget::for_tool(kind, spec.io, max_output_bytes),
+            runtime_ms,
             max_output_bytes,
         })
     }
@@ -252,19 +272,22 @@ fn valid_outcome(output: OutputSpec, result: &ExecuteResPayload, stdout_len: usi
                             | code::NODE_STORAGE_ERROR
                             | code::NODE_STORAGE_PRESSURE
                     )
-                ) | (Format::Http | Format::Text, Some(code::NODE_EGRESS_DENIED))
-                    | (Format::Http, Some(code::NODE_HTTP_CONNECT_FAILED))
-                    | (
-                        Format::Text | Format::Json,
-                        Some(code::NODE_POLICY_DENIED | code::NODE_SPAWN_FAILED)
+                ) | (
+                    Format::Http,
+                    Some(
+                        code::NODE_EGRESS_DENIED
+                            | code::NODE_HTTP_CONNECT_FAILED
+                            | code::CANCELLED
+                            | code::NODE_REVOKED
                     )
+                ) | (
+                    Format::Text | Format::Json,
+                    Some(code::NODE_POLICY_DENIED | code::NODE_SPAWN_FAILED)
+                )
             );
     }
     if reason == Some(code::NODE_RESTARTED) {
-        return result.exit_code.is_none()
-            && result.http_status.is_none()
-            && !result.stdout_truncated
-            && !result.stderr_truncated;
+        return true;
     }
     if output.format == Format::Http {
         return valid_http(result, stdout_len, output.budget.stdout_bytes);
@@ -298,7 +321,7 @@ fn valid_outcome(output: OutputSpec, result: &ExecuteResPayload, stdout_len: usi
 }
 
 fn valid_http(result: &ExecuteResPayload, stdout_len: usize, budget: u32) -> bool {
-    use TerminalExecutionState::{Cancelled, Failed, Succeeded, Unknown};
+    use TerminalExecutionState::{Failed, Succeeded, Unknown};
     if result.exit_code.is_some() || result.stderr_b64.is_some() || result.stderr_truncated {
         return false;
     }
@@ -308,17 +331,16 @@ fn valid_http(result: &ExecuteResPayload, stdout_len: usize, budget: u32) -> boo
             && !result.truncated
             && matches!(
                 (result.state, reason),
-                (Cancelled, None)
-                    | (
-                        Unknown,
-                        Some(
-                            code::NODE_HTTP_REQUEST_FAILED
-                                | code::DEADLINE_EXCEEDED
-                                | code::CANCELLED
-                                | code::NODE_REVOKED
-                                | code::NODE_SHUTTING_DOWN
-                        )
+                (
+                    Unknown,
+                    Some(
+                        code::NODE_HTTP_REQUEST_FAILED
+                            | code::DEADLINE_EXCEEDED
+                            | code::CANCELLED
+                            | code::NODE_REVOKED
+                            | code::NODE_SHUTTING_DOWN
                     )
+                )
             );
     };
     if result.body_truncation_reason == Some(BodyTruncationReason::BodyLimit)
@@ -329,7 +351,7 @@ fn valid_http(result: &ExecuteResPayload, stdout_len: usize, budget: u32) -> boo
     }
     match status {
         200..=299 => result.state == Succeeded && reason.is_none(),
-        100..=199 | 300..=999 => result.state == Failed && reason == Some(code::HTTP_STATUS),
+        300..=999 => result.state == Failed && reason == Some(code::HTTP_STATUS),
         _ => false,
     }
 }

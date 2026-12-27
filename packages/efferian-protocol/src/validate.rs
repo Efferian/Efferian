@@ -115,6 +115,9 @@ pub fn validate_http_path_segment(segment: &str) -> Result<(), ValidationError> 
 }
 
 /// Add only path segments and query pairs to a validated HTTP base URL.
+/// Exact `http::Uri` maximum representable byte length (`u16::MAX - 1`).
+pub const MAX_HTTP_URL_BYTES: usize = 65_534;
+
 pub fn resolve_http_url(
     base: &Url,
     dynamic_segments: &[String],
@@ -144,6 +147,9 @@ pub fn resolve_http_url(
     }
 
     let parsed = Url::parse(url.as_str()).map_err(|_| invalid)?;
+    if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
+        return Err(ValidationError::InvalidField("HTTP URL length"));
+    }
     if parsed.scheme() != base.scheme()
         || parsed.host() != base.host()
         || parsed.port_or_known_default() != base.port_or_known_default()

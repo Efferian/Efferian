@@ -446,3 +446,105 @@ fn offline_plan_sizing_includes_the_candidate_envelope_at_the_last_byte() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn relative_regular_files_reject_symlinks_absolute_paths_and_keep_parent_reuse() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new()?;
+    let outside = f.dir.join("outside.txt");
+    fs::write(&outside, "secret-outside")?;
+    let abs = outside.display().to_string();
+
+    // Absolute paths are rejected for operations, schema, example and script.
+    f.file(
+        "deploy.yaml",
+        format!(
+            "operations: [{abs}]\nnode_ids: [{}]\nbindings:\n  echo: echo\n  work: /absent\n",
+            f.node
+        ),
+    )?;
+    f.error("relative file path")?;
+
+    f.deployment("py: /usr/bin/python3\n  work: /absent")?;
+    f.operation(&format!(
+        "script:\n  file: {abs}\n  interpreter: py\n  cwd: work\n  io: json"
+    ))?;
+    f.error("relative file path")?;
+
+    // Symlinks are rejected for script, schema, example, operation and deployment.
+    symlink(&outside, f.dir.join("ops/sym.py"))?;
+    f.operation("script:\n  file: ./sym.py\n  interpreter: py\n  cwd: work\n  io: json")?;
+    f.error("regular file")?;
+
+    let sym_deploy = f.dir.join("sym-deploy.yaml");
+    symlink(f.dir.join("deploy.yaml"), &sym_deploy)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_efferian"))
+        .env_clear()
+        .args(["check", "-f"])
+        .arg(&sym_deploy)
+        .output()?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular file"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Relative parent reuse (e.g. deploy-a/deploy.yaml -> ../shared/op.yaml) works.
+    fs::create_dir_all(f.dir.join("shared"))?;
+    fs::create_dir_all(f.dir.join("deploy-a"))?;
+    f.file(
+        "shared/op.yaml",
+        "name: reuse\ndescription: Shared op\ninput: ./schema.json\nexample: ./example.json\ncommand:\n  program: echo\n  cwd: work\n  io: text\nruntime_ms: 1000\nmax_output_bytes: 1024\n",
+    )?;
+    f.file("shared/schema.json", r#"{"type":"object"}"#)?;
+    f.file("shared/example.json", "{}")?;
+    f.file(
+        "deploy-a/deploy.yaml",
+        format!(
+            "operations: [../shared/op.yaml]\nnode_ids: [{}]\nbindings:\n  echo: echo\n  work: /srv/a\n",
+            f.node
+        ),
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_efferian"))
+        .env_clear()
+        .args(["check", "-o", "json", "-f"])
+        .arg(f.dir.join("deploy-a/deploy.yaml"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc6901_pointers()
+-> TestResult {
+    let f = Fixture::new()?;
+    // Numeric and quoted string keys that collapse to the same key must fail.
+    f.file(
+        "deploy.yaml",
+        format!(
+            "operations: [./ops/tool.yaml]\nnode_ids: [{}]\nbindings:\n  123: /first\n  \"123\": /second\n  echo: echo\n",
+            f.node
+        ),
+    )?;
+    f.error("YAML")?;
+
+    // Sequence errors must use RFC 6901 `/0` rather than `/[0]`.
+    f.file(
+        "deploy.yaml",
+        "operations: [./ops/tool.yaml]\nnode_ids: [not-a-node]\nbindings:\n  echo: echo\n  work: /absent\n",
+    )?;
+    let err = f.error("/node_ids/0")?;
+    assert!(!err.contains("/[0]"), "{err}");
+
+    // Explicit null inside annotations must be rejected.
+    f.deployment("echo: echo\n  work: /absent")?;
+    f.operation("annotations:\n  title: null\ncommand:\n  program: echo\n  cwd: work\n  io: text")?;
+    f.error("invalid operation field")?;
+    Ok(())
+}

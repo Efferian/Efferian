@@ -75,17 +75,20 @@ fn aad(pin: &AccountPin) -> AccountAad {
 }
 
 /// Only call in an authorized read snapshot, never on the database writer.
-pub(crate) fn open_account(
-    conn: &Connection,
+pub(crate) fn read_sealed_account(conn: &Connection, pin: &AccountPin) -> ApiResult<Vec<u8>> {
+    check_account(conn, pin)?;
+    conn.prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
+        .query_row([pin.account_id.to_string()], |row| row.get(0))
+        .map_err(Into::into)
+}
+
+/// Decrypt and validate a sealed account outside any database connection.
+pub(crate) fn decrypt_account(
     vault: &Vault,
     pin: &AccountPin,
+    sealed: &[u8],
 ) -> ApiResult<AccountSecretPayload> {
-    check_account(conn, pin)?;
-    let plaintext = conn
-        .prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
-        .query_row([pin.account_id.to_string()], |row| {
-            Ok(vault.open_account(&aad(pin), row.get_ref(0)?.as_blob()?))
-        })??;
+    let plaintext = vault.open_account(&aad(pin), sealed)?;
     let payload: AccountSecretPayload =
         serde_json::from_slice(&plaintext).map_err(|_| ApiError::internal())?;
     if payload.kind() != pin.kind || payload.validate().is_err() {
@@ -100,19 +103,54 @@ struct PreparedAccount {
     sealed: Option<Vec<u8>>,
 }
 
+struct AccountSnapshot {
+    previous: Option<AccountPin>,
+    current: Option<(SharedAccount, Vec<u8>)>,
+}
+
 impl PreparedAccount {
-    fn prepare(
+    fn snapshot(
         conn: &Connection,
+        slug: &str,
+        expected: AccountExpected,
+        kind: efferian_protocol::AccountKind,
+    ) -> ApiResult<AccountSnapshot> {
+        let current = lookup(conn, slug)?;
+        let previous = current.as_ref().map(SharedAccount::pin);
+        match (current, expected) {
+            (None, AccountExpected::Absent {}) => Ok(AccountSnapshot {
+                previous,
+                current: None,
+            }),
+            (
+                Some(account),
+                AccountExpected::Existing {
+                    account_id,
+                    secret_version,
+                },
+            ) if account.account_id == account_id
+                && account.available
+                && account.kind == kind
+                && account.secret_version == secret_version =>
+            {
+                let sealed = read_sealed_account(conn, &account.pin())?;
+                Ok(AccountSnapshot {
+                    previous,
+                    current: Some((account, sealed)),
+                })
+            }
+            _ => Err(conflict()),
+        }
+    }
+
+    fn finish(
         vault: &Vault,
         slug: String,
-        request: AccountPutRequest,
+        secret: AccountSecretPayload,
+        snapshot: AccountSnapshot,
     ) -> ApiResult<Self> {
-        let AccountPutRequest { expected, secret } = request;
-        secret.validate().map_err(|_| invalid_input("/secret"))?;
-        let current = lookup(conn, &slug)?;
-        let previous = current.as_ref().map(SharedAccount::pin);
-        let (account, outcome) = match (current, expected) {
-            (None, AccountExpected::Absent {}) => (
+        let (account, outcome) = match snapshot.current {
+            None => (
                 SharedAccount {
                     slug,
                     account_id: AccountId::new(),
@@ -122,25 +160,15 @@ impl PreparedAccount {
                 },
                 Outcome::Created,
             ),
-            (
-                Some(mut account),
-                AccountExpected::Existing {
-                    account_id,
-                    secret_version,
-                },
-            ) if account.account_id == account_id
-                && account.available
-                && account.kind == secret.kind()
-                && account.secret_version == secret_version =>
-            {
-                if secret.ct_eq(&open_account(conn, vault, &account.pin())?) {
+            Some((mut account, existing_sealed)) => {
+                let existing = decrypt_account(vault, &account.pin(), &existing_sealed)?;
+                if secret.ct_eq(&existing) {
                     (account, Outcome::Unchanged)
                 } else {
-                    account.secret_version = next_version(secret_version)?;
+                    account.secret_version = next_version(account.secret_version)?;
                     (account, Outcome::Updated)
                 }
             }
-            _ => return Err(conflict()),
         };
         let sealed = if outcome == Outcome::Unchanged {
             None
@@ -149,7 +177,7 @@ impl PreparedAccount {
             Some(vault.seal_account(&aad(&account.pin()), &bytes)?)
         };
         Ok(Self {
-            previous,
+            previous: snapshot.previous,
             response: AccountPutResponse { account, outcome },
             sealed,
         })
@@ -163,16 +191,33 @@ pub(crate) async fn put_account(
     request: AccountPutRequest,
 ) -> ApiResult<AccountPutResponse> {
     check_slug(&slug)?;
+    let AccountPutRequest { expected, secret } = request;
+    let kind = secret.kind();
     let clock = state.clock.clone();
-    let vault = state.vault.clone();
     let proof = credential.clone();
-    let prepared = state
+    let lookup_slug = slug.clone();
+    let snapshot = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            PreparedAccount::prepare(conn, &vault, slug, request)
+            Ok::<_, ApiError>(PreparedAccount::snapshot(
+                conn,
+                &lookup_slug,
+                expected,
+                kind,
+            ))
         })
         .await?;
+    // Keep input validation error precedence ahead of 409 revision_conflict
+    // while performing all Vault crypto outside the SQLite read pool.
+    let vault = state.vault.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        secret.validate().map_err(|_| invalid_input("/secret"))?;
+        let snapshot = snapshot?;
+        PreparedAccount::finish(&vault, slug, secret, snapshot)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
 
     let credential = credential.clone();
     let bytes = size_of::<PreparedAccount>()

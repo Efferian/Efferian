@@ -1334,3 +1334,105 @@ fn api_encoder_enforces_the_measured_size_on_the_final_write() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn contradictory_execute_res_summaries_are_rejected_at_the_bridge_codec() -> Result {
+    let base = ExecuteResPayload {
+        execution_id: ExecutionId::new(),
+        request_key: RequestKey {
+            origin_history_id: HistoryId::new(),
+            caller_principal_id: PrincipalId::new_user(),
+            request_id: RequestId::new(),
+        },
+        state: TerminalExecutionState::Succeeded,
+        exit_code: None,
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        effect_may_have_occurred: true,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: 100,
+        stdout_b64: None,
+        stderr_b64: None,
+    };
+    let cases = [
+        // Succeeded with effect=false
+        ExecuteResPayload {
+            effect_may_have_occurred: false,
+            ..base.clone()
+        },
+        // Simultaneous exit_code and http_status
+        ExecuteResPayload {
+            exit_code: Some(0),
+            http_status: Some(200),
+            ..base.clone()
+        },
+        // Informational 1xx HTTP status
+        ExecuteResPayload {
+            state: TerminalExecutionState::Failed,
+            http_status: Some(101),
+            error_code: Some(error_codes::HTTP_STATUS.into()),
+            ..base.clone()
+        },
+        // Out-of-range HTTP status
+        ExecuteResPayload {
+            state: TerminalExecutionState::Failed,
+            http_status: Some(9999),
+            error_code: Some(error_codes::HTTP_STATUS.into()),
+            ..base.clone()
+        },
+        // HTTP status with stderr_truncated
+        ExecuteResPayload {
+            http_status: Some(200),
+            stderr_truncated: true,
+            truncated: true,
+            ..base.clone()
+        },
+        // HTTP status with stderr bytes
+        ExecuteResPayload {
+            http_status: Some(200),
+            stderr_b64: Some(STANDARD.encode(b"err")),
+            ..base.clone()
+        },
+        // node_restarted with exit_code
+        ExecuteResPayload {
+            state: TerminalExecutionState::Unknown,
+            error_code: Some(error_codes::NODE_RESTARTED.into()),
+            loss_reason: Some(OutputLossReason::NodeRestarted),
+            exit_code: Some(42),
+            truncated: true,
+            ..base.clone()
+        },
+        // node_restarted with http_status and stream truncation
+        ExecuteResPayload {
+            state: TerminalExecutionState::Unknown,
+            error_code: Some(error_codes::NODE_RESTARTED.into()),
+            loss_reason: Some(OutputLossReason::NodeRestarted),
+            http_status: Some(500),
+            stdout_truncated: true,
+            body_truncation_reason: Some(BodyTruncationReason::BodyLimit),
+            truncated: true,
+            ..base.clone()
+        },
+    ];
+    for (index, bad) in cases.into_iter().enumerate() {
+        let raw = serde_json::to_vec(&json!({
+            "v": 2,
+            "epoch": 7,
+            "kind": "execute_res",
+            "payload": bad,
+        }))?;
+        assert_eq!(
+            decode_bridge_frame(&raw, BridgeReceiver::Hub),
+            Err(BridgeCodecError::Validation(
+                ValidationError::InvalidReceipt
+            )),
+            "case {index} should have failed"
+        );
+    }
+    Ok(())
+}

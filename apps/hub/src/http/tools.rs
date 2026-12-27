@@ -99,6 +99,26 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
                 .into(),
         );
     }
+    schemas.remove("InvokeKind");
+    if let Some(RefOr::T(Schema::OneOf(secret))) = schemas.get_mut("AccountSecretPayload") {
+        for variant in &mut secret.items {
+            let RefOr::T(Schema::Object(object)) = variant else {
+                continue;
+            };
+            let is_kv = matches!(
+                object.properties.get("kind"),
+                Some(RefOr::T(Schema::Object(tag)))
+                    if matches!(tag.enum_values.as_deref(), Some([value]) if value.as_str() == Some("secret_kv"))
+            );
+            if is_kv
+                && let Some(RefOr::T(Schema::Object(entries))) =
+                    object.properties.get_mut("entries")
+            {
+                entries.min_properties = Some(1);
+                entries.max_properties = Some(efferian_protocol::MAX_SECRET_KV_ENTRIES);
+            }
+        }
+    }
 }
 
 // Extract parts before ApiJson can poll an untrusted body. The resource
@@ -110,9 +130,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Admin {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
         let ApiCaller(caller) = ApiCaller::from_request_parts(parts, state).await?;
-        if !caller.is_global_admin {
-            return Err(ApiError::forbidden());
-        }
+        caller.admin_authz?;
         Ok(Self(caller.credential))
     }
 }
