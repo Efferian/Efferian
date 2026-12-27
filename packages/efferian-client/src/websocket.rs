@@ -17,7 +17,7 @@ use tokio_tungstenite::{
 
 use crate::{
     ClientError, HubClient, NodeToken,
-    transport::{Auth, RequestTimeout, expect_status},
+    transport::{Auth, RequestTimeout, expect_status_before},
 };
 
 /// A verified Hub bridge connection. Use its `Stream` and `Sink` implementations
@@ -46,17 +46,8 @@ impl HubClient {
         let response = self
             .send(request, RequestTimeout::Opening(send_budget))
             .await?;
-        let status = response.status();
-        let response = if status == StatusCode::SWITCHING_PROTOCOLS {
-            response
-        } else {
-            tokio::time::timeout_at(
-                deadline,
-                expect_status(response, &[StatusCode::SWITCHING_PROTOCOLS]),
-            )
-            .await
-            .map_err(|_| ClientError::UnexpectedHttpStatus(status))??
-        };
+        let response =
+            expect_status_before(response, &[StatusCode::SWITCHING_PROTOCOLS], deadline).await?;
         if response.version() != Version::HTTP_11
             || !valid_upgrade(response.headers(), &derive_accept_key(nonce.as_bytes()))
         {

@@ -51,7 +51,7 @@ impl Store {
                      WHERE acked_by_hub=0 AND state='running'",
                     params![error_codes::NODE_RESTARTED, now_ms()],
                 )?;
-                collect(&conn, &[])?;
+                collect(&mut conn, &[])?;
                 let _ = ready.send(());
                 while let Some(operation) = commands.blocking_recv() {
                     operation(&mut conn);
@@ -64,6 +64,19 @@ impl Store {
             return Err(Error::Invalid("Node database worker failed to initialize"));
         }
         Ok(store)
+    }
+
+    pub fn try_enqueue<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    ) -> Option<oneshot::Receiver<Result<T, Error>>> {
+        let (reply, result) = oneshot::channel();
+        self.queue
+            .try_send(Box::new(move |conn| {
+                let _ = reply.send(operation(conn));
+            }))
+            .ok()
+            .map(|()| result)
     }
 
     pub async fn call<T: Send + 'static>(
@@ -144,7 +157,7 @@ fn receipt_ids(id: ExecutionId, key: RequestKey) -> [String; 4] {
 }
 
 pub(crate) fn has_receipt_capacity(
-    conn: &Connection,
+    conn: &mut Connection,
     protected: &[ExecutionId],
 ) -> Result<bool, Error> {
     if pressure(conn, 75)? {
@@ -406,7 +419,7 @@ fn maintain_after_commit(conn: &Connection) {
     }
 }
 
-pub(crate) fn collect(conn: &Connection, protected: &[ExecutionId]) -> Result<(), Error> {
+pub(crate) fn collect(conn: &mut Connection, protected: &[ExecutionId]) -> Result<(), Error> {
     let now = now_ms();
     if protected.is_empty() {
         conn.prepare_cached(
@@ -417,30 +430,39 @@ pub(crate) fn collect(conn: &Connection, protected: &[ExecutionId]) -> Result<()
         )?
         .execute([now])?;
     } else {
-        // Keep expired terminal rows that currently hold wire credit or a
-        // pending ACK write so GC cannot break an in-flight ACK batch.
+        // Keep expired terminal rows that currently hold wire credit, a
+        // pending ACK write, or an unsent RAM terminal entry.
         let limit = 500usize.saturating_add(protected.len());
-        let mut select = conn.prepare_cached(
-            "SELECT execution_id FROM execution_receipts
-             WHERE expires_at_ms<=?1 AND state!='running'
-             ORDER BY expires_at_ms LIMIT ?2",
-        )?;
-        let candidates: Vec<String> = select
-            .query_map(
-                params![now, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |row| row.get(0),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+        let candidates: Vec<String> = {
+            let mut select = conn.prepare_cached(
+                "SELECT execution_id FROM execution_receipts
+                 WHERE expires_at_ms<=?1 AND state!='running'
+                 ORDER BY expires_at_ms LIMIT ?2",
+            )?;
+            select
+                .query_map(
+                    params![now, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        };
         let protected_ids: HashSet<String> = protected.iter().map(ToString::to_string).collect();
-        let mut delete = conn.prepare_cached(
-            "DELETE FROM execution_receipts WHERE execution_id=?1 AND state!='running'",
-        )?;
-        for id in candidates
+        let victims: Vec<String> = candidates
             .into_iter()
             .filter(|id| !protected_ids.contains(id))
             .take(500)
-        {
-            delete.execute([id])?;
+            .collect();
+        if !victims.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                let mut delete = tx.prepare_cached(
+                    "DELETE FROM execution_receipts WHERE execution_id=?1 AND state!='running'",
+                )?;
+                for id in victims {
+                    delete.execute([id])?;
+                }
+            }
+            tx.commit()?;
         }
     }
     if pressure(conn, 75)? {

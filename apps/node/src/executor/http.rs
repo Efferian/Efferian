@@ -130,8 +130,11 @@ pub(super) async fn run(
         output_limit,
         mut stop,
         mut control,
-        started,
+        started: _,
     } = ctx;
+    // HTTP actions cancel immediately on shutdown (zero grace period), so we
+    // leave `started` unsent and let shutdown collect the exact outcome
+    // (including DNS/connect pre-start failures without synthesizing Unknown).
     if *control.borrow() != Stop::Running {
         return Completed::stopped_before_start(execution, *control.borrow());
     }
@@ -141,7 +144,6 @@ pub(super) async fn run(
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
     };
-    let _ = started.send(());
     let mut capture = Capture::new(output_limit);
     let mut result = tokio::select! {
         biased;

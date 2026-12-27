@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use efferian_protocol::{ExecutionId, RequestKey};
+use efferian_protocol::{ExecuteResPayload, ExecutionId, RequestKey};
 
 use crate::executor::Completed;
 
@@ -132,6 +132,18 @@ impl PendingAckMap {
                 (receipt.expires_at_ms <= now).then_some((id, receipt.backing.is_durable()))
             })
             .collect()
+    }
+
+    pub fn disk_terminal_ids(&self) -> impl Iterator<Item = ExecutionId> + '_ {
+        self.entries
+            .iter()
+            .filter_map(|(&id, receipt)| receipt.backing.is_disk_terminal().then_some(id))
+    }
+
+    pub fn running_metadata(&self) -> impl Iterator<Item = (ExecutionId, &ExecuteResPayload)> + '_ {
+        self.entries.iter().filter_map(|(&id, receipt)| {
+            (receipt.backing == Backing::Running).then_some((id, &receipt.result.metadata))
+        })
     }
 
     #[cfg(test)]

@@ -624,6 +624,45 @@ async fn event_errors_preserve_rejection_status_and_use_an_idle_timeout() -> Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn stream_events_bounds_stalled_problem_body_by_handshake_timeout() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let client = HubClient::builder(url)
+        .json_timeout(Duration::from_secs(10))
+        .handshake_timeout(Duration::from_millis(250))
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+
+    let started = tokio::time::Instant::now();
+    let stalled_problem = async {
+        let (mut stream, _) = listener.accept().await?;
+        let req = read_request(&mut stream).await?;
+        assert!(req.starts_with("GET /v1/events/stream "));
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"code\":",
+            )
+            .await?;
+        stream.flush().await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(stream)
+    };
+    let (res, held_stream) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.stream_events(None, &[]), stalled_problem)
+    })
+    .await?;
+    drop(held_stream?);
+    assert!(matches!(
+        res,
+        Err(ClientError::UnexpectedHttpStatus(status)) if status.as_u16() == 503
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stalled 503 problem body must be bounded by handshake_timeout"
+    );
+    Ok(())
+}
+
 async fn chunk(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     stream
         .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())

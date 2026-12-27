@@ -81,7 +81,6 @@ pub(crate) enum Auth<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum RequestTimeout {
     Json,
-    Handshake,
     Opening(Duration),
 }
 
@@ -145,12 +144,10 @@ impl IdentityCheck {
             }
         };
         let mut lease = ProbeLease {
-            probe: Some(probe),
+            probe: None,
             check: self,
         };
-        let Some(fut) = lease.probe.as_mut() else {
-            return Err(elapsed());
-        };
+        let fut = lease.probe.insert(probe);
         match tokio::time::timeout(remaining()?, fut.as_mut()).await {
             Ok(Ok(())) => {
                 lease.probe = None;
@@ -199,7 +196,9 @@ impl Drop for ProbeLease<'_> {
         }
         let mut state = self.check.lock_state();
         if state.waiters > 1 {
-            state.probe = Some(probe);
+            let replaced = state.probe.replace(probe);
+            drop(state);
+            drop(replaced);
         } else {
             drop(state);
             drop(probe);
@@ -527,11 +526,6 @@ impl HubClient {
                     .get_or_insert(self.transport.json_timeout);
                 self.transport.client.execute(request).await
             }
-            RequestTimeout::Handshake => {
-                tokio::time::timeout(self.handshake_timeout(), request.send())
-                    .await
-                    .map_err(|_| ClientError::Timeout("opening the connection"))?
-            }
             RequestTimeout::Opening(timeout) => tokio::time::timeout(timeout, request.send())
                 .await
                 .map_err(|_| ClientError::Timeout("opening the connection"))?,
@@ -681,6 +675,20 @@ pub(crate) async fn expect_status(
         });
     }
     Err(ClientError::UnexpectedHttpStatus(status))
+}
+
+pub(crate) async fn expect_status_before(
+    response: Response,
+    expected: &[StatusCode],
+    deadline: Instant,
+) -> Result<Response, ClientError> {
+    let status = response.status();
+    if expected.contains(&status) {
+        return Ok(response);
+    }
+    tokio::time::timeout_at(deadline, expect_status(response, expected))
+        .await
+        .map_err(|_| ClientError::UnexpectedHttpStatus(status))?
 }
 
 pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T, ClientError> {

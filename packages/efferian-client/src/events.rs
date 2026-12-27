@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ClientError, HubClient,
-    transport::{Auth, RequestTimeout, expect_status},
+    transport::{Auth, RequestTimeout, expect_status_before},
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -59,13 +59,20 @@ impl HubClient {
         after: Option<&str>,
         kinds: &[EventKind],
     ) -> Result<EventStream, ClientError> {
+        let deadline = tokio::time::Instant::now() + self.handshake_timeout();
         let request = self
             .request(Method::GET, &["events", "stream"], Auth::Api)
             .await?
             .header(ACCEPT, NDJSON)
             .query(&EventsQuery::new(after, None, kinds));
-        let response = self.send(request, RequestTimeout::Handshake).await?;
-        let response = expect_status(response, &[StatusCode::OK]).await?;
+        let send_budget = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(ClientError::Timeout("opening the connection"))?;
+        let response = self
+            .send(request, RequestTimeout::Opening(send_budget))
+            .await?;
+        let response = expect_status_before(response, &[StatusCode::OK], deadline).await?;
 
         Ok(EventStream {
             response: Some(response),
