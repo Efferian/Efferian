@@ -51,9 +51,22 @@ struct Node {
     features: BTreeSet<String>,
 }
 
+fn workspace_cargo() -> Command {
+    let mut command = Command::new(env!("CARGO"));
+    command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    // Nested Cargo inherits this test package's identity. Build scripts such as
+    // ring's track these variables, invalidating the outer build on every switch.
+    for (name, _) in std::env::vars_os() {
+        let key = name.as_encoded_bytes();
+        if key.starts_with(b"CARGO_PKG_") || key.starts_with(b"CARGO_MANIFEST_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 fn cargo(args: &[&str]) -> Result<String> {
-    let output = Command::new(env!("CARGO"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    let output = workspace_cargo()
         .args(args)
         .args(["--locked", "--offline"])
         .stderr(Stdio::inherit())
@@ -384,8 +397,7 @@ fn gate_openapi_drift() -> Result {
 }
 
 fn run_component_gate(component: &str, name: &str) -> Result {
-    let output = Command::new(env!("CARGO"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    let output = workspace_cargo()
         .args([
             "test",
             "-p",
@@ -399,11 +411,10 @@ fn run_component_gate(component: &str, name: &str) -> Result {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(format!(
-            "{component} {name} gate failed ({}):\n{stdout}\n{stderr}",
-            output.status
-        )
-        .into());
+        // A returned String error escapes newlines in libtest. Keep Cargo's
+        // diagnostics intact so the failed inner case can be rerun directly.
+        eprintln!("{stdout}\n{stderr}");
+        return Err(format!("{component} {name} gate failed ({})", output.status).into());
     }
     let passed = stdout
         .lines()

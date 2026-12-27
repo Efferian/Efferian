@@ -703,7 +703,7 @@ fn restore_succeeds_under_setgid_parent_and_restrictive_umask() -> TestResult {
     fs::create_dir(&parent)?;
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o2700))?;
     let target = parent.join("restored");
-    let status = Command::new("/bin/sh")
+    let child = Command::new("/bin/sh")
         .args(["-c", "umask 0777; exec \"$@\"", "sh"])
         .arg(std::env::current_exe()?)
         .args([
@@ -712,8 +712,13 @@ fn restore_succeeds_under_setgid_parent_and_restrictive_umask() -> TestResult {
         ])
         .env(UMASK_ROOT, &source.root.0)
         .env(UMASK_TARGET, &target)
-        .status()?;
-    assert!(status.success());
+        .output()?;
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "umask test failed or skipped:\n{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
     assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o700);
     Ok(())
 }

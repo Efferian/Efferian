@@ -175,7 +175,7 @@ fn created_objects_have_exact_modes_under_restrictive_umask() -> TestResult {
     }
     let dir = TestDir::new()?;
     set_mode(dir.path(), 0o2700)?;
-    let status = Command::new("/bin/sh")
+    let child = Command::new("/bin/sh")
         .args(["-c", "umask 0777; exec \"$@\"", "sh"])
         .arg(std::env::current_exe()?)
         .args([
@@ -183,8 +183,13 @@ fn created_objects_have_exact_modes_under_restrictive_umask() -> TestResult {
             "created_objects_have_exact_modes_under_restrictive_umask",
         ])
         .env(BASE, dir.path())
-        .status()?;
-    assert!(status.success());
+        .output()?;
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "umask test failed or skipped:\n{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
     Ok(())
 }
 
