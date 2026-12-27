@@ -1,12 +1,11 @@
 use std::{error::Error, io, process::Command, sync::Arc, time::Duration};
 
 use efferian_client::{
-    ApiToken, ClientError, DiscoveredProfileTool, HubClient, NodeToken, Page, PageQuery,
-    ProfileToolQuery, UpstreamSummary, WebSocketMessage,
+    ApiToken, ClientError, HubClient, NodeToken, WebSocketMessage,
     protocol::{
-        ActorId, Event, EventEnvelope, EventId, EventStreamFrame, ExecutionEventPayload,
-        ExecutionId, ExecutionMode, ExecutionState, HubId, PrincipalId, ProblemDetails, ToolId,
-        TraceId, UpstreamId,
+        ActorId, Event, EventCursor, EventEnvelope, EventId, EventStreamFrame,
+        ExecutionEventPayload, ExecutionId, ExecutionState, HistoryId, HubId, NodeId, PrincipalId,
+        ProblemDetails, ToolId, TraceId, event_scope_digest,
     },
 };
 use futures_util::{SinkExt, StreamExt};
@@ -15,8 +14,9 @@ use rustls::{
     crypto::{CryptoProvider, ring},
 };
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
@@ -24,6 +24,9 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{handshake::derive_accept_key, protocol::Role},
 };
+
+#[path = "transport/history.rs"]
+mod history;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const CA: &[u8] = include_bytes!("fixtures/sdk-ca.pem");
@@ -54,6 +57,13 @@ async fn read_request<T: AsyncRead + Unpin>(stream: &mut T) -> TestResult<String
         if reader.read_line(&mut request).await? == 0 {
             return Err("client closed before sending request headers".into());
         }
+    }
+    if let Ok(length) = request_header(&request, "Content-Length") {
+        let length: usize = length.parse()?;
+        assert!(length <= 16 * 1024);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await?;
+        request.push_str(std::str::from_utf8(&body)?);
     }
     Ok(request)
 }
@@ -91,23 +101,71 @@ fn websocket_response(accept: &str, extras: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+struct Pins {
+    hub: HubId,
+    history: HistoryId,
+}
+
+impl Pins {
+    fn new() -> Self {
+        Self {
+            hub: HubId::new(),
+            history: HistoryId::new(),
+        }
+    }
+
+    fn info(self) -> Value {
+        json!({"hub_id": self.hub, "history_id": self.history, "contract_version": 2, "version": "0.1.0"})
+    }
+
+    fn assert_pinned(self, request: &str) -> TestResult {
+        assert_eq!(request_header(request, "X-Efferian-Contract")?, "2");
+        assert_eq!(
+            request_header(request, "X-Efferian-Hub")?,
+            self.hub.to_string()
+        );
+        assert_eq!(
+            request_header(request, "X-Efferian-History")?,
+            self.history.to_string()
+        );
+        Ok(())
+    }
+}
+
+async fn answer_info<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut T,
+    prefix: &str,
+    body: &Value,
+) -> TestResult {
+    let request = read_request(stream).await?;
+    assert!(request.starts_with(&format!("GET {prefix}/v1/info HTTP/1.1\r\n")));
+    assert!(request_header(&request, "Authorization").is_err());
+    assert!(!request.to_ascii_lowercase().contains("x-efferian-"));
+    reply(
+        stream,
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &serde_json::to_vec(body)?,
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn https_and_wss_work_without_a_global_provider() -> TestResult {
     assert!(CryptoProvider::get_default().is_none());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("https://{}/hub/", listener.local_addr()?);
     let acceptor = acceptor()?;
-    let hub_id = HubId::new();
+    let pins = Pins::new();
     let task = tokio::spawn(async move {
         let (plain, _) = listener.accept().await?;
         let mut stream = acceptor.accept(plain).await?;
         let request = read_request(&mut stream).await?;
         assert!(request.starts_with("GET /hub/v1/health HTTP/1.1\r\n"));
         assert!(request_header(&request, "Authorization").is_err());
-        assert_eq!(
-            request_header(&request, "X-Efferian-Hub")?,
-            hub_id.to_string()
-        );
+        assert!(!request.to_ascii_lowercase().contains("x-efferian-"));
         reply(
             &mut stream,
             "200 OK",
@@ -119,16 +177,18 @@ async fn https_and_wss_work_without_a_global_provider() -> TestResult {
 
         let (plain, _) = listener.accept().await?;
         let mut stream = acceptor.accept(plain).await?;
+        answer_info(&mut stream, "/hub", &pins.info()).await?;
+        stream.shutdown().await?;
+
+        let (plain, _) = listener.accept().await?;
+        let mut stream = acceptor.accept(plain).await?;
         let request = read_request(&mut stream).await?;
         assert!(request.starts_with("GET /hub/v1/bridge/connect HTTP/1.1\r\n"));
         assert_eq!(
             request_header(&request, "Authorization")?,
             "Bearer node-credential"
         );
-        assert_eq!(
-            request_header(&request, "X-Efferian-Hub")?,
-            hub_id.to_string()
-        );
+        pins.assert_pinned(&request)?;
         let nonce = request_header(&request, "Sec-WebSocket-Key")?;
         let accept = derive_accept_key(nonce.as_bytes());
         stream
@@ -145,7 +205,8 @@ async fn https_and_wss_work_without_a_global_provider() -> TestResult {
 
     let pem = [CA, b"\n# Trust roots\n", CA].concat();
     let client = HubClient::builder(url)
-        .hub_id(hub_id)
+        .hub_id(pins.hub)
+        .history_id(pins.history)
         .ca_cert_pem(pem)
         .build()?;
     let client = client.with_api_token(ApiToken::new("api-credential")?);
@@ -361,117 +422,28 @@ async fn problem_codes_in_diagnostics_are_bounded_and_single_line() -> TestResul
 }
 
 #[tokio::test]
-async fn catalog_pages_accept_large_valid_rows_within_the_requested_page_budget() -> TestResult {
+async fn oversized_json_is_rejected_before_receiving_the_body() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let authored_url = format!("https://upstream.test/{}", "é".repeat(42 * 1024));
-    let canonical_url = url::Url::parse(&authored_url)?.to_string();
-    let upstreams = serde_json::to_vec(&Page {
-        items: (0..35)
-            .map(|index| UpstreamSummary {
-                upstream_id: UpstreamId::new(),
-                slug: format!("upstream-{index}"),
-                url: canonical_url.clone(),
-                headers: Default::default(),
-                config_version: 1,
-                discovered_at_ms: None,
-                discovered_tool_count: 0,
-                disabled_at_ms: None,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-            })
-            .collect(),
-        next_cursor: None,
-    })?;
-    let description = "x".repeat(240 * 1024);
-    let tools = serde_json::to_vec(&Page {
-        items: (0..36)
-            .map(|index| DiscoveredProfileTool {
-                public_name: format!("tool-{index}"),
-                description: Some(description.clone()),
-                execution_mode: ExecutionMode::Auto,
-                curated_featured: false,
-                annotations: None,
-            })
-            .collect(),
-        next_cursor: None,
-    })?;
-    assert!(upstreams.len() > 8 * 1024 * 1024);
-    assert!(tools.len() > 8 * 1024 * 1024);
+    let client = HubClient::builder(format!("http://{}", listener.local_addr()?)).build()?;
     let server = tokio::spawn(async move {
-        for (path, body) in [
-            ("/v1/upstreams", upstreams),
-            ("/v1/profiles/demo/tools?limit=40", tools),
-        ] {
+        for _ in 0..2 {
             let (mut stream, _) = listener.accept().await?;
-            assert!(
-                read_request(&mut stream)
-                    .await?
-                    .starts_with(&format!("GET {path} "))
-            );
-            reply(
-                &mut stream,
-                "200 OK",
-                "Content-Type: application/json\r\n",
-                &body,
-            )
-            .await?;
-        }
-        for (path, length) in [
-            ("/v1/upstreams?limit=1", 2_000_000),
-            ("/v1/health", 9_000_000),
-        ] {
-            let (mut stream, _) = listener.accept().await?;
-            assert!(
-                read_request(&mut stream)
-                    .await?
-                    .starts_with(&format!("GET {path} "))
-            );
+            read_request(&mut stream).await?;
             stream
                 .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
-                    )
-                    .as_bytes(),
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9000000\r\n\r\n",
                 )
                 .await?;
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(())
     });
-    let client = HubClient::builder(url)
-        .build()?
-        .with_api_token(ApiToken::new("api-credential")?);
-    let page = client.list_upstreams(&PageQuery::default()).await?;
-    assert_eq!(page.items.len(), 35);
-    assert_eq!(page.items[0].url, canonical_url);
-    let page = client
-        .list_profile_tools(
-            "demo",
-            &ProfileToolQuery {
-                page: PageQuery {
-                    limit: Some(40),
-                    cursor: None,
-                },
-                ..ProfileToolQuery::default()
-            },
-        )
-        .await?;
-    assert_eq!(page.items.len(), 36);
-    assert_eq!(
-        page.items[0].description.as_deref(),
-        Some(description.as_str())
-    );
-    let query = PageQuery {
-        limit: Some(1),
-        cursor: None,
-    };
-    assert!(matches!(
-        client.list_upstreams(&query).await,
-        Err(ClientError::ResponseTooLarge { limit }) if limit < 2_000_000
-    ));
     assert!(matches!(
         client.health().await,
         Err(ClientError::ResponseTooLarge { limit }) if limit == 8 * 1024 * 1024
+    ));
+    assert!(matches!(
+        client.info().await,
+        Err(ClientError::ResponseTooLarge { .. })
     ));
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())
@@ -540,6 +512,7 @@ async fn loopback_proxy_child() -> TestResult {
 async fn rejects_malformed_websocket_upgrades() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
+    let pins = Pins::new();
     let server = tokio::spawn(async move {
         let mut previous_nonce = None;
         for case in [
@@ -550,6 +523,8 @@ async fn rejects_malformed_websocket_upgrades() -> TestResult {
             "upgrade",
             "connection",
         ] {
+            let (mut stream, _) = listener.accept().await?;
+            answer_info(&mut stream, "", &pins.info()).await?;
             let (mut stream, _) = listener.accept().await?;
             let request = read_request(&mut stream).await?;
             let nonce = request_header(&request, "Sec-WebSocket-Key")?;
@@ -576,7 +551,10 @@ async fn rejects_malformed_websocket_upgrades() -> TestResult {
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(())
     });
-    let client = HubClient::builder(url).build()?;
+    let client = HubClient::builder(url)
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .build()?;
     let token = NodeToken::new("node-credential")?;
     for _ in 0..6 {
         assert!(matches!(
@@ -598,7 +576,7 @@ async fn rejects_path_dot_segments_before_opening_a_connection() -> TestResult {
 
     for name in ["", ".", ".."] {
         assert!(matches!(
-            client.get_profile_tool("ci", name).await,
+            client.get_principal(name).await,
             Err(ClientError::InvalidPathSegment)
         ));
     }
@@ -646,6 +624,82 @@ async fn event_errors_preserve_rejection_status_and_use_an_idle_timeout() -> Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn stream_events_bounds_stalled_problem_body_by_handshake_timeout() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let client = HubClient::builder(url)
+        .json_timeout(Duration::from_secs(10))
+        .handshake_timeout(Duration::from_millis(250))
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+
+    let started = tokio::time::Instant::now();
+    let stalled_problem = async {
+        let (mut stream, _) = listener.accept().await?;
+        let req = read_request(&mut stream).await?;
+        assert!(req.starts_with("GET /v1/events/stream "));
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"code\":",
+            )
+            .await?;
+        stream.flush().await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(stream)
+    };
+    let (res, held_stream) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.stream_events(None, &[]), stalled_problem)
+    })
+    .await?;
+    drop(held_stream?);
+    assert!(matches!(
+        res,
+        Err(ClientError::UnexpectedHttpStatus(status)) if status.as_u16() == 503
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stalled 503 problem body must be bounded by handshake_timeout"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn extreme_timeouts_return_invalid_timeout_without_panicking_or_opening_network() -> TestResult
+{
+    let pins = Pins::new();
+    let stream_client = HubClient::builder("http://127.0.0.1:1")
+        .handshake_timeout(Duration::MAX)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    assert!(matches!(
+        stream_client.stream_events(None, &[]).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+
+    let bridge_client = HubClient::builder("http://127.0.0.1:1")
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .handshake_timeout(Duration::MAX)
+        .build()?;
+    let node_token = NodeToken::new("node-credential")?;
+    assert!(matches!(
+        bridge_client.bridge_connect(&node_token).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+
+    let json_client = HubClient::builder("http://127.0.0.1:1")
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .json_timeout(Duration::MAX)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    assert!(matches!(
+        json_client.revoke_node(NodeId::new()).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+    Ok(())
+}
+
 async fn chunk(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     stream
         .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
@@ -656,26 +710,42 @@ async fn chunk(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
 
 #[tokio::test]
 async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestResult {
+    let pins = Pins::new();
+    let cursor = EventCursor {
+        hub_id: pins.hub,
+        history_id: pins.history,
+        subject: PrincipalId::new_user(),
+        scope_digest: event_scope_digest(None)?,
+        seq: 5,
+    };
+    let after = cursor.encode()?;
     let event = EventStreamFrame::Event {
+        next_cursor: EventCursor { seq: 7, ..cursor }.encode()?,
         event: EventEnvelope {
             seq: 7,
             event_id: EventId::new(),
-            source_id: HubId::new(),
+            source_id: pins.hub,
+            history_id: pins.history,
+            revision: Some(2),
             actor_id: ActorId::Principal(PrincipalId::new_user()),
             created_at_ms: 100,
             event: Event::ExecutionStarted(ExecutionEventPayload {
                 execution_id: ExecutionId::new(),
+                origin_history_id: pins.history,
+                edition_id: None,
+                upstream_id: None,
                 state: ExecutionState::Running,
                 profile_id: None,
                 tool_id: ToolId::new(),
                 public_name: "réponse".to_owned(),
-                node_id: None,
+                node_id: Some(NodeId::new()),
                 exit_code: None,
                 error_code: None,
                 duration_ms: None,
             }),
         },
     };
+    let request = format!("GET /v1/events/stream?after={after} HTTP/1.1\r\n");
     let wire = serde_json::to_vec(&event)?;
     let split = wire
         .iter()
@@ -687,11 +757,7 @@ async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestRe
     let server = tokio::spawn(async move {
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         let (mut stream, _) = listener.accept().await?;
-        assert!(
-            read_request(&mut stream)
-                .await?
-                .starts_with("GET /v1/events/stream?after=5 HTTP/1.1\r\n")
-        );
+        assert!(read_request(&mut stream).await?.starts_with(&request));
         stream.write_all(header).await?;
         let first = [b"{\"type\":\"ping\"}\n".as_slice(), &wire[..split]].concat();
         chunk(&mut stream, &first).await?;
@@ -717,7 +783,7 @@ async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestRe
     let client = HubClient::builder(url)
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
-    let mut stream = client.stream_events(Some(5), &[]).await?;
+    let mut stream = client.stream_events(Some(&after), &[]).await?;
     assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping {}));
     assert_eq!(stream.next_frame().await?, Some(event));
     assert_eq!(

@@ -7,9 +7,12 @@ use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
 use efferian_authz::{
-    NodeAuthTarget, authorize_admin, authorize_node_read, authorize_node_revoke_or_delete,
+    NodeAuthTarget, NodeReadScope, authorize_node_list, authorize_node_read,
+    authorize_node_revoke_or_delete,
 };
-use efferian_protocol::{ActorId, NodeId, PlatformOs, PrincipalId, ProblemDetails, error_codes};
+use efferian_protocol::{
+    ActorId, HistoryId, NodeId, PlatformOs, PrincipalId, ProblemDetails, error_codes,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -17,7 +20,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
     ApiCaller, ApiError, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope, Page,
-    PageQuery, RouteGroups, point_missing, require_unrestricted_operator,
+    PageQuery, PageScope, RouteGroups, point_missing, require_live, require_unrestricted_operator,
 };
 use crate::node_bridge::{BridgeCloseReason, NodeLiveStatus};
 use crate::storage::{PriorityKind, WriteTxError, id, json, opt_id, optional_scalar};
@@ -111,11 +114,21 @@ struct StoredNode {
     name: String,
     revoked_at_ms: Option<i64>,
     session_epoch: i64,
+    history_id: HistoryId,
+}
+
+impl StoredNode {
+    fn require_history(&self, current: HistoryId) -> ApiResult<()> {
+        if self.history_id != current {
+            return Err(ApiError::conflict(error_codes::HISTORY_CHANGED));
+        }
+        Ok(())
+    }
 }
 
 fn stored_node(conn: &Connection, node_id: NodeId) -> rusqlite::Result<Option<StoredNode>> {
     conn.prepare_cached(
-        "SELECT name, managed_by_principal_id, revoked_at_ms, session_epoch FROM nodes
+        "SELECT name, managed_by_principal_id, revoked_at_ms, session_epoch, history_id FROM nodes
          WHERE node_id = ?1",
     )?
     .query_row([node_id.to_string()], |row| {
@@ -127,6 +140,7 @@ fn stored_node(conn: &Connection, node_id: NodeId) -> rusqlite::Result<Option<St
             name: row.get(0)?,
             revoked_at_ms: row.get(2)?,
             session_epoch: row.get(3)?,
+            history_id: id(row, 4)?,
         })
     })
     .optional()
@@ -136,7 +150,7 @@ fn stored_node(conn: &Connection, node_id: NodeId) -> rusqlite::Result<Option<St
     get, path = "/v1/nodes", tag = "Nodes",
     params(
         ("limit" = Option<u16>, Query, minimum = 1, maximum = 200, description = "Items per page, defaults to 50"),
-        ("cursor" = Option<NodeId>, Query, description = "Exclusive node ID cursor"),
+        ("cursor" = Option<String>, Query, description = "Opaque continuation from this node list"),
     ),
     security(("api_bearer" = [])),
     responses((status = 200, description = "Visible nodes page", body = Page<NodeSummary>))
@@ -144,75 +158,44 @@ fn stored_node(conn: &Connection, node_id: NodeId) -> rusqlite::Result<Option<St
 async fn list_nodes(
     State(state): State<AppState>,
     ApiCaller(caller): ApiCaller,
-    ApiQuery(page): ApiQuery<PageQuery<NodeId>>,
+    ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<NodeSummary>>> {
-    let limit = page.checked_limit()?;
-    let cursor = page.cursor.map(|value| value.to_string());
+    let limit = query.checked_limit()?;
+    let scope = PageScope::nodes(&state.storage);
     let clock = Arc::clone(&state.clock);
-    let mut rows = state
+    let mut page = state
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
-            let admin = authorize_admin(&ctx).is_ok();
-            if !admin && !ctx.caller.is_orchestrator {
-                return Err(ApiError::forbidden());
-            }
-            if ctx.token.allowed_nodes.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
-                return Ok(Vec::new());
-            }
-
-            let cursor = cursor.as_deref().unwrap_or_default();
-            let fetch_limit = limit + 1;
-            let rows = if admin {
-                // Unrestricted global admin always has allowed_nodes == None.
-                let mut statement = conn.prepare_cached(select_node_summary!(
-                    "WHERE n.node_id COLLATE BINARY > ?1 ORDER BY n.node_id COLLATE BINARY ASC LIMIT ?2"
-                ))?;
-                statement
-                    .query_map(params![cursor, fetch_limit], NodeSummary::from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            } else if let Some(allowed) = &ctx.token.allowed_nodes {
-                let scope = serde_json::to_string(allowed).map_err(|_| ApiError::internal())?;
-                let mut statement = conn.prepare_cached(select_node_summary!(
-                    "WHERE n.managed_by_principal_id = ?1 \
-                       AND n.node_id IN (SELECT value FROM json_each(?2)) \
-                       AND n.node_id COLLATE BINARY > ?3 \
-                     ORDER BY n.node_id COLLATE BINARY ASC LIMIT ?4"
-                ))?;
-                statement
+            let visibility = authorize_node_list(&ctx)?;
+            let page = scope.validate(&ctx, query.cursor.as_deref())?;
+            let cursor = page.after_id();
+            let rows = match visibility {
+                NodeReadScope::All => conn
+                    .prepare_cached(select_node_summary!(
+                        "WHERE n.node_id > ?1 ORDER BY n.node_id LIMIT ?2"
+                    ))?
+                    .query_map(params![cursor, limit + 1], NodeSummary::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                NodeReadScope::ManagedBy(manager) => conn
+                    .prepare_cached(select_node_summary!(
+                        "WHERE n.managed_by_principal_id = ?1 AND n.node_id > ?2 \
+                         ORDER BY n.node_id LIMIT ?3"
+                    ))?
                     .query_map(
-                        params![
-                            ctx.caller.principal_id.to_string(),
-                            scope,
-                            cursor,
-                            fetch_limit
-                        ],
+                        params![manager.to_string(), cursor, limit + 1],
                         NodeSummary::from_row,
                     )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let mut statement = conn.prepare_cached(select_node_summary!(
-                    "WHERE n.managed_by_principal_id = ?1 \
-                       AND n.node_id COLLATE BINARY > ?2 \
-                     ORDER BY n.node_id COLLATE BINARY ASC LIMIT ?3"
-                ))?;
-                statement
-                    .query_map(
-                        params![ctx.caller.principal_id.to_string(), cursor, fetch_limit],
-                        NodeSummary::from_row,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                NodeReadScope::None => Vec::new(),
             };
-            for node in &rows {
-                authorize_node_read(&ctx, &node.auth_target())?;
-            }
-            Ok(rows)
+            page.finish(rows, limit, |node| node.node_id)
         })
         .await?;
-    for node in rows.iter_mut().take(limit) {
+    for node in &mut page.items {
         node.resolve_status(&state);
     }
-    Ok(Json(Page::from_rows(rows, limit, |node| node.node_id)))
+    Ok(Json(page))
 }
 
 #[utoipa::path(
@@ -265,11 +248,13 @@ async fn revoke_node(
     state
         .storage
         .execute_priority(PriorityKind::RevokeNode, move |tx| -> NodeWriteResult<()> {
+            require_live(tx)?;
             let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
             require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
             let stored =
                 stored_node(tx.conn(), node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
             authorize_node_revoke_or_delete(&ctx, &stored.target)?;
+            stored.require_history(tx.history_id)?;
             let actor = ActorId::Principal(ctx.caller.principal_id);
             if let Some((node_id, epoch)) = tx.revoke_node(actor, node_id)? {
                 tx.on_commit(move || {
@@ -303,6 +288,8 @@ async fn delete_node(
     // Reject active or still-referenced nodes on the read pool before entering
     // the single-writer DbActor so repeated 409 retries cannot stall Hub writes.
     let clock = Arc::clone(&state.clock);
+    let bridge = Arc::clone(&state.bridge);
+    let history_id = *state.storage.history_id();
     let caller = state
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
@@ -310,7 +297,8 @@ async fn delete_node(
             require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
             let stored = stored_node(conn, node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
             authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            if stored.revoked_at_ms.is_none() || references::node_in_use_ro(conn, node_id)? {
+            stored.require_history(history_id)?;
+            if references::node_in_use(conn, bridge.as_ref(), &stored)? {
                 return Err(ApiError::conflict(error_codes::RESOURCE_IN_USE));
             }
             Ok(caller)
@@ -320,16 +308,19 @@ async fn delete_node(
     state
         .storage
         .execute_work(DELETE_NODE_WORK_BYTES, move |tx| -> NodeWriteResult<()> {
+            require_live(tx)?;
             let conn = tx.conn();
             let ctx = refresh_api(conn, &caller.credential, tx.now_ms())?;
             require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
             let stored = stored_node(conn, node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
             authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            if stored.revoked_at_ms.is_none() || references::node_in_use(conn, node_id)? {
+            stored.require_history(tx.history_id)?;
+            if references::node_in_use(conn, state.bridge.as_ref(), &stored)? {
                 return Err(ApiError::conflict(error_codes::RESOURCE_IN_USE).into());
             }
             conn.prepare_cached("DELETE FROM nodes WHERE node_id = ?1")?
                 .execute([node_id.to_string()])?;
+            tx.bump_access_revision()?;
             Ok(())
         })
         .await?;

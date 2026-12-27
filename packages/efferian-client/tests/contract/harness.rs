@@ -1,7 +1,11 @@
-use std::{collections::BTreeMap, future::Future, str, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
+    time::Duration,
+};
 
 use efferian_client::{ApiToken, ClientError, HubClient};
-use efferian_protocol::HubId;
 use jsonschema::Draft;
 use serde_json::{Value, json};
 use tokio::{
@@ -17,6 +21,30 @@ use super::{TestResult, fixtures};
 const OPENAPI: &str = include_str!("../../../../contracts/openapi-hub.json");
 const PREFIX: &str = "/proxy/hub";
 const TIMEOUT: Duration = Duration::from_secs(5);
+const OPERATIONS: &str = "get /v1/health
+get /v1/info
+get /v1/openapi.json
+get /v1/me
+get /v1/admin/status
+get /v1/principals
+get /v1/principals/{principal_ref}
+put /v1/principals/{principal_ref}
+delete /v1/principals/{principal_ref}
+post /v1/principals/{id}/disable
+post /v1/principals/{id}/enable
+get /v1/tokens
+post /v1/tokens
+post /v1/tokens/{id}/revoke
+get /v1/nodes
+get /v1/nodes/{id}
+post /v1/nodes/{id}/revoke
+delete /v1/nodes/{id}
+post /v1/enrollment/tokens
+post /v1/nodes/{id}/reenroll-tokens
+post /v1/enrollment/exchange
+get /v1/bridge/connect
+get /v1/events
+get /v1/events/stream";
 
 struct Operation<'a> {
     method: &'a str,
@@ -30,9 +58,15 @@ pub(super) struct Expected<'a> {
     query: &'a [(&'a str, &'a str)],
     header: Option<(&'a str, &'a str)>,
     body: Option<Value>,
+    preflight: bool,
 }
 
 impl<'a> Expected<'a> {
+    pub(super) fn preflight(mut self) -> Self {
+        self.preflight = true;
+        self
+    }
+
     pub(super) fn path(mut self, key: &'a str, value: &'a str) -> Self {
         self.path.push((key, value));
         self
@@ -65,7 +99,8 @@ impl Contract {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}{PREFIX}/", listener.local_addr()?);
         let client = HubClient::builder(&url)
-            .hub_id(HubId::parse(fixtures::HUB)?)
+            .hub_id(fixtures::HUB.parse()?)
+            .history_id(fixtures::HISTORY.parse()?)
             .build()?
             .with_api_token(ApiToken::new(fixtures::API_TOKEN)?);
         let document = serde_json::from_str(OPENAPI)?;
@@ -102,15 +137,37 @@ impl Contract {
             })
     }
 
-    pub(super) fn assert_complete(&self) {
+    pub(super) fn assert_complete(self) -> TestResult {
+        let paths = self.document["paths"]
+            .as_object()
+            .ok_or("missing OpenAPI paths")?;
+        assert_eq!(paths.len(), 20);
+        let mut operations = BTreeSet::new();
+        for (path, item) in paths {
+            for (method, definition) in item.as_object().ok_or("invalid path item")? {
+                if matches!(
+                    method.as_str(),
+                    "parameters" | "description" | "summary" | "servers"
+                ) {
+                    continue;
+                }
+                assert!(definition["operationId"].is_string(), "{method} {path}");
+                operations.insert(format!("{method} {path}"));
+            }
+        }
+        assert_eq!(operations, OPERATIONS.lines().map(String::from).collect());
         let ids: Vec<_> = self.operations().map(|(id, _)| id).collect();
-        assert_eq!(ids.len(), 62, "frozen OpenAPI operation count");
+        assert_eq!(ids.len(), 24, "frozen OpenAPI operation count");
         let expected: BTreeMap<_, _> = ids.into_iter().map(|id| (id.to_owned(), 1)).collect();
-        assert_eq!(expected.len(), 62, "OpenAPI operation IDs must be unique");
+        assert_eq!(expected.len(), 24, "OpenAPI operation IDs must be unique");
         assert_eq!(
             self.covered, expected,
             "each documented operation must be called exactly once"
         );
+        assert!(
+            matches!(self.listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        Ok(())
     }
 
     fn assert_schema(
@@ -144,10 +201,19 @@ impl Contract {
             .operations()
             .find_map(|(key, op)| (key == id).then_some(op))
             .ok_or_else(|| format!("{id} is absent from the frozen contract"))?;
+        let serve = async {
+            if expected.preflight {
+                let info = self
+                    .operations()
+                    .find_map(|(id, op)| (id == "get_v1_info").then_some(op))
+                    .ok_or("missing anonymous identity check")?;
+                self.serve("get_v1_info", info, 200, Expected::default())
+                    .await?;
+            }
+            self.serve(id, operation, status, expected).await
+        };
         let (_, result) = timeout(TIMEOUT, async {
-            tokio::try_join!(self.serve(id, operation, status, expected), async {
-                Ok(call.await)
-            })
+            tokio::try_join!(serve, async { Ok(call.await) })
         })
         .await
         .map_err(|_| format!("{id} did not complete an HTTP exchange"))??;
@@ -185,6 +251,35 @@ impl Contract {
         );
         assert_eq!(path, format!("{PREFIX}{expected_path}"), "{id} path");
         assert_query(id, op.definition, query, expected.query)?;
+        let declared = op.definition["parameters"]
+            .as_array()
+            .ok_or("missing parameters")?;
+        let path_parameters: BTreeSet<_> = declared
+            .iter()
+            .filter(|parameter| parameter["in"] == "path")
+            .filter_map(|parameter| parameter["name"].as_str())
+            .collect();
+        assert_eq!(
+            path_parameters,
+            expected.path.iter().map(|(key, _)| *key).collect(),
+            "{id} path parameters"
+        );
+        for (key, value) in expected.query {
+            if matches!(*key, "after" | "cursor") {
+                let parameter = declared
+                    .iter()
+                    .find(|p| p["in"] == "query" && p["name"] == *key)
+                    .ok_or("missing cursor parameter")?;
+                self.assert_schema(id, key, &parameter["schema"], &json!(value))?;
+                for invalid in [json!(7), json!("7"), json!(fixtures::AGENT)] {
+                    assert!(
+                        self.assert_schema(id, key, &parameter["schema"], &invalid)
+                            .is_err(),
+                        "{id} accepts a bare cursor"
+                    );
+                }
+            }
+        }
 
         let mut headers = BTreeMap::new();
         loop {
@@ -203,11 +298,7 @@ impl Contract {
                 "{id} duplicate header {name}"
             );
         }
-        assert_eq!(
-            headers.get("x-efferian-hub").map(String::as_str),
-            Some(fixtures::HUB),
-            "{id} Hub pin"
-        );
+        self.assert_headers(id, &op, &headers, expected.header)?;
         let security = op.definition["security"]
             .as_array()
             .ok_or("operation must declare security")?;
@@ -225,14 +316,6 @@ impl Contract {
             token.map(|value| format!("Bearer {value}")),
             "{id} credential"
         );
-        if let Some((name, value)) = expected.header {
-            assert_eq!(
-                headers.get(name).map(String::as_str),
-                Some(value),
-                "{id} {name}"
-            );
-        }
-
         let size: usize = headers
             .get("content-length")
             .map_or(Ok(0), |length| length.parse())?;
@@ -257,6 +340,20 @@ impl Contract {
                     .map_err(|error| format!("{id} request is not JSON: {error}"))?;
                 self.assert_schema(id, "request", schema, &actual)?;
                 assert_eq!(actual, body, "{id} request body");
+                if op.path == "/v1/enrollment/exchange" {
+                    assert_eq!(op.definition["requestBody"]["required"], true);
+                    for invalid in [
+                        json!({}),
+                        json!({"kind":"rotate"}),
+                        json!({"kind":"new","expected_node_id":fixtures::NODE}),
+                        json!({"kind":"rotate","expected_node_id":fixtures::NODE,"extra":false}),
+                    ] {
+                        assert!(
+                            self.assert_schema(id, "request", schema, &invalid).is_err(),
+                            "accepted invalid exchange {invalid}"
+                        );
+                    }
+                }
             }
             (None, None) => {
                 assert!(bytes.is_empty(), "{id} has an unexpected request body");
@@ -272,6 +369,65 @@ impl Contract {
 
         let response = self.response(id, op.definition, status, &headers)?;
         socket.write_all(&response).await?;
+        Ok(())
+    }
+
+    fn assert_headers(
+        &self,
+        id: &str,
+        op: &Operation<'_>,
+        headers: &BTreeMap<String, String>,
+        optional: Option<(&str, &str)>,
+    ) -> TestResult {
+        let public = matches!(op.path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
+        let feed = matches!(op.path, "/v1/events" | "/v1/events/stream");
+        let mutating = op.method != "get" || op.path == "/v1/bridge/connect";
+        let declared = op.definition["parameters"]
+            .as_array()
+            .ok_or("missing parameters")?;
+        for (name, value, required, sent) in [
+            ("x-efferian-contract", "2", !public, !public),
+            ("x-efferian-hub", fixtures::HUB, mutating, !public),
+            (
+                "x-efferian-history",
+                fixtures::HISTORY,
+                mutating,
+                !public && !feed,
+            ),
+        ]
+        .into_iter()
+        .chain(optional.map(|(name, value)| (name, value, false, true)))
+        {
+            let mut matching = declared.iter().filter(|p| {
+                p["in"] == "header"
+                    && p["name"]
+                        .as_str()
+                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+            });
+            let parameter = matching
+                .next()
+                .ok_or_else(|| format!("{id} omitted header {name}"))?;
+            assert!(
+                matching.next().is_none(),
+                "{id} duplicate header declaration {name}"
+            );
+            assert_eq!(
+                parameter["required"].as_bool().unwrap_or(false),
+                required,
+                "{id} {name} required"
+            );
+            let wire = if name == "x-efferian-contract" {
+                json!(2)
+            } else {
+                json!(value)
+            };
+            self.assert_schema(id, name, &parameter["schema"], &wire)?;
+            assert_eq!(
+                headers.get(name).map(String::as_str),
+                sent.then_some(value),
+                "{id} {name}"
+            );
+        }
         Ok(())
     }
 
@@ -327,7 +483,7 @@ impl Contract {
             if format == "application/x-ndjson" {
                 for frame in [
                     json!({"type": "ping"}),
-                    json!({"type": "event", "event": fixtures::event()}),
+                    json!({"type": "event", "event": fixtures::event(), "next_cursor": fixtures::event_cursor(7)?}),
                 ] {
                     self.assert_schema(id, "response frame", &body["schema"], &frame)?;
                     bytes.extend(serde_json::to_vec(&frame)?);

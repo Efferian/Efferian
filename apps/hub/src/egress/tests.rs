@@ -232,6 +232,33 @@ async fn connect_deadline_covers_dns() -> TestResult {
 }
 
 #[tokio::test]
+async fn request_deadline_covers_a_stalled_response_body() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32"], false)?;
+    let client = client(policy, ScriptedResolver::new(vec![]))?;
+    let serve = async {
+        let (mut socket, _) = listener.accept().await?;
+        let _ = read_request(&mut socket).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            .await?;
+        Ok::<_, io::Error>(socket)
+    };
+    let (response, socket) =
+        tokio::time::timeout(TIMEOUT, async { tokio::join!(get(&client, &url), serve) }).await?;
+    let _peer = socket?;
+    let body = response?.bytes();
+    tokio::pin!(body);
+    assert!(futures_util::poll!(&mut body).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+    let result = tokio::time::timeout(TIMEOUT, body).await?;
+    assert!(matches!(result, Err(error) if error.is_timeout()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn authority_override_is_rejected_before_dns() -> TestResult {
     let dns = ScriptedResolver::new(Vec::new());
     let client = client(EgressPolicy::default(), dns.clone())?;

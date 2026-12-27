@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::config::Config;
-use crate::http::{ApiError, ApiResult, Page, point_missing};
+use crate::http::{ApiError, ApiResult, Page, PagePosition, point_missing};
 use crate::storage::{
     StorageError, WriteTx, WriteTxError, id, json, opt_id, read_principal, scalar,
 };
@@ -147,12 +147,12 @@ pub(super) fn owned_agent_principals(
 pub(super) fn list_principals(
     conn: &Connection,
     ctx: &AuthContext,
-    cursor: Option<&str>,
+    page: PagePosition,
     limit: usize,
 ) -> ApiResult<Page<Principal>> {
     // Keep each SQL branch aligned with authorize_principal_manage(Read) so
     // SQLite uses principal/parent indexes and never truncates page windows.
-    let cursor = cursor.unwrap_or_default();
+    let cursor = page.after_id();
     let fetch_limit = limit + 1;
     let mut items = Vec::new();
     if authorize_admin(ctx).is_ok() {
@@ -196,7 +196,7 @@ pub(super) fn list_principals(
             items.push(principal);
         }
     }
-    Ok(Page::from_rows(items, limit, |p| p.principal_id))
+    page.finish(items, limit, |p| p.principal_id)
 }
 
 #[derive(Default)]
@@ -337,7 +337,6 @@ pub(super) fn upsert_principal(
     tx: &mut WriteTx<'_>,
     ctx: &AuthContext,
     config: &Config,
-    upstream: &std::sync::Arc<dyn crate::upstream_dispatch::UpstreamDispatcher>,
     name: String,
     new_id: PrincipalId,
     body: PrincipalPut,
@@ -379,14 +378,24 @@ pub(super) fn upsert_principal(
         if requested.is_orchestrator && !current.is_orchestrator {
             check_managed_quota(tx.conn(), Some(&requested), config, 0)?;
         }
-        update_principal(tx, &current, &requested, upstream, now)?;
+        // A pure reduction of permissions must remain possible at the hard limit.
+        if !requested
+            .allowed_node_tags
+            .is_subset(&current.allowed_node_tags)
+        {
+            tx.check_hard_storage_pressure()?;
+        }
+        update_principal(tx, &current, &requested, now)?;
+        tx.bump_access_revision()?;
         Ok(PrincipalPutResponse {
             outcome: crate::http::Outcome::Updated,
             principal: Principal::from_view(requested, name, existing.created_at_ms, now),
         })
     } else {
         check_managed_quota(tx.conn(), manager.as_ref(), config, 1)?;
+        tx.check_hard_storage_pressure()?;
         insert_principal(tx.conn(), &requested, &name, now)?;
+        tx.bump_access_revision()?;
         Ok(PrincipalPutResponse {
             outcome: crate::http::Outcome::Created,
             principal: Principal::from_view(requested, name, now, now),
@@ -494,7 +503,6 @@ fn update_principal(
     tx: &mut WriteTx<'_>,
     current: &PrincipalView,
     requested: &PrincipalView,
-    upstream: &std::sync::Arc<dyn crate::upstream_dispatch::UpstreamDispatcher>,
     now: i64,
 ) -> WriteResult<()> {
     let tags =
@@ -516,29 +524,29 @@ fn update_principal(
     if (current.observe_executions && !requested.observe_executions)
         || (current.is_orchestrator && !requested.is_orchestrator)
         || (current.inherit_owner_bindings && !requested.inherit_owner_bindings)
+        || !current
+            .allowed_node_tags
+            .is_subset(&requested.allowed_node_tags)
     {
         tx.principal_permissions_reduced(requested.principal_id)?;
-    }
-    if current.inherit_owner_bindings && !requested.inherit_owner_bindings {
-        let upstream = std::sync::Arc::clone(upstream);
-        let principal_id = requested.principal_id;
-        tx.on_commit(move || {
-            upstream.invalidate(crate::upstream_dispatch::UpstreamInvalidation::Principal(
-                principal_id,
-            ));
-        });
     }
     Ok(())
 }
 
 pub(super) fn enable_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> WriteResult<()> {
-    if target.disabled_at_ms.is_some() {
-        tx.conn()
-            .prepare_cached(
-                "UPDATE principals SET disabled_at_ms = NULL, updated_at_ms = ?2
-                 WHERE principal_id = ?1",
-            )?
-            .execute(params![target.principal_id.to_string(), tx.now_ms()])?;
+    if target.disabled_at_ms.is_none() {
+        return Ok(());
+    }
+    tx.check_hard_storage_pressure()?;
+    let changed = tx
+        .conn()
+        .prepare_cached(
+            "UPDATE principals SET disabled_at_ms = NULL, updated_at_ms = ?2
+             WHERE principal_id = ?1 AND disabled_at_ms IS NOT NULL",
+        )?
+        .execute(params![target.principal_id.to_string(), tx.now_ms()])?;
+    if changed == 1 {
+        tx.bump_access_revision()?;
     }
     Ok(())
 }
@@ -552,11 +560,15 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
         return Err(in_use().into());
     }
     let target_id = target.principal_id.to_string();
-    let has_executions: bool = tx
+    let referenced: bool = tx
         .conn()
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM executions WHERE caller_principal_id = ?1)")?
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE caller_principal_id = ?1)
+                 OR EXISTS(SELECT 1 FROM executions WHERE owner_at_accept = ?1)
+                 OR EXISTS(SELECT 1 FROM accounts WHERE owner_principal_id = ?1)",
+        )?
         .query_row([&target_id], |row| row.get(0))?;
-    if has_executions {
+    if referenced {
         return Err(in_use().into());
     }
     let result = tx
@@ -575,6 +587,11 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
             Err(in_use().into())
         }
         Err(error) => Err(error.into()),
-        Ok(_) => Ok(()),
+        Ok(changed) => {
+            if changed == 1 {
+                tx.bump_access_revision()?;
+            }
+            Ok(())
+        }
     }
 }

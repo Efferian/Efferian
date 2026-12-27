@@ -85,12 +85,22 @@ pub mod error_codes {
     pub const NODE_NAME_IN_USE: &str = "node_name_in_use";
     pub const NODE_REVOKED: &str = "node_revoked";
     pub const HUB_IDENTITY_MISMATCH: &str = "hub_identity_mismatch";
+    pub const HISTORY_CHANGED: &str = "history_changed";
+    pub const ENROLLMENT_TARGET_MISMATCH: &str = "enrollment_target_mismatch";
+    pub const INCOMPATIBLE_CONTRACT: &str = "incompatible_contract";
+    pub const ADMISSION_CLOSED: &str = "admission_closed";
+    pub const EDITION_CHANGED: &str = "edition_changed";
+    pub const TARGET_AMBIGUOUS: &str = "target_ambiguous";
+    pub const HISTORY_RESTORED: &str = "history_restored";
+    pub const RECONCILIATION_REQUIRED: &str = "reconciliation_required";
+    pub const INVALID_OUTPUT: &str = "invalid_output";
+    pub const HTTP_STATUS: &str = "http_status";
+    pub const UPSTREAM_TOOL_ERROR: &str = "upstream_tool_error";
     pub const LAST_ADMIN: &str = "last_admin";
     pub const QUOTA_EXCEEDED: &str = "quota_exceeded";
 
     pub const INVALID_INPUT: &str = "invalid_input";
     pub const INVALID_ARGUMENTS: &str = "invalid_arguments";
-    pub const AMBIGUOUS_TARGET: &str = "ambiguous_target";
     pub const TARGET_REQUIRED: &str = "target_required";
     pub const REQUEST_ID_CONFLICT: &str = "request_id_conflict";
     pub const REQUEST_ID_EXPIRED: &str = "request_id_expired";

@@ -1,5 +1,4 @@
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{
     FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection,
 };
@@ -9,7 +8,7 @@ use http::{
     header::{CONTENT_LENGTH, TRANSFER_ENCODING},
     request::Parts,
 };
-use http_body_util::{BodyExt, Limited};
+use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
@@ -19,7 +18,6 @@ use super::{ApiError, ApiResult};
 
 pub const ENROLLMENT_LIMIT: usize = 16 * 1024;
 pub const API_LIMIT: usize = 256 * 1024;
-pub const MCP_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct BodyTier(pub usize);
@@ -154,16 +152,6 @@ fn body_limit(request: &Request) -> usize {
         .extensions()
         .get::<BodyTier>()
         .map_or(API_LIMIT, |tier| tier.0)
-}
-
-pub(super) async fn buffer_mcp(request: Request) -> ApiResult<Request> {
-    declared_length(request.headers(), MCP_LIMIT)?;
-    let (parts, body) = request.into_parts();
-    let collected = Limited::new(body, MCP_LIMIT)
-        .collect()
-        .await
-        .map_err(|error| ApiError::body_error(error.as_ref()))?;
-    Ok(Request::from_parts(parts, Body::from(collected.to_bytes())))
 }
 
 fn declared_length(headers: &HeaderMap, limit: usize) -> ApiResult<Option<u64>> {

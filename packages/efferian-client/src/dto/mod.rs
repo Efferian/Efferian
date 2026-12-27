@@ -1,15 +1,12 @@
 //! Request and response types for the Hub API.
 
-mod catalog;
-mod execution;
 mod identity;
 mod system;
 
-pub use catalog::*;
-pub use execution::*;
 pub use identity::*;
 pub use system::*;
 
+use efferian_protocol::PageCursor;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// A page returned by a list operation. Pass the cursor back unchanged with
@@ -17,7 +14,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
+    #[serde(deserialize_with = "page_cursor")]
     pub next_cursor: Option<String>,
+}
+
+fn page_cursor<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let cursor = Option::<String>::deserialize(deserializer)?;
+    if let Some(value) = &cursor {
+        PageCursor::parse(value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(cursor)
 }
 
 /// Standard pagination parameters. An omitted limit uses the Hub's default.
@@ -29,7 +35,7 @@ pub struct PageQuery {
     pub cursor: Option<String>,
 }
 
-/// The outcome reported by the Hub for an upsert or publication.
+/// The outcome reported by the Hub for an upsert.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -39,7 +45,7 @@ pub enum Outcome {
 }
 
 // A field can be omitted on the wire but reject explicit null when specified.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

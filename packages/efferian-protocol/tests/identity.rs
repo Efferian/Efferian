@@ -4,7 +4,7 @@ use std::{fmt::Debug, num::NonZeroU64, str::FromStr};
 
 use efferian_protocol::*;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 
 const V7: &str = "01936a00000070008000000000000001";
 const V4: &str = "01936a00000040008000000000000001";
@@ -46,6 +46,10 @@ where
 #[test]
 fn branded_ids_validate_all_prefixes_and_uuid_bits() {
     id_case(HubId::new(), "hub_");
+    id_case(HistoryId::new(), "hist_");
+    id_case(EditionId::new(), "ed_");
+    assert!(EditionId::parse(&HistoryId::new().to_string()).is_err());
+    assert!(HistoryId::parse(&EditionId::new().to_string()).is_err());
     id_case(PrincipalId::new_user(), "usr_");
     id_case(PrincipalId::new_agent(), "agt_");
     id_case(PrincipalId::new_service(), "sp_");
@@ -140,13 +144,13 @@ fn request_id_normalizes_and_uses_inclusive_freshness_window() {
 #[test]
 fn problem_has_known_emission_fields_and_accepts_future_extensions() -> serde_json::Result<()> {
     let trace_id = TraceId::parse(&format!("req_{V7}")).expect("valid trace ID");
-    let problem = ProblemDetails::new(409, error_codes::RESYNC_REQUIRED, "Resync", true, trace_id)
+    let problem = ProblemDetails::new(410, error_codes::RESYNC_REQUIRED, "Resync", true, trace_id)
         .with_extension("oldest_available_seq", 3)
         .with_extension("latest_seq", 8);
     let expected = json!({
         "type": "urn:efferian:problem:resync_required",
         "title": "Resync",
-        "status": 409,
+        "status": 410,
         "code": "resync_required",
         "retryable": true,
         "trace_id": format!("req_{V7}"),
@@ -171,15 +175,15 @@ fn problem_has_known_emission_fields_and_accepts_future_extensions() -> serde_js
     assert_eq!(decoded, problem);
     assert_eq!(serde_json::to_value(decoded)?, expected);
 
-    newer["status"] = json!("409");
+    newer["status"] = json!("410");
     assert!(serde_json::from_value::<ProblemDetails>(newer.clone()).is_err());
-    newer["status"] = json!(409);
+    newer["status"] = json!(410);
     newer.as_object_mut().expect("object").remove("trace_id");
     assert!(serde_json::from_value::<ProblemDetails>(newer).is_err());
     let duplicate =
         expected
             .to_string()
-            .replacen("\"status\":409", "\"status\":409,\"status\":409", 1);
+            .replacen("\"status\":410", "\"status\":410,\"status\":410", 1);
     assert!(serde_json::from_str::<ProblemDetails>(&duplicate).is_err());
     Ok(())
 }
@@ -210,173 +214,145 @@ fn canonical_digests_retain_client_intent() -> Result<(), Box<dyn std::error::Er
         canonical_json_sha256(&json!(["next", {"a":2,"z":1}]))?
     );
 
-    let arguments = json!({"z": 2, "a": 1});
+    Ok(())
+}
+
+#[test]
+fn action_digests_pin_exact_coordinates_and_canonical_arguments()
+-> Result<(), Box<dyn std::error::Error>> {
+    let args = json!({"z": [{"b":2,"a":1},true,null,"text"],"a":{"y":"hello","x":42}});
+    let reordered = json!({"a":{"x":42,"y":"hello"},"z":[{"a":1,"b":2},true,null,"text"]});
     let tool_id = ToolId::parse(&format!("tool_{V7}"))?;
-    let mut request = RequestDigestInput {
+    let node_id = NodeId::parse(&format!("node_{V7}"))?;
+    let upstream_id = UpstreamId::parse(&format!("up_{V7}"))?;
+    let input = RequestDigestInput {
+        invoke_kind: InvokeKind::Profile,
+        profile_id: Some(ProfileId::parse(&format!("prof_{V7}"))?),
+        edition_id: Some(EditionId::parse(&format!("ed_{V7}"))?),
+        public_name: "run",
+        tool_id,
+        tool_version: NonZeroU64::MIN,
+        target: Target::Node { node_id },
+        binding_ref: None,
+        arguments: args.as_object().expect("arguments"),
+    };
+    let expected = json!({
+        "arguments": reordered,
+        "binding_ref": null,
+        "edition_id": format!("ed_{V7}"),
+        "invoke_kind": "profile",
+        "profile_id": format!("prof_{V7}"),
+        "public_name": "run",
+        "target": {"kind":"node","node_id":format!("node_{V7}")},
+        "tool_id": format!("tool_{V7}"),
+        "tool_version": 1
+    });
+    let baseline = canonical_json_sha256(&expected)?;
+    assert_eq!(json!(input), expected);
+    assert_eq!(compute_request_digest(&input)?, baseline);
+    assert_eq!(
+        compute_request_digest(&RequestDigestInput {
+            arguments: reordered.as_object().expect("reordered arguments"),
+            ..input.clone()
+        })?,
+        baseline
+    );
+    let prepared = PreparedArgumentsDigest::new(input.arguments)?;
+    assert_eq!(
+        prepared.canonical_bytes(),
+        canonical_json_bytes(&args)?.len()
+    );
+    let tool_test = RequestDigestInput {
         invoke_kind: InvokeKind::ToolTest,
         profile_id: None,
-        tool_id,
-        public_name: "run",
-        requested_target: None,
-        fixed_node_id: None,
-        arguments: arguments.as_object().expect("arguments"),
-        requested_tool_version: None,
+        edition_id: None,
+        target: Target::Upstream { upstream_id },
+        binding_ref: Some("binding"),
+        ..input.clone()
     };
-    assert_eq!(
-        canonical_json_bytes(&serde_json::to_value(&request)?)?,
-        br#"{"arguments":{"a":1,"z":2},"fixed_node_id":null,"invoke_kind":"tool_test","profile_id":null,"public_name":"run","requested_target":null,"tool_id":"tool_01936a00000070008000000000000001"}"#
-    );
-    assert_eq!(
-        compute_request_digest(&request)?,
-        "164acf4548d01f8a1b55ee67bc71fea0302fea851d04833e57330d14b19390ce"
-    );
-    request.requested_tool_version = NonZeroU64::new(1);
-    assert_eq!(
-        canonical_json_bytes(&serde_json::to_value(&request)?)?,
-        br#"{"arguments":{"a":1,"z":2},"fixed_node_id":null,"invoke_kind":"tool_test","profile_id":null,"public_name":"run","requested_target":null,"requested_tool_version":1,"tool_id":"tool_01936a00000070008000000000000001"}"#
-    );
-    let pinned = compute_request_digest(&request)?;
-    assert_eq!(
-        pinned,
-        "84e12bb4d62f8201e04a7de7646d92d3fcd543b5a6a80ec57c5e16b50269318b"
-    );
-    request.requested_tool_version = NonZeroU64::new(2);
-    assert_ne!(compute_request_digest(&request)?, pinned);
+    for request in [&input, &tool_test] {
+        let metadata = RequestDigestMetadata {
+            binding_ref: request.binding_ref,
+            edition_id: request.edition_id,
+            invoke_kind: request.invoke_kind,
+            profile_id: request.profile_id,
+            public_name: request.public_name,
+            target: request.target,
+            tool_id: request.tool_id,
+            tool_version: request.tool_version,
+        };
+        let expected = canonical_json_sha256(&json!(request))?;
+        assert_eq!(compute_request_digest(request)?, expected);
+        assert_eq!(prepared.finish(&metadata)?, expected);
+    }
 
-    request.invoke_kind = InvokeKind::Profile;
-    request.profile_id = Some(ProfileId::parse(&format!("prof_{V7}"))?);
-    assert!(matches!(
-        compute_request_digest(&request),
-        Err(DigestError::InvalidInvocation)
-    ));
-    request.requested_tool_version = None;
-    let empty = json!({});
-    request.arguments = empty.as_object().expect("empty arguments object");
-    assert_eq!(
-        compute_request_digest(&request)?,
-        "9d26c4de2196821eb0adc54e5dba470bd3f2a4ea98e2b0ff8dd22c7a1462102c"
-    );
-
-    // A later publication changes both the tool and fixed node behind the alias.
-    // A retry combines the client's selector with its recorded binding.
-    let recorded = (tool_id, Some(NodeId::new()));
-    let published = (ToolId::new(), Some(NodeId::new()));
-    let with_binding = |(tool_id, fixed_node_id)| RequestDigestInput {
-        tool_id,
-        fixed_node_id,
-        requested_target: Some("build-node"),
-        ..request.clone()
-    };
-    let baseline = compute_request_digest(&with_binding(recorded))?;
-    assert_ne!(compute_request_digest(&with_binding(published))?, baseline);
-    assert_ne!(
-        compute_request_digest(&with_binding((published.0, recorded.1)))?,
-        baseline
-    );
-    assert_ne!(
-        compute_request_digest(&with_binding((recorded.0, published.1)))?,
-        baseline
-    );
-    let request = with_binding(recorded);
+    let empty = serde_json::Map::new();
     for changed in [
         RequestDigestInput {
-            public_name: "another-alias",
-            ..request.clone()
+            public_name: "different",
+            ..input.clone()
         },
         RequestDigestInput {
-            requested_target: Some("node-name"),
-            ..request.clone()
+            target: Target::Node {
+                node_id: NodeId::new(),
+            },
+            ..input.clone()
+        },
+        RequestDigestInput {
+            target: Target::Upstream { upstream_id },
+            ..input.clone()
+        },
+        RequestDigestInput {
+            tool_id: ToolId::new(),
+            ..input.clone()
+        },
+        RequestDigestInput {
+            tool_version: NonZeroU64::new(2).expect("positive"),
+            ..input.clone()
         },
         RequestDigestInput {
             profile_id: Some(ProfileId::new()),
-            ..request.clone()
+            ..input.clone()
         },
         RequestDigestInput {
-            arguments: arguments.as_object().expect("arguments"),
-            ..request
+            edition_id: Some(EditionId::new()),
+            ..input.clone()
+        },
+        RequestDigestInput {
+            binding_ref: Some("binding"),
+            ..input.clone()
+        },
+        RequestDigestInput {
+            arguments: &empty,
+            ..input.clone()
         },
     ] {
         assert_ne!(compute_request_digest(&changed)?, baseline);
     }
-    assert!(serde_json::from_value::<NonZeroU64>(json!(0)).is_err());
-    assert!(serde_json::from_value::<serde_json::Map<String, Value>>(Value::Null).is_err());
 
-    // PreparedArgumentsDigest must produce the exact same digest as
-    // compute_request_digest without rebuilding or re-serializing arguments.
-    let nested = json!({
-        "z": [{"b": 2, "a": 1}, true, null, "text"],
-        "a": {"y": "hello", "x": 42}
-    });
-    let nested_map = nested.as_object().expect("nested object");
-    let prepared = PreparedArgumentsDigest::new(nested_map)?;
-    assert_eq!(
-        prepared.canonical_bytes(),
-        canonical_json_bytes(&nested)?.len()
-    );
-    let cases = [
-        (InvokeKind::ToolTest, None, tool_id, "run", None, None, None),
-        (
-            InvokeKind::ToolTest,
-            None,
-            tool_id,
-            "run",
-            Some("build-node"),
-            None,
-            NonZeroU64::new(3),
-        ),
-        (
-            InvokeKind::Profile,
-            Some(ProfileId::parse(&format!("prof_{V7}"))?),
-            tool_id,
-            "alias",
-            Some("node-a"),
-            Some(NodeId::new()),
-            None,
-        ),
-    ];
-    for (
-        invoke_kind,
-        profile_id,
-        tool_id,
-        public_name,
-        requested_target,
-        fixed_node_id,
-        requested_tool_version,
-    ) in cases
-    {
-        let expected = compute_request_digest(&RequestDigestInput {
-            invoke_kind,
-            profile_id,
-            tool_id,
-            public_name,
-            requested_target,
-            fixed_node_id,
-            arguments: nested_map,
-            requested_tool_version,
-        })?;
-        let actual = prepared.finish(&RequestDigestMetadata {
-            invoke_kind,
-            profile_id,
-            tool_id,
-            public_name,
-            requested_target,
-            fixed_node_id,
-            requested_tool_version,
-        })?;
-        assert_eq!(actual, expected);
-    }
-    assert!(matches!(
-        prepared.finish(&RequestDigestMetadata {
+    for invalid in [
+        RequestDigestInput {
+            invoke_kind: InvokeKind::ToolTest,
+            ..input.clone()
+        },
+        RequestDigestInput {
+            profile_id: None,
+            ..input.clone()
+        },
+        RequestDigestInput {
+            edition_id: None,
+            ..input.clone()
+        },
+        RequestDigestInput {
             invoke_kind: InvokeKind::Profile,
-            profile_id: Some(ProfileId::new()),
-            tool_id,
-            public_name: "alias",
-            requested_target: None,
-            fixed_node_id: None,
-            requested_tool_version: NonZeroU64::new(1),
-        }),
-        Err(DigestError::InvalidInvocation)
-    ));
+            ..tool_test
+        },
+    ] {
+        assert!(matches!(
+            compute_request_digest(&invalid),
+            Err(DigestError::InvalidInvocation)
+        ));
+    }
     Ok(())
 }
 
@@ -411,6 +387,8 @@ fn openapi_identifier_schemas_agree_with_parsers() -> Result<(), Box<dyn std::er
     }
 
     check::<HubId>(&["hub"])?;
+    check::<HistoryId>(&["hist"])?;
+    check::<EditionId>(&["ed"])?;
     check::<PrincipalId>(&["usr", "agt", "sp"])?;
     check::<TokenId>(&["tok", "spk"])?;
     check::<EnrollmentId>(&["enr"])?;
@@ -459,7 +437,7 @@ fn openapi_identifier_schemas_agree_with_parsers() -> Result<(), Box<dyn std::er
     required.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     assert_eq!(
         required,
-        ["code", "retryable", "status", "title", "trace_id", "type"].map(Value::from)
+        ["code", "retryable", "status", "title", "trace_id", "type"].map(serde_json::Value::from)
     );
     Ok(())
 }

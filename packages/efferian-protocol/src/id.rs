@@ -145,6 +145,8 @@ macro_rules! branded_id {
 }
 
 branded_id!(HubId, "hub");
+branded_id!(HistoryId, "hist");
+branded_id!(EditionId, "ed");
 branded_id!(EnrollmentId, "enr");
 branded_id!(NodeId, "node");
 branded_id!(UpstreamId, "up");

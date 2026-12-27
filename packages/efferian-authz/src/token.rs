@@ -1,6 +1,4 @@
-use std::collections::BTreeSet;
-
-use efferian_protocol::{Capability, NodeId, PrincipalKind, ProfileId};
+use efferian_protocol::{Capability, Limit, PrincipalKind};
 
 use crate::{
     AuthContext, AuthzError, PrincipalView,
@@ -28,8 +26,7 @@ impl Default for OrchestratorLimits {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TokenMintRequest {
     pub max_capability: Option<Capability>,
-    pub allowed_profiles: Option<BTreeSet<ProfileId>>,
-    pub allowed_nodes: Option<BTreeSet<NodeId>>,
+    pub limits: Option<Vec<Limit>>,
     pub withhold_sensitive: bool,
     pub expires_at_ms: Option<i64>,
 }
@@ -39,10 +36,16 @@ pub fn authorize_token_mint(
     target: &PrincipalView,
     request: &TokenMintRequest,
     policy: &OrchestratorLimits,
-    managed_node_ids: &BTreeSet<NodeId>,
 ) -> Result<(), AuthzError> {
     let active = guard(ctx)?;
     target.validate()?;
+    if request
+        .limits
+        .as_ref()
+        .is_some_and(|limits| !limits.is_empty())
+    {
+        return Err(AuthzError::InvalidTokenLimits);
+    }
     let orchestrator_mint = ctx.caller.orchestrator() && active.manages(target);
     if !orchestrator_mint {
         authorize_token_operator(active, target)?;
@@ -58,7 +61,7 @@ pub fn authorize_token_mint(
         return Err(AuthzError::AdminHumanRequired);
     }
     if orchestrator_mint {
-        check_orchestrator_attenuation(ctx, request, policy, managed_node_ids)?;
+        check_orchestrator_attenuation(ctx, request, policy)?;
     }
     Ok(())
 }
@@ -68,6 +71,18 @@ pub fn authorize_token_revoke(ctx: &AuthContext, target: &PrincipalView) -> Resu
     target.validate()?;
     authorize_token_operator(active, target)?;
     active.require_unrestricted()
+}
+
+pub fn authorize_token_metadata_read(
+    ctx: &AuthContext,
+    target: &PrincipalView,
+) -> Result<(), AuthzError> {
+    let active = guard(ctx)?;
+    target.validate()?;
+    if ctx.caller.kind == PrincipalKind::Admin && !ctx.token.is_unrestricted() {
+        return Err(AuthzError::Forbidden);
+    }
+    authorize_token_operator(active, target)
 }
 
 fn authorize_token_operator(
@@ -87,7 +102,6 @@ fn check_orchestrator_attenuation(
     ctx: &AuthContext,
     child: &TokenMintRequest,
     policy: &OrchestratorLimits,
-    managed_node_ids: &BTreeSet<NodeId>,
 ) -> Result<(), AuthzError> {
     let parent = &ctx.token;
     let expiry = child
@@ -112,27 +126,11 @@ fn check_orchestrator_attenuation(
     {
         return Err(AuthzError::TokenAmplification("max_capability"));
     }
-    if !is_attenuated(&parent.allowed_profiles, &child.allowed_profiles) {
-        return Err(AuthzError::TokenAmplification("allowed_profiles"));
-    }
-    if !is_attenuated(&parent.allowed_nodes, &child.allowed_nodes) {
-        return Err(AuthzError::TokenAmplification("allowed_nodes"));
+    if parent.limits.is_some() && child.limits.is_none() {
+        return Err(AuthzError::TokenAmplification("limits"));
     }
     if parent.withhold_sensitive && !child.withhold_sensitive {
         return Err(AuthzError::TokenAmplification("withhold_sensitive"));
     }
-    if child
-        .allowed_nodes
-        .as_ref()
-        .is_some_and(|nodes| !nodes.is_subset(managed_node_ids))
-    {
-        return Err(AuthzError::TokenAmplification("unmanaged_node"));
-    }
     Ok(())
-}
-
-fn is_attenuated<T: Ord>(parent: &Option<BTreeSet<T>>, child: &Option<BTreeSet<T>>) -> bool {
-    parent
-        .as_ref()
-        .is_none_or(|parent| child.as_ref().is_some_and(|child| child.is_subset(parent)))
 }

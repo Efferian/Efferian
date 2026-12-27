@@ -1,4 +1,4 @@
-use efferian_protocol::{AccountNotBoundReason, error_codes as code};
+use efferian_protocol::error_codes as code;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthzError {
@@ -12,8 +12,6 @@ pub enum AuthzError {
     ManagedByDisabled,
     #[error("the authorization snapshot is incomplete or inconsistent")]
     InvalidAuthContext,
-    #[error("resource not found")]
-    ResourceNotFound,
     #[error("this operation requires a human administrator")]
     AdminHumanRequired,
     #[error("this operation requires an unrestricted token")]
@@ -22,22 +20,16 @@ pub enum AuthzError {
     TokenAmplification(&'static str),
     #[error("invalid or excessive time to live")]
     InvalidTtl,
-    #[error("invalid grant scope")]
-    InvalidGrantScope,
+    #[error("nonempty token limits are unsupported")]
+    InvalidTokenLimits,
     #[error("node tag {tag} is outside the enrollment allowlist")]
     NodeTagNotAllowed { tag: String },
-    #[error("the requested grant exceeds the delegator's effective capability")]
-    GrantEscalation,
     #[error("the selected target is outside the caller's scope")]
     ScopeNarrowedOut,
     #[error("the caller lacks the required capability")]
     InsufficientCapability,
-    #[error("the token withholds sensitive data")]
-    SensitiveWithheld,
     #[error("operation forbidden")]
     Forbidden,
-    #[error("no usable caller-bound account: {reason:?}")]
-    AccountNotBound { reason: AccountNotBoundReason },
 }
 
 impl AuthzError {
@@ -47,18 +39,14 @@ impl AuthzError {
             Self::PrincipalDisabled => code::PRINCIPAL_DISABLED,
             Self::OwnerDisabled => code::OWNER_DISABLED,
             Self::ManagedByDisabled => code::MANAGED_BY_DISABLED,
-            Self::ResourceNotFound => code::NOT_FOUND,
             Self::AdminHumanRequired => code::ADMIN_HUMAN_REQUIRED,
             Self::UnrestrictedTokenRequired => code::TOKEN_NARROWED,
             Self::TokenAmplification(_) => code::TOKEN_AMPLIFICATION,
-            Self::InvalidTtl | Self::InvalidGrantScope => code::INVALID_INPUT,
+            Self::InvalidTtl | Self::InvalidTokenLimits => code::INVALID_INPUT,
             Self::NodeTagNotAllowed { .. } => code::NODE_TAG_NOT_ALLOWED,
-            Self::AccountNotBound { .. } => code::ACCOUNT_NOT_BOUND,
             Self::InvalidAuthContext
-            | Self::GrantEscalation
             | Self::ScopeNarrowedOut
             | Self::InsufficientCapability
-            | Self::SensitiveWithheld
             | Self::Forbidden => code::FORBIDDEN,
         }
     }
@@ -66,8 +54,7 @@ impl AuthzError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::Unauthenticated => 401,
-            Self::ResourceNotFound => 404,
-            Self::InvalidTtl | Self::InvalidGrantScope => 400,
+            Self::InvalidTtl | Self::InvalidTokenLimits => 400,
             _ => 403,
         }
     }

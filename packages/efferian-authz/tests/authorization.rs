@@ -5,8 +5,6 @@ use efferian_protocol::*;
 
 #[path = "authorization/access.rs"]
 mod access;
-#[path = "authorization/accounts.rs"]
-mod accounts;
 #[path = "authorization/delegation.rs"]
 mod delegation;
 
@@ -24,14 +22,13 @@ fn principal(kind: PrincipalKind) -> PrincipalView {
     }
 }
 
-fn context(caller: PrincipalView, grants: Vec<GrantView>) -> AuthContext {
+fn context(caller: PrincipalView, grants: Vec<GrantEntry>) -> AuthContext {
     AuthContext {
         token: TokenScope {
             token_id: TokenId::new_for_kind(caller.kind),
             principal_id: caller.principal_id,
             max_capability: None,
-            allowed_profiles: None,
-            allowed_nodes: None,
+            limits: None,
             withhold_sensitive: false,
             expires_at_ms: None,
             revoked_at_ms: None,
@@ -47,10 +44,7 @@ fn context(caller: PrincipalView, grants: Vec<GrantView>) -> AuthContext {
 }
 
 fn admin() -> AuthContext {
-    context(
-        principal(PrincipalKind::Admin),
-        vec![global(Capability::Admin)],
-    )
+    context(principal(PrincipalKind::Admin), vec![GrantEntry::Admin {}])
 }
 
 fn orchestrator() -> PrincipalView {
@@ -72,7 +66,7 @@ fn child(owner: Option<&PrincipalView>, manager: Option<&PrincipalView>) -> Prin
 fn child_context(
     owner: Option<&AuthContext>,
     manager: Option<&AuthContext>,
-    child_grants: Vec<GrantView>,
+    child_grants: Vec<GrantEntry>,
 ) -> AuthContext {
     let child = child(owner.map(|ctx| &ctx.caller), manager.map(|ctx| &ctx.caller));
     AuthContext {
@@ -88,35 +82,16 @@ fn child_context(
     }
 }
 
-fn invoke_binding(subject: &PrincipalView, upstream_id: UpstreamId) -> InvokeBindingView {
-    let account = AccountView {
-        account_id: AccountId::new(),
-        owner_principal_id: subject.principal_id,
-        visibility: AccountVisibility::Private,
-        kind: AccountKind::HttpAuth,
-        upstream_id: Some(upstream_id),
-    };
-    InvokeBindingView {
-        binding: BindingView {
-            principal_id: subject.principal_id,
-            upstream_id,
-            account_id: account.account_id,
+fn limit() -> Limit {
+    Limit {
+        profile_id: ProfileId::new(),
+        edition: EditionSelector::Edition {
+            edition_id: EditionId::new(),
         },
-        account: Some(account),
-    }
-}
-
-fn global(capability: Capability) -> GrantView {
-    GrantView {
-        scope: GrantScope::Global,
-        capability,
-    }
-}
-
-fn grant(profile: ProfileId, capability: Capability) -> GrantView {
-    GrantView {
-        scope: GrantScope::Profile(profile),
-        capability,
+        target: Target::Node {
+            node_id: NodeId::new(),
+        },
+        capability: AccessCapability::Invoke,
     }
 }
 
@@ -127,20 +102,6 @@ fn node(manager: Option<PrincipalId>) -> NodeAuthTarget {
     }
 }
 
-fn managed(node: &NodeAuthTarget) -> ExecutionTarget<'_> {
-    ExecutionTarget::Managed {
-        selected_id: node.node_id,
-        node: Some(node),
-    }
-}
-
-fn upstream(upstream_id: UpstreamId, account: UpstreamAccountMode) -> ExecutionTarget<'static> {
-    ExecutionTarget::Upstream {
-        upstream_id,
-        account,
-    }
-}
-
 fn denied<T>(result: Result<T, AuthzError>, expected: AuthzError, status: u16, code: &str) {
     let err = result.err();
     assert_eq!(err.as_ref(), Some(&expected));
@@ -148,18 +109,14 @@ fn denied<T>(result: Result<T, AuthzError>, expected: AuthzError, status: u16, c
     assert_eq!(err.as_ref().map(AuthzError::status_code), Some(status));
 }
 
-fn narrowed_tokens(current: &TokenScope) -> [TokenScope; 4] {
+fn narrowed_tokens(current: &TokenScope) -> [TokenScope; 3] {
     [
         TokenScope {
             max_capability: Some(Capability::Admin),
             ..current.clone()
         },
         TokenScope {
-            allowed_profiles: Some(BTreeSet::from([ProfileId::new()])),
-            ..current.clone()
-        },
-        TokenScope {
-            allowed_nodes: Some(BTreeSet::new()),
+            limits: Some(Vec::new()),
             ..current.clone()
         },
         TokenScope {

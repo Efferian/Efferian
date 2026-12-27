@@ -12,10 +12,10 @@ use std::{
 use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
 use efferian_protocol::{
-    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecuteReqPayload, MAX_BRIDGE_FRAME_BYTES,
-    NodeId, encode_bridge_frame,
+    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecuteReqPayload, ExecutionId, HubMode,
+    MAX_BRIDGE_FRAME_BYTES, NodeId, ReceiptAckPayload, encode_bridge_frame,
 };
-use futures_util::future::AbortHandle;
+use futures_util::future::{AbortHandle, BoxFuture};
 use http::StatusCode;
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -27,7 +27,6 @@ use super::{BridgeCloseReason, NodeDispatcher, NodeLiveStatus, NodeSendError, Re
 use crate::{
     http::{ApiError, ApiResult},
     storage::StorageHandle,
-    upstream_dispatch::DispatchFuture,
     vault::{
         Vault,
         auth::{VerifiedCredential, recheck_node},
@@ -159,6 +158,29 @@ impl Drop for SessionGuard {
 }
 
 impl Registry {
+    // Called after the whole writer batch has committed and run its hooks.
+    // Receipts may arrive during synchronization or an orderly drain.
+    fn acknowledge(
+        &self,
+        node_id: NodeId,
+        epoch: u64,
+        execution_id: ExecutionId,
+        pending: ReceiptInFlight,
+    ) -> Result<(), NodeSendError> {
+        let session = self
+            .nodes
+            .get(&node_id)
+            .filter(|entry| entry.epoch == epoch && entry.socket.is_open())
+            .ok_or(NodeSendError::Closed)?;
+        session.socket.enqueue(
+            epoch,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: vec![execution_id],
+            }),
+            Some(pending),
+        )
+    }
+
     fn ready(&self, id: NodeId) -> Option<&Session> {
         self.nodes
             .get(&id)
@@ -395,6 +417,11 @@ impl NodeDispatcher for LiveNodeBridge {
         epoch: u64,
         request: ExecuteReqPayload,
     ) -> Result<(), NodeSendError> {
+        if self.shared.storage.hub_mode() != HubMode::Live
+            || request.request_key.origin_history_id != *self.shared.storage.history_id()
+        {
+            return Err(NodeSendError::Closed);
+        }
         let frame = encode_bridge_frame(&BridgeEnvelope {
             epoch,
             message: BridgeMessage::ExecuteReq(request),
@@ -432,7 +459,7 @@ impl NodeDispatcher for LiveNodeBridge {
         &self,
         credential: VerifiedCredential<NodeId>,
         upgrade: WebSocketUpgrade,
-    ) -> DispatchFuture<'_, ApiResult<Response>> {
+    ) -> BoxFuture<'_, ApiResult<Response>> {
         Box::pin(self.upgrade(credential, upgrade))
     }
 
@@ -441,7 +468,7 @@ impl NodeDispatcher for LiveNodeBridge {
         self.shared.handshakes.close();
     }
 
-    fn shutdown_graceful(&self, writer_healthy: bool) -> DispatchFuture<'_, ()> {
+    fn shutdown_graceful(&self, writer_healthy: bool) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             struct ForceClose<'a>(&'a Shared);
             impl Drop for ForceClose<'_> {

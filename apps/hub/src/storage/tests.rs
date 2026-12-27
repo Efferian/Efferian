@@ -7,16 +7,20 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use efferian_protocol::{
-    ActorId, Event, ExecutionId, ExecutionState, ExecutionSummary, HubId, NodeId, PrincipalId,
-    ProfileId, RequestId, TerminalExecutionState, TokenId, ToolId,
+    AccountId, ActorId, DiscoveredUpstreamTool, EditionId, Event, ExecutionId, ExecutionState,
+    ExecutionSummary, HistoryId, HubId, HubMode, InvokeKind, NodeId, PrincipalId, ProfileId,
+    RequestDigestInput, RequestId, RequestKey, Target, TargetSelector, TerminalExecutionState,
+    TokenId, ToolDefinition, ToolId, ToolSpec, UpstreamAccountMode, UpstreamId,
+    canonical_json_sha256, compute_request_digest,
 };
 use futures_util::poll;
 use rusqlite::{Connection, params};
 use tokio::sync::oneshot;
 
 use super::actor::{MAX_WORK_BYTES, WriteTxError};
-use super::executions::InvokeWrite;
+use super::executions::{InvalidReceipt, InvokeWriteError};
 use super::*;
+pub(super) use crate::test_support::pause_writer;
 
 mod revocation;
 
@@ -39,10 +43,13 @@ impl StorageClock for TestClock {
 pub(super) struct Fixture {
     pub(super) dir: PathBuf,
     pub(super) hub_id: HubId,
+    pub(super) history_id: HistoryId,
+    pub(super) edition_id: EditionId,
     pub(super) principal: PrincipalId,
     pub(super) token: TokenId,
     pub(super) node: NodeId,
     pub(super) tool: ToolId,
+    pub(super) definition_digest: String,
     config: StorageConfig,
     clock: Arc<TestClock>,
 }
@@ -50,21 +57,26 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn create(config: StorageConfig) -> TestResult<Self> {
         let hub_id = HubId::new();
-        let fixture = Self {
+        let mut fixture = Self {
             dir: std::env::temp_dir().join(hub_id.to_string()),
             hub_id,
+            history_id: HistoryId::new(),
+            edition_id: EditionId::new(),
             principal: PrincipalId::new_user(),
             token: TokenId::new_user_or_agent(),
             node: NodeId::new(),
             tool: ToolId::new(),
+            definition_digest: String::new(),
             config,
             clock: Arc::new(TestClock::default()),
         };
         let mut lock = acquire_state_lock(&fixture.dir)?;
-        create_staged(
+        fixture.definition_digest = create_staged(
             &mut lock,
             NewHubIdentity {
                 hub_id,
+                history_id: fixture.history_id,
+                mode: HubMode::Live,
                 active_key_id: 1,
                 master_key_fingerprint: "test-fingerprint".to_owned(),
             },
@@ -77,10 +89,19 @@ impl Fixture {
                     [fixture.principal.to_string()],
                 )?;
                 seed_token(conn, fixture.token, fixture.principal, fixture.principal)?;
-                conn.execute("INSERT INTO nodes(node_id, name, credential_hmac, created_at_ms, updated_at_ms)
-                          VALUES (?1, 'node', 'verifier', 0, 0)", [fixture.node.to_string()])?;
-                Ok::<_, rusqlite::Error>(())
+                conn.execute(
+                    "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac, allowed_cwd_roots_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 1, 'node', 'verifier', json_array('/work'), 0, 0)",
+                    params![fixture.node.to_string(), fixture.history_id.to_string()],
+                )?;
+                conn.execute(
+                    "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'example', 'command', ?2, 1, 0, 0)",
+                    params![fixture.tool.to_string(), fixture.principal.to_string()],
+                )?;
+                seed_revision(conn, fixture.tool, 1, command(vec![fixture.node], None))
             },
+            || Ok(()),
         )?;
         Ok(fixture)
     }
@@ -99,49 +120,82 @@ impl Fixture {
     }
 
     pub(super) fn start(&self) -> TestResult<(StorageHandle, StorageRuntime)> {
-        Ok(self
-            .open(OpenMode::ServeAutoMigrate)?
-            .migrate_and_start_runtime()?)
+        Ok(self.open(OpenMode::Serve)?.start_runtime()?)
     }
 
-    fn request(&self, request_id: RequestId) -> InvokeWrite {
-        InvokeWrite {
+    async fn seed_profile(&self, handle: &StorageHandle) -> TestResult<ProfileId> {
+        let profile = ProfileId::new();
+        let edition = self.edition_id;
+        let caller = self.principal;
+        let tool = self.tool;
+        let digest = self.definition_digest.clone();
+        handle.execute_work(0, move |tx| {
+            tx.conn().execute(
+                "INSERT INTO profiles(profile_id, slug, active_edition_id, last_edition_id, last_version, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'profile', ?2, ?2, 1, 0, 0)",
+                params![profile.to_string(), edition.to_string()],
+            )?;
+            let bindings = serde_json::json!([{
+                "public_name": "example", "execution_mode": "auto",
+                "tool_id": tool, "tool_version": 1, "definition_digest": digest,
+            }]);
+            tx.conn().execute(
+                "INSERT INTO profile_editions(edition_id, profile_id, history_id, version, discovery_mode,
+                     published_by, published_at_ms, bindings_json, dependencies_json)
+                 VALUES (?1, ?2, ?3, 1, 'full', ?4, 0, ?5, '{}')",
+                params![edition.to_string(), profile.to_string(), tx.history_id.to_string(), caller.to_string(), bindings.to_string()],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        }).await?;
+        Ok(profile)
+    }
+
+    fn key(&self, request_id: RequestId) -> RequestKey {
+        RequestKey {
+            origin_history_id: self.history_id,
+            caller_principal_id: self.principal,
             request_id,
-            caller: self.principal,
+        }
+    }
+
+    pub(super) fn request(&self, request_id: RequestId) -> InvokeWrite {
+        InvokeWrite {
+            key: self.key(request_id),
             token: self.token,
             resource: InvokeResource::ToolTest {
                 tool_id: self.tool,
-                resolved_version: NonZeroU64::MIN,
-                requested_version: None,
+                tool_version: NonZeroU64::MIN,
             },
             public_name: "example".to_owned(),
-            requested_target: None,
+            target: Target::Node { node_id: self.node },
+            node_epoch: Some(1),
+            binding_ref: None,
             arguments: Default::default(),
-            executor: ExecutionTarget::Node {
-                node_id: self.node,
-                session_epoch: 1,
-            },
-            account_id: None,
+            credential: None,
             deadline_at_ms: 30_000,
         }
     }
 
-    fn receipt(&self, execution_id: ExecutionId, state: TerminalExecutionState) -> ReceiptWrite {
+    pub(super) fn receipt(
+        &self,
+        execution_id: ExecutionId,
+        request_id: RequestId,
+        state: TerminalExecutionState,
+    ) -> ReceiptWrite {
         ReceiptWrite {
             execution_id,
+            request_key: self.key(request_id),
             node_id: self.node,
             state,
-            frame_epoch: 0,
+            frame_epoch: 1,
             sealed_result_blob: Some(vec![1, 2, 3]),
             summary: ExecutionSummary {
                 exit_code: Some(42),
                 duration_ms: Some(5),
                 error_code: Some("receipt_code".to_owned()),
                 effect_may_have_occurred: Some(true),
-                error_message: Some("not for the outbox".to_owned()),
                 ..ExecutionSummary::default()
             },
-            result_truncated: false,
         }
     }
 
@@ -160,6 +214,76 @@ impl Drop for Fixture {
     }
 }
 
+pub(super) fn command(node_ids: Vec<NodeId>, account_id: Option<AccountId>) -> ToolSpec {
+    ToolSpec::Command {
+        program: "/bin/echo".into(),
+        args: vec![],
+        cwd: "/work".into(),
+        env: Default::default(),
+        account_id,
+        target_selector: TargetSelector::Fixed { node_ids },
+        runtime_ms: 30_000,
+        max_output_bytes: 4096,
+    }
+}
+
+pub(super) fn seed_revision(
+    conn: &Connection,
+    tool: ToolId,
+    version: u64,
+    spec: ToolSpec,
+) -> TestResult<String> {
+    let schema = serde_json::json!({"type": "object"});
+    let (discovered, contract_digest) = if let ToolSpec::UpstreamRef {
+        upstream_id,
+        upstream_tool_name,
+        ..
+    } = &spec
+    {
+        let contract = serde_json::json!({"name": upstream_tool_name, "inputSchema": schema});
+        let digest = canonical_json_sha256(&contract)?;
+        conn.execute(
+            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_at_ms,
+                 discovered_tools_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'explicit', 0, ?4, 0, 0)",
+            params![
+                upstream_id.to_string(),
+                format!("provider-{version}"),
+                format!("https://provider-{version}.example.test"),
+                serde_json::to_string(&[contract])?
+            ],
+        )?;
+        let discovered = DiscoveredUpstreamTool {
+            upstream_id: *upstream_id,
+            tool_name: upstream_tool_name.clone(),
+            description: None,
+            input_schema: schema.clone(),
+            annotations: None,
+        };
+        (Some(discovered), Some(digest))
+    } else {
+        (None, None)
+    };
+    let definition = ToolDefinition {
+        description: Some("Example tool".into()),
+        input_schema: discovered.is_none().then_some(schema),
+        annotations: None,
+        spec,
+    };
+    let frozen =
+        definition.freeze_revision(discovered.as_ref(), 30_000, 30_000, &Default::default())?;
+    let data = serde_json::to_value(frozen.definition)?;
+    let digest = canonical_json_sha256(&data)?;
+    conn.execute(
+        "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
+            upstream_id, contract_digest, account_id, created_at_ms, stage_expires_at_ms, definition_json)
+         VALUES (?1, ?2, ?3, ?4, json_extract(?5, '$.spec.upstream_id'), ?6,
+            json_extract(?5, '$.spec.account_id'), 0, 100000, ?5)",
+        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data.to_string(), contract_digest],
+    )?;
+    Ok(digest)
+}
+
 pub(super) fn seed_token(
     conn: &Connection,
     token: TokenId,
@@ -169,26 +293,6 @@ pub(super) fn seed_token(
     conn.execute("INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, created_at_ms)
         VALUES (?1, ?2, ?3, 'token', ?1, 0)", params![token.to_string(), owner.to_string(), creator.to_string()])?;
     Ok(())
-}
-
-async fn pause_writer(
-    handle: &StorageHandle,
-) -> TestResult<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
-    let (ready, started) = oneshot::channel();
-    let (release, blocked) = oneshot::channel();
-    let handle = handle.clone();
-    let task = tokio::spawn(async move {
-        let result = handle
-            .execute_work(0, move |_| {
-                let _ = ready.send(());
-                let _ = blocked.blocking_recv();
-                Ok::<_, WriteTxError<Infallible>>(())
-            })
-            .await;
-        assert!(result.is_ok(), "{result:?}");
-    });
-    tokio::time::timeout(TIMEOUT, started).await??;
-    Ok((release, task))
 }
 
 #[tokio::test]
@@ -286,10 +390,7 @@ async fn savepoint_replay_and_hooks_follow_the_proven_commit() -> TestResult {
     let mut first = Box::pin(handle.invoke(f.request(request)));
     let mut duplicate = Box::pin(handle.invoke(f.request(request)));
     let mut conflict_input = f.request(request);
-    conflict_input.resource = InvokeResource::Profile {
-        profile_id: ProfileId::new(),
-        version: NonZeroU64::MIN,
-    };
+    conflict_input.arguments.insert("extra".into(), true.into());
     let mut conflict = Box::pin(handle.invoke(conflict_input));
     let abandoned = Arc::new(AtomicUsize::new(0));
     let callback = abandoned.clone();
@@ -345,19 +446,23 @@ async fn savepoint_replay_and_hooks_follow_the_proven_commit() -> TestResult {
     ));
     good.await?;
     assert_eq!(abandoned.load(Ordering::SeqCst), 0);
-    assert_eq!(handle.read_events(0, None, 500).await?.items.len(), 1);
+    assert_eq!(handle.read_events(None, None, 500).await?.items.len(), 1);
     assert!(handle.cancel_execution(first.execution_id).await?);
     assert!(!handle.cancel_execution(first.execution_id).await?);
     assert_eq!(
         handle
-            .apply_receipt(f.receipt(first.execution_id, TerminalExecutionState::Cancelled))
+            .apply_receipt(f.receipt(
+                first.execution_id,
+                request,
+                TerminalExecutionState::Cancelled
+            ))
             .await?,
         ReceiptOutcome::AppliedTerminal
     );
     waiter.changed().await?;
     assert_eq!(waiter.borrow().state, ExecutionState::Cancelled);
     assert!(handle.subscribe_waiter(first.execution_id).await?.is_none());
-    let page = handle.read_events(1, None, 500).await?;
+    let page = handle.read_events(Some(1), None, 500).await?;
     assert!(matches!(
         page.items[0].envelope.event,
         Event::ExecutionCancelled(_)
@@ -369,7 +474,7 @@ async fn savepoint_replay_and_hooks_follow_the_proven_commit() -> TestResult {
 #[tokio::test]
 async fn full_aborts_the_whole_batch_including_a_speculative_conflict() -> TestResult {
     let f = Fixture::create(StorageConfig {
-        max_page_count: 128,
+        max_page_count: 192,
         ..StorageConfig::default()
     })?;
     let (handle, runtime) = f.start()?;
@@ -414,7 +519,7 @@ async fn full_aborts_the_whole_batch_including_a_speculative_conflict() -> TestR
     assert!(matches!(full.await, Err(WriteError::PreCommitAborted)));
     assert_eq!(observed.load(Ordering::SeqCst), 0);
     assert_eq!(handle.status_snapshot().await?.active_waiters_count, 0);
-    assert!(handle.read_events(0, None, 500).await?.items.is_empty());
+    assert!(handle.read_events(None, None, 500).await?.items.is_empty());
     assert!(!handle.invoke(f.request(request)).await?.replayed);
     assert!(handle.revoke_token(ActorId::Hub(f.hub_id), f.token).await?);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
@@ -467,21 +572,19 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
         ..StorageConfig::default()
     })?;
     let (handle, runtime) = f.start()?;
-    let exec = handle
-        .invoke(f.request(RequestId::new()))
-        .await?
-        .execution_id;
+    let request = RequestId::new();
+    let exec = handle.invoke(f.request(request)).await?.execution_id;
     let principal = f.principal;
     handle.execute_work(0, move |tx| {
         tx.conn().execute(
             "UPDATE executions SET state = 'unknown', summary_json = '{\"effect_may_have_occurred\":true}',
-             sealed_result_blob = X'ff', result_bytes = 1, finished_at_ms = 1 WHERE execution_id = ?1",
+             sealed_result_blob = X'ff', result_status = 'available', result_bytes = 1, finished_at_ms = 1 WHERE execution_id = ?1",
             [exec.to_string()],
         )?;
         tx.stage_waiter_finish(exec, ExecutionSnapshot { state: ExecutionState::Unknown, finished_at_ms: Some(1) });
         Ok::<_, WriteTxError<Infallible>>(())
     }).await?;
-    let mut not_owned = f.receipt(exec, TerminalExecutionState::Failed);
+    let mut not_owned = f.receipt(exec, request, TerminalExecutionState::Failed);
     not_owned.node_id = NodeId::new();
     assert_eq!(
         handle.apply_receipt(not_owned).await?,
@@ -490,11 +593,11 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
     f.set_wall_ms(12);
     assert_eq!(
         handle
-            .apply_receipt(f.receipt(exec, TerminalExecutionState::Failed))
+            .apply_receipt(f.receipt(exec, request, TerminalExecutionState::Failed))
             .await?,
         ReceiptOutcome::LateReceiptRecorded
     );
-    let page = handle.read_events(0, None, 500).await?;
+    let page = handle.read_events(None, None, 500).await?;
     let Event::ExecutionLateReceipt(payload) = &page.items[0].envelope.event else {
         return Err("missing late receipt".into());
     };
@@ -530,11 +633,11 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
     handle.subscribe_waiter(exec).await?;
     assert_eq!(
         handle
-            .apply_receipt(f.receipt(exec, TerminalExecutionState::Failed))
+            .apply_receipt(f.receipt(exec, request, TerminalExecutionState::Failed))
             .await?,
         ReceiptOutcome::AlreadyTerminalOwned
     );
-    let page = handle.read_events(0, None, 500).await?;
+    let page = handle.read_events(None, None, 500).await?;
     assert_eq!(
         (
             page.oldest_available_seq,
@@ -545,7 +648,7 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
         (3, 3, 3, 1)
     );
     assert!(matches!(
-        handle.read_events(1, None, 500).await,
+        handle.read_events(Some(1), None, 500).await,
         Err(EventsReadError::ResyncRequired {
             oldest_available_seq: 3,
             latest_seq: 3
@@ -557,7 +660,7 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
 
 #[tokio::test]
 async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() -> TestResult {
-    const CAP: u32 = 128;
+    const CAP: u32 = 192;
     let f = Fixture::create(StorageConfig {
         max_page_count: CAP,
         ..StorageConfig::default()
@@ -577,8 +680,8 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
             if (count - free) * 100 >= 85 * CAP {
                 break;
             }
-            conn.execute("INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-                VALUES (?1, ?1, 'https://example.test', hex(zeroblob(2048)), 0, 0)", [id])?;
+            conn.execute("INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(2048)), 0, 0)", [id])?;
         }
         Ok::<_, WriteTxError<Infallible>>(())
     }).await?;
@@ -597,12 +700,46 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
     assert!(replay.replayed);
     assert_eq!(replay.execution_id, accepted.execution_id);
     assert!(handle.revoke_token(ActorId::Hub(f.hub_id), f.token).await?);
+    // Finalization must still commit even when the result blob exceeds the
+    // remaining 15% reserve (~112 KiB at CAP = 192), dropping the blob inline
+    // as lost(storage_pressure) instead of failing with SQLITE_FULL.
+    let mut receipt = f.receipt(
+        accepted.execution_id,
+        request,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 160 * 1024]);
     assert_eq!(
-        handle
-            .apply_receipt(f.receipt(accepted.execution_id, TerminalExecutionState::Succeeded))
-            .await?,
+        handle.apply_receipt(receipt).await?,
         ReceiptOutcome::AppliedTerminal
     );
+    let (state, result_status, result_bytes, has_blob, summary_json): (
+        String,
+        String,
+        i64,
+        bool,
+        String,
+    ) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [accepted.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(state, "succeeded");
+    assert_eq!(result_status, "lost");
+    assert_eq!(result_bytes, 0);
+    assert!(!has_blob);
+    let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+    assert_eq!(summary.exit_code, Some(42));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
     let (handle, runtime) = f.start()?;
@@ -623,52 +760,385 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
 }
 
 #[tokio::test]
+async fn soft_pressure_drops_oversized_result_blob_before_piercing_reserve() -> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let request = RequestId::new();
+    let accepted = handle.invoke(f.request(request)).await?;
+    // Fill into Soft pressure (~80-84%): below Hard (85%), but with fewer free
+    // pages remaining than the 160 KiB (~40-page) result blob below.
+    handle
+        .execute_work(0, |tx| {
+            let conn = tx.conn();
+            for id in 0..CAP {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                if (count - free) * 100 >= 80 * CAP {
+                    break;
+                }
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(2048)), 0, 0)",
+                    [id],
+                )?;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let status = handle.status_snapshot().await?;
+    assert_eq!(status.storage_pressure, StoragePressure::Soft);
+    assert!(status.used_percent >= 80 && status.used_percent < 85);
+
+    let mut receipt = f.receipt(
+        accepted.execution_id,
+        request,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 160 * 1024]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+    let (state, result_status, result_bytes, has_blob, summary_json): (
+        String,
+        String,
+        i64,
+        bool,
+        String,
+    ) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [accepted.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(state, "succeeded");
+    assert_eq!(result_status, "lost");
+    assert_eq!(result_bytes, 0);
+    assert!(!has_blob);
+    let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+    assert!(handle.revoke_token(ActorId::Hub(f.hub_id), f.token).await?);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_prior_result()
+-> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let earlier_req = RequestId::new();
+    let earlier = handle.invoke(f.request(earlier_req)).await?;
+    let mut earlier_receipt = f.receipt(
+        earlier.execution_id,
+        earlier_req,
+        TerminalExecutionState::Succeeded,
+    );
+    earlier_receipt.sealed_result_blob = Some(vec![0x11; 1500]);
+    assert_eq!(
+        handle.apply_receipt(earlier_receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+
+    let target_req = RequestId::new();
+    let target = handle.invoke(f.request(target_req)).await?;
+
+    // Fill to exact 162/192 pages (84% Soft): one projected page
+    // (163/192 = 84%) still passes the pre-write estimate, whereas splitting
+    // the 1-page `executions` table B-tree into 1 interior root + 2 leaves
+    // (+2 pages -> 164/192 = 85%) crosses Hard.
+    handle
+        .execute_work(0, |tx| {
+            let conn = tx.conn();
+            let mut id = 0_u32;
+            loop {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                let used = count - free;
+                if used >= 162 {
+                    assert_eq!(used, 162, "expected exact 84% boundary before receipt");
+                    break;
+                }
+                let payload_bytes = if 162 - used > 2 { 2048 } else { 1024 };
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(?2)), 0, 0)",
+                    params![id, payload_bytes],
+                )?;
+                id += 1;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let before = handle.status_snapshot().await?;
+    assert_eq!(before.storage_pressure, StoragePressure::Soft);
+    assert_eq!(before.page_count - before.freelist_count, 162);
+
+    // 3300 bytes projects +1 page (163/192 = 84% Soft), while storing it inline
+    // beside `earlier` splits the single-page `executions` B-tree into root +
+    // two leaves (+2 pages -> 164/192 = 85% Hard).
+    let mut receipt = f.receipt(
+        target.execution_id,
+        target_req,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 3300]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+    handle.work_barrier().await?;
+
+    let after = handle.status_snapshot().await?;
+    assert_ne!(
+        after.storage_pressure,
+        StoragePressure::Hard,
+        "rolling back the split blob must keep Hub below Hard pressure"
+    );
+    assert_eq!(after.events_head_seq, before.events_head_seq + 1);
+
+    let target_row: (String, String, i64, bool, i64, String) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, revision, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [target.execution_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(target_row.0, "succeeded");
+    assert_eq!(target_row.1, "lost");
+    assert_eq!(target_row.2, 0);
+    assert!(!target_row.3);
+    assert_eq!(target_row.4, 2);
+    let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+
+    let earlier_row: (String, i64, Option<Vec<u8>>) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT result_status, result_bytes, sealed_result_blob
+                 FROM executions WHERE execution_id = ?1",
+                [earlier.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(earlier_row.0, "available");
+    assert_eq!(earlier_row.1, 1500);
+    assert_eq!(earlier_row.2.as_deref(), Some([0x11; 1500].as_slice()));
+
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_prior_result()
+-> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let earlier_req = RequestId::new();
+    let earlier = handle.invoke(f.request(earlier_req)).await?;
+    let mut earlier_receipt = f.receipt(
+        earlier.execution_id,
+        earlier_req,
+        TerminalExecutionState::Succeeded,
+    );
+    earlier_receipt.sealed_result_blob = Some(vec![0x11; 1500]);
+    assert_eq!(
+        handle.apply_receipt(earlier_receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+
+    let target_req = RequestId::new();
+    let target = handle.invoke(f.request(target_req)).await?;
+
+    // Seed events right up to an `events` B-tree leaf split boundary so the
+    // finalization `INSERT INTO events` allocates an additional page after the
+    // `UPDATE executions` blob write.
+    let hub_actor = ActorId::Hub(f.hub_id);
+    let node_id = f.node;
+    handle
+        .execute_work(0, move |tx| {
+            for _ in 0..30 {
+                tx.append_event(hub_actor, Event::NodeConnected(node_id))?;
+            }
+            let conn = tx.conn();
+            let mut id = 0_u32;
+            loop {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                let used = count - free;
+                if used >= 162 {
+                    assert_eq!(used, 162, "expected exact 84% boundary before receipt");
+                    break;
+                }
+                let payload_bytes = if 162 - used > 2 { 2048 } else { 1024 };
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(?2)), 0, 0)",
+                    params![id, payload_bytes],
+                )?;
+                id += 1;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let before = handle.status_snapshot().await?;
+    assert_eq!(before.storage_pressure, StoragePressure::Soft);
+    assert_eq!(before.page_count - before.freelist_count, 162);
+
+    // 3900 bytes projects +1 page (163/192 = 84% Soft): UPDATE takes 163 pages,
+    // then INSERT INTO events splits `events` to 164/192 (85% Hard). The nested
+    // savepoint covering both writes must roll back the blob and emit one event.
+    let mut receipt = f.receipt(
+        target.execution_id,
+        target_req,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 3900]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+    handle.work_barrier().await?;
+
+    let after = handle.status_snapshot().await?;
+    assert_ne!(
+        after.storage_pressure,
+        StoragePressure::Hard,
+        "rolling back the blob after an events leaf split must keep Hub below Hard pressure"
+    );
+    assert_eq!(after.events_head_seq, before.events_head_seq + 1);
+
+    let target_row: (String, String, i64, bool, i64, String) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, revision, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [target.execution_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(target_row.0, "succeeded");
+    assert_eq!(target_row.1, "lost");
+    assert_eq!(target_row.2, 0);
+    assert!(!target_row.3);
+    assert_eq!(target_row.4, 2);
+    let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+
+    let earlier_row: (String, i64, Option<Vec<u8>>) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT result_status, result_bytes, sealed_result_blob
+                 FROM executions WHERE execution_id = ?1",
+                [earlier.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(earlier_row.0, "available");
+    assert_eq!(earlier_row.1, 1500);
+    assert_eq!(earlier_row.2.as_deref(), Some([0x11; 1500].as_slice()));
+
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_replay_uses_the_original_edition_after_publication_and_restart() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-    let profile = ProfileId::new();
-    let caller = f.principal;
-    let old_tool = f.tool;
-    let new_tool = ToolId::new();
-    let node = f.node;
-    handle.execute_work(0, move |tx| {
-        let conn = tx.conn();
-        conn.execute("INSERT INTO profiles(profile_id, slug, discovery_mode, published_version, created_at_ms, updated_at_ms)
-            VALUES (?1, 'profile', 'full', 1, 0, 0)", [profile.to_string()])?;
-        for (version, tool) in [(1, old_tool), (2, new_tool)] {
-            let bindings = serde_json::json!([{
-                "public_name": "example", "tool_id": tool, "tool_version": 1,
-                "fixed_node_id": if version == 1 { node } else { NodeId::new() },
-            }]).to_string();
-            conn.execute("INSERT INTO profile_editions(profile_id, version, discovery_mode, bindings_json, published_by, published_at_ms)
-                VALUES (?1, ?2, 'full', ?3, ?4, 0)", params![profile.to_string(), version, bindings, caller.to_string()])?;
-        }
-        Ok::<_, WriteTxError<Infallible>>(())
-    }).await?;
-
+    let profile = f.seed_profile(&handle).await?;
+    let next = EditionId::new();
     let request = RequestId::new();
     let mut original = f.request(request);
     original.resource = InvokeResource::Profile {
         profile_id: profile,
-        version: NonZeroU64::MIN,
+        edition_id: f.edition_id,
     };
     let first = handle.invoke(original).await?;
-    handle
-        .execute_work(0, move |tx| {
-            tx.conn().execute(
-                "UPDATE profiles SET published_version = 2 WHERE profile_id = ?1",
-                [profile.to_string()],
-            )?;
-            Ok::<_, WriteTxError<Infallible>>(())
-        })
-        .await?;
+    handle.execute_work(0, move |tx| {
+        tx.conn().execute(
+            "INSERT INTO profile_editions(edition_id, profile_id, history_id, version, discovery_mode,
+                 published_by, published_at_ms, bindings_json, dependencies_json)
+             SELECT ?1, profile_id, history_id, 2, 'full', published_by, 2, '[]', '{}'
+             FROM profile_editions WHERE profile_id = ?2",
+            params![next.to_string(),profile.to_string()],
+        )?;
+        tx.conn().execute(
+            "UPDATE profiles SET active_edition_id = ?1, last_edition_id = ?1, last_version = 2 WHERE profile_id = ?2",
+            params![next.to_string(),profile.to_string()],
+        )?;
+        Ok::<_, WriteTxError<Infallible>>(())
+    }).await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
     let (handle, runtime) = f.start()?;
+    let mut changed = f.request(request);
+    changed.resource = InvokeResource::Profile {
+        profile_id: profile,
+        edition_id: next,
+    };
+    assert!(matches!(
+        handle.invoke(changed).await,
+        Err(WriteError::Domain(InvokeWriteError::RequestIdConflict))
+    ));
     let mut duplicate = f.request(request);
     duplicate.resource = InvokeResource::Profile {
         profile_id: profile,
-        version: NonZeroU64::new(2).ok_or("invalid test version")?,
+        edition_id: f.edition_id,
     };
     let restored = handle
         .subscribe_waiter(first.execution_id)
@@ -686,10 +1156,10 @@ async fn profile_replay_uses_the_original_edition_after_publication_and_restart(
 async fn raw_event_cursor_advances_by_scanned_rows_and_flags_real_gaps() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-    let empty = handle.read_events(0, None, 500).await?;
+    let empty = handle.read_events(None, None, 500).await?;
     assert_eq!((empty.oldest_available_seq, empty.latest_seq), (1, 0));
     assert!(matches!(
-        handle.read_events(-1, None, 1).await,
+        handle.read_events(Some(-1), None, 1).await,
         Err(EventsReadError::InvalidCursor)
     ));
     let other = PrincipalId::new_user();
@@ -704,10 +1174,10 @@ async fn raw_event_cursor_advances_by_scanned_rows_and_flags_real_gaps() -> Test
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
-    let exact = handle.read_events(0, Some(500), 500).await?;
+    let exact = handle.read_events(None, Some(500), 500).await?;
     assert!(!exact.has_more);
     assert_eq!(exact.scanned_through, 500);
-    let page = handle.read_events(0, None, 500).await?;
+    let page = handle.read_events(None, None, 500).await?;
     assert!(page.has_more);
     assert!(
         page.items
@@ -715,7 +1185,7 @@ async fn raw_event_cursor_advances_by_scanned_rows_and_flags_real_gaps() -> Test
             .all(|item| item.auth.owner_principal_id == Some(other))
     );
     let final_page = handle
-        .read_events(page.scanned_through, Some(page.latest_seq), 500)
+        .read_events(Some(page.scanned_through), Some(page.latest_seq), 500)
         .await?;
     assert_eq!(final_page.items.len(), 1);
     assert_eq!(final_page.items[0].auth.owner_principal_id, Some(self_id));
@@ -734,7 +1204,7 @@ async fn raw_event_cursor_advances_by_scanned_rows_and_flags_real_gaps() -> Test
         }
     })
     .await??;
-    let empty = handle.read_events(0, None, 500).await?;
+    let empty = handle.read_events(None, None, 500).await?;
     assert_eq!(
         (
             empty.oldest_available_seq,
@@ -745,14 +1215,14 @@ async fn raw_event_cursor_advances_by_scanned_rows_and_flags_real_gaps() -> Test
     );
     assert!(!empty.has_more && empty.items.is_empty());
     assert!(matches!(
-        handle.read_events(1, None, 500).await,
+        handle.read_events(Some(1), None, 500).await,
         Err(EventsReadError::ResyncRequired {
             oldest_available_seq: 502,
             latest_seq: 501
         })
     ));
     assert!(matches!(
-        handle.read_events(502, None, 500).await,
+        handle.read_events(Some(502), None, 500).await,
         Err(EventsReadError::ResyncRequired { .. })
     ));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
@@ -790,7 +1260,7 @@ async fn revoke_publishes_deduplicated_dependents_and_lag_is_terminal() -> TestR
         handle
             .disable_principal(ActorId::Hub(f.hub_id), admin)
             .await?,
-        Some(vec![(node, 0)]),
+        Some(vec![(node, 1)]),
     );
     assert!(
         handle
@@ -884,8 +1354,8 @@ fn staging_subprocess() -> TestResult {
         conn.execute("UPDATE hub_meta SET active_key_id = 99", [])?;
         for n in 0..12 {
             conn.execute(
-                "INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?1, 'https://example.test', hex(zeroblob(10000)), 0, 0)",
+                "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(10000)), 0, 0)",
                 [n],
             )?;
         }
@@ -897,6 +1367,8 @@ fn staging_subprocess() -> TestResult {
         &mut lock,
         NewHubIdentity {
             hub_id,
+            history_id: HistoryId::new(),
+            mode: HubMode::Live,
             active_key_id: 1,
             master_key_fingerprint: "test-fingerprint".to_owned(),
         },
@@ -906,6 +1378,7 @@ fn staging_subprocess() -> TestResult {
             conn.execute("UPDATE hub_meta SET updated_at_ms = 17", [])?;
             Ok::<_, rusqlite::Error>(())
         },
+        || Ok(()),
     )?;
     Err("staging subprocess ran past its crash boundary".into())
 }
@@ -937,6 +1410,8 @@ fn staged_init_recovers_at_real_process_death_boundaries() -> TestResult {
                 &mut lock,
                 NewHubIdentity {
                     hub_id: f.hub_id,
+                    history_id: f.history_id,
+                    mode: HubMode::Live,
                     active_key_id: 1,
                     master_key_fingerprint: "test-fingerprint".into(),
                 },
@@ -946,9 +1421,10 @@ fn staged_init_recovers_at_real_process_death_boundaries() -> TestResult {
                     conn.execute("UPDATE hub_meta SET updated_at_ms = 17", [])?;
                     Ok::<_, rusqlite::Error>(())
                 },
+                || Ok(()),
             )?;
         }
-        let opened = f.open(OpenMode::OfflineExactVersion)?;
+        let opened = f.open(OpenMode::Offline)?;
         let read = opened.run_offline_tx(|conn| {
             conn.query_row("SELECT updated_at_ms FROM hub_meta", [], |row| {
                 row.get::<_, i64>(0)
@@ -1278,7 +1754,7 @@ async fn priority_burst_yields_and_oversize_combination_keeps_strict_fifo() -> T
             .chain([21, 22])
             .collect::<Vec<_>>()
     );
-    let opened = f.open(OpenMode::OfflineExactVersion)?;
+    let opened = f.open(OpenMode::Offline)?;
     let persisted = opened.run_offline_tx(|conn| {
         conn.query_row("SELECT updated_at_ms FROM hub_meta", [], |row| {
             row.get::<_, i64>(0)
@@ -1297,7 +1773,8 @@ async fn receipt_and_control_hooks_can_share_their_transaction() -> TestResult {
 
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-    let exec = handle.invoke(f.request(RequestId::new())).await?;
+    let request = RequestId::new();
+    let exec = handle.invoke(f.request(request)).await?;
     let wait = exec.waiter.ok_or("missing waiter")?;
     let observed = Arc::new(AtomicUsize::new(0));
     let hook = observed.clone();
@@ -1312,7 +1789,11 @@ async fn receipt_and_control_hooks_can_share_their_transaction() -> TestResult {
         .await?;
     assert!(outcome);
     let receipt = f
-        .receipt(exec.execution_id, TerminalExecutionState::Cancelled)
+        .receipt(
+            exec.execution_id,
+            request,
+            TerminalExecutionState::Cancelled,
+        )
         .prepare()?;
     let mut events = handle.subscribe_events()?;
     let hook = observed.clone();
@@ -1346,12 +1827,9 @@ async fn sustained_receipts_leave_capacity_for_retention_and_periodic_gc() -> Te
     let (handle, runtime) = f.start()?;
     let mut executions = Vec::new();
     for _ in 0..768 {
-        executions.push(
-            handle
-                .invoke(f.request(RequestId::new()))
-                .await?
-                .execution_id,
-        );
+        let request = RequestId::new();
+        let id = handle.invoke(f.request(request)).await?.execution_id;
+        executions.push((id, request));
     }
     let principal = f.principal;
     let token = TokenId::new_user_or_agent();
@@ -1370,7 +1848,9 @@ async fn sustained_receipts_leave_capacity_for_retention_and_periodic_gc() -> Te
         .store(f.config.token_gc_grace_ms, Ordering::SeqCst);
 
     let mut receipts = futures_util::stream::iter(executions)
-        .map(|id| handle.apply_receipt(f.receipt(id, TerminalExecutionState::Succeeded)))
+        .map(|(id, request)| {
+            handle.apply_receipt(f.receipt(id, request, TerminalExecutionState::Succeeded))
+        })
         .buffer_unordered(128);
     let mut checked = 0;
     while let Some(receipt) = receipts.next().await {
@@ -1432,20 +1912,19 @@ async fn first_maintenance_turn_is_skipped_if_shutdown_has_begun() -> TestResult
     let f = Fixture::create(StorageConfig::default())?;
     let agent = PrincipalId::new_agent();
     let token = TokenId::new_user_or_agent();
-    f.open(OpenMode::OfflineExactVersion)?
-        .run_offline_tx(|conn| {
-            conn.execute(
-                "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id,
+    f.open(OpenMode::Offline)?.run_offline_tx(|conn| {
+        conn.execute(
+            "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id,
             disabled_at_ms, created_at_ms, updated_at_ms)
             VALUES (?1, 'agent', '~purging:agent', ?2, 0, 0, 0)",
-                params![agent.to_string(), f.principal.to_string()],
-            )?;
-            conn.execute(
-                "UPDATE hub_meta SET gc_purging_principal_id = ?1",
-                [agent.to_string()],
-            )?;
-            seed_token(conn, token, agent, agent)
-        })?;
+            params![agent.to_string(), f.principal.to_string()],
+        )?;
+        conn.execute(
+            "UPDATE hub_meta SET gc_purging_principal_id = ?1",
+            [agent.to_string()],
+        )?;
+        seed_token(conn, token, agent, agent)
+    })?;
     let (ready, blocked) = oneshot::channel();
     let (release, park) = oneshot::channel();
     let clock = Arc::new(PausedClock {
@@ -1454,7 +1933,7 @@ async fn first_maintenance_turn_is_skipped_if_shutdown_has_begun() -> TestResult
     });
     let (_, runtime) = open_existing(
         acquire_state_lock(&f.dir)?,
-        OpenMode::ServeAutoMigrate,
+        OpenMode::Serve,
         ExpectedHubIdentity {
             active_key_id: 1,
             master_key_fingerprint: "test-fingerprint".to_owned(),
@@ -1462,7 +1941,7 @@ async fn first_maintenance_turn_is_skipped_if_shutdown_has_begun() -> TestResult
         &f.config,
         clock,
     )?
-    .migrate_and_start_runtime()?;
+    .start_runtime()?;
     tokio::time::timeout(TIMEOUT, blocked).await??;
     let mut stopping = Box::pin(runtime.shutdown());
     assert!(poll!(&mut stopping).is_pending());
@@ -1474,20 +1953,21 @@ async fn first_maintenance_turn_is_skipped_if_shutdown_has_begun() -> TestResult
         ShutdownReport::Complete
     ));
 
-    let retained = f
-        .open(OpenMode::OfflineExactVersion)?
-        .run_offline_tx(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM auth_tokens WHERE token_id = ?1",
-                [token.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-        })?;
+    let retained = f.open(OpenMode::Offline)?.run_offline_tx(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM auth_tokens WHERE token_id = ?1",
+            [token.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+    })?;
     assert_eq!(retained.value, 1);
     Ok(())
 }
 
-fn stop_subprocess_at(subprocess: &mut std::process::Command, point: &'static str) -> TestResult {
+pub(crate) fn stop_subprocess_at(
+    subprocess: &mut std::process::Command,
+    point: &'static str,
+) -> TestResult {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     let mut child = subprocess
@@ -1555,10 +2035,14 @@ fn hot_snapshot_journal_is_recovered_only_after_identity_is_validated() -> TestR
     );
     drop(reader);
 
+    let backup = dir.join("backup");
+    assert!(crate::operations::snapshot(&dir, &backup).is_err());
+    assert!(!backup.exists());
+    assert_eq!((fs::read(&snapshot)?, fs::read(&rollback)?), original);
     let reopen = |key| -> Result<OpenedDb, StorageError> {
         open_existing(
             acquire_state_lock(&dir)?,
-            OpenMode::OfflineExactVersion,
+            OpenMode::Offline,
             ExpectedHubIdentity {
                 active_key_id: key,
                 master_key_fingerprint: "test-fingerprint".into(),
@@ -1693,8 +2177,7 @@ async fn event_projections_preserve_committed_recipients_in_live_and_catchup() -
             token_id: TokenId::new_service(),
             principal_id,
             max_capability: None,
-            allowed_profiles: None,
-            allowed_nodes: Some([node].into()),
+            limits: None,
             withhold_sensitive: false,
             expires_at_ms: None,
             revoked_at_ms: None,
@@ -1707,7 +2190,7 @@ async fn event_projections_preserve_committed_recipients_in_live_and_catchup() -
         now_ms: 0,
     };
     let contexts = [scope(manager), scope(other)];
-    let page = handle.read_events(0, None, 10).await?;
+    let page = handle.read_events(None, None, 10).await?;
     assert_eq!(page.items.len(), 3);
     for (stored, visible) in page
         .items
@@ -1782,17 +2265,19 @@ async fn revocation_is_observable_at_the_instant_the_outbox_wakes_a_subscriber()
 
 #[tokio::test]
 async fn large_receipts_make_progress_at_the_soft_watermark_while_ttl_advances() -> TestResult {
-    check_receipt_pressure(4350, 12_000_000, 1, 75..85).await
+    check_receipt_pressure(4350, 80, 1, 75..85).await
 }
 
 #[tokio::test]
 async fn writer_samples_a_payload_batch_crossing_the_soft_watermark() -> TestResult {
-    check_receipt_pressure(4096, 9_900_000, 5000, 73..75).await
+    // Keep the 2.25 MiB (~550-page) first receipt squarely inside Soft (75..84%)
+    // rather than projecting past the 85% hard reserve threshold.
+    check_receipt_pressure(8192, 74, 5000, 73..75).await
 }
 
 async fn check_receipt_pressure(
     max_page_count: u32,
-    permanent_blob_bytes: u32,
+    target_fill_percent: u32,
     old_result_expiry: i64,
     initial_pressure: std::ops::Range<u32>,
 ) -> TestResult {
@@ -1802,43 +2287,57 @@ async fn check_receipt_pressure(
         token_gc_grace_ms: 1,
         ..StorageConfig::default()
     })?;
-    let active: Vec<_> = (0..48).map(|_| ExecutionId::new()).collect();
-    f.open(OpenMode::OfflineExactVersion)?.run_offline_tx(|conn| {
+    let active: Vec<_> = (0..48)
+        .map(|_| (ExecutionId::new(), RequestId::new()))
+        .collect();
+    f.open(OpenMode::Offline)?.run_offline_tx(|conn| {
+        conn.execute("UPDATE auth_tokens SET revoked_at_ms = 100", [])?;
+        let mut insert = conn.prepare(
+            "INSERT INTO executions(execution_id, invoke_kind, request_id, request_digest, caller_principal_id,
+                caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id, state,
+                deadline_at_ms, created_at_ms, result_expires_at_ms, expires_at_ms, sealed_result_blob, result_bytes,
+                origin_history_id, node_session_epoch, result_status, finished_at_ms)
+             VALUES (?1, 'tool_test', ?9, 'digest', ?2, ?3, ?4, 1, 'example', 'node', ?5, ?6,
+                0, 0, ?7, 100000, CASE WHEN ?8 = 0 THEN NULL ELSE zeroblob(?8) END, ?8,
+                ?10, 1, CASE WHEN ?8 = 0 THEN 'none' ELSE 'available' END, CASE WHEN ?8 > 0 THEN 0 END)",
+        )?;
+        for ((id,request), state, expiry, bytes) in active.iter().copied().map(|id| (id, "accepted", 10000, 0))
+            .chain([((ExecutionId::new(), RequestId::new()), "succeeded", old_result_expiry, 2_250_000)])
+        {
+            insert.execute(params![id.to_string(), f.principal.to_string(), f.token.to_string(),
+                f.tool.to_string(), f.node.to_string(), state, expiry, bytes, request.canonical_str(), f.history_id.to_string()])?;
+        }
+        // Account for the schema and fixture indexes before adding the permanent payload.
+        let used: u32 = conn.query_row(
+            "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+            [], |row| row.get(0),
+        )?;
+        let permanent_blob_bytes = (max_page_count * target_fill_percent / 100 - used) * PAGE_SIZE;
         conn.execute(
             "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
              VALUES ('account', 'account', ?1, 'private', 'secret_kv', zeroblob(?2), 0, 0)",
             params![f.principal.to_string(), permanent_blob_bytes],
         )?;
-        conn.execute("UPDATE auth_tokens SET revoked_at_ms = 100", [])?;
-        let mut insert = conn.prepare(
-            "INSERT INTO executions(execution_id, invoke_kind, request_id, request_digest, caller_principal_id,
-                caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id, state,
-                deadline_at_ms, created_at_ms, result_expires_at_ms, expires_at_ms, sealed_result_blob, result_bytes)
-             VALUES (?1, 'tool_test', ?1, 'digest', ?2, ?3, ?4, 1, 'example', 'node', ?5, ?6,
-                0, 0, ?7, 100000, CASE WHEN ?8 = 0 THEN NULL ELSE zeroblob(?8) END, ?8)",
-        )?;
-        for (id, state, expiry, bytes) in active.iter().copied().map(|id| (id, "accepted", 10000, 0))
-            .chain([(ExecutionId::new(), "succeeded", old_result_expiry, 2_250_000)])
-        {
-            insert.execute(params![id.to_string(), f.principal.to_string(), f.token.to_string(),
-                f.tool.to_string(), f.node.to_string(), state, expiry, bytes])?;
-        }
         Ok::<_, rusqlite::Error>(())
     })?;
 
-    let opened = f.open(OpenMode::ServeAutoMigrate)?;
+    let opened = f.open(OpenMode::Serve)?;
     let pages: u32 = opened
         .conn
         .pragma_query_value(None, "page_count", |row| row.get(0))?;
     let free: u32 = opened
         .conn
         .pragma_query_value(None, "freelist_count", |row| row.get(0))?;
-    assert!(initial_pressure.contains(&((pages - free) * 100 / f.config.max_page_count)));
-    let (handle, runtime) = opened.migrate_and_start_runtime()?;
+    let fill = (pages - free) * 100 / f.config.max_page_count;
+    assert!(
+        initial_pressure.contains(&fill),
+        "initial fill {fill}% ({pages} pages, {free} free)"
+    );
+    let (handle, runtime) = opened.start_runtime()?;
     let (release, anchor) = pause_writer(&handle).await?;
     let mut queue = Vec::new();
-    for id in active {
-        let mut receipt = f.receipt(id, TerminalExecutionState::Succeeded);
+    for (id, request) in active {
+        let mut receipt = f.receipt(id, request, TerminalExecutionState::Succeeded);
         receipt.sealed_result_blob = Some(vec![7; 2_250_000]);
         let prepared = receipt.prepare()?;
         let mut future = Box::pin(handle.execute_work(prepared.payload_bytes(), move |tx| {
@@ -1875,13 +2374,12 @@ async fn retention_pauses_do_not_reset_the_priority_burst() -> TestResult {
         ..StorageConfig::default()
     })?;
     let tokens: Vec<_> = (0..40).map(|_| TokenId::new_user_or_agent()).collect();
-    f.open(OpenMode::OfflineExactVersion)?
-        .run_offline_tx(|conn| {
-            for &token in &tokens {
-                seed_token(conn, token, f.principal, f.principal)?;
-            }
-            Ok::<_, rusqlite::Error>(())
-        })?;
+    f.open(OpenMode::Offline)?.run_offline_tx(|conn| {
+        for &token in &tokens {
+            seed_token(conn, token, f.principal, f.principal)?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })?;
     let (handle, runtime) = f.start()?;
     let actor_id = ActorId::Hub(f.hub_id);
     let principal = f.principal;
@@ -1927,7 +2425,8 @@ async fn retention_pauses_do_not_reset_the_priority_burst() -> TestResult {
 async fn stage_waiter_update_notifies_without_removing_waiter() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-    let accepted = handle.invoke(f.request(RequestId::new())).await?;
+    let request = RequestId::new();
+    let accepted = handle.invoke(f.request(request)).await?;
     let mut waiter = accepted.waiter.ok_or("missing waiter")?;
     assert_eq!(waiter.borrow().state, ExecutionState::Accepted);
 
@@ -1964,7 +2463,11 @@ async fn stage_waiter_update_notifies_without_removing_waiter() -> TestResult {
 
     assert_eq!(
         handle
-            .apply_receipt(f.receipt(accepted.execution_id, TerminalExecutionState::Succeeded))
+            .apply_receipt(f.receipt(
+                accepted.execution_id,
+                request,
+                TerminalExecutionState::Succeeded
+            ))
             .await?,
         ReceiptOutcome::AppliedTerminal
     );
@@ -1982,120 +2485,124 @@ async fn stage_waiter_update_notifies_without_removing_waiter() -> TestResult {
 }
 
 #[tokio::test]
-async fn composable_execution_primitives_enforce_active_editions_replay_and_upstream_running()
--> TestResult {
-    use efferian_protocol::{PreparedArgumentsDigest, UpstreamId};
-
+async fn disabled_profile_rejects_new_invocations_but_allows_replay() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    f.set_wall_ms(1_234);
     let (handle, runtime) = f.start()?;
-    let profile = ProfileId::new();
-    let upstream = UpstreamId::new();
-    let caller = f.principal;
-    let tool = f.tool;
-    let node = f.node;
+    let profile = f.seed_profile(&handle).await?;
+    let request = RequestId::new();
+    let build = |id| {
+        let mut invoke = f.request(id);
+        invoke.resource = InvokeResource::Profile {
+            profile_id: profile,
+            edition_id: f.edition_id,
+        };
+        invoke
+    };
+    let first = handle.invoke(build(request)).await?;
     handle
-        .execute_work(0, move |tx| {
+        .execute_work(0, |tx| {
             tx.conn().execute(
-                "INSERT INTO profiles(profile_id, slug, discovery_mode, published_version, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'prof', 'full', 1, 0, 0)",
-                [profile.to_string()],
-            )?;
-            let bindings = serde_json::json!([{
-                "public_name": "run",
-                "tool_id": tool,
-                "tool_version": 1,
-                "fixed_node_id": node,
-            }])
-            .to_string();
-            tx.conn().execute(
-                "INSERT INTO profile_editions(profile_id, version, discovery_mode, bindings_json, published_by, published_at_ms)
-                 VALUES (?1, 1, 'full', ?2, ?3, 0)",
-                params![profile.to_string(), bindings, caller.to_string()],
+                "UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = 1",
+                [],
             )?;
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
-
-    // Insert a Profile execution, disable the edition, verify new invokes fail
-    // with BindingUnavailable while replay of the existing request still works.
-    let req1 = RequestId::new();
-    let mut invoke1 = f.request(req1);
-    invoke1.resource = InvokeResource::Profile {
-        profile_id: profile,
-        version: NonZeroU64::MIN,
-    };
-    invoke1.public_name = "run".to_owned();
-    let first = handle.invoke(invoke1).await?;
-    assert!(handle.disable_edition(profile, 1).await?);
-
-    let mut invoke_after_disable = f.request(RequestId::new());
-    invoke_after_disable.resource = InvokeResource::Profile {
-        profile_id: profile,
-        version: NonZeroU64::MIN,
-    };
-    invoke_after_disable.public_name = "run".to_owned();
     assert!(matches!(
-        handle.invoke(invoke_after_disable).await,
+        handle.invoke(build(RequestId::new())).await,
         Err(WriteError::Domain(InvokeWriteError::BindingUnavailable))
     ));
+    let replay = handle.invoke(build(request)).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.execution_id, first.execution_id);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
 
-    let args = PreparedArgumentsDigest::new(&serde_json::Map::new())?;
-    let replay_check = handle
-        .execute_work(0, move |tx| {
-            let recorded = tx
-                .lookup_invocation_replay(caller, req1)?
-                .ok_or(WriteTxError::InvalidDatabase("missing recorded invocation"))?;
-            assert_eq!(recorded.execution_id, first.execution_id);
-            assert_eq!(recorded.profile_id, Some(profile));
-            assert_eq!(recorded.profile_version, Some(1));
-            assert_eq!(recorded.tool_id, tool);
-            assert_eq!(recorded.node_id, Some(node));
-            assert_eq!(recorded.upstream_id, None);
-            tx.verify_invocation_replay(
-                &recorded,
-                &InvokeReplayInput {
-                    resource: InvokeResource::Profile {
-                        profile_id: profile,
-                        version: NonZeroU64::MIN,
-                    },
-                    public_name: "run",
-                    requested_target: None,
-                    arguments: &args,
-                },
-            )
-        })
-        .await?;
-    assert!(replay_check.replayed);
-    assert_eq!(replay_check.execution_id, first.execution_id);
-
-    // Upstream target starts directly in Running with started_at_ms and ExecutionStarted event.
+#[tokio::test]
+async fn upstream_execution_records_the_selected_revision_target_and_digest() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let tool = ToolId::new();
+    let providers = [(1, UpstreamId::new()), (2, UpstreamId::new())];
+    f.open(OpenMode::Offline)?.run_offline_tx(|conn| -> TestResult {
+        conn.execute(
+            "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'remote', 'upstream_ref', ?2, 2, 0, 0)",
+            params![tool.to_string(), f.principal.to_string()],
+        )?;
+        for (version, upstream_id) in providers {
+            seed_revision(conn, tool, version, ToolSpec::UpstreamRef {
+                upstream_id,
+                upstream_tool_name: "run".into(),
+                account_mode: UpstreamAccountMode::None,
+                shared_account_id: None,
+                runtime_ms: 30_000,
+            })?;
+        }
+        Ok(())
+    })?;
+    f.set_wall_ms(1_234);
+    let (handle, runtime) = f.start()?;
     let mut live_events = handle.subscribe_events()?;
-    let mut upstream_req = f.request(RequestId::new());
-    upstream_req.executor = ExecutionTarget::Upstream(upstream);
-    let upstream_out = handle.invoke(upstream_req).await?;
-    assert_eq!(upstream_out.snapshot.state, ExecutionState::Running);
-    let waiter = upstream_out.waiter.ok_or("missing upstream waiter")?;
-    assert_eq!(waiter.borrow().state, ExecutionState::Running);
-    let started_at: Option<i64> = handle
-        .read_snapshot(move |conn| {
-            conn.query_row(
-                "SELECT started_at_ms FROM executions WHERE execution_id = ?1",
-                [upstream_out.execution_id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(StorageError::from)
-        })
-        .await?;
-    assert_eq!(started_at, Some(1_234));
-    let started_event = live_events.recv().await?;
-    assert!(matches!(
-        started_event.envelope.event,
-        Event::ExecutionStarted(ref payload)
-            if payload.execution_id == upstream_out.execution_id
-                && payload.state == ExecutionState::Running
-                && payload.node_id.is_none()
-    ));
+    for (version, upstream_id) in providers {
+        let tool_version = NonZeroU64::new(version).ok_or("invalid version")?;
+        let target = Target::Upstream { upstream_id };
+        let upstream_req = InvokeWrite {
+            resource: InvokeResource::ToolTest {
+                tool_id: tool,
+                tool_version,
+            },
+            public_name: "remote".into(),
+            target,
+            node_epoch: None,
+            ..f.request(RequestId::new())
+        };
+        let expected = compute_request_digest(&RequestDigestInput {
+            invoke_kind: InvokeKind::ToolTest,
+            profile_id: None,
+            edition_id: None,
+            public_name: "remote",
+            tool_id: tool,
+            tool_version,
+            target,
+            binding_ref: None,
+            arguments: &upstream_req.arguments,
+        })?;
+        let upstream_out = handle.invoke(upstream_req).await?;
+        assert_eq!(upstream_out.snapshot.state, ExecutionState::Running);
+        let waiter = upstream_out.waiter.ok_or("missing upstream waiter")?;
+        assert_eq!(waiter.borrow().state, ExecutionState::Running);
+        let recorded = handle
+            .read_snapshot(move |conn| {
+                conn.query_row(
+                    "SELECT e.started_at_ms, e.tool_id, e.tool_version, e.upstream_id, e.request_digest
+                     FROM executions e
+                     JOIN tool_revisions r ON (r.tool_id, r.version) = (e.tool_id, e.tool_version)
+                     JOIN tools t ON t.tool_id = r.tool_id
+                     WHERE e.execution_id = ?1 AND e.executor_kind = 'upstream'
+                       AND e.node_id IS NULL AND e.node_session_epoch IS NULL
+                       AND t.kind = 'upstream_ref' AND r.upstream_id = e.upstream_id
+                       AND e.public_name = 'remote' AND e.invoke_kind = 'tool_test'
+                       AND json_extract(r.definition_json, '$.spec.upstream_id') = e.upstream_id",
+                    [upstream_out.execution_id.to_string()],
+                    |row| Ok((row.get::<_, i64>(0)?, id::<ToolId>(row, 1)?, row.get::<_, u64>(2)?,
+                        id::<UpstreamId>(row, 3)?, row.get::<_, String>(4)?)),
+                )
+                .map_err(StorageError::from)
+            })
+            .await?;
+        assert_eq!(recorded, (1_234, tool, version, upstream_id, expected));
+        let started_event = live_events.recv().await?;
+        assert!(matches!(
+            started_event.envelope.event,
+            Event::ExecutionStarted(ref payload)
+                if payload.execution_id == upstream_out.execution_id
+                    && payload.state == ExecutionState::Running
+                    && payload.upstream_id == Some(upstream_id)
+                    && payload.tool_id == tool
+                    && payload.node_id.is_none()
+        ));
+    }
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
@@ -2104,43 +2611,24 @@ async fn composable_execution_primitives_enforce_active_editions_replay_and_upst
 async fn local_savepoint_errors_preserve_sibling_commands_in_work_batch() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-    let profile = ProfileId::new();
-    let caller = f.principal;
-
-    // Out-of-range edition version returns Ok(false) rather than truncating.
-    assert!(!handle.disable_edition(profile, u64::MAX).await?);
-
-    // Seed a profile edition with corrupt bindings JSON ('not-json').
+    let profile = f.seed_profile(&handle).await?;
     handle
-        .execute_work(0, move |tx| {
-            let principal = read_principal(tx.conn(), caller)?;
-            assert!(principal.is_some());
-            tx.conn().execute(
-                "INSERT INTO profiles(profile_id, slug, discovery_mode, published_version, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'corrupt', 'full', 1, 0, 0)",
-                [profile.to_string()],
-            )?;
-            tx.conn().execute(
-                "INSERT INTO profile_editions(profile_id, version, discovery_mode, bindings_json, published_by, published_at_ms)
-                 VALUES (?1, 1, 'full', 'not-json', ?2, 0)",
-                params![profile.to_string(), caller.to_string()],
-            )?;
+        .execute_work(0, |tx| {
+            tx.conn()
+                .execute("UPDATE profile_editions SET bindings_json = 'not-json'", [])?;
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
 
     let (release, anchor) = pause_writer(&handle).await?;
     let mut bad_epoch = f.request(RequestId::new());
-    bad_epoch.executor = ExecutionTarget::Node {
-        node_id: f.node,
-        session_epoch: u64::MAX,
-    };
+    bad_epoch.node_epoch = Some(u64::MAX);
     let mut bad_epoch_fut = Box::pin(handle.invoke(bad_epoch));
 
     let mut corrupt_edition = f.request(RequestId::new());
     corrupt_edition.resource = InvokeResource::Profile {
         profile_id: profile,
-        version: NonZeroU64::MIN,
+        edition_id: f.edition_id,
     };
     let mut corrupt_fut = Box::pin(handle.invoke(corrupt_edition));
 
@@ -2182,6 +2670,11 @@ async fn local_savepoint_errors_preserve_sibling_commands_in_work_batch() -> Tes
 fn receipt_prepare_enforces_error_code_and_summary_invariants() {
     let base = || ReceiptWrite {
         execution_id: ExecutionId::new(),
+        request_key: RequestKey {
+            origin_history_id: HistoryId::new(),
+            caller_principal_id: PrincipalId::new_user(),
+            request_id: RequestId::new(),
+        },
         node_id: NodeId::new(),
         state: TerminalExecutionState::Failed,
         frame_epoch: 0,
@@ -2191,7 +2684,6 @@ fn receipt_prepare_enforces_error_code_and_summary_invariants() {
             ..ExecutionSummary::default()
         },
         sealed_result_blob: None,
-        result_truncated: false,
     };
     assert!(base().prepare().is_ok());
 
@@ -2225,9 +2717,7 @@ fn receipt_prepare_enforces_error_code_and_summary_invariants() {
     ));
 
     let mut discarded_not_truncated = base();
-    discarded_not_truncated.summary.output_discarded_reason =
-        Some(efferian_protocol::OutputDiscardedReason::RamCap);
-    discarded_not_truncated.result_truncated = false;
+    discarded_not_truncated.summary.loss_reason = Some(efferian_protocol::ResultLossReason::RamCap);
     assert!(matches!(
         discarded_not_truncated.prepare(),
         Err(WriteError::Domain(InvalidReceipt))
@@ -2246,7 +2736,7 @@ async fn read_events_rejects_mismatched_auth_projection_columns() -> TestResult 
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
-    assert_eq!(handle.read_events(0, None, 10).await?.items.len(), 1);
+    assert_eq!(handle.read_events(None, None, 10).await?.items.len(), 1);
     handle
         .execute_work(0, move |tx| {
             tx.conn().execute(
@@ -2257,7 +2747,7 @@ async fn read_events_rejects_mismatched_auth_projection_columns() -> TestResult 
         })
         .await?;
     assert!(matches!(
-        handle.read_events(0, None, 10).await,
+        handle.read_events(None, None, 10).await,
         Err(EventsReadError::Storage(StorageError::Sqlite(
             rusqlite::Error::FromSqlConversionFailure(..)
         )))
@@ -2274,7 +2764,7 @@ async fn read_events_rejects_mismatched_auth_projection_columns() -> TestResult 
         })
         .await?;
     assert!(matches!(
-        handle.read_events(0, None, 10).await,
+        handle.read_events(None, None, 10).await,
         Err(EventsReadError::Storage(StorageError::Sqlite(
             rusqlite::Error::FromSqlConversionFailure(..)
         )))
@@ -2292,6 +2782,9 @@ async fn read_events_rejects_mismatched_auth_projection_columns() -> TestResult 
                 actor,
                 Event::ExecutionFinished(efferian_protocol::ExecutionEventPayload {
                     execution_id: exec,
+                    edition_id: None,
+                    upstream_id: None,
+                    origin_history_id: tx.history_id,
                     state: ExecutionState::Failed,
                     profile_id: None,
                     tool_id: tool,
@@ -2472,8 +2965,8 @@ async fn revoke_token_and_grant_ignore_principal_being_purged() -> TestResult {
             )?;
             seed_token(tx.conn(), token, agent, agent)?;
             tx.conn().execute(
-                "INSERT INTO grants(grant_id, principal_id, scope_kind, scope_id, capability, created_by, created_at_ms)
-                 VALUES (?1, ?2, 'profile', 'prof_1', 'invoke', ?2, 0)",
+                "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, 'admin', ?2, 0)",
                 params![grant.to_string(), agent.to_string()],
             )?;
             tx.conn().execute(
@@ -2497,8 +2990,8 @@ async fn revoke_token_and_grant_ignore_principal_being_purged() -> TestResult {
         revocations.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    assert_eq!(handle.revoke_node(actor, f.node).await?, Some((f.node, 0)));
-    assert_eq!(handle.revoke_node(actor, f.node).await?, Some((f.node, 0)));
+    assert_eq!(handle.revoke_node(actor, f.node).await?, Some((f.node, 1)));
+    assert_eq!(handle.revoke_node(actor, f.node).await?, Some((f.node, 1)));
     assert!(matches!(
         events.try_recv()?.envelope.event,
         Event::NodeRevoked(id) if id == f.node
@@ -2512,24 +3005,22 @@ async fn revoke_token_and_grant_ignore_principal_being_purged() -> TestResult {
 }
 
 #[tokio::test]
-async fn sibling_hook_panic_still_persists_collected_follow_up_write() -> TestResult {
+async fn sibling_hook_panic_does_not_skip_other_committed_effects() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;
-
+    let (sent, received) = oneshot::channel();
     handle
-        .execute_work(0, |tx| {
+        .execute_work(0, move |tx| {
+            tx.conn()
+                .execute("UPDATE hub_meta SET updated_at_ms = 99", [])?;
             tx.on_commit(|| assert_eq!(1, 0, "simulated sibling hook panic"));
-            tx.on_commit_follow_up(|| {
-                Some(FollowUpWrite::new(|tx| {
-                    tx.conn()
-                        .execute("UPDATE hub_meta SET updated_at_ms = 99", [])?;
-                    Ok(())
-                }))
+            tx.on_commit(move || {
+                let _ = sent.send(());
             });
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
-
+    tokio::time::timeout(TIMEOUT, received).await??;
     tokio::time::timeout(TIMEOUT, runtime.wait_stopped()).await?;
     let report = tokio::time::timeout(TIMEOUT, runtime.shutdown()).await?;
     assert!(matches!(

@@ -108,9 +108,10 @@ async fn node_id(client: &HubClient, name_or_id: &str) -> Result<NodeId> {
 
 fn enrollment_instructions(context: &Context, replace: bool) {
     let mut command = format!(
-        "efferian-node enroll --state-dir ./node-state --hub {} --hub-id {} --token-stdin",
+        "efferian-node enroll --state-dir ./node-state --hub {} --hub-id {} --history-id {} --token-stdin",
         shell_quote(&context.hub_url),
         shell_quote(&context.hub_id.to_string()),
+        shell_quote(&context.history_id.to_string()),
     );
     if replace {
         command.push_str(" --replace");

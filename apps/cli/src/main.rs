@@ -4,9 +4,8 @@ use clap::{Parser, Subcommand};
 use efferian_client::{ClientError, HubClient};
 use efferian_platform::PlatformError;
 
-mod apply;
 mod config;
-mod execute;
+mod events;
 mod operator;
 mod support;
 
@@ -44,7 +43,7 @@ struct Cli {
     /// Override the configuration directory.
     #[arg(long, global = true, value_name = "PATH")]
     config_dir: Option<PathBuf>,
-    /// Select human-readable text or machine-readable JSON.
+    /// Select human-readable text or machine-readable JSON (credentials always print raw; events always print JSON/NDJSON).
     #[arg(short = 'o', long, global = true, value_enum, default_value = "text")]
     output: Output,
     #[command(subcommand)]
@@ -64,38 +63,14 @@ enum Command {
     /// Enroll and manage nodes.
     #[command(subcommand)]
     Node(operator::NodeCommand),
-    /// Manage external upstreams.
-    #[command(subcommand)]
-    Upstream(operator::UpstreamCommand),
-    /// Manage account credentials and bindings.
-    #[command(subcommand)]
-    Account(operator::AccountCommand),
-    /// Manage tool definitions.
-    #[command(subcommand)]
-    Tool(operator::ToolCommand),
-    /// Manage tool profiles and editions.
-    #[command(subcommand)]
-    Profile(operator::ProfileCommand),
     /// Manage principals.
     #[command(subcommand)]
     Principal(operator::PrincipalCommand),
     /// Issue and manage API tokens.
     #[command(subcommand)]
     Token(operator::TokenCommand),
-    /// Manage authorization grants.
-    #[command(subcommand)]
-    Grant(operator::GrantCommand),
-    /// Apply a declarative YAML manifest.
-    Apply(apply::ApplyArgs),
-    /// Discover published tools in a profile.
-    Tools(execute::ToolsArgs),
-    /// Invoke a published tool.
-    Call(execute::CallArgs),
-    /// Inspect and cancel executions.
-    #[command(subcommand)]
-    Execution(execute::ExecutionCommand),
     /// Read or follow events.
-    Events(execute::EventsArgs),
+    Events(events::EventsArgs),
 }
 
 struct Runtime {
@@ -104,63 +79,26 @@ struct Runtime {
     output: Output,
 }
 
-impl Runtime {
-    fn profile<'a>(&'a self, explicit: Option<&'a str>) -> Result<&'a str> {
-        explicit
-            .or(self.context.default_profile.as_deref())
-            .ok_or_else(|| {
-                CliError::message("select a profile with --profile or context set-profile")
-            })
-    }
-}
-
 impl Cli {
     async fn run(self) -> Result<()> {
         let store = ContextStore::locate(self.config_dir)?;
+        let selected = self.context.as_deref();
+        let connect = || -> Result<Runtime> {
+            let (context, client) = store.connect(selected)?;
+            Ok(Runtime {
+                client,
+                context,
+                output: self.output,
+            })
+        };
         match self.command {
-            Command::Auth(command) => {
-                store
-                    .auth(command, self.context.as_deref(), self.output)
-                    .await
-            }
-            Command::Context(command) => {
-                store
-                    .context(command, self.context.as_deref(), self.output)
-                    .await
-            }
-            command => {
-                let (context, client) = store.connect(self.context.as_deref())?;
-                let runtime = Runtime {
-                    client,
-                    context,
-                    output: self.output,
-                };
-                command.run_connected(&runtime).await
-            }
-        }
-    }
-}
-
-impl Command {
-    async fn run_connected(self, runtime: &Runtime) -> Result<()> {
-        match self {
-            Self::Status => operator::status(runtime).await,
-            Self::Node(command) => command.run(runtime).await,
-            Self::Upstream(command) => command.run(runtime).await,
-            Self::Account(command) => command.run(runtime).await,
-            Self::Tool(command) => command.run(runtime).await,
-            Self::Profile(command) => command.run(runtime).await,
-            Self::Principal(command) => command.run(runtime).await,
-            Self::Token(command) => command.run(runtime).await,
-            Self::Grant(command) => command.run(runtime).await,
-            Self::Apply(args) => apply::run(args, runtime).await,
-            Self::Tools(args) => execute::tools(runtime, args).await,
-            Self::Call(args) => execute::call(runtime, args).await,
-            Self::Execution(command) => execute::execution(runtime, command).await,
-            Self::Events(args) => execute::events(runtime, args).await,
-            Self::Auth(_) | Self::Context(_) => {
-                Err(CliError::message("expected a connected command"))
-            }
+            Command::Auth(command) => store.auth(command, selected, self.output).await,
+            Command::Context(command) => store.context(command, selected, self.output).await,
+            Command::Status => operator::status(&connect()?).await,
+            Command::Node(command) => command.run(&connect()?).await,
+            Command::Principal(command) => command.run(&connect()?).await,
+            Command::Token(command) => command.run(&connect()?).await,
+            Command::Events(args) => args.run(&connect()?.client).await,
         }
     }
 }

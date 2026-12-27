@@ -2,6 +2,7 @@
 
 mod access;
 mod actor;
+mod cutover;
 mod events;
 mod executions;
 mod lifecycle;
@@ -20,19 +21,17 @@ pub use lifecycle::{
 };
 pub use maintenance::{StoragePressure, StorageStatus};
 
-pub(crate) use access::inheriting_agents;
-pub(crate) use actor::{FollowUpWrite, MAX_WORK_BYTES, PriorityKind, WriteTx, WriteTxError};
-pub(crate) use events::{
-    id, invalid_text_msg, json, opt_id, optional_json, optional_scalar, read_grant_scope, scalar,
-    scalar_text,
+pub(crate) use access::bump_access_revision;
+pub(crate) use actor::{MAX_WORK_BYTES, PriorityKind, WriteTx, WriteTxError};
+pub(crate) use events::{id, invalid_text_msg, json, opt_id, optional_scalar, scalar, scalar_text};
+pub(crate) use lifecycle::{
+    DATABASE, RESTORE_STAGING_DIR, SIDECARS, STAGING_DIR, restore_staged, snapshot_source,
 };
+pub(crate) use maintenance::storage_pressure;
 
-#[allow(unused_imports, reason = "storage execution seams for hub modules")]
-pub(crate) use executions::{
-    CloseExecutions, ExecutionTarget, InvalidReceipt, InvokeOutcome, InvokeReplayInput,
-    InvokeResource, InvokeWriteError, NewExecutionWrite, PreparedOutcome, PreparedReceipt,
-    ReceiptOutcome, ReceiptWrite, RecordedInvocation, TRANSITION_BATCH, lookup_invocation_replay,
-};
+#[cfg(test)]
+pub(crate) use executions::{InvokeResource, InvokeWrite};
+pub(crate) use executions::{ReceiptOutcome, ReceiptWrite, read_receipt_target};
 
 use std::io;
 use std::str::FromStr;
@@ -41,12 +40,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use efferian_platform::{MonoInstant, MonotonicClock, PlatformError};
 use serde::Deserialize;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 const PAGE_SIZE: u32 = 4096;
 const MIN_PAGES: u32 = 64;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY_MS: i64 = 86_400_000;
 const SOFT_PRESSURE_GRACE_MS: i64 = 60_000;
+
+/// Avoid SQLite's automatic promotion to REAL on signed integer overflow.
+fn next_revision(value: i64) -> rusqlite::Result<i64> {
+    value
+        .checked_add(1)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, value))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,10 +194,12 @@ pub enum StorageError {
     },
     #[error("Hub database identity does not match the expected key")]
     IdentityMismatch,
-    #[error("unsupported schema version {found} (supported up to {supported})")]
+    #[error("unsupported schema version {found} (expected {supported})")]
     UnsupportedSchemaVersion { found: i64, supported: u32 },
-    #[error("schema version {found} requires migration to {required}")]
-    SchemaMigrationRequired { found: i64, required: u32 },
+    #[error(
+        "a Hub snapshot cannot be opened directly; run efferian-hub restore into a new state directory"
+    )]
+    SnapshotCannotServe,
     #[error("Hub database was opened read-only; the writer requires write access")]
     ReadOnlyDatabase,
     #[error("Hub database already exists")]
@@ -228,3 +236,5 @@ pub enum WriteError<E> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::stop_subprocess_at;

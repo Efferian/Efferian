@@ -4,7 +4,7 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{InvokeKind, NodeId, ProfileId, ToolId};
+use crate::{EditionId, InvokeKind, ProfileId, Target, ToolId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DigestError {
@@ -82,35 +82,39 @@ fn encode_hex_lower(bytes: &[u8; 32]) -> String {
     encoded
 }
 
-/// The client intent and the catalog identifiers from the original invocation on a replay.
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The exact action that an idempotency key identifies, independent of wait policy.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RequestDigestInput<'a> {
     pub invoke_kind: InvokeKind,
     pub profile_id: Option<ProfileId>,
-    /// Tool from the recorded binding on replay, even if the alias now points elsewhere.
-    pub tool_id: ToolId,
+    pub edition_id: Option<EditionId>,
     pub public_name: &'a str,
-    /// The client's normalized target selector before resolution to an available node.
-    pub requested_target: Option<&'a str>,
-    /// Fixed node in the original profile binding, independent of the node chosen to run the call.
-    pub fixed_node_id: Option<NodeId>,
+    pub tool_id: ToolId,
+    pub tool_version: NonZeroU64,
+    pub target: Target,
+    pub binding_ref: Option<&'a str>,
     pub arguments: &'a Map<String, Value>,
-    /// Explicit tool-test version pin. An unpinned retry stays unpinned after publication.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_tool_version: Option<NonZeroU64>,
 }
 
-/// Resolved metadata combined with a [`PreparedArgumentsDigest`] to compute the
-/// same canonical SHA-256 digest as [`compute_request_digest`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The canonical suffix of a request after its prepared arguments.
+/// Keep fields in lexicographical order, including the tagged target's fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RequestDigestMetadata<'a> {
+    pub binding_ref: Option<&'a str>,
+    pub edition_id: Option<EditionId>,
     pub invoke_kind: InvokeKind,
     pub profile_id: Option<ProfileId>,
-    pub tool_id: ToolId,
     pub public_name: &'a str,
-    pub requested_target: Option<&'a str>,
-    pub fixed_node_id: Option<NodeId>,
-    pub requested_tool_version: Option<NonZeroU64>,
+    pub target: Target,
+    pub tool_id: ToolId,
+    pub tool_version: NonZeroU64,
 }
 
 /// Pre-hashed prefix (`{"arguments":<canonical>`) of [`RequestDigestInput`].
@@ -143,41 +147,19 @@ impl PreparedArgumentsDigest {
     }
 
     pub fn finish(&self, metadata: &RequestDigestMetadata<'_>) -> Result<String, DigestError> {
-        let valid = match metadata.invoke_kind {
-            InvokeKind::Profile => {
-                metadata.profile_id.is_some() && metadata.requested_tool_version.is_none()
-            }
-            InvokeKind::ToolTest => {
-                metadata.profile_id.is_none() && metadata.fixed_node_id.is_none()
-            }
-        };
-        if !valid {
+        if !matches!(
+            (
+                metadata.invoke_kind,
+                metadata.profile_id,
+                metadata.edition_id
+            ),
+            (InvokeKind::Profile, Some(_), Some(_)) | (InvokeKind::ToolTest, None, None)
+        ) {
             return Err(DigestError::InvalidInvocation);
         }
 
-        // Field names are emitted in strict lexicographical order after "arguments".
-        #[derive(Serialize)]
-        struct Tail<'a> {
-            fixed_node_id: Option<NodeId>,
-            invoke_kind: InvokeKind,
-            profile_id: Option<ProfileId>,
-            public_name: &'a str,
-            requested_target: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            requested_tool_version: Option<NonZeroU64>,
-            tool_id: ToolId,
-        }
-
         let mut hasher = self.hasher.clone();
-        let mut tail = serde_json::to_vec(&Tail {
-            fixed_node_id: metadata.fixed_node_id,
-            invoke_kind: metadata.invoke_kind,
-            profile_id: metadata.profile_id,
-            public_name: metadata.public_name,
-            requested_target: metadata.requested_target,
-            requested_tool_version: metadata.requested_tool_version,
-            tool_id: metadata.tool_id,
-        })?;
+        let mut tail = serde_json::to_vec(metadata)?;
         // Replace leading '{' from the serialized tail object with ',' to continue the outer object.
         if let Some(first) = tail.first_mut() {
             *first = b',';
@@ -194,9 +176,10 @@ pub fn compute_request_digest(input: &RequestDigestInput<'_>) -> Result<String, 
         profile_id: input.profile_id,
         tool_id: input.tool_id,
         public_name: input.public_name,
-        requested_target: input.requested_target,
-        fixed_node_id: input.fixed_node_id,
-        requested_tool_version: input.requested_tool_version,
+        edition_id: input.edition_id,
+        tool_version: input.tool_version,
+        target: input.target,
+        binding_ref: input.binding_ref,
     })
 }
 

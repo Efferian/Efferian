@@ -5,10 +5,12 @@ use std::{
 };
 
 use efferian_node::storage::{
-    DEFAULT_MAX_PAGE_COUNT, Identity, LockedState, create_staged, open_existing,
+    DEFAULT_MAX_PAGE_COUNT, Identity, LockedState, create_staged, inspect, open_existing,
 };
-use efferian_protocol::{HubId, NodeId, parse_hub_base_url};
-use rusqlite::Connection;
+use efferian_protocol::{
+    ExecutionId, HistoryId, HubId, NodeId, PrincipalId, RequestId, parse_hub_base_url,
+};
+use rusqlite::{Connection, config::DbConfig, params};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -26,6 +28,7 @@ impl StateDir {
             &Identity {
                 node_id: NodeId::new(),
                 hub_id: HubId::new(),
+                history_id: HistoryId::new(),
                 hub_url: parse_hub_base_url("https://localhost/example", false)?,
             },
             DEFAULT_MAX_PAGE_COUNT,
@@ -46,7 +49,7 @@ fn metadata_schema_and_pragmas() -> TestResult {
     let state = directory.initialize()?;
     let (conn, _) = open_existing(&state, DEFAULT_MAX_PAGE_COUNT)?;
     for (name, value) in [
-        ("user_version", 1),
+        ("user_version", 2),
         ("page_size", 4096),
         ("auto_vacuum", 2),
         ("foreign_keys", 1),
@@ -92,17 +95,29 @@ fn metadata_schema_and_pragmas() -> TestResult {
     for (table, expected) in [
         (
             "node_meta",
-            ["id", "node_id", "hub_url", "hub_id", "enrolled_at_ms"].as_slice(),
+            [
+                "id",
+                "node_id",
+                "hub_url",
+                "hub_id",
+                "history_id",
+                "enrolled_at_ms",
+            ]
+            .as_slice(),
         ),
         (
             "execution_receipts",
             [
                 "execution_id",
+                "origin_history_id",
+                "caller_principal_id",
+                "request_id",
                 "state",
                 "exit_code",
+                "http_status",
                 "error_code",
-                "error_message",
-                "truncated",
+                "loss_reason",
+                "effect_may_have_occurred",
                 "acked_by_hub",
                 "started_at_ms",
                 "finished_at_ms",
@@ -120,21 +135,158 @@ fn metadata_schema_and_pragmas() -> TestResult {
 }
 
 #[test]
-fn future_version_in_wal_leaves_original_files_intact() -> TestResult {
+fn receipt_keys_and_state_are_enforced_by_sqlite() -> TestResult {
+    let directory = StateDir::new();
+    let state = directory.initialize()?;
+    let (conn, identity) = open_existing(&state, DEFAULT_MAX_PAGE_COUNT)?;
+    let history = identity.history_id.to_string();
+    let caller = PrincipalId::new_user().to_string();
+    let request = RequestId::new().to_string();
+    let id = ExecutionId::new().to_string();
+    let insert = |id: &str, request: &str| {
+        conn.execute(
+        "INSERT INTO execution_receipts(
+            execution_id,origin_history_id,caller_principal_id,request_id,state,started_at_ms,expires_at_ms)
+         VALUES(?1,?2,?3,?4,'running',1,2)",
+        params![id, history, caller, request],
+    )
+    };
+    insert(&id, &request)?;
+    let constrained = |result: rusqlite::Result<usize>| {
+        assert_eq!(
+            result.err().and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    };
+    constrained(insert(&id, &RequestId::new().to_string()));
+    constrained(insert(&ExecutionId::new().to_string(), &request));
+    constrained(conn.execute("UPDATE node_meta SET history_id=NULL", []));
+    for fields in [
+        "execution_id=NULL",
+        "origin_history_id=NULL",
+        "caller_principal_id=NULL",
+        "request_id=NULL",
+        "acked_by_hub=1",
+        "finished_at_ms=2",
+        "state='failed',finished_at_ms=2",
+        "state='failed',effect_may_have_occurred=0",
+        "state='failed',finished_at_ms=2,effect_may_have_occurred=2",
+    ] {
+        constrained(conn.execute(&format!("UPDATE execution_receipts SET {fields}"), []));
+    }
+    conn.execute(
+        "UPDATE execution_receipts SET state='failed',finished_at_ms=2,effect_may_have_occurred=0",
+        [],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn node_sqlite_v2_hygiene_and_rejects_v1() -> TestResult {
+    for version in [0_u32, 1, 99] {
+        for wal in [false, true] {
+            let directory = StateDir::new();
+            let state = directory.initialize()?;
+            let path = state.path().join("node.sqlite3");
+            let conn = Connection::open(&path)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, wal)?;
+            conn.pragma_update(None, "user_version", version)?;
+            drop(conn);
+            assert_eq!(state.path().join("node.sqlite3-wal").exists(), wal);
+            let header_version = if wal { 2 } else { version };
+            assert_eq!(&fs::read(&path)?[60..64], &header_version.to_be_bytes());
+            let before = files(&state)?;
+            assert!(matches!(
+                open_existing(&state, DEFAULT_MAX_PAGE_COUNT),
+                Err(efferian_node::Error::Invalid(
+                    "unsupported Node SQLite schema version"
+                ))
+            ));
+            assert_eq!(files(&state)?, before);
+        }
+    }
+    Ok(())
+}
+
+fn files(state: &LockedState) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+    assert!(!state.path().join(".node-sqlite-stage").exists());
+    [
+        "node.sqlite3",
+        "node.sqlite3-wal",
+        "node.sqlite3-shm",
+        "node.sqlite3-journal",
+    ]
+    .map(|name| state.path().join(name))
+    .into_iter()
+    .map(|path| path.try_exists()?.then(|| fs::read(path)).transpose())
+    .collect()
+}
+
+#[test]
+fn inspect_uses_committed_identity_and_version_from_wal_without_writing() -> TestResult {
+    let directory = StateDir::new();
+    let state = directory.initialize()?;
+    let path = state.path().join("node.sqlite3");
+    let before = files(&state)?;
+    let mut expected = inspect(&state, DEFAULT_MAX_PAGE_COUNT)?;
+    assert_eq!(files(&state)?, before);
+    Connection::open(&path)?.pragma_update(None, "user_version", 1)?;
+    let conn = Connection::open(&path)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.pragma_update(None, "user_version", 2)?;
+    expected.history_id = HistoryId::new();
+    conn.execute(
+        "UPDATE node_meta SET history_id=?1",
+        [expected.history_id.to_string()],
+    )?;
+    drop(conn);
+    assert_eq!(&fs::read(path)?[60..64], &1_u32.to_be_bytes());
+    let before = files(&state)?;
+    assert_eq!(inspect(&state, DEFAULT_MAX_PAGE_COUNT)?, expected);
+    assert_eq!(files(&state)?, before);
+    Ok(())
+}
+
+#[test]
+fn incomplete_v2_receipt_schema_fails_during_read_only_inspection() -> TestResult {
     let directory = StateDir::new();
     let state = directory.initialize()?;
     let (conn, _) = open_existing(&state, DEFAULT_MAX_PAGE_COUNT)?;
-    conn.pragma_update(None, "user_version", 99)?;
+    conn.execute("ALTER TABLE execution_receipts DROP COLUMN loss_reason", [])?;
     drop(conn);
-    let paths = ["node.sqlite3", "node.sqlite3-wal", "node.sqlite3-shm"]
-        .map(|name| state.path().join(name));
-    let original = paths
-        .iter()
-        .map(fs::read)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert!(open_existing(&state, DEFAULT_MAX_PAGE_COUNT).is_err());
-    for (path, original) in paths.iter().zip(original) {
-        assert_eq!(fs::read(path)?, original, "{}", path.display());
+    let before = files(&state)?;
+    assert!(inspect(&state, DEFAULT_MAX_PAGE_COUNT).is_err());
+    assert_eq!(files(&state)?, before);
+    Ok(())
+}
+
+#[test]
+fn invalid_identity_or_mixed_receipt_history_stays_untouched() -> TestResult {
+    for change in [
+        "node_id='bad'",
+        "hub_id='bad'",
+        "history_id='bad'",
+        "hub_url='bad'",
+        "",
+    ] {
+        let directory = StateDir::new();
+        let state = directory.initialize()?;
+        let (conn, _) = open_existing(&state, DEFAULT_MAX_PAGE_COUNT)?;
+        if change.is_empty() {
+            conn.execute(
+                "INSERT INTO execution_receipts(
+                    execution_id,origin_history_id,caller_principal_id,request_id,state,started_at_ms,expires_at_ms)
+                 VALUES(?1,?2,?3,?4,'running',1,2)",
+                params![ExecutionId::new().to_string(), HistoryId::new().to_string(),
+                        PrincipalId::new_user().to_string(), RequestId::new().to_string()],
+            )?;
+        } else {
+            conn.execute(&format!("UPDATE node_meta SET {change}"), [])?;
+        }
+        drop(conn);
+        let before = files(&state)?;
+        assert!(open_existing(&state, DEFAULT_MAX_PAGE_COUNT).is_err());
+        assert_eq!(files(&state)?, before);
     }
     Ok(())
 }

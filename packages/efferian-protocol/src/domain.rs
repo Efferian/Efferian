@@ -1,6 +1,10 @@
-use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
-use crate::ProfileId;
+use crate::{
+    AccountId, EditionId, ExecutionId, HistoryId, HubId, NodeId, PrincipalId, ProfileId, RequestId,
+    ToolId, UpstreamId,
+    wire::{strict_enum, strict_struct},
+};
 
 macro_rules! wire_enum {
     ($($definition:tt)*) => {
@@ -30,72 +34,99 @@ wire_enum! {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(tag = "scope_kind", content = "scope_id", rename_all = "snake_case")]
-pub enum GrantScope {
-    Global,
-    Profile(ProfileId),
-}
-
-#[cfg(feature = "openapi")]
-impl utoipa::PartialSchema for GrantScope {
-    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        use crate::wire::schema::{closed_object, string_tag};
-        use utoipa::openapi::schema::OneOfBuilder;
-
-        OneOfBuilder::new()
-            .item(
-                closed_object()
-                    .property("scope_kind", string_tag("global"))
-                    .required("scope_kind"),
-            )
-            .item(
-                closed_object()
-                    .property("scope_kind", string_tag("profile"))
-                    .required("scope_kind")
-                    .property("scope_id", ProfileId::schema())
-                    .required("scope_id"),
-            )
-            .into()
+strict_enum! {
+    tag = "kind",
+    decode = object,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ExchangeEnrollment {
+        New {},
+        Rotate { expected_node_id: NodeId },
     }
 }
 
-#[cfg(feature = "openapi")]
-impl utoipa::ToSchema for GrantScope {}
+wire_enum! {
+    pub enum HubMode {
+        Live => "live",
+        Snapshot => "snapshot",
+        Recovery => "recovery",
+    }
+}
 
-impl GrantScope {
-    pub const fn scope_kind_str(self) -> &'static str {
+impl HubMode {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Global => "global",
-            Self::Profile(_) => "profile",
-        }
-    }
-
-    pub fn scope_id_string(self) -> String {
-        match self {
-            Self::Global => String::new(),
-            Self::Profile(id) => id.to_string(),
+            Self::Live => "live",
+            Self::Snapshot => "snapshot",
+            Self::Recovery => "recovery",
         }
     }
 }
 
-impl<'de> Deserialize<'de> for GrantScope {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "scope_kind", rename_all = "snake_case", deny_unknown_fields)]
-        enum Scope {
-            Global {},
-            Profile { scope_id: ProfileId },
-        }
+impl std::str::FromStr for HubMode {
+    type Err = crate::ValidationError;
 
-        Ok(
-            match crate::wire::deserialize_tagged_object(deserializer, "scope_kind")? {
-                Scope::Global {} => Self::Global,
-                Scope::Profile { scope_id } => Self::Profile(scope_id),
-            },
-        )
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        crate::wire::parse_tag(value).map_err(|_| crate::ValidationError::InvalidField("Hub mode"))
     }
 }
+
+strict_enum! {
+    tag = "kind",
+    decode = object,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Target {
+        Node { node_id: NodeId },
+        Upstream { upstream_id: UpstreamId },
+    }
+}
+
+strict_enum! {
+    tag = "kind",
+    decode = object,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum EditionSelector {
+        Edition { edition_id: EditionId },
+        Follow {},
+    }
+}
+
+wire_enum! {
+    #[derive(PartialOrd, Ord)]
+    pub enum AccessCapability {
+        Discover => "discover",
+        Invoke => "invoke",
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Limit {
+        pub profile_id: ProfileId,
+        pub edition: EditionSelector,
+        pub target: Target,
+        pub capability: AccessCapability,
+    }
+}
+
+strict_enum! {
+    tag = "kind",
+    decode = object,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum GrantEntry {
+        Admin {},
+        Limit { limit: Limit },
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Grant {
+        pub principal_id: PrincipalId,
+        pub entry: GrantEntry,
+    }
+}
+
+pub const MAX_TOKEN_LIMITS: usize = 256;
 
 wire_enum! {
     pub enum DiscoveryMode {
@@ -227,8 +258,27 @@ impl From<TerminalExecutionState> for ExecutionState {
 }
 
 wire_enum! {
-    pub enum OutputDiscardedReason {
+    pub enum OutputLossReason {
         RamCap => "ram_cap",
+        NodeRestarted => "node_restarted",
+    }
+}
+
+wire_enum! {
+    /// Loss recorded by the Hub, including eviction after delivery.
+    pub enum ResultLossReason {
+        RamCap => "ram_cap",
+        NodeRestarted => "node_restarted",
+        StoragePressure => "storage_pressure",
+    }
+}
+
+impl From<OutputLossReason> for ResultLossReason {
+    fn from(value: OutputLossReason) -> Self {
+        match value {
+            OutputLossReason::RamCap => Self::RamCap,
+            OutputLossReason::NodeRestarted => Self::NodeRestarted,
+        }
     }
 }
 
@@ -239,5 +289,86 @@ wire_enum! {
         Profile => "profile",
         Principal => "principal",
         Token => "token",
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct RequestKey {
+        pub origin_history_id: HistoryId,
+        pub caller_principal_id: PrincipalId,
+        pub request_id: RequestId,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct InvokeRequest {
+        pub hub_id: HubId,
+        pub history_id: HistoryId,
+        pub caller_principal_id: PrincipalId,
+        pub request_id: RequestId,
+        pub profile_id: ProfileId,
+        pub edition_id: EditionId,
+        pub public_name: String,
+        pub target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub binding_ref: Option<String>,
+        #[serde(default)]
+        pub arguments: serde_json::Map<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_ms: Option<u64>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ExecutionFact {
+        pub execution_id: ExecutionId,
+        pub request_key: RequestKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_at_accept: Option<PrincipalId>,
+        pub invoke_kind: InvokeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile_id: Option<ProfileId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub edition_id: Option<EditionId>,
+        pub public_name: String,
+        pub tool_id: ToolId,
+        pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
+        pub target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub account_id: Option<AccountId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub credential_version: Option<NonZeroU64> => (value_type = Option<u64>, minimum = 1),
+    }
+}
+
+wire_enum! {
+    pub enum ResultStatus {
+        Available => "available",
+        Expired => "expired",
+        Lost => "lost",
+        None => "none",
+    }
+}
+
+wire_enum! {
+    pub enum ResultAccess {
+        Available => "available",
+        Withheld => "withheld",
+        Expired => "expired",
+        Lost => "lost",
+        None => "none",
+    }
+}
+
+impl InvokeRequest {
+    pub const fn request_key(&self) -> RequestKey {
+        RequestKey {
+            origin_history_id: self.history_id,
+            caller_principal_id: self.caller_principal_id,
+            request_id: self.request_id,
+        }
     }
 }

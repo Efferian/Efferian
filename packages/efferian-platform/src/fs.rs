@@ -387,6 +387,23 @@ fn open_regular_file(path: &Path) -> Result<(File, Metadata), PlatformError> {
     Ok((file, metadata))
 }
 
+fn check_private_metadata(path: &Path, metadata: &Metadata) -> Result<(), PlatformError> {
+    check_owner(path, metadata, current_euid())?;
+    check_mode(
+        path,
+        metadata,
+        |mode| matches!(mode, 0o400 | PRIVATE_FILE_MODE),
+        "expected mode 0400 or 0600",
+    )
+}
+
+fn open_private(path: &Path) -> Result<(File, Metadata), PlatformError> {
+    let path = checked_path(path, false)?;
+    let (file, metadata) = open_linked_file(path, || open_regular_file(path))?;
+    check_private_metadata(path, &metadata)?;
+    Ok((file, metadata))
+}
+
 fn open_linked_file(
     path: &Path,
     mut open: impl FnMut() -> Result<(File, Metadata), PlatformError>,
@@ -470,11 +487,26 @@ fn write_atomic(
     sync_parent(&directory).map_err(|error| PlatformError::io("sync_published_parent", &dir, error))
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn open_sync_parent(parent: &Path) -> Result<File, PlatformError> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent.join("."))
+        .map_err(|error| PlatformError::io("open_parent_directory", parent, error))
+}
+
 /// Operations for private state and operator-managed paths.
 pub struct PrivateFs;
 
 impl PrivateFs {
-    /// Create a private directory and return its canonical path.
+    /// Create a private directory and return its canonical path, syncing each
+    /// newly created entry's parent directory.
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
         let path = checked_path(path, true)?;
         let mut missing = Vec::new();
@@ -485,8 +517,15 @@ impl PrivateFs {
             missing.push(ancestor);
         }
         for directory in missing.into_iter().rev() {
+            let parent = parent_dir(directory);
+            let parent_handle = open_sync_parent(parent)?;
             match mkdir_private(directory) {
-                Ok(()) => restore_owned_directory_mode(directory)?,
+                Ok(()) => {
+                    restore_owned_directory_mode(directory)?;
+                    parent_handle.sync_all().map_err(|error| {
+                        PlatformError::io("sync_parent_directory", parent, error)
+                    })?;
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(PlatformError::io(
@@ -501,19 +540,38 @@ impl PrivateFs {
         Ok(canonical)
     }
 
+    /// Exclusively create a new private directory (mode 0700), failing with
+    /// `AlreadyExists` if the entry already exists, and sync its parent before
+    /// returning its canonical path.
+    pub fn create_exclusive_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
+        let path = checked_path(path, true)?;
+        let parent = parent_dir(path);
+        let parent_handle = open_sync_parent(parent)?;
+        mkdir_private(path)
+            .map_err(|error| PlatformError::io("create_private_directory", path, error))?;
+        restore_owned_directory_mode(path)?;
+        parent_handle
+            .sync_all()
+            .map_err(|error| PlatformError::io("sync_parent_directory", parent, error))?;
+        let (canonical, _) = verified_dir(path)?;
+        Ok(canonical)
+    }
+
     /// Verify an owned, single-link private regular file (mode 0400 or 0600)
     /// without reading its contents, returning its byte length.
     pub fn verify_private_file(path: &Path) -> Result<u64, PlatformError> {
-        let path = checked_path(path, false)?;
-        let (_file, metadata) = open_linked_file(path, || open_regular_file(path))?;
-        check_owner(path, &metadata, current_euid())?;
-        check_mode(
-            path,
-            &metadata,
-            |mode| matches!(mode, 0o400 | PRIVATE_FILE_MODE),
-            "expected mode 0400 or 0600",
-        )?;
+        let (_, metadata) = open_private(path)?;
         Ok(metadata.len())
+    }
+
+    /// Open an owned, single-link private regular file once for streaming reads.
+    /// Reject a concurrent unlink instead of switching to a replacement file.
+    pub fn open_private_file(path: &Path) -> Result<File, PlatformError> {
+        let path = checked_path(path, false)?;
+        let (file, metadata) = open_regular_file(path)?;
+        check_single_link(path, &metadata)?;
+        check_private_metadata(path, &metadata)?;
+        Ok(file)
     }
 
     /// Verify that an owned, single-link private regular file (mode 0400 or 0600)
@@ -534,28 +592,13 @@ impl PrivateFs {
             check_type(path, &metadata, false)?;
             Ok((file, metadata))
         })?;
-        check_owner(path, &metadata, current_euid())?;
-        check_mode(
-            path,
-            &metadata,
-            |mode| matches!(mode, 0o400 | PRIVATE_FILE_MODE),
-            "expected mode 0400 or 0600",
-        )?;
-        Ok(())
+        check_private_metadata(path, &metadata)
     }
 
     /// Read a fixed prefix from an owned, single-link private regular file
     /// (mode 0400 or 0600), returning its full byte length.
     pub fn read_private_file_header(path: &Path, header: &mut [u8]) -> Result<u64, PlatformError> {
-        let path = checked_path(path, false)?;
-        let (mut file, metadata) = open_linked_file(path, || open_regular_file(path))?;
-        check_owner(path, &metadata, current_euid())?;
-        check_mode(
-            path,
-            &metadata,
-            |mode| matches!(mode, 0o400 | PRIVATE_FILE_MODE),
-            "expected mode 0400 or 0600",
-        )?;
+        let (mut file, metadata) = open_private(path)?;
         if metadata.len() < header.len() as u64 {
             return Err(PlatformError::io(
                 "read_private_file_header",
@@ -570,15 +613,7 @@ impl PrivateFs {
 
     /// Read at most `max_bytes` from an owned, single-link file with mode 0400 or 0600.
     pub fn read_private_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlatformError> {
-        let path = checked_path(path, false)?;
-        let (file, metadata) = open_linked_file(path, || open_regular_file(path))?;
-        check_owner(path, &metadata, current_euid())?;
-        check_mode(
-            path,
-            &metadata,
-            |mode| matches!(mode, 0o400 | PRIVATE_FILE_MODE),
-            "expected mode 0400 or 0600",
-        )?;
+        let (file, metadata) = open_private(path)?;
         let too_large = || PlatformError::FileTooLarge {
             path: path.to_path_buf(),
             max_bytes,
@@ -908,6 +943,29 @@ fn wipe_contents(dir: &Path) -> Result<(), PlatformError> {
 mod tests {
     use super::*;
     use crate::test_support::TestDir;
+
+    #[test]
+    fn streaming_reads_keep_the_checked_private_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new()?;
+        let path = dir.path().join("source");
+        let other = dir.path().join("other");
+        PrivateFs::write_private_file_atomic(dir.path(), "source", b"first")?;
+        let mut opened = PrivateFs::open_private_file(&path)?;
+        PrivateFs::write_private_file_atomic(dir.path(), "source", b"second")?;
+        let mut value = String::new();
+        opened.read_to_string(&mut value)?;
+        assert_eq!(value, "first");
+        assert!(opened.write_all(b"no").is_err());
+        std::os::unix::fs::symlink(&path, &other)?;
+        assert!(PrivateFs::open_private_file(&other).is_err());
+        fs::remove_file(&other)?;
+        fs::hard_link(&path, &other)?;
+        assert!(PrivateFs::open_private_file(&path).is_err());
+        fs::remove_file(&other)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o644))?;
+        assert!(PrivateFs::open_private_file(&path).is_err());
+        Ok(())
+    }
 
     #[test]
     fn root_identity_checks_existing_and_planned_directories()

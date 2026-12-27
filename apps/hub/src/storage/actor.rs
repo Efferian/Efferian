@@ -4,14 +4,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use efferian_protocol::{ExecutionId, ExecutionState, HubId};
+use efferian_protocol::{ExecutionId, ExecutionState, HistoryId, HubId, HubMode};
 use rusqlite::{Connection, ErrorCode, Savepoint, Transaction, TransactionBehavior};
 use tokio::sync::{broadcast, oneshot, watch};
 
 use super::events::{RevocationSignal, RevocationWatch, StoredEvent};
 use super::lifecycle::{
     LockedStateDir, OpenedDb, WalCheckpointOutcome, close_writer, database_path,
-    migrate_to_current, truncate_checkpoint,
+    truncate_checkpoint,
 };
 use super::maintenance::{Maintenance, StoragePressure};
 use super::readers::ReadPool;
@@ -40,10 +40,11 @@ type SubscribeReply = oneshot::Sender<Option<watch::Receiver<ExecutionSnapshot>>
 #[derive(Clone)]
 pub struct StorageHandle {
     hub_id: HubId,
+    history_id: HistoryId,
+    hub_mode: HubMode,
     max_page_count: u32,
     pub(super) active_waiters: Arc<AtomicUsize>,
     gc_errors: Arc<AtomicU64>,
-    revocation_epoch: Arc<AtomicU64>,
     mailbox: Arc<Mailbox>,
     readers: Arc<ReadPool>,
     events: broadcast::WeakSender<Arc<StoredEvent>>,
@@ -110,16 +111,25 @@ impl StorageHandle {
         &self.hub_id
     }
 
+    pub fn history_id(&self) -> &HistoryId {
+        &self.history_id
+    }
+
+    pub fn hub_mode(&self) -> HubMode {
+        self.hub_mode
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_work_count(&self) -> usize {
+        self.mailbox.state().work.len()
+    }
+
     pub(super) fn max_page_count(&self) -> u32 {
         self.max_page_count
     }
 
     pub fn gc_error_count(&self) -> u64 {
         self.gc_errors.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn revocation_epoch(&self) -> u64 {
-        self.revocation_epoch.load(Ordering::Acquire)
     }
 
     pub fn subscribe_events(&self) -> Result<broadcast::Receiver<Arc<StoredEvent>>, StorageError> {
@@ -278,16 +288,10 @@ impl StorageHandle {
 
 impl OpenedDb {
     /// Run startup on a blocking worker when calling from an async application.
-    pub fn migrate_and_start_runtime(
-        mut self,
-    ) -> Result<(StorageHandle, StorageRuntime), StorageError> {
-        if self.mode != OpenMode::ServeAutoMigrate {
+    pub fn start_runtime(self) -> Result<(StorageHandle, StorageRuntime), StorageError> {
+        if self.mode != OpenMode::Serve {
             return Err(StorageError::InvalidConfig("runtime requires serve mode"));
         }
-        let found: u32 = self
-            .conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        migrate_to_current(&mut self.conn, found)?;
 
         let readers = ReadPool::open(database_path(&self.lock))?;
         let mailbox = Arc::new(Mailbox {
@@ -299,16 +303,16 @@ impl OpenedDb {
         let (events, _) = broadcast::channel(EVENTS_CAPACITY);
         let (revocations, _) = broadcast::channel(REVOCATIONS_CAPACITY);
         let (stopped_tx, stopped_rx) = watch::channel(false);
-        let waiters = restore_waiters(&self.conn)?;
+        let waiters = restore_waiters(&self.conn, self.history_id)?;
         let active_waiters = Arc::new(AtomicUsize::new(waiters.len()));
         let gc_errors = Arc::new(AtomicU64::new(0));
-        let revocation_epoch = Arc::new(AtomicU64::new(0));
         let handle = StorageHandle {
             hub_id: self.hub_id,
+            history_id: self.history_id,
+            hub_mode: self.hub_mode,
             max_page_count: self.config.max_page_count,
             active_waiters: Arc::clone(&active_waiters),
             gc_errors: Arc::clone(&gc_errors),
-            revocation_epoch: Arc::clone(&revocation_epoch),
             mailbox: Arc::clone(&mailbox),
             readers: Arc::clone(&readers),
             events: events.downgrade(),
@@ -320,7 +324,6 @@ impl OpenedDb {
             maintenance: Maintenance::new(&self, gc_errors)?,
             events,
             revocations,
-            revocation_epoch,
         };
         let writer_mailbox = Arc::clone(&mailbox);
         let writer_readers = Arc::clone(&readers);
@@ -385,7 +388,6 @@ struct DbActor {
     maintenance: Maintenance,
     events: broadcast::Sender<Arc<StoredEvent>>,
     revocations: broadcast::Sender<Arc<RevocationSignal>>,
-    revocation_epoch: Arc<AtomicU64>,
 }
 
 impl DbActor {
@@ -433,21 +435,8 @@ impl DbActor {
         let appended = effects.events.len();
         let wrote_result_blob = effects.wrote_result_blob;
         let committed = matches!(outcome, BatchOutcome::Committed);
-        let mut reply_outcome = outcome;
         let result = match (outcome, fatal_commit) {
-            (BatchOutcome::Committed, _) => {
-                let (follow_ups, hook_panicked) = self.publish(effects);
-                let follow_up = self.run_follow_ups(db, follow_ups).inspect_err(|_| {
-                    reply_outcome = BatchOutcome::Unknown;
-                });
-                follow_up.and_then(|()| {
-                    if hook_panicked {
-                        Err(StorageError::ActorStopped)
-                    } else {
-                        Ok(())
-                    }
-                })
-            }
+            (BatchOutcome::Committed, _) => self.publish(effects),
             (_, Some(error)) => Err(error),
             _ if db.conn.is_autocommit() => Ok(()),
             _ => db
@@ -456,7 +445,7 @@ impl DbActor {
                 .map_err(StorageError::from),
         };
         for command in commands {
-            command.reply(reply_outcome);
+            command.reply(outcome);
         }
         result?;
         if !db.conn.is_autocommit() {
@@ -475,57 +464,7 @@ impl DbActor {
         Ok(committed)
     }
 
-    fn run_follow_ups(
-        &mut self,
-        db: &OpenedDb,
-        mut commands: Vec<Box<dyn Command>>,
-    ) -> Result<(), StorageError> {
-        // Continuations are already accepted obligations. Never enqueue them
-        // behind an external request or drop them when ingress is full.
-        let mut hook_panicked = false;
-        while !commands.is_empty() {
-            let mut effects = Effects::default();
-            let mut probe = PressureProbe {
-                cached: self.maintenance.level(),
-                changed: false,
-            };
-            let (outcome, error) =
-                run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
-            if !matches!(outcome, BatchOutcome::Committed) {
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                if !db.conn.is_autocommit() {
-                    db.conn.execute_batch("ROLLBACK")?;
-                }
-                return Err(StorageError::InvalidDatabase(
-                    "post-commit continuation could not be persisted",
-                ));
-            }
-            let wrote_result_blob = effects.wrote_result_blob;
-            let appended = effects.events.len();
-            let (next_commands, panicked) = self.publish(effects);
-            hook_panicked |= panicked;
-            self.maintenance.after_write(
-                db,
-                true,
-                0,
-                wrote_result_blob,
-                appended,
-                probe.changed,
-            )?;
-            commands = next_commands;
-        }
-        if hook_panicked {
-            return Err(StorageError::ActorStopped);
-        }
-        Ok(())
-    }
-
-    fn publish(&mut self, effects: Effects) -> (Vec<Box<dyn Command>>, bool) {
-        if !effects.revocations.is_empty() {
-            self.revocation_epoch.fetch_add(1, Ordering::Release);
-        }
+    fn publish(&mut self, effects: Effects) -> Result<(), StorageError> {
         for signal in effects.revocations {
             let _ = self.revocations.send(Arc::new(signal));
         }
@@ -545,16 +484,15 @@ impl DbActor {
         for event in effects.events {
             let _ = self.events.send(Arc::new(event));
         }
-        let mut follow_ups = Vec::<Box<dyn Command>>::new();
-        let mut panicked = false;
+        // A failed post-commit hook cannot roll back the committed batch or
+        // suppress a sibling's effect. Stop the writer once all hooks ran.
+        let mut result = Ok(());
         for hook in effects.hooks {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
-                Ok(Some(write)) => follow_ups.push(Box::new(write)),
-                Ok(None) => {}
-                Err(_) => panicked = true,
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+                result = Err(StorageError::ActorStopped);
             }
         }
-        (follow_ups, panicked)
+        result
     }
 }
 
@@ -599,6 +537,8 @@ fn run_command(
         savepoint: tx.savepoint().map_err(|_| ())?,
         config: &db.config,
         hub_id: db.hub_id,
+        history_id: db.history_id,
+        hub_mode: db.hub_mode,
         now_ms: db.clock.wall_now_ms(),
         effects: Effects::default(),
         batch_waiters: &effects.registered,
@@ -615,12 +555,14 @@ fn run_command(
     if tx.is_autocommit() { Err(()) } else { Ok(()) }
 }
 
-fn restore_waiters(conn: &Connection) -> Result<Waiters, StorageError> {
-    let mut stmt = conn.prepare(
-        "SELECT execution_id, state, finished_at_ms
-         FROM executions WHERE state IN ('accepted', 'running')",
-    )?;
-    let rows = stmt.query_map([], |row| {
+// Most rows share one origin. Scan only active executions at startup.
+pub(super) const RESTORE_WAITERS: &str = "SELECT execution_id, state, finished_at_ms
+     FROM executions INDEXED BY idx_executions_active_deadline
+     WHERE origin_history_id = ?1 AND state IN ('accepted', 'running')";
+
+fn restore_waiters(conn: &Connection, history_id: HistoryId) -> Result<Waiters, StorageError> {
+    let mut stmt = conn.prepare(RESTORE_WAITERS)?;
+    let rows = stmt.query_map([history_id.to_string()], |row| {
         let state = if row.get_ref(1)?.as_str()? == "accepted" {
             ExecutionState::Accepted
         } else {
@@ -651,7 +593,7 @@ struct Effects {
     registered: Waiters,
     updated: Vec<(ExecutionId, ExecutionSnapshot)>,
     finished: Vec<(ExecutionId, ExecutionSnapshot)>,
-    hooks: Vec<Box<dyn FnOnce() -> Option<FollowUpWrite> + Send>>,
+    hooks: Vec<Box<dyn FnOnce() + Send>>,
     wrote_result_blob: bool,
 }
 
@@ -675,7 +617,9 @@ struct PressureProbe {
 pub(crate) struct WriteTx<'a> {
     savepoint: Savepoint<'a>,
     pub(super) config: &'a StorageConfig,
-    pub(super) hub_id: HubId,
+    pub(crate) hub_id: HubId,
+    pub(crate) history_id: HistoryId,
+    pub(crate) hub_mode: HubMode,
     now_ms: i64,
     effects: Effects,
     batch_waiters: &'a Waiters,
@@ -701,6 +645,10 @@ impl WriteTx<'_> {
 
     pub(crate) fn conn(&self) -> &Connection {
         &self.savepoint
+    }
+
+    pub(super) fn savepoint(&mut self) -> rusqlite::Result<Savepoint<'_>> {
+        self.savepoint.savepoint()
     }
 
     pub(crate) fn now_ms(&self) -> i64 {
@@ -764,17 +712,6 @@ impl WriteTx<'_> {
 
     /// Runs on the writer thread after event publication and must return promptly.
     pub(crate) fn on_commit(&mut self, hook: impl FnOnce() + Send + 'static) {
-        self.on_commit_follow_up(move || {
-            hook();
-            None
-        });
-    }
-
-    /// Run a nonblocking effect, optionally returning a writer-local continuation.
-    pub(crate) fn on_commit_follow_up(
-        &mut self,
-        hook: impl FnOnce() -> Option<FollowUpWrite> + Send + 'static,
-    ) {
         self.effects.hooks.push(Box::new(hook));
     }
 }
@@ -840,10 +777,6 @@ pub(crate) enum PriorityKind {
     DisablePrincipal,
     RevokeNode,
     RevokeGrant,
-    DisableUpstream,
-    DisableTool,
-    DisableProfile,
-    DisableEdition,
     CancelExecution,
 }
 
@@ -863,30 +796,6 @@ enum CommandResult {
 trait Command: Send {
     fn run(&mut self, tx: &mut WriteTx<'_>) -> CommandResult;
     fn reply(self: Box<Self>, outcome: BatchOutcome);
-}
-
-type Continuation = Box<dyn FnOnce(&mut WriteTx<'_>) -> Result<(), StorageError> + Send>;
-
-/// A metadata write required by an effect that ran after a durable commit.
-pub(crate) struct FollowUpWrite(Option<Continuation>);
-
-impl FollowUpWrite {
-    pub(crate) fn new(
-        write: impl FnOnce(&mut WriteTx<'_>) -> Result<(), StorageError> + Send + 'static,
-    ) -> Self {
-        Self(Some(Box::new(write)))
-    }
-}
-
-impl Command for FollowUpWrite {
-    fn run(&mut self, tx: &mut WriteTx<'_>) -> CommandResult {
-        match self.0.take().map(|write| write(tx)) {
-            Some(Ok(())) => CommandResult::Success,
-            Some(Err(_)) | None => CommandResult::FatalError,
-        }
-    }
-
-    fn reply(self: Box<Self>, _outcome: BatchOutcome) {}
 }
 
 struct Operation<T, E, F> {

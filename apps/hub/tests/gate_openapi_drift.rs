@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -18,11 +18,11 @@ fn generated_openapi_matches_the_committed_contract() -> TestResult {
 }
 
 #[test]
-fn openapi_covers_the_complete_v1_surface() -> TestResult {
+fn openapi_covers_only_the_enabled_contract() -> TestResult {
     let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
     assert_eq!(doc["openapi"], "3.1.0");
     let paths = doc["paths"].as_object().ok_or("OpenAPI paths missing")?;
-    assert_eq!(paths.len(), 48);
+    assert_eq!(paths.len(), 20);
     let mut operations = BTreeSet::new();
     let mut operation_ids = BTreeSet::new();
     for (path, item) in paths {
@@ -30,6 +30,7 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
         for (method, operation) in item {
             if METHODS.contains(&method.as_str()) {
                 operations.insert(format!("{method} {path}"));
+                check_admission(method, path, operation)?;
                 let id = operation["operationId"]
                     .as_str()
                     .ok_or("missing operation ID")?;
@@ -54,7 +55,6 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
                 );
                 if let Some(schema) =
                     operation.pointer("/requestBody/content/application~1json/schema")
-                    && path != "/v1/enrollment/exchange"
                 {
                     assert!(
                         closed_input(schema, &doc, &mut BTreeSet::new()),
@@ -65,7 +65,7 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
         }
     }
     let expected: BTreeSet<_> = OPERATIONS.lines().map(str::to_owned).collect();
-    assert_eq!(operations.len(), 62);
+    assert_eq!(operations.len(), 24);
     assert_eq!(operations, expected);
     assert_schema_references(&doc, &doc);
 
@@ -76,23 +76,15 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
             &["101", "400", "426", "429", "503"][..],
         ),
         (
-            "/v1/profiles/{slug}/invoke",
+            "/v1/enrollment/exchange",
             "post",
-            &["200", "202", "409", "410", "429", "503"],
+            &["200", "400", "409", "503"],
         ),
-        (
-            "/v1/tools/{slug}/test",
-            "post",
-            &["200", "202", "409", "410", "429", "503"],
-        ),
-        ("/v1/executions/{id}/cancel", "post", &["200", "202"]),
+        ("/v1/principals", "get", &["200", "410"]),
+        ("/v1/tokens", "get", &["200", "410"]),
+        ("/v1/nodes", "get", &["200", "410"]),
         ("/v1/events", "get", &["200", "410"]),
         ("/v1/events/stream", "get", &["200", "410", "429"]),
-        (
-            "/v1/upstreams/{slug}/discover",
-            "post",
-            &["200", "409", "502", "504"],
-        ),
     ] {
         for status in statuses {
             let response = &paths[path][method]["responses"][status];
@@ -124,8 +116,9 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
             .ok_or("missing resynchronization description")?;
         for part in [
             "resync_required",
-            "extensions.oldest_available_seq",
-            "extensions.latest_seq",
+            "extensions",
+            "oldest_available_seq",
+            "latest_seq",
         ] {
             assert!(description.contains(part), "{path}: missing {part}");
         }
@@ -143,29 +136,18 @@ fn openapi_covers_the_complete_v1_surface() -> TestResult {
             "#/components/schemas/EventKind"
         );
     }
-    for path in ["/v1/profiles/{slug}/invoke", "/v1/tools/{slug}/test"] {
-        let description = paths[path]["post"]["responses"]["400"]["description"]
-            .as_str()
-            .ok_or("missing target selection description")?;
-        assert!(description.contains("ambiguous_target"));
-        assert!(description.contains("extensions.available_targets"));
-    }
     Ok(())
 }
 
 #[test]
-fn openapi_preserves_page_items_and_execution_response_types() -> TestResult {
+fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
     let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
     let paths = &doc["paths"];
     let schemas = &doc["components"]["schemas"];
     for (resource, item) in [
-        ("accounts", "AccountMetadata"),
-        ("account-bindings", "AccountBindingMetadata"),
-        ("executions", "ExecutionMetadata"),
-        ("profiles", "ProfileSummary"),
-        ("profiles/{slug}/tools", "DiscoveredProfileTool"),
-        ("tools", "ToolSummary"),
-        ("upstreams", "UpstreamSummary"),
+        ("principals", "Principal"),
+        ("tokens", "TokenMetadata"),
+        ("nodes", "NodeSummary"),
     ] {
         let path = format!("/v1/{resource}");
         let page = format!("Page_{item}");
@@ -181,10 +163,8 @@ fn openapi_preserves_page_items_and_execution_response_types() -> TestResult {
             properties["items"]["items"]["$ref"],
             format!("#/components/schemas/{item}")
         );
-        assert_eq!(
-            properties["next_cursor"]["type"],
-            serde_json::json!(["string", "null"])
-        );
+        assert_eq!(properties["next_cursor"]["type"], json!(["string", "null"]));
+        check_cursor(&properties["next_cursor"]);
         let params = op["parameters"].as_array().ok_or("parameters missing")?;
         let limit = params
             .iter()
@@ -198,75 +178,61 @@ fn openapi_preserves_page_items_and_execution_response_types() -> TestResult {
         );
     }
 
-    assert!(schemas["ExecutionEventPayload"].is_object());
+    for name in ["MintToken", "CurrentTokenScope", "TokenMetadata"] {
+        let properties = &schemas[name]["properties"];
+        assert_eq!(
+            properties["limits"]["maxItems"],
+            efferian_protocol::MAX_TOKEN_LIMITS,
+            "{name}"
+        );
+        assert!(properties.get("allowed_profiles").is_none(), "{name}");
+        assert!(properties.get("allowed_nodes").is_none(), "{name}");
+    }
+
+    let required = |schema: &Value, field: &str| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|name| name == field))
+    };
+    let info = &schemas["HubInfo"];
+    for field in ["hub_id", "history_id", "contract_version", "version"] {
+        assert!(required(info, field), "missing HubInfo.{field}");
+    }
+    assert!(info["properties"].get("mode").is_none());
+    assert_eq!(info["properties"]["contract_version"]["enum"], json!([2]));
+    assert!(required(
+        &schemas["ExecutionEventPayload"],
+        "origin_history_id"
+    ));
     let envelope_variants = schemas["EventEnvelope"]["oneOf"]
         .as_array()
         .ok_or("EventEnvelope.oneOf missing")?;
+    for variant in envelope_variants {
+        assert!(required(variant, "history_id"));
+        assert!(!required(variant, "revision"));
+    }
     for variant in &envelope_variants[..4] {
         assert_eq!(
             variant["properties"]["payload"]["$ref"],
             "#/components/schemas/ExecutionEventPayload"
         );
     }
-    for (name, schema) in schemas.as_object().ok_or("components.schemas missing")? {
-        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for (field, field_schema) in properties {
-                if field == "version" || field.ends_with("_version") {
-                    let is_integer = field_schema["type"] == "integer"
-                        || field_schema["type"]
-                            .as_array()
-                            .is_some_and(|types| types.iter().any(|t| t == "integer"));
-                    if is_integer {
-                        let expected_min =
-                            if name == "ProfileSummary" && field == "published_version" {
-                                0
-                            } else {
-                                1
-                            };
-                        assert_eq!(
-                            field_schema["minimum"], expected_min,
-                            "unexpected minimum on {name}.{field}: {field_schema}"
-                        );
-                    }
-                }
-            }
-        }
+    let frame = schemas["EventStreamFrame"]["oneOf"]
+        .as_array()
+        .and_then(|variants| variants.iter().find(|schema| required(schema, "event")))
+        .ok_or("missing event stream frame")?;
+    assert!(required(frame, "next_cursor"));
+    check_cursor(&frame["properties"]["next_cursor"]);
+    let events = &schemas["EventsPage"];
+    assert!(required(events, "access_revision"));
+    for field in ["next_cursor", "head_cursor"] {
+        assert!(required(events, field));
+        let schema = &events["properties"][field];
+        assert_eq!(schema["type"], "string");
+        check_cursor(schema);
     }
-
-    for (path, method, status, schema) in [
-        ("/v1/tools/{slug}/test", "post", "200", "ExecutionDetail"),
-        ("/v1/tools/{slug}/test", "post", "202", "ExecutionMetadata"),
-        (
-            "/v1/profiles/{slug}/invoke",
-            "post",
-            "200",
-            "ExecutionDetail",
-        ),
-        (
-            "/v1/profiles/{slug}/invoke",
-            "post",
-            "202",
-            "ExecutionMetadata",
-        ),
-        ("/v1/executions/{id}", "get", "200", "ExecutionDetail"),
-        (
-            "/v1/executions/{id}/cancel",
-            "post",
-            "200",
-            "ExecutionMetadata",
-        ),
-        (
-            "/v1/executions/{id}/cancel",
-            "post",
-            "202",
-            "ExecutionMetadata",
-        ),
-    ] {
-        assert_eq!(
-            paths[path][method]["responses"][status]["content"]["application/json"]["schema"]["$ref"],
-            format!("#/components/schemas/{schema}")
-        );
-    }
+    assert!(events["properties"].get("next_seq").is_none());
+    assert_eq!(events["properties"]["access_revision"]["type"], "integer");
     Ok(())
 }
 
@@ -314,10 +280,7 @@ fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> 
             return false;
         }
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for (name, prop) in properties {
-                if matches!(name.as_str(), "arguments" | "input_schema") {
-                    continue;
-                }
+            for prop in properties.values() {
                 if !closed_input(prop, doc, visited) {
                     return false;
                 }
@@ -370,9 +333,6 @@ post /v1/principals/{id}/enable
 get /v1/tokens
 post /v1/tokens
 post /v1/tokens/{id}/revoke
-get /v1/grants
-put /v1/grants
-delete /v1/grants/{id}
 post /v1/enrollment/tokens
 post /v1/nodes/{id}/reenroll-tokens
 post /v1/enrollment/exchange
@@ -381,40 +341,157 @@ get /v1/nodes/{id}
 post /v1/nodes/{id}/revoke
 delete /v1/nodes/{id}
 get /v1/bridge/connect
-get /v1/upstreams
-get /v1/upstreams/{slug}
-put /v1/upstreams/{slug}
-delete /v1/upstreams/{slug}
-post /v1/upstreams/{slug}/disable
-post /v1/upstreams/{slug}/enable
-post /v1/upstreams/{slug}/discover
-get /v1/accounts
-get /v1/accounts/{slug}
-put /v1/accounts/{slug}
-delete /v1/accounts/{slug}
-get /v1/account-bindings
-put /v1/account-bindings/{principal_id_or_me}/{upstream_slug}
-delete /v1/account-bindings/{principal_id_or_me}/{upstream_slug}
-get /v1/tools
-get /v1/tools/{slug}
-put /v1/tools/{slug}
-delete /v1/tools/{slug}
-post /v1/tools/{slug}/test
-post /v1/tools/{slug}/disable
-post /v1/tools/{slug}/enable
-get /v1/profiles
-get /v1/profiles/{slug}
-put /v1/profiles/{slug}
-delete /v1/profiles/{slug}
-post /v1/profiles/{slug}/publish
-post /v1/profiles/{slug}/disable
-post /v1/profiles/{slug}/enable
-post /v1/profiles/{slug}/versions/{version}/disable
-get /v1/profiles/{slug}/tools
-get /v1/profiles/{slug}/tools/{public_name}
-post /v1/profiles/{slug}/invoke
-get /v1/executions
-get /v1/executions/{id}
-post /v1/executions/{id}/cancel
 get /v1/events
 get /v1/events/stream";
+
+fn check_cursor(schema: &Value) {
+    assert_eq!(schema["maxLength"], 512);
+    assert_eq!(schema["pattern"], "^cur2_[A-Za-z0-9_-]{1,507}$");
+}
+
+fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
+    let bridge = path == "/v1/bridge/connect";
+    let public = matches!(path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
+    let pins = method != "get" || bridge;
+    let params = operation["parameters"]
+        .as_array()
+        .ok_or("parameters missing")?;
+    for (name, required, expected_schema) in [
+        (
+            "X-Efferian-Contract",
+            !public,
+            json!({"type":"integer", "enum":[2]}),
+        ),
+        (
+            "X-Efferian-Hub",
+            pins,
+            json!({"$ref":"#/components/schemas/HubId"}),
+        ),
+        (
+            "X-Efferian-History",
+            pins,
+            json!({"$ref":"#/components/schemas/HistoryId"}),
+        ),
+    ] {
+        let mut headers = params
+            .iter()
+            .filter(|p| p["name"] == name && p["in"] == "header");
+        let header = headers.next().ok_or("contract header missing")?;
+        assert!(
+            headers.next().is_none(),
+            "{method} {path}: duplicate {name}"
+        );
+        assert_eq!(header["required"], required, "{method} {path}: {name}");
+        assert_eq!(header["schema"], expected_schema, "{method} {path}: {name}");
+    }
+    let responses = &operation["responses"];
+    for (status, code) in [
+        ("400", "invalid_input"),
+        ("409", "hub_identity_mismatch"),
+        ("409", "history_changed"),
+        ("426", "incompatible_contract"),
+        ("426", "extensions.expected_contract_version"),
+    ] {
+        let response = &responses[status];
+        assert!(
+            response["description"]
+                .as_str()
+                .is_some_and(|desc| desc.contains(code)),
+            "{method} {path}: missing {status} {code}"
+        );
+        assert_eq!(
+            response["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/ProblemDetails"
+        );
+    }
+    let upgrade = &responses["426"];
+    assert_eq!(
+        upgrade["headers"]["Connection"]["schema"]["enum"],
+        json!(["Upgrade"])
+    );
+    let allowed = &upgrade["headers"]["Upgrade"]["schema"]["enum"];
+    if bridge {
+        assert_eq!(allowed, &json!(["efferian-v2", "websocket"]));
+        assert!(upgrade["headers"]["Sec-WebSocket-Version"].is_object());
+        assert!(
+            upgrade["description"]
+                .as_str()
+                .is_some_and(|desc| desc.contains("invalid_input"))
+        );
+    } else {
+        assert_eq!(allowed, &json!(["efferian-v2"]));
+        assert!(upgrade["headers"].get("Sec-WebSocket-Version").is_none());
+    }
+    let live_only = pins && !matches!(path, "/v1/tokens" | "/v1/tokens/{id}/revoke");
+    assert_eq!(
+        responses["503"]["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("admission_closed")),
+        live_only,
+        "{method} {path}: recovery admission"
+    );
+    if method == "get"
+        && matches!(
+            path,
+            "/v1/events" | "/v1/events/stream" | "/v1/principals" | "/v1/tokens" | "/v1/nodes"
+        )
+    {
+        let key = if path.starts_with("/v1/events") {
+            "after"
+        } else {
+            "cursor"
+        };
+        let cursor = params
+            .iter()
+            .find(|p| p["name"] == key && p["in"] == "query")
+            .ok_or("missing cursor")?;
+        assert_eq!(cursor["required"], false);
+        assert_eq!(cursor["schema"]["type"], "string");
+        check_cursor(&cursor["schema"]);
+        assert!(
+            responses["410"]["description"]
+                .as_str()
+                .is_some_and(|desc| desc.contains("resync_required"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn exchange_requires_the_exact_enrollment_intent() -> TestResult {
+    let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
+    let op = &doc["paths"]["/v1/enrollment/exchange"]["post"];
+    let body = &op["requestBody"];
+    assert_eq!(body["required"], true);
+    assert!(op["security"][0]["enrollment_bearer"].is_array());
+    assert!(
+        op["responses"]["409"]["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("enrollment_target_mismatch"))
+    );
+    let schema = &body["content"]["application/json"]["schema"]["$ref"];
+    assert_eq!(schema, "#/components/schemas/ExchangeEnrollment");
+    let validator = jsonschema::validator_for(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": schema,
+        "components": doc["components"],
+    }))
+    .map_err(|error| error.to_string())?;
+    let node_id = efferian_protocol::NodeId::new();
+    assert!(validator.is_valid(&json!({"kind":"new"})));
+    assert!(validator.is_valid(&json!({"kind":"rotate","expected_node_id":node_id})));
+    for invalid in [
+        json!({}),
+        json!([]),
+        json!({"kind":"new","expected_node_id":node_id}),
+        json!({"kind":"rotate"}),
+        json!({"kind":"rotate","expected_node_id":"invalid"}),
+        json!({"kind":"rotate","expected_node_id":node_id,"extra":false}),
+    ] {
+        assert!(
+            !validator.is_valid(&invalid),
+            "unexpected valid exchange: {invalid}"
+        );
+    }
+    Ok(())
+}

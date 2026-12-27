@@ -1,5 +1,7 @@
 //! HTTP transport for Hub upstreams with URL and connection-time address checks.
 
+pub(crate) mod bounded_http;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,10 +13,11 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Body, Client, ClientBuilder, Response};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IDLE_PER_HOST: usize = 32;
 
 #[derive(Clone)]
-pub struct EgressClient {
+struct EgressClient {
     client: Client,
     policy: Arc<EgressPolicy>,
 }
@@ -34,7 +37,7 @@ pub enum EgressError {
 }
 
 impl EgressClient {
-    pub fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
+    fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             return Err(EgressError::MissingTlsProvider);
         }
@@ -45,24 +48,9 @@ impl EgressClient {
         Ok(Self { client, policy })
     }
 
-    pub fn policy(&self) -> &EgressPolicy {
-        &self.policy
-    }
-
-    pub(crate) fn for_upstream_generation(&self) -> Result<Self, EgressError> {
-        let policy = Arc::clone(&self.policy);
-        let client = client_builder(Arc::clone(&policy), Arc::new(SystemResolver))
-            // A generation owns its connection pool. Keep one reusable idle
-            // socket without multiplying the shared per-host idle budget.
-            .pool_max_idle_per_host(1)
-            .build()
-            .map_err(EgressError::Build)?;
-        Ok(Self { client, policy })
-    }
-
     /// Send to an upstream selected by URL. The URL supplies the HTTP authority
     /// and the TLS identity for the same connection.
-    pub async fn send(
+    async fn send(
         &self,
         method: Method,
         raw_url: &str,
@@ -95,6 +83,7 @@ fn client_builder(policy: Arc<EgressPolicy>, resolver: Arc<dyn Resolve>) -> Clie
         .no_deflate()
         .no_zstd()
         .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
         .dns_resolver(Arc::new(ValidatingDnsResolver { policy, resolver }))
 }

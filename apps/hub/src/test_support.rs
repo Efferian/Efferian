@@ -2,49 +2,33 @@ use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::storage::StorageHandle;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
-use efferian_protocol::{HubId, NodeId, PrincipalId};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HubId, NodeId,
+    PrincipalId,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::convert::Infallible;
+use tokio::sync::oneshot;
 use tower_service::Service;
 
 use crate::config::Config;
-use crate::egress::EgressClient;
 use crate::http::{self, AppState};
 use crate::node_bridge::{BridgeCloseReason, NodeDispatcher, NodeLiveStatus, ReadyNode};
 use crate::operations;
 use crate::storage::{
     OpenMode, ShutdownReport, StorageClock, StorageError, StorageRuntime, WriteTxError, id,
 };
-use crate::upstream_dispatch::{OfflineUpstreamDispatcher, UpstreamDispatcher};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-/// Pauses one operation at a precise boundary until its test releases it.
-#[derive(Debug, Default)]
-pub(crate) struct TestPause(Mutex<Option<Arc<tokio::sync::Barrier>>>);
-
-impl TestPause {
-    pub fn arm(&self) -> Arc<tokio::sync::Barrier> {
-        let gate = Arc::new(tokio::sync::Barrier::new(2));
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
-        gate
-    }
-
-    pub async fn wait_if_armed(&self) {
-        let gate = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
-    }
-}
 
 pub(crate) struct TestDir(pub PathBuf);
 
@@ -69,26 +53,17 @@ impl Drop for TestDir {
 
 pub(crate) struct ManualClock {
     wall_ms: AtomicI64,
-    monotonic_ms: AtomicU64,
 }
 
 impl ManualClock {
     pub fn new(ms: i64) -> Self {
         Self {
             wall_ms: AtomicI64::new(ms),
-            monotonic_ms: AtomicU64::new(0),
         }
     }
 
     pub fn set(&self, ms: i64) {
         self.wall_ms.store(ms, Ordering::SeqCst);
-    }
-
-    pub fn set_monotonic(&self, time: Duration) {
-        self.monotonic_ms.store(
-            u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
-            Ordering::SeqCst,
-        );
     }
 }
 
@@ -98,9 +73,7 @@ impl StorageClock for ManualClock {
     }
 
     fn monotonic_now(&self) -> Result<Duration, StorageError> {
-        Ok(Duration::from_millis(
-            self.monotonic_ms.load(Ordering::SeqCst),
-        ))
+        Ok(Duration::ZERO)
     }
 }
 
@@ -187,20 +160,40 @@ impl NodeDispatcher for RecordingBridge {
 }
 
 pub(crate) async fn send_json(
+    state: &AppState,
     router: &Router,
     method: Method,
     uri: &str,
     token: &str,
     body: Option<Value>,
 ) -> TestResult<(StatusCode, Value)> {
+    let bytes = body.as_ref().map(serde_json::to_vec).transpose()?;
+    send_bytes(state, router, method, uri, token, bytes).await
+}
+
+async fn send_bytes(
+    state: &AppState,
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<Vec<u8>>,
+) -> TestResult<(StatusCode, Value)> {
+    let pinned = !matches!(method, Method::GET | Method::HEAD) || uri == "/v1/bridge/connect";
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header("host", "localhost:8080")
+        .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION)
         .header("authorization", format!("Bearer {token}"));
+    if pinned {
+        req = req
+            .header(HEADER_HUB_ID, state.storage.hub_id().to_string())
+            .header(HEADER_HISTORY_ID, state.storage.history_id().to_string());
+    }
     let body = if let Some(json) = body {
         req = req.header("content-type", "application/json");
-        Body::from(serde_json::to_vec(&json)?)
+        Body::from(json)
     } else {
         Body::empty()
     };
@@ -228,37 +221,6 @@ pub(crate) struct TestHub {
 
 impl TestHub {
     pub async fn start(prefix: &str, config: Config, start_ms: i64) -> TestResult<Self> {
-        Self::start_with_dispatchers(
-            prefix,
-            config,
-            start_ms,
-            None,
-            Arc::new(OfflineUpstreamDispatcher),
-        )
-        .await
-    }
-
-    pub async fn start_with_dispatchers(
-        prefix: &str,
-        config: Config,
-        start_ms: i64,
-        node: Option<Arc<dyn NodeDispatcher>>,
-        upstream: Arc<dyn UpstreamDispatcher>,
-    ) -> TestResult<Self> {
-        Self::start_inner(prefix, config, start_ms, node, Some(upstream)).await
-    }
-
-    pub async fn start_live(prefix: &str, config: Config, start_ms: i64) -> TestResult<Self> {
-        Self::start_inner(prefix, config, start_ms, None, None).await
-    }
-
-    async fn start_inner(
-        prefix: &str,
-        config: Config,
-        start_ms: i64,
-        node: Option<Arc<dyn NodeDispatcher>>,
-        upstream: Option<Arc<dyn UpstreamDispatcher>>,
-    ) -> TestResult<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = TestDir::new(prefix)?;
         let state_dir = dir.join("state");
@@ -269,11 +231,11 @@ impl TestHub {
         let clock = Arc::new(ManualClock::new(start_ms));
         let (opened, vault) = operations::open_existing(
             &state_dir,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             &storage_config,
             Arc::clone(&clock) as Arc<dyn StorageClock>,
         )?;
-        let (storage, runtime) = opened.migrate_and_start_runtime()?;
+        let (storage, runtime) = opened.start_runtime()?;
         let admin_id = storage
             .read_snapshot(|conn| {
                 conn.query_row(
@@ -285,18 +247,13 @@ impl TestHub {
             })
             .await?;
         let bridge = Arc::new(RecordingBridge::new(state_dir.join("hub.sqlite3")));
-        let egress = EgressClient::new(config.egress_policy()?)?;
-        let mut state = AppState::new(
+        let state = AppState::new(
             storage,
             vault,
             Arc::clone(&clock) as Arc<dyn StorageClock>,
             Arc::new(config),
-            node.unwrap_or_else(|| Arc::clone(&bridge) as Arc<dyn NodeDispatcher>),
-            egress,
+            Arc::clone(&bridge) as Arc<dyn NodeDispatcher>,
         );
-        if let Some(upstream) = upstream {
-            state.upstream = upstream;
-        }
         let router = http::router(state.clone(), 8080)?;
         Ok(Self {
             router,
@@ -317,7 +274,17 @@ impl TestHub {
         token: &str,
         json: Option<Value>,
     ) -> TestResult<(StatusCode, Value)> {
-        send_json(&self.router, method, uri, token, json).await
+        send_json(&self.state, &self.router, method, uri, token, json).await
+    }
+
+    pub async fn request_bytes(
+        &self,
+        method: Method,
+        uri: &str,
+        token: &str,
+        json: Vec<u8>,
+    ) -> TestResult<(StatusCode, Value)> {
+        send_bytes(&self.state, &self.router, method, uri, token, Some(json)).await
     }
 
     pub async fn request_admin(
@@ -349,4 +316,34 @@ impl TestHub {
         let report = self.runtime.shutdown().await;
         assert!(matches!(report, ShutdownReport::Complete), "{report:?}");
     }
+}
+
+pub(crate) async fn pause_writer(
+    handle: &StorageHandle,
+) -> TestResult<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let (ready, started) = oneshot::channel();
+    let (release, blocked) = oneshot::channel();
+    let handle = handle.clone();
+    let task = tokio::spawn(async move {
+        let result = handle
+            .execute_work(0, move |_| {
+                let _ = ready.send(());
+                let _ = blocked.blocking_recv();
+                Ok::<_, WriteTxError<Infallible>>(())
+            })
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+    });
+    tokio::time::timeout(Duration::from_secs(10), started).await??;
+    Ok((release, task))
+}
+
+pub(crate) async fn wait_for_queue(handle: &StorageHandle, n: usize) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while handle.queued_work_count() < n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
 }

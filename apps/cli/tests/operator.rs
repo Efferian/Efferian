@@ -1,3 +1,5 @@
+#[path = "operator/history.rs"]
+mod history;
 mod support;
 
 use std::{
@@ -11,13 +13,13 @@ use std::{
 
 use efferian_platform::{FileLock, PrivateFs};
 use efferian_protocol::{
-    AccountId, EnrollmentId, HubId, NodeId, PrincipalId, PrincipalKind, ProblemDetails, ProfileId,
-    TokenId, TraceId, UpstreamId,
+    EnrollmentId, HubId, NodeId, PageCursor, PrincipalId, PrincipalKind, ProblemDetails, TokenId,
+    TraceId, page_scope_digest,
 };
 use serde_json::{Value, json};
 use support::{Harness, Reply, Request, TestResult, output_json, stderr};
 
-fn identity(kind: PrincipalKind, principal_id: PrincipalId, name: &str, upstreams: Value) -> Value {
+fn identity(kind: PrincipalKind, principal_id: PrincipalId, name: &str) -> Value {
     json!({
         "principal": {
             "principal_id": principal_id, "kind": kind, "name": name,
@@ -27,20 +29,16 @@ fn identity(kind: PrincipalKind, principal_id: PrincipalId, name: &str, upstream
         },
         "token_scope": {
             "token_id": TokenId::new_for_kind(kind), "label": "test", "max_capability": null,
-            "allowed_profiles": null, "allowed_nodes": null, "withhold_sensitive": false, "expires_at_ms": null
+            "limits": null, "withhold_sensitive": false, "expires_at_ms": null
         },
         "owned_agents": [],
-        "caller_bound_upstreams": upstreams
+        "caller_bound_upstreams": []
     })
 }
 
 fn member(name: &str) -> Value {
     let id = PrincipalId::new_for_kind(PrincipalKind::Member);
-    identity(PrincipalKind::Member, id, name, json!([]))
-}
-
-fn info(hub_id: HubId) -> TestResult<Reply> {
-    Reply::json("200 OK", &json!({ "hub_id": hub_id, "version": "0.1.0" }))
+    identity(PrincipalKind::Member, id, name)
 }
 
 fn authorization(request: &Request) -> Option<&str> {
@@ -90,17 +88,26 @@ fn contexts_are_private_independent_and_lock_free_for_readers() -> TestResult {
                 &hub_url,
                 "--token-stdin",
             ],
-            vec![info(harness.hub_id)?, Reply::json("200 OK", &member(name))?],
+            vec![harness.info()?, Reply::json("200 OK", &member(name))?],
             input.as_bytes(),
         )?;
         assert!(output.status.success(), "{}", stderr(&output));
         assert_eq!(output_json(&output)?["name"], name);
+        assert_eq!(
+            output_json(&output)?["history_id"],
+            json!(harness.history_id)
+        );
         assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
         assert!(!stderr(&output).contains(token));
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].url.path(), "/v1/info");
         assert_eq!(authorization(&requests[0]), None);
         assert_eq!(requests[1].url.path(), "/v1/me");
+        assert_eq!(requests[1].headers["x-efferian-contract"], "2");
+        assert_eq!(
+            requests[1].headers["x-efferian-history"],
+            harness.history_id.to_string()
+        );
         assert_eq!(
             authorization(&requests[1]),
             Some(format!("Bearer {token}").as_str())
@@ -113,6 +120,7 @@ fn contexts_are_private_independent_and_lock_free_for_readers() -> TestResult {
 
     let config = fs::read_to_string(&config_path)?;
     let decoded: toml::Value = toml::from_str(&config)?;
+    assert_eq!(decoded["version"].as_integer(), Some(2));
     assert_eq!(decoded["current_context"].as_str(), Some("bob"));
     assert_eq!(mode(&config_path)?, 0o600);
     assert_eq!(mode(&harness.directory)?, 0o700);
@@ -120,6 +128,10 @@ fn contexts_are_private_independent_and_lock_free_for_readers() -> TestResult {
         ("alice", b"operator-test-apple" as &[u8]),
         ("bob", b"operator-test-berry"),
     ] {
+        assert_eq!(
+            decoded["contexts"][name]["history_id"].as_str(),
+            Some(harness.history_id.to_string().as_str())
+        );
         let file = decoded["contexts"][name]["token_file"]
             .as_str()
             .ok_or("missing credential file")?;
@@ -168,7 +180,7 @@ fn contexts_are_private_independent_and_lock_free_for_readers() -> TestResult {
             &hub_url,
             "--token-stdin",
         ],
-        vec![info(HubId::new())?],
+        vec![Reply::info(HubId::new(), harness.history_id)?],
         b"replacement-cred\n",
     )?;
     assert!(!output.status.success());
@@ -226,7 +238,7 @@ fn login_preserves_a_concurrent_profile_change_and_in_flight_reader() -> TestRes
     });
 
     let concurrent = Arc::clone(&harness);
-    let hub_info = info(concurrent.hub_id)?;
+    let hub_info = concurrent.info()?;
     let hub_url = concurrent.hub_url()?;
     let old_identity = Reply::json("200 OK", &member("original"))?.before_write(move || {
         let (output, _) = concurrent
@@ -287,10 +299,7 @@ fn login_caches_a_symlink_ca_bundle_and_can_clear_it() -> TestResult {
     let ca_args = ["--ca-cert", linked_ca.to_str().ok_or("non-UTF-8 path")?];
     let run = |args: &[&str], expect_network| -> TestResult<_> {
         let replies = if expect_network {
-            vec![
-                info(harness.hub_id)?,
-                Reply::json("200 OK", &member("operator"))?,
-            ]
+            vec![harness.info()?, Reply::json("200 OK", &member("operator"))?]
         } else {
             vec![]
         };
@@ -351,9 +360,10 @@ fn read_only_commands_on_a_fresh_install_leave_no_files() -> TestResult {
     fs::create_dir(&fresh)?;
     fs::set_permissions(&fresh, Permissions::from_mode(0o700))?;
     let forged = format!(
-        "current_context = 'default'\n[contexts.default]\nhub_url = '{}'\nhub_id = '{}'\ntoken_file = '../outside'\n",
+        "version = 2\ncurrent_context = 'default'\n[contexts.default]\nhub_url = '{}'\nhub_id = '{}'\nhistory_id = '{}'\ntoken_file = '../outside'\n",
         harness.hub_url()?,
         harness.hub_id,
+        harness.history_id,
     );
     PrivateFs::write_private_file_atomic(&fresh, "config.toml", forged.as_bytes())?;
     let output = run(&["status"])?;
@@ -371,7 +381,6 @@ fn narrowed_admin_status_retains_identity_but_other_rejections_fail() -> TestRes
         PrincipalKind::Admin,
         PrincipalId::new_for_kind(PrincipalKind::Admin),
         "admin",
-        json!([]),
     );
     for (code, succeeds) in [
         ("forbidden", true),
@@ -407,6 +416,14 @@ fn reenrollment_looks_through_all_pages_and_tickets_use_separate_channels() -> T
     let harness = Harness::new()?;
     let first = NodeId::new();
     let second = NodeId::new();
+    let cursor = PageCursor {
+        hub_id: harness.hub_id,
+        history_id: harness.history_id,
+        subject: harness.principal_id,
+        scope_digest: page_scope_digest("nodes", &Default::default())?,
+        after_id: first.to_string(),
+    }
+    .encode()?;
     let node = |id| {
         json!({
             "node_id": id, "name": "runner", "tags": [], "managed_by_principal_id": null,
@@ -420,7 +437,7 @@ fn reenrollment_looks_through_all_pages_and_tickets_use_separate_channels() -> T
         vec![
             Reply::json(
                 "200 OK",
-                &json!({"items": [node(first)], "next_cursor": first}),
+                &json!({"items": [node(first)], "next_cursor": cursor}),
             )?,
             Reply::json(
                 "200 OK",
@@ -431,9 +448,10 @@ fn reenrollment_looks_through_all_pages_and_tickets_use_separate_channels() -> T
     assert!(!output.status.success());
     assert!(stderr(&output).contains("more than one node"));
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].query()["cursor"], first.to_string());
+    assert_eq!(requests[1].query()["cursor"], cursor);
 
     let ticket = json!({
+        "hub_id": harness.hub_id, "history_id": harness.history_id,
         "enrollment_id": EnrollmentId::new(), "enrollment_token": "operator-test-enrollment-ticket", "expires_at_ms": 1000
     });
     let (output, requests) = harness.run(
@@ -446,249 +464,157 @@ fn reenrollment_looks_through_all_pages_and_tickets_use_separate_channels() -> T
             "-o",
             "json",
         ],
-        vec![Reply::json("201 Created", &ticket)?],
+        vec![harness.info()?, Reply::json("201 Created", &ticket)?],
     )?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(output.stdout, b"operator-test-enrollment-ticket\n");
     assert!(!stderr(&output).contains("operator-test-enrollment-ticket"));
     assert!(stderr(&output).contains("--token-stdin --replace"));
-    assert_eq!(requests.len(), 1);
+    let flags = format!(
+        "--hub-id '{}' --history-id '{}'",
+        harness.hub_id, harness.history_id
+    );
+    assert!(stderr(&output).contains(&flags));
+    assert_eq!(requests.len(), 2);
+    check_preflight(&harness, &requests);
     assert_eq!(
-        requests[0].url.path(),
+        requests[1].url.path(),
         format!("/v1/nodes/{first}/reenroll-tokens")
     );
-    assert_eq!(requests[0].json()?, json!({"ttl_ms": 900000}));
-    Ok(())
-}
-
-#[test]
-fn member_binding_resolves_visible_upstream_and_keeps_secrets_out_of_output() -> TestResult {
-    let harness = Harness::new()?;
-    let upstream = UpstreamId::new();
-    let principal = PrincipalId::new_for_kind(PrincipalKind::Member);
-    let account = AccountId::new();
-    let who = identity(
-        PrincipalKind::Member,
-        principal,
-        "alice",
-        json!([{"upstream_id": upstream, "slug": "private-api"}]),
-    );
-    let account_reply = json!({
-        "outcome": "created",
-        "account": {
-            "account_id": account, "slug": upstream.to_string(), "owner_principal_id": principal,
-            "visibility": "private", "kind": "http_auth", "upstream_id": upstream,
-            "secret_version": 1, "created_at_ms": 1, "updated_at_ms": 1
-        }
-    });
-    let binding = json!({
-        "outcome": "created",
-        "binding": {
-            "principal_id": principal, "upstream_id": upstream, "upstream_slug": "private-api",
-            "account_id": account, "account_slug": upstream.to_string(), "created_at_ms": 1
-        }
-    });
-    let bearer = format!("member-upstream-bearer.{}", "a".repeat(1024));
-    let input = format!("{bearer}\r\n");
-    let (output, requests) = harness.run_with_input(
-        &[
-            "account",
-            "bind",
-            "private-api",
-            "--bearer-stdin",
-            "-o",
-            "json",
-        ],
-        vec![
-            Reply::json("200 OK", &who)?,
-            Reply::json("201 Created", &account_reply)?,
-            Reply::json("201 Created", &binding)?,
-        ],
-        input.as_bytes(),
-    )?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("member-upstream-bearer"));
-    assert!(!stderr(&output).contains("member-upstream-bearer"));
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0].url.path(), "/v1/me");
-    assert_eq!(requests[1].url.path(), format!("/v1/accounts/{upstream}"));
-    assert!(requests[1].query().is_empty());
-    assert_eq!(
-        requests[1].json()?["secret"]["auth"]["token"].as_str(),
-        Some(bearer.as_str())
-    );
-    assert_eq!(
-        requests[2].url.path(),
-        "/v1/account-bindings/me/private-api"
-    );
-    assert_eq!(requests[2].json()?, json!({"account_id": account}));
-
-    for (reply, diagnostic) in [
-        (
-            Reply::json("201 Created", &Value::Null)?,
-            "binding outcome is uncertain",
-        ),
-        (
-            Reply::problem(
-                "403 Forbidden",
-                &ProblemDetails::new(403, "forbidden", "Forbidden", false, TraceId::new()),
-            )?,
-            "binding failed",
-        ),
-    ] {
-        let (output, requests) = harness.run_with_input(
-            &["account", "bind", "private-api", "--bearer-stdin"],
-            vec![
-                Reply::json("200 OK", &who)?,
-                Reply::json("200 OK", &account_reply)?,
-                reply,
-            ],
-            input.as_bytes(),
-        )?;
-        assert!(!output.status.success());
-        assert!(stderr(&output).contains(diagnostic));
-        assert!(stderr(&output).contains(&account.to_string()));
-        assert_eq!(requests.len(), 3);
-    }
+    assert_eq!(requests[1].json()?, json!({"ttl_ms": 900000}));
 
     let (output, requests) = harness.run(
-        &[
-            "account",
-            "bind",
-            "private-api",
-            "--account-slug",
-            "my-account",
-            "--owner",
-            &principal.to_string(),
-        ],
-        vec![
-            Reply::json("200 OK", &who)?,
-            Reply::json("201 Created", &binding)?,
-        ],
-    )?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(requests[1].json()?, json!({"account_slug": "my-account"}));
-
-    let (output, requests) = harness.run(
-        &[
-            "account",
-            "get",
-            "my-account",
-            "--owner",
-            &principal.to_string(),
-        ],
-        vec![
-            Reply::json("200 OK", &who)?,
-            Reply::json("200 OK", &account_reply["account"])?,
-        ],
-    )?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(requests[1].query().is_empty());
-
-    let (output, requests) = harness.run(
-        &["account", "unbind", "private-api"],
-        vec![Reply::json("204 No Content", &Value::Null)?],
-    )?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(requests[0].method, "DELETE");
-    assert_eq!(
-        requests[0].url.path(),
-        "/v1/account-bindings/me/private-api"
-    );
-    Ok(())
-}
-
-#[test]
-fn token_mint_accepts_profile_ids_without_an_admin_lookup() -> TestResult {
-    let harness = Harness::new()?;
-    let subject = PrincipalId::new_for_kind(PrincipalKind::Agent);
-    let profile = ProfileId::new();
-    let token_id = TokenId::new_user_or_agent();
-    let (output, requests) = harness.run(
-        &[
-            "token",
-            "create",
-            &subject.to_string(),
-            "--label",
-            "agent",
-            "--allowed-profile",
-            &profile.to_string(),
-            "--max-capability",
-            "invoke",
-            "--withhold-sensitive",
-            "--expires-at-ms",
-            "6000000",
-            "-o",
-            "json",
-        ],
-        vec![Reply::json(
-            "201 Created",
-            &json!({
-                "token_id": token_id, "token": "operator-test-minted-token"
-            }),
-        )?],
-    )?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(output.stdout, b"operator-test-minted-token\n");
-    assert!(stderr(&output).contains(&token_id.to_string()));
-    assert!(!stderr(&output).contains("operator-test-minted-token"));
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url.path(), "/v1/tokens");
-    assert_eq!(
-        requests[0].json()?,
-        json!({
-            "principal_id": subject, "label": "agent", "allowed_profiles": [profile],
-            "max_capability": "invoke", "withhold_sensitive": true, "expires_at_ms": 6000000
-        })
-    );
-    Ok(())
-}
-
-#[test]
-fn token_mint_resolves_multiple_slugs_with_one_identity_read() -> TestResult {
-    let harness = Harness::new()?;
-    let admin = PrincipalId::new_user();
-    let mut replies = vec![Reply::json(
-        "200 OK",
-        &identity(PrincipalKind::Admin, admin, "admin", json!([])),
-    )?];
-    let mut expected = Vec::new();
-    for slug in ["dev", "prod"] {
-        let id = ProfileId::new();
-        expected.push(id);
-        replies.push(Reply::json("200 OK", &json!({
-            "profile_id": id, "slug": slug, "discovery_mode": "full",
-            "published_version": 0, "created_at_ms": 1, "updated_at_ms": 1, "draft_bindings": [],
-        }))?);
-    }
-    replies.push(Reply::json(
-        "201 Created",
-        &json!({"token_id": TokenId::new_user_or_agent(), "token": "fixture"}),
-    )?);
-    let (output, requests) = harness.run(
-        &[
-            "token",
-            "create",
-            &admin.to_string(),
-            "--label",
-            "ci",
-            "--allowed-profile",
-            "dev",
-            "--allowed-profile",
-            "prod",
-        ],
-        replies,
+        &["node", "enroll", "runner", "--tag", "lab"],
+        vec![harness.info()?, Reply::json("201 Created", &ticket)?],
     )?;
     require_success(&output)?;
+    check_preflight(&harness, &requests);
     assert_eq!(
-        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
-        [
-            "/v1/me",
-            "/v1/profiles/dev",
-            "/v1/profiles/prod",
-            "/v1/tokens"
-        ]
+        requests[1].json()?,
+        json!({"target_node_name":"runner","tags":["lab"]})
     );
-    assert_eq!(requests[3].json()?["allowed_profiles"], json!(expected));
+    assert_eq!(output.stdout, b"operator-test-enrollment-ticket\n");
+    assert!(!stderr(&output).contains("operator-test-enrollment-ticket"));
+    assert!(stderr(&output).contains(&flags));
+    assert!(!stderr(&output).contains("--replace"));
+    Ok(())
+}
+
+fn check_preflight(harness: &Harness, requests: &[Request]) {
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].url.path(), "/v1/info");
+    assert_eq!(authorization(&requests[0]), None);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(authorization(&requests[1]), Some("Bearer cli-test-bearer"));
+    assert_eq!(requests[1].headers["x-efferian-contract"], "2");
+    assert_eq!(
+        requests[1].headers["x-efferian-hub"],
+        harness.hub_id.to_string()
+    );
+    assert_eq!(
+        requests[1].headers["x-efferian-history"],
+        harness.history_id.to_string()
+    );
+}
+
+#[test]
+fn old_commands_and_token_options_are_rejected_before_network_access() -> TestResult {
+    let harness = Harness::new()?;
+    for name in [
+        "apply",
+        "upstream",
+        "account",
+        "tool",
+        "profile",
+        "grant",
+        "tools",
+        "call",
+        "execution",
+    ] {
+        let (output, requests) = harness.run(&[name, "--help"], vec![])?;
+        assert!(!output.status.success(), "{name}");
+        assert!(stderr(&output).contains("unrecognized subcommand"));
+        assert!(requests.is_empty());
+    }
+    for flag in ["--allowed-profile", "--allowed-node"] {
+        let (output, requests) = harness.run(
+            &[
+                "token",
+                "create",
+                &harness.principal_id.to_string(),
+                "--label",
+                "local",
+                flag,
+                "old",
+            ],
+            vec![],
+        )?;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("unexpected argument"));
+        assert!(requests.is_empty());
+    }
+    let body = json!({"principal_id": harness.principal_id, "label": "local"});
+    for input in [
+        json!({"principal_id": harness.principal_id, "label":"local", "allowed_nodes":[]})
+            .to_string(),
+        json!({"principal_id": harness.principal_id, "label":"local", "allowed_profiles":[]})
+            .to_string(),
+        json!([harness.principal_id, "local", null, [], true, null]).to_string(),
+        format!("{body} {body}"),
+    ] {
+        let (output, requests) =
+            harness.run_with_input(&["token", "create", "-f", "-"], vec![], input.as_bytes())?;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("invalid JSON input"));
+        assert!(requests.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn issuing_tokens_preserves_absent_and_empty_limits_and_separates_the_secret() -> TestResult {
+    let harness = Harness::new()?;
+    let token_id = TokenId::new_user_or_agent();
+    let principal = harness.principal_id.to_string();
+    let mut body = json!({
+        "principal_id": principal, "label": "agent", "max_capability": "invoke",
+        "withhold_sensitive": true, "expires_at_ms": 6000000
+    });
+    let args = [
+        "token",
+        "create",
+        &principal,
+        "--label",
+        "agent",
+        "--max-capability",
+        "invoke",
+        "--withhold-sensitive",
+        "--expires-at-ms",
+        "6000000",
+        "-o",
+        "json",
+    ];
+    for command in [args.as_slice(), &["token", "create", "-f", "-"]] {
+        let reply = Reply::json(
+            "201 Created",
+            &json!({
+                "token_id": token_id, "token":"operator-test-minted-token"
+            }),
+        )?;
+        let (output, requests) = harness.run_with_input(
+            command,
+            vec![harness.info()?, reply],
+            &serde_json::to_vec(&body)?,
+        )?;
+        require_success(&output)?;
+        assert_eq!(output.stdout, b"operator-test-minted-token\n");
+        assert!(stderr(&output).contains(&token_id.to_string()));
+        assert!(!stderr(&output).contains("operator-test-minted-token"));
+        check_preflight(&harness, &requests);
+        assert_eq!(requests[1].url.path(), "/v1/tokens");
+        assert_eq!(requests[1].json()?, body);
+        body["limits"] = json!([]);
+    }
     Ok(())
 }

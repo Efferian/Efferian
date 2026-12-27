@@ -31,6 +31,7 @@ fn staging_refuses_all_final_names_and_preserves_a_domain_failure() -> TestResul
             &db.config,
             db.clock.as_ref(),
             |_| Ok::<_, ()>(()),
+            || Ok(()),
         );
         if name == "hub.sqlite3" {
             assert!(matches!(
@@ -52,13 +53,14 @@ fn staging_refuses_all_final_names_and_preserves_a_domain_failure() -> TestResul
         &db.config,
         db.clock.as_ref(),
         |_| Err::<(), _>("seed rejected"),
+        || Ok(()),
     );
     assert!(matches!(result, Err(WriteError::Domain("seed rejected"))));
     assert!(!db.path().exists());
     assert!(!db.dir.join(".staging-hub-init").exists());
     drop(lock);
     db.create(|_| Ok(()))?;
-    assert_eq!(db.open(OpenMode::OfflineExactVersion)?.hub_id(), &db.id);
+    assert_eq!(db.open(OpenMode::Offline)?.hub_id(), &db.id);
     Ok(())
 }
 
@@ -70,7 +72,7 @@ fn invalid_identity_or_version_leaves_existing_wal_bytes_intact() -> TestResult 
     fs::set_permissions(db.path(), fs::Permissions::from_mode(0o600))?;
     let uninitialized = open_existing(
         lock,
-        OpenMode::ServeAutoMigrate,
+        OpenMode::Serve,
         db.expected(),
         &db.config,
         Arc::clone(&db.clock),
@@ -84,7 +86,7 @@ fn invalid_identity_or_version_leaves_existing_wal_bytes_intact() -> TestResult 
     db.create(|_| Ok(()))?;
 
     let wal = db.dir.join("hub.sqlite3-wal");
-    for version in [1, 0, 99] {
+    for version in [2, 1, 0, 3, 99] {
         let conn = Connection::open(db.path())?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -102,16 +104,16 @@ fn invalid_identity_or_version_leaves_existing_wal_bytes_intact() -> TestResult 
             }
             let result = open_existing(
                 acquire_state_lock(&db.dir)?,
-                OpenMode::ServeAutoMigrate,
+                OpenMode::Serve,
                 expected,
                 &db.config,
                 Arc::clone(&db.clock),
             );
-            if version == 1 {
+            if version == 2 {
                 assert!(matches!(result, Err(StorageError::IdentityMismatch)));
             } else {
                 assert!(
-                    matches!(result, Err(StorageError::UnsupportedSchemaVersion { found, supported: 1 })
+                    matches!(result, Err(StorageError::UnsupportedSchemaVersion { found, supported: 2 })
                     if found == version)
                 );
             }
@@ -128,7 +130,7 @@ fn writer_open_rejects_sqlites_read_only_fallback() -> TestResult {
     fs::set_permissions(db.path(), fs::Permissions::from_mode(0o400))?;
     // A privileged process can still open this file for writing.
     let writable = fs::OpenOptions::new().write(true).open(db.path()).is_ok();
-    for mode in [OpenMode::ServeAutoMigrate, OpenMode::OfflineExactVersion] {
+    for mode in [OpenMode::Serve, OpenMode::Offline] {
         let result = open_existing(
             acquire_state_lock(&db.dir)?,
             mode,
@@ -146,11 +148,11 @@ fn writer_open_rejects_sqlites_read_only_fallback() -> TestResult {
 }
 
 #[test]
-fn a_restored_snapshot_is_validated_before_switching_to_wal() -> TestResult {
+fn delete_mode_installation_is_validated_before_switching_to_wal() -> TestResult {
     let db = TestDb::new(StorageConfig::default())?;
     db.create(|conn| {
-        conn.execute("INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-            VALUES ('a', 'a', 'https://example.test', hex(zeroblob(300000)), 0, 0)", [])?;
+        conn.execute("INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+            VALUES ('a', 'a', 'https://example.test', 'static', hex(zeroblob(300000)), 0, 0)", [])?;
         Ok(())
     })?;
     let backup = TestDb::new(StorageConfig {
@@ -168,7 +170,7 @@ fn a_restored_snapshot_is_validated_before_switching_to_wal() -> TestResult {
     wrong.active_key_id = 2;
     let bad = open_existing(
         lock,
-        OpenMode::OfflineExactVersion,
+        OpenMode::Offline,
         wrong,
         &backup.config,
         Arc::clone(&backup.clock),
@@ -183,7 +185,7 @@ fn a_restored_snapshot_is_validated_before_switching_to_wal() -> TestResult {
     };
     let quota_failure = open_existing(
         acquire_state_lock(&backup.dir)?,
-        OpenMode::OfflineExactVersion,
+        OpenMode::Offline,
         db.expected(),
         &small,
         Arc::clone(&backup.clock),
@@ -196,12 +198,14 @@ fn a_restored_snapshot_is_validated_before_switching_to_wal() -> TestResult {
 
     let opened = open_existing(
         acquire_state_lock(&backup.dir)?,
-        OpenMode::OfflineExactVersion,
+        OpenMode::Offline,
         db.expected(),
         &backup.config,
         Arc::clone(&backup.clock),
     )?;
     assert_eq!(opened.hub_id(), &db.id);
+    assert_eq!(opened.history_id(), &db.history_id);
+    assert_eq!(opened.hub_mode(), efferian_protocol::HubMode::Live);
     let outcome = opened.run_offline_tx(|conn| {
         let sync = conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))?;
         let journal =
@@ -223,7 +227,7 @@ fn an_offline_commit_reports_incomplete_checkpoint_without_losing_its_value() ->
         ..StorageConfig::default()
     })?;
     db.create(|_| Ok(()))?;
-    let opened = db.open(OpenMode::OfflineExactVersion)?;
+    let opened = db.open(OpenMode::Offline)?;
     let reader = Connection::open_with_flags(db.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     reader.execute_batch("BEGIN")?;
     let before: i64 =
@@ -255,42 +259,56 @@ fn an_offline_commit_reports_incomplete_checkpoint_without_losing_its_value() ->
 fn quota_preflight_preserves_larger_uncheckpointed_wal_without_a_wal_index() -> TestResult {
     let db = TestDb::new(StorageConfig::default())?;
     db.create(|_| Ok(()))?;
+    let main = fs::read(db.path())?;
     let conn = Connection::open(db.path())?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    conn.execute("INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-        VALUES ('a', 'a', 'https://example.test', hex(zeroblob(300000)), 0, 0)", [])?;
+    let pages = || conn.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0));
+    let main_pages = pages()?;
+    conn.execute("INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+        VALUES ('a', 'a', 'https://example.test', 'static', hex(zeroblob(300000)), 0, 0)", [])?;
+    let committed_pages = pages()?;
+    let limit = main_pages.midpoint(committed_pages);
+    assert!(
+        main_pages < limit && limit < committed_pages,
+        "main={main_pages} limit={limit} committed={committed_pages}"
+    );
     conn.close().map_err(|(_, e)| e)?;
     fs::remove_file(db.dir.join("hub.sqlite3-shm"))?;
     let wal = db.dir.join("hub.sqlite3-wal");
-    let before = (fs::read(db.path())?, fs::read(&wal)?);
-    let small = StorageConfig {
-        max_page_count: 64,
-        ..db.config.clone()
+    let before_wal = fs::read(&wal)?;
+    assert!(!before_wal.is_empty());
+    assert_eq!(fs::read(db.path())?, main);
+    let open = |max_page_count| {
+        open_existing(
+            acquire_state_lock(&db.dir)?,
+            OpenMode::Serve,
+            db.expected(),
+            &StorageConfig {
+                max_page_count,
+                ..db.config.clone()
+            },
+            Arc::clone(&db.clock),
+        )
     };
-    let result = open_existing(
-        acquire_state_lock(&db.dir)?,
-        OpenMode::ServeAutoMigrate,
-        db.expected(),
-        &small,
-        Arc::clone(&db.clock),
-    );
     assert!(matches!(
-        result,
-        Err(StorageError::QuotaBelowCurrentPages { requested: 64, .. })
+        open(limit),
+        Err(StorageError::QuotaBelowCurrentPages { requested, actual_page_count })
+            if requested == limit && actual_page_count == committed_pages
     ));
-    assert_eq!((fs::read(db.path())?, fs::read(&wal)?), before);
-    assert_eq!(db.open(OpenMode::ServeAutoMigrate)?.hub_id(), &db.id);
+    assert_eq!(fs::read(db.path())?, main);
+    assert_eq!(fs::read(&wal)?, before_wal);
+    assert_eq!(open(committed_pages)?.hub_id(), &db.id);
     Ok(())
 }
 
 #[test]
-fn restored_non_wal_snapshot_rejects_stale_wal_and_shm_without_mutation() -> TestResult {
+fn delete_mode_installation_rejects_stale_wal_and_shm_without_mutation() -> TestResult {
     let db = TestDb::new(StorageConfig::default())?;
     db.create(|conn| {
         conn.execute(
-            "INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-             VALUES ('u1', 'u1', 'https://example.test', '[]', 0, 0)",
+            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+             VALUES ('u1', 'u1', 'https://example.test', 'static', '[]', 0, 0)",
             [],
         )?;
         Ok(())
@@ -315,7 +333,7 @@ fn restored_non_wal_snapshot_rejects_stale_wal_and_shm_without_mutation() -> Tes
         let before_sidecar = fs::read(&sidecar_path)?;
         let result = open_existing(
             acquire_state_lock(&backup.dir)?,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             db.expected(),
             &backup.config,
             Arc::clone(&backup.clock),
@@ -331,7 +349,7 @@ fn restored_non_wal_snapshot_rejects_stale_wal_and_shm_without_mutation() -> Tes
     assert_eq!(
         open_existing(
             acquire_state_lock(&backup.dir)?,
-            OpenMode::OfflineExactVersion,
+            OpenMode::Offline,
             db.expected(),
             &backup.config,
             Arc::clone(&backup.clock),
@@ -354,7 +372,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     fs::set_permissions(db.path(), fs::Permissions::from_mode(0o644))?;
     let wide = open_existing(
         acquire_state_lock(&db.dir)?,
-        OpenMode::ServeAutoMigrate,
+        OpenMode::Serve,
         db.expected(),
         &db.config,
         Arc::clone(&db.clock),
@@ -378,7 +396,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     fs::hard_link(db.path(), &alias)?;
     let hardlinked = open_existing(
         acquire_state_lock(&db.dir)?,
-        OpenMode::ServeAutoMigrate,
+        OpenMode::Serve,
         db.expected(),
         &db.config,
         Arc::clone(&db.clock),
@@ -405,7 +423,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     fs::set_permissions(&wal, fs::Permissions::from_mode(0o644))?;
     let wide_wal = open_existing(
         acquire_state_lock(&db.dir)?,
-        OpenMode::ServeAutoMigrate,
+        OpenMode::Serve,
         db.expected(),
         &db.config,
         Arc::clone(&db.clock),
@@ -428,7 +446,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     if !wal_writable {
         let ro_wal_with_shm = open_existing(
             acquire_state_lock(&db.dir)?,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             db.expected(),
             &db.config,
             Arc::clone(&db.clock),
@@ -442,7 +460,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
         fs::remove_file(&shm)?;
         let ro_wal_no_shm = open_existing(
             acquire_state_lock(&db.dir)?,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             db.expected(),
             &db.config,
             Arc::clone(&db.clock),
@@ -462,7 +480,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
         fs::set_permissions(&shm, fs::Permissions::from_mode(0o400))?;
         let ro_shm = open_existing(
             acquire_state_lock(&db.dir)?,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             db.expected(),
             &db.config,
             Arc::clone(&db.clock),
@@ -480,7 +498,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     if !writable {
         let ro_wal = open_existing(
             acquire_state_lock(&db.dir)?,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             db.expected(),
             &db.config,
             Arc::clone(&db.clock),
@@ -493,7 +511,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
     if shm.exists() {
         fs::set_permissions(&shm, fs::Permissions::from_mode(0o600))?;
     }
-    assert_eq!(db.open(OpenMode::ServeAutoMigrate)?.hub_id(), &db.id);
+    assert_eq!(db.open(OpenMode::Serve)?.hub_id(), &db.id);
     Ok(())
 }
 
@@ -501,6 +519,7 @@ fn open_existing_enforces_private_permissions_links_and_early_readonly_checks() 
 fn staged_commit_failure_reports_sqlite_error_and_leaves_db_unpublished() -> TestResult {
     let db = TestDb::new(StorageConfig::default())?;
     let mut lock = acquire_state_lock(&db.dir)?;
+    let mut published = false;
     let result = create_staged(
         &mut lock,
         db.identity(),
@@ -515,12 +534,66 @@ fn staged_commit_failure_reports_sqlite_error_and_leaves_db_unpublished() -> Tes
             )?;
             Ok::<_, rusqlite::Error>(())
         },
+        || {
+            published = true;
+            Ok(())
+        },
     );
+    assert!(!published);
     assert!(
         matches!(result, Err(WriteError::Storage(StorageError::Sqlite(_)))),
         "expected StorageError::Sqlite, got {result:?}"
     );
     assert!(!db.path().exists());
     assert!(!db.dir.join(".staging-hub-init").exists());
+    Ok(())
+}
+
+#[test]
+fn exact_version_is_required_in_both_modes_with_or_without_a_wal() -> TestResult {
+    for version in [0, 1, 3, 99] {
+        for keep_wal in [false, true] {
+            let db = TestDb::new(StorageConfig::default())?;
+            db.create(|_| Ok(()))?;
+            let conn = Connection::open(db.path())?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep_wal)?;
+            conn.pragma_update(None, "user_version", version)?;
+            conn.close().map_err(|(_, e)| e)?;
+            let wal = db.dir.join("hub.sqlite3-wal");
+            let before = fs::read(db.path())?;
+            let before_wal = fs::read(&wal).ok();
+            assert_eq!(before_wal.is_some(), keep_wal);
+            for mode in [OpenMode::Serve, OpenMode::Offline] {
+                let result = open_existing(
+                    acquire_state_lock(&db.dir)?,
+                    mode,
+                    db.expected(),
+                    &db.config,
+                    Arc::clone(&db.clock),
+                );
+                assert!(matches!(result,
+                    Err(StorageError::UnsupportedSchemaVersion { found, supported: 2 })
+                        if found == version));
+                assert_eq!(fs::read(db.path())?, before);
+                assert_eq!(fs::read(&wal).ok(), before_wal);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_current_wal_takes_precedence_over_the_main_header() -> TestResult {
+    let db = TestDb::new(StorageConfig::default())?;
+    db.create(|_| Ok(()))?;
+    let conn = Connection::open(db.path())?;
+    conn.pragma_update(None, "user_version", 1)?;
+    conn.close().map_err(|(_, e)| e)?;
+    let conn = Connection::open(db.path())?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.pragma_update(None, "user_version", 2)?;
+    conn.close().map_err(|(_, e)| e)?;
+    assert_eq!(&fs::read(db.path())?[60..64], &1_u32.to_be_bytes());
+    assert_eq!(db.open(OpenMode::Serve)?.history_id(), &db.history_id);
     Ok(())
 }

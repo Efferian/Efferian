@@ -18,7 +18,7 @@ const SIDECARS: [&str; 3] = [
     "node.sqlite3-journal",
 ];
 const STAGING: &str = ".node-sqlite-stage";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const RW: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE;
 const RO: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY;
 
@@ -119,13 +119,15 @@ pub fn create_staged(
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     configure(&conn, max_pages)?;
     let tx = conn.transaction()?;
-    tx.execute_batch(include_str!("v1.sql"))?;
+    tx.execute_batch(include_str!("v2.sql"))?;
     tx.execute(
-        "INSERT INTO node_meta(id,node_id,hub_url,hub_id,enrolled_at_ms) VALUES(1,?1,?2,?3,?4)",
+        "INSERT INTO node_meta(id,node_id,hub_url,hub_id,history_id,enrolled_at_ms)
+         VALUES(1,?1,?2,?3,?4,?5)",
         params![
             identity.node_id.to_string(),
             identity.hub_url.as_str(),
             identity.hub_id.to_string(),
+            identity.history_id.to_string(),
             now_ms()
         ],
     )?;
@@ -227,17 +229,37 @@ fn validate(conn: &Connection, max_pages: u32) -> Result<Identity, Error> {
             "Node database exceeds the configured page limit",
         ));
     }
-    let (node_id, hub_url, hub_id): (String, String, String) = conn.query_row(
-        "SELECT node_id,hub_url,hub_id FROM node_meta WHERE id=1",
+    let (node_id, hub_url, hub_id, history): (String, String, String, String) = conn.query_row(
+        "SELECT node_id,hub_url,hub_id,history_id FROM node_meta WHERE id=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    let invalid = Error::Invalid("invalid Node identity on disk");
+    // Resolve every required receipt column before contacting the Hub,
+    // without scanning the pending queue.
+    conn.prepare(super::NEXT_RECEIPT)?;
+    // Both range probes use the request key index. A registration cannot
+    // inherit running or pending receipts from a different history.
+    let mixed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_receipts WHERE origin_history_id < ?1)
+             OR EXISTS(SELECT 1 FROM execution_receipts WHERE origin_history_id > ?1)",
+        [&history],
+        |row| row.get(0),
+    )?;
+    if mixed {
+        return Err(Error::Invalid(
+            "Node receipts belong to a different history",
+        ));
+    }
     Ok(Identity {
-        node_id: node_id.parse().map_err(|_| invalid)?,
+        node_id: node_id
+            .parse()
+            .map_err(|_| Error::Invalid("invalid Node identity on disk"))?,
         hub_id: hub_id
             .parse()
             .map_err(|_| Error::Invalid("invalid Hub ID on disk"))?,
+        history_id: history
+            .parse()
+            .map_err(|_| Error::Invalid("invalid history ID on disk"))?,
         hub_url: efferian_protocol::parse_hub_base_url(&hub_url, true)
             .map_err(|_| Error::Invalid("invalid Hub URL on disk"))?,
     })

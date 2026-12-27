@@ -1,8 +1,18 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use efferian_protocol::{
+    API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
     HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip,
-    hub_url_is_loopback, parse_hub_base_url,
+    deserialize_object, hub_url_is_loopback, parse_hub_base_url,
 };
 use reqwest::{
     Method, RequestBuilder, Response, StatusCode,
@@ -15,6 +25,7 @@ use rustls_pki_types::{
     pem::{PemObject, SectionKind},
 };
 use serde::de::DeserializeOwned;
+use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -24,7 +35,6 @@ pub(crate) const MAX_PEM_BYTES: usize = 1024 * 1024;
 const JSON_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const PROBLEM_RESPONSE_LIMIT: usize = 256 * 1024;
 const PROBLEM_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const HUB_HEADER: &str = "x-efferian-hub";
 const MAX_TOKEN_BYTES: usize = 512;
 
 macro_rules! bearer_credential {
@@ -63,7 +73,6 @@ bearer_credential!(/// Enrolled node credential for opening the Hub WebSocket br
     NodeToken);
 
 pub(crate) enum Auth<'a> {
-    Public,
     Api,
     Enrollment(&'a EnrollmentToken),
     Node(&'a NodeToken),
@@ -72,16 +81,138 @@ pub(crate) enum Auth<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum RequestTimeout {
     Json,
-    Discover,
-    Handshake,
+    Opening(Duration),
+}
+
+type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send>>;
+
+#[derive(Default)]
+struct ProbeState {
+    waiters: usize,
+    probe: Option<ProbeFuture>,
+}
+
+#[derive(Default)]
+struct IdentityCheck {
+    verified: AtomicBool,
+    poller: Mutex<()>,
+    state: std::sync::Mutex<ProbeState>,
+}
+
+impl IdentityCheck {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn run(
+        &self,
+        deadline: Instant,
+        make_probe: impl FnOnce() -> ProbeFuture,
+    ) -> Result<(), ClientError> {
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let elapsed = || ClientError::Timeout("checking the Hub identity");
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(elapsed)
+        };
+        {
+            let mut state = self.lock_state();
+            state.waiters += 1;
+        }
+        // Drop order matters: `lease` hands off or discards the probe before
+        // `_turn` wakes the next waiter, and `_waiter` clears any orphan if
+        // the last waiter leaves concurrently.
+        let _waiter = ActiveWaiter(self);
+        let _turn = tokio::time::timeout(remaining()?, self.poller.lock())
+            .await
+            .map_err(|_| elapsed())?;
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let existing = self.lock_state().probe.take();
+        let probe = match existing {
+            Some(probe) => probe,
+            None => {
+                remaining()?;
+                make_probe()
+            }
+        };
+        let mut lease = ProbeLease {
+            probe: None,
+            check: self,
+        };
+        let fut = lease.probe.insert(probe);
+        match tokio::time::timeout(remaining()?, fut.as_mut()).await {
+            Ok(Ok(())) => {
+                lease.probe = None;
+                self.verified.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                lease.probe = None;
+                Err(error)
+            }
+            Err(_) => Err(elapsed()),
+        }
+    }
+}
+
+struct ActiveWaiter<'a>(&'a IdentityCheck);
+
+impl Drop for ActiveWaiter<'_> {
+    fn drop(&mut self) {
+        let orphaned = {
+            let mut state = self.0.lock_state();
+            state.waiters -= 1;
+            if state.waiters == 0 {
+                state.probe.take()
+            } else {
+                None
+            }
+        };
+        drop(orphaned);
+    }
+}
+
+struct ProbeLease<'a> {
+    probe: Option<ProbeFuture>,
+    check: &'a IdentityCheck,
+}
+
+impl Drop for ProbeLease<'_> {
+    fn drop(&mut self) {
+        let Some(probe) = self.probe.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            drop(probe);
+            return;
+        }
+        let mut state = self.check.lock_state();
+        if state.waiters > 1 {
+            let replaced = state.probe.replace(probe);
+            drop(state);
+            drop(replaced);
+        } else {
+            drop(state);
+            drop(probe);
+        }
+    }
 }
 
 struct HubTransport {
+    identity: IdentityCheck,
     client: reqwest::Client,
     base_url: Url,
     hub_id: Option<HubId>,
+    history_id: Option<HistoryId>,
     json_timeout: Duration,
-    discover_timeout: Duration,
     handshake_timeout: Duration,
     event_idle_timeout: Duration,
 }
@@ -98,11 +229,11 @@ pub struct HubClient {
 pub struct HubClientBuilder {
     base_url: String,
     hub_id: Option<HubId>,
+    history_id: Option<HistoryId>,
     ca_cert_pem: Option<Vec<u8>>,
     allow_insecure_http: bool,
     connect_timeout: Duration,
     json_timeout: Duration,
-    discover_timeout: Duration,
     handshake_timeout: Duration,
     event_idle_timeout: Duration,
 }
@@ -111,6 +242,12 @@ impl HubClientBuilder {
     /// Pin the identity sent to the Hub, in addition to checking its TLS certificate.
     pub fn hub_id(mut self, hub_id: HubId) -> Self {
         self.hub_id = Some(hub_id);
+        self
+    }
+
+    /// Pin the history to which mutations, exchanges and bridge connections belong.
+    pub fn history_id(mut self, history_id: HistoryId) -> Self {
+        self.history_id = Some(history_id);
         self
     }
 
@@ -136,15 +273,9 @@ impl HubClientBuilder {
         self
     }
 
-    /// Set the total timeout for ordinary REST requests, including long polls.
+    /// Set the total timeout for each REST request, including the identity check.
     pub fn json_timeout(mut self, timeout: Duration) -> Self {
         self.json_timeout = timeout;
-        self
-    }
-
-    /// Set the total timeout for upstream discovery.
-    pub fn discover_timeout(mut self, timeout: Duration) -> Self {
-        self.discover_timeout = timeout;
         self
     }
 
@@ -199,8 +330,9 @@ impl HubClientBuilder {
                 client,
                 base_url,
                 hub_id: self.hub_id,
+                history_id: self.history_id,
+                identity: IdentityCheck::default(),
                 json_timeout: self.json_timeout,
-                discover_timeout: self.discover_timeout,
                 handshake_timeout: self.handshake_timeout,
                 event_idle_timeout: self.event_idle_timeout,
             }),
@@ -214,17 +346,17 @@ impl HubClient {
         HubClientBuilder {
             base_url: url.as_ref().to_owned(),
             hub_id: None,
+            history_id: None,
             ca_cert_pem: None,
             allow_insecure_http: false,
             connect_timeout: Duration::from_secs(10),
             json_timeout: Duration::from_secs(40),
-            discover_timeout: Duration::from_secs(310),
             handshake_timeout: Duration::from_secs(15),
             event_idle_timeout: Duration::from_secs(45),
         }
     }
 
-    /// Attach an API token while retaining the existing connection pool and Hub pin.
+    /// Attach an API token while retaining the existing connection pool and pins.
     #[must_use]
     pub fn with_api_token(&self, token: ApiToken) -> Self {
         Self {
@@ -233,12 +365,29 @@ impl HubClient {
         }
     }
 
-    pub(crate) fn request(
+    pub(crate) fn check_identity(
         &self,
-        method: Method,
-        path: &[&str],
-        auth: Auth<'_>,
-    ) -> Result<RequestBuilder, ClientError> {
+        hub_id: HubId,
+        history_id: HistoryId,
+    ) -> Result<(), ClientError> {
+        if self.transport.hub_id.is_some_and(|pinned| pinned != hub_id) {
+            return Err(ClientError::HubIdentityMismatch);
+        }
+        if self
+            .transport
+            .history_id
+            .is_some_and(|pinned| pinned != history_id)
+        {
+            return Err(ClientError::HistoryChanged);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn public_get(&self, endpoint: &str) -> Result<RequestBuilder, ClientError> {
+        Ok(self.transport.client.get(self.url(&[endpoint])?))
+    }
+
+    fn url(&self, path: &[&str]) -> Result<Url, ClientError> {
         let mut url = self.transport.base_url.clone();
         {
             let mut segments = url
@@ -249,33 +398,119 @@ impl HubClient {
                 segments.push(validate_segment(segment)?);
             }
         }
-        let mut request = self.transport.client.request(method, url);
+        Ok(url)
+    }
 
-        if let Some(id) = self.transport.hub_id {
-            request = request.header(HUB_HEADER, id.to_string());
+    /// An incompatible Hub can ignore new headers. Verify its public contract
+    /// before sending any mutation or presenting an enrollment or node credential.
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        path: &[&str],
+        auth: Auth<'_>,
+    ) -> Result<RequestBuilder, ClientError> {
+        Ok(self.request_with_deadline(method, path, auth).await?.0)
+    }
+
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        auth: Auth<'_>,
+    ) -> Result<(RequestBuilder, Option<Instant>), ClientError> {
+        let url = self.url(path)?;
+        let mutating = method != Method::GET || !matches!(auth, Auth::Api);
+        if mutating && (self.transport.hub_id.is_none() || self.transport.history_id.is_none()) {
+            return Err(ClientError::MissingHistoryPin);
         }
         let secret = match auth {
-            Auth::Public => None,
-            Auth::Api => Some(
-                &self
-                    .api_token
-                    .as_ref()
-                    .ok_or(ClientError::MissingApiToken)?
-                    .0,
-            ),
-            Auth::Enrollment(token) => Some(&token.0),
-            Auth::Node(token) => Some(&token.0),
+            Auth::Api => self
+                .api_token
+                .as_ref()
+                .ok_or(ClientError::MissingApiToken)?
+                .expose_secret(),
+            Auth::Enrollment(token) => token.expose_secret(),
+            Auth::Node(token) => token.expose_secret(),
         };
-        if let Some(secret) = secret {
-            let mut bearer = Zeroizing::new(String::with_capacity("Bearer ".len() + secret.len()));
-            bearer.push_str("Bearer ");
-            bearer.push_str(secret.expose_secret());
-            let mut header =
-                HeaderValue::from_str(&bearer).map_err(|_| ClientError::InvalidCredential)?;
-            header.set_sensitive(true);
-            request = request.header(AUTHORIZATION, header);
+        let mut request = self
+            .transport
+            .client
+            .request(method, url)
+            .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
+        let mut deadline = None;
+        if mutating {
+            let (remaining, limit) = self.verify_before_write(&auth).await?;
+            deadline = Some(limit);
+            if !matches!(auth, Auth::Node(_)) {
+                request = request.timeout(remaining);
+            }
         }
-        Ok(request)
+        if let Some(id) = self.transport.hub_id {
+            request = request.header(HEADER_HUB_ID, id.to_string());
+        }
+        // On both feeds the cursor identifies the history. Leave a stale
+        // position to the Hub so it can return 410 with the current bounds.
+        let event_feed = !mutating && matches!(path, ["events"] | ["events", "stream"]);
+        if !event_feed && let Some(id) = self.transport.history_id {
+            request = request.header(HEADER_HISTORY_ID, id.to_string());
+        }
+        let mut bearer = Zeroizing::new(String::with_capacity("Bearer ".len() + secret.len()));
+        bearer.push_str("Bearer ");
+        bearer.push_str(secret);
+        let mut header =
+            HeaderValue::from_str(&bearer).map_err(|_| ClientError::InvalidCredential)?;
+        header.set_sensitive(true);
+        Ok((request.header(AUTHORIZATION, header), deadline))
+    }
+
+    // Every caller has its own budget, including time queued behind another
+    // clone's check. A failed check never initializes the shared probe, and
+    // dropping one caller keeps the in-flight probe alive for remaining waiters.
+    async fn verify_before_write(
+        &self,
+        auth: &Auth<'_>,
+    ) -> Result<(Duration, Instant), ClientError> {
+        let budget = match auth {
+            Auth::Node(_) => self.transport.handshake_timeout,
+            Auth::Api | Auth::Enrollment(_) => self.transport.json_timeout,
+        };
+        let deadline = deadline_after(budget)?;
+        let elapsed = || ClientError::Timeout("checking the Hub identity");
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(elapsed)
+        };
+        match auth {
+            Auth::Api => self.ensure_api_verified(deadline).await?,
+            Auth::Enrollment(_) | Auth::Node(_) => {
+                let budget = remaining()?;
+                self.info_with_timeout(budget).await?;
+            }
+        }
+        Ok((remaining()?, deadline))
+    }
+
+    async fn ensure_api_verified(&self, deadline: Instant) -> Result<(), ClientError> {
+        self.transport
+            .identity
+            .run(deadline, || {
+                let anon = HubClient {
+                    transport: Arc::clone(&self.transport),
+                    api_token: None,
+                };
+                Box::pin(async move {
+                    anon.info_with_timeout(anon.transport.json_timeout)
+                        .await
+                        .map(drop)
+                })
+            })
+            .await
+    }
+
+    pub(crate) fn json_timeout(&self) -> Duration {
+        self.transport.json_timeout
     }
 
     pub(crate) async fn send(
@@ -284,18 +519,16 @@ impl HubClient {
         timeout: RequestTimeout,
     ) -> Result<Response, ClientError> {
         let result = match timeout {
-            RequestTimeout::Json => request.timeout(self.transport.json_timeout).send().await,
-            RequestTimeout::Discover => {
+            RequestTimeout::Json => {
+                let mut request = request.build().map_err(ClientError::http)?;
                 request
-                    .timeout(self.transport.discover_timeout)
-                    .send()
-                    .await
+                    .timeout_mut()
+                    .get_or_insert(self.transport.json_timeout);
+                self.transport.client.execute(request).await
             }
-            RequestTimeout::Handshake => {
-                tokio::time::timeout(self.handshake_timeout(), request.send())
-                    .await
-                    .map_err(|_| ClientError::Timeout("opening the connection"))?
-            }
+            RequestTimeout::Opening(timeout) => tokio::time::timeout(timeout, request.send())
+                .await
+                .map_err(|_| ClientError::Timeout("opening the connection"))?,
         };
         result.map_err(ClientError::http)
     }
@@ -305,18 +538,8 @@ impl HubClient {
         request: RequestBuilder,
         expected: &[StatusCode],
     ) -> Result<T, ClientError> {
-        self.json_bounded(request, expected, JSON_RESPONSE_LIMIT)
-            .await
-    }
-
-    pub(crate) async fn json_bounded<T: DeserializeOwned>(
-        &self,
-        request: RequestBuilder,
-        expected: &[StatusCode],
-        limit: usize,
-    ) -> Result<T, ClientError> {
         let response = self.send(request, RequestTimeout::Json).await?;
-        decode_json_bounded(expect_status(response, expected).await?, limit).await
+        decode_json(expect_status(response, expected).await?).await
     }
 
     pub(crate) async fn empty(
@@ -454,19 +677,41 @@ pub(crate) async fn expect_status(
     Err(ClientError::UnexpectedHttpStatus(status))
 }
 
-pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T, ClientError> {
-    decode_json_bounded(response, JSON_RESPONSE_LIMIT).await
+pub(crate) fn deadline_after(budget: Duration) -> Result<Instant, ClientError> {
+    Instant::now()
+        .checked_add(budget)
+        .ok_or(ClientError::InvalidTimeout)
 }
 
-async fn decode_json_bounded<T: DeserializeOwned>(
+pub(crate) async fn expect_status_before(
     response: Response,
-    limit: usize,
-) -> Result<T, ClientError> {
-    let body = bounded_body(response, limit).await?;
-    serde_json::from_slice(&body).map_err(ClientError::invalid_json)
+    expected: &[StatusCode],
+    deadline: Instant,
+) -> Result<Response, ClientError> {
+    let status = response.status();
+    if expected.contains(&status) {
+        return Ok(response);
+    }
+    tokio::time::timeout_at(deadline, expect_status(response, expected))
+        .await
+        .map_err(|_| ClientError::UnexpectedHttpStatus(status))?
 }
 
-async fn bounded_body(
+pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T, ClientError> {
+    let body = bounded_body(response, JSON_RESPONSE_LIMIT).await?;
+    decode_object(&body)
+}
+
+// Serde's default struct decoder also accepts positional arrays. Every JSON
+// success response on the Hub API is a named object, including credentials.
+pub(crate) fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
+    decoder.end().map_err(ClientError::invalid_json)?;
+    Ok(value)
+}
+
+pub(crate) async fn bounded_body(
     mut response: Response,
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>, ClientError> {
@@ -545,5 +790,97 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_check_releases_probe_when_all_waiters_cancel() {
+        let check = Arc::new(IdentityCheck::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let probe_token = Arc::new(());
+        let weak_probe = Arc::downgrade(&probe_token);
+
+        let c1 = Arc::clone(&check);
+        let e1 = Arc::clone(&entered);
+        let tok1 = Some(probe_token);
+        let leader = tokio::spawn(async move {
+            let mut tok = tok1;
+            c1.run(Instant::now() + Duration::from_secs(5), move || {
+                let held = tok.take();
+                Box::pin(async move {
+                    let _held = held;
+                    e1.notify_one();
+                    std::future::pending::<Result<(), ClientError>>().await
+                })
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let c2 = Arc::clone(&check);
+        let follower = tokio::spawn(async move {
+            c2.run(Instant::now() + Duration::from_secs(5), || {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Abort both waiters concurrently; neither may leave an orphaned probe behind.
+        leader.abort();
+        follower.abort();
+        let _ = leader.await;
+        let _ = follower.await;
+
+        assert!(
+            weak_probe.upgrade().is_none(),
+            "probe future leaked after all waiters left"
+        );
+        let state = check.lock_state();
+        assert_eq!(state.waiters, 0);
+        assert!(state.probe.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic, reason = "test panic recovery in IdentityCheck")]
+    async fn identity_check_discards_panicking_probe_for_queued_follower() {
+        let check = Arc::new(IdentityCheck::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release_panic = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&check);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release_panic);
+        let leader = tokio::spawn(async move {
+            c1.run(Instant::now() + Duration::from_secs(5), move || {
+                Box::pin(async move {
+                    e1.notify_one();
+                    r1.notified().await;
+                    panic!("simulated probe panic");
+                })
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let c2 = Arc::clone(&check);
+        let follower = tokio::spawn(async move {
+            c2.run(Instant::now() + Duration::from_secs(5), || {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        release_panic.notify_one();
+        let leader_res = leader.await;
+        assert!(leader_res.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), follower)
+                .await
+                .is_ok_and(|res| res.is_ok_and(|inner| inner.is_ok())),
+            "queued follower must discard the panicked probe and run a fresh check"
+        );
     }
 }
