@@ -390,22 +390,33 @@ pub(crate) fn recovered_after(
 }
 
 fn read_receipt(row: &Row<'_>) -> Result<ExecuteResPayload, Error> {
-    fn parse<T: serde::de::DeserializeOwned>(value: String) -> Result<T, Error> {
-        T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&value))
+    fn parse<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Error> {
+        T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
             .map_err(|_| Error::Invalid(INVALID_RECEIPT))
+    }
+    fn parse_canonical<T>(value: String) -> Result<T, Error>
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Display,
+    {
+        let parsed: T = parse(&value)?;
+        if parsed.to_string() != value {
+            return Err(Error::Invalid(INVALID_RECEIPT));
+        }
+        Ok(parsed)
     }
     let loss_reason = row
         .get::<_, Option<String>>("loss_reason")?
+        .as_deref()
         .map(parse)
         .transpose()?;
     let receipt = ExecuteResPayload {
-        execution_id: parse(row.get("execution_id")?)?,
+        execution_id: parse_canonical(row.get("execution_id")?)?,
         request_key: RequestKey {
-            origin_history_id: parse(row.get("origin_history_id")?)?,
-            caller_principal_id: parse(row.get("caller_principal_id")?)?,
-            request_id: parse(row.get("request_id")?)?,
+            origin_history_id: parse_canonical(row.get("origin_history_id")?)?,
+            caller_principal_id: parse_canonical(row.get("caller_principal_id")?)?,
+            request_id: parse_canonical(row.get("request_id")?)?,
         },
-        state: parse(row.get("state")?)?,
+        state: parse(&row.get::<_, String>("state")?)?,
         effect_may_have_occurred: row.get("effect_may_have_occurred")?,
         exit_code: row.get("exit_code")?,
         http_status: row.get("http_status")?,

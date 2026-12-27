@@ -229,7 +229,7 @@ impl Link {
             payload.stdout_b64.zeroize();
             payload.stderr_b64.zeroize();
         }
-        if self.outcome().is_some() {
+        if self.is_closed() {
             return Err(Error::HubConnection);
         }
         self.outbound
@@ -239,6 +239,10 @@ impl Link {
 
     pub fn outcome(&self) -> Option<End> {
         *self.end.borrow()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.outcome().is_some() || self.task.is_finished()
     }
 
     pub async fn ended(end: &mut watch::Receiver<Option<End>>) {
@@ -258,8 +262,19 @@ impl Link {
     }
 
     pub async fn close(&mut self, code: CloseCode) {
+        if self.task.is_finished() {
+            self.inbound.close();
+            return;
+        }
         self.close.send_replace(Some(CloseRequest::Initiate(code)));
-        let _ = tokio::time::timeout(Duration::from_millis(300), &mut self.task).await;
+        if tokio::time::timeout(Duration::from_millis(300), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.inbound.close();
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
     }
 }
 

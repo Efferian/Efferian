@@ -2377,12 +2377,28 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
                 other => return Err(format!("unexpected frame {other:?}").into()),
             }
         }
-        // Hold SQLite so persist_acks(A) blocks, then deliver ACK(B) + Close(1001)
-        // to enter the End::Reconnect drain+persist path, then trigger SIGTERM.
-        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
-        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        // Deterministically drive Runtime::run() into End::Reconnect's persist_acks
+        // (daemon.rs:186-210) parked on store.reserve() with ACK(B) still in
+        // window.acknowledged:
+        // 1. Park the Store worker in barrier 1, send ACK(A) so acknowledge(A) sits
+        //    in Store slot 1, then enqueue barrier 2 directly behind acknowledge(A).
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        assert!(store.try_enqueue(move |_| {
+            let _ = entered1_tx.send(());
+            let _ = release1_rx.recv();
+        }));
+        entered1_rx.recv_timeout(Duration::from_secs(2))?;
         acknowledge(&mut socket, id_a).await?;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        assert!(store.try_enqueue(move |_| {
+            let _ = entered2_tx.send(());
+            let _ = release2_rx.recv();
+        }));
+        // 2. Deliver ACK(B) + Close(1001) and wait for Node's Close reply so ACK(B)
+        //    is guaranteed in link.inbound and link.outcome() == Some(End::Reconnect).
         acknowledge(&mut socket, id_b).await?;
         socket
             .send(Message::Close(Some(CloseFrame {
@@ -2390,11 +2406,43 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
                 reason: "".into(),
             })))
             .await?;
+        handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await?;
+        // 3. Synchronously (without awaiting, so run_hub cannot poll on this
+        //    current_thread runtime): release barrier 1, wait until barrier 2 runs
+        //    (confirming acknowledge(A) committed), verify A=acked & B=unacked,
+        //    and saturate all 16 Store channel slots.
+        let _ = release1_tx.send(());
+        entered2_rx.recv_timeout(Duration::from_secs(2))?;
+        let ro = rusqlite::Connection::open_with_flags(
+            state.path().join("node.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let acked_a: i64 = ro.query_row(
+            "SELECT acked_by_hub FROM execution_receipts WHERE execution_id = ?1",
+            [id_a.to_string()],
+            |row| row.get(0),
+        )?;
+        let acked_b: i64 = ro.query_row(
+            "SELECT acked_by_hub FROM execution_receipts WHERE execution_id = ?1",
+            [id_b.to_string()],
+            |row| row.get(0),
+        )?;
+        drop(ro);
+        assert_eq!(acked_a, 1, "acknowledge(A) must commit before barrier 2");
+        assert_eq!(acked_b, 0, "acknowledge(B) must not be committed yet");
+        let mut filler = 0usize;
+        while store.try_enqueue(|_| {}) {
+            filler += 1;
+            assert!(filler <= 32, "expected bounded Store channel");
+        }
+        assert!(filler >= 16);
+        // 4. Yield so session() finishes handle(A), exits on Link::ended, enters
+        //    End::Reconnect, runs drain_acks (staging B), and parks on store.reserve()
+        //    with window.acknowledged[id_b] == Some(meta_b).
         tokio::time::sleep(Duration::from_millis(40)).await;
         shutdown_control.send_replace(Stop::Shutdown);
         tokio::time::sleep(Duration::from_millis(40)).await;
-        blocker.execute_batch("ROLLBACK")?;
-        drop(blocker);
+        let _ = release2_tx.send(());
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
@@ -2425,6 +2473,166 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
         .call(|conn| storage::recovered_count(conn, now_ms()))
         .await?;
     assert_eq!(pending, 0);
+    reopened.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let temp = Temp::new();
+    let state = LockedState::acquire(&temp.0.join("state"), true)?;
+    let cwd = temp.0.join("work/cwd");
+    fs::create_dir_all(&cwd)?;
+    let settings = temp.settings()?;
+    // Shrink peer SO_RCVBUF so stopping reads deterministically stalls Link's
+    // writer in sink.send() past Link::close()'s 300ms timeout (outcome == None).
+    let raw = tokio::net::TcpSocket::new_v4()?;
+    raw.set_recv_buffer_size(4096)?;
+    raw.bind("127.0.0.1:0".parse()?)?;
+    let peer = raw.listen(8)?;
+    let identity = Identity {
+        hub_id: HubId::new(),
+        history_id: HistoryId::new(),
+        node_id: NodeId::new(),
+        hub_url: efferian_protocol::parse_hub_base_url(
+            &format!("http://{}", peer.local_addr()?),
+            false,
+        )?,
+    };
+    storage::create_staged(&state, &identity, settings.max_page_count)?;
+    let (conn, _) = storage::open_existing(&state, settings.max_page_count)?;
+    let store = Store::start(conn).await?;
+    let hub = Hub::new(
+        identity.clone(),
+        format!("eff_{}.{}", identity.node_id, "a".repeat(64)).as_bytes(),
+        false,
+        None,
+    )?;
+    let executor = Executor::new(settings, state.path())?;
+
+    let marker_a = temp.0.join("work/marker-a");
+    let marker_b = temp.0.join("work/marker-b");
+    let req_a = request(identity.history_id, &cwd, &marker_a, "sleep 5")?;
+    let req_b = request(identity.history_id, &cwd, &marker_b, "printf b > {path}")?;
+    let mut big_reqs = Vec::new();
+    for idx in 0..5 {
+        let marker = temp.0.join(format!("work/marker-big-{idx}"));
+        let mut req = request(
+            identity.history_id,
+            &cwd,
+            &marker,
+            "dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'x'",
+        )?;
+        req.max_output_bytes = efferian_protocol::MAX_OUTPUT_BYTES;
+        big_reqs.push(req);
+    }
+    let id_a = req_a.execution_id;
+    let id_b = req_b.execution_id;
+    let dup_a = req_a.clone();
+    let (control, _) = watch::channel(Stop::Running);
+    let concurrency = 4;
+    let runtime = Runtime::new(&store, executor, concurrency);
+
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
+        let mut acked_a = false;
+        let mut got_res_b = false;
+        while !(acked_a && got_res_b) {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteAck(ack) if ack.execution_id == id_a => acked_a = true,
+                BridgeMessage::ExecuteAck(_) => {}
+                BridgeMessage::ExecuteRes(res) if res.execution_id == id_b => got_res_b = true,
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        // Stop reading and trigger 5 x 1 MiB (~6.8 MiB base64 JSON > 4 MiB Linux
+        // tcp_wmem max) receipts so Link::write deterministically stalls inside
+        // sink.send(). At most 9 frames (5*2 - 1 popped by writer) remain queued
+        // in Link::outbound (capacity 24).
+        let big_count = big_reqs.len();
+        for (idx, req) in big_reqs.into_iter().enumerate() {
+            let id = req.execution_id;
+            send(&mut socket, BridgeMessage::ExecuteReq(req)).await?;
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            if idx + 1 < big_count {
+                acknowledge(&mut socket, id).await?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Pre-fill outbound to [14..=23] (< 24), keeping inbound drained.
+        let cap = link::capacity(concurrency);
+        assert_eq!(cap, 24);
+        for _ in 0..14 {
+            send(&mut socket, BridgeMessage::ExecuteReq(dup_a.clone())).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Feed 11 more duplicate ExecuteReq(A) (total [25..=34] > 24 -> guaranteed
+        // link.send() failure exiting session()) followed by ReceiptAck(B) in one
+        // flush (12 frames << 24 inbound cap -> zero inbound overflow), so ACK(B)
+        // stays unread in link.inbound while Link::close() hits its 300ms timeout.
+        let started_close = Instant::now();
+        let dup_frame = encode_bridge_frame(&BridgeEnvelope {
+            epoch: 1,
+            message: BridgeMessage::ExecuteReq(dup_a),
+        })?;
+        let ack_frame = encode_bridge_frame(&BridgeEnvelope {
+            epoch: 1,
+            message: BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: vec![id_b],
+            }),
+        })?;
+        let dup_text = std::str::from_utf8(&dup_frame)?.to_owned();
+        for _ in 0..11 {
+            socket.feed(Message::text(dup_text.clone())).await?;
+        }
+        socket
+            .feed(Message::text(std::str::from_utf8(&ack_frame)?.to_owned()))
+            .await?;
+        socket.flush().await?;
+
+        // Accept Node's reconnect after the 300ms close timeout, keep the old
+        // stalled socket alive until reconnect succeeds, then revoke.
+        let mut second = enter(&peer, &identity).await?;
+        assert!(
+            started_close.elapsed() >= Duration::from_millis(250),
+            "expected local Link::close() timeout before reconnect"
+        );
+        drop(socket);
+        let BridgeMessage::RosterSync(_) = pull(&mut second).await? else {
+            return Err("expected RosterSync on reconnect".into());
+        };
+        revoke(&mut second).await
+    };
+
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    assert!(marker_b.exists());
+    store.close().await?;
+
+    // Reopen fresh DB: B must have been drained and persisted as acked_by_hub = 1
+    // despite Link::close() timing out with outcome == None.
+    let (conn, _) = storage::open_existing(&state, storage::DEFAULT_MAX_PAGE_COUNT)?;
+    let reopened = Store::start(conn).await?;
+    let (state_col, acked): (String, i64) = reopened
+        .call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT state, acked_by_hub FROM execution_receipts WHERE execution_id = ?1",
+                [id_b.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await?;
+    assert_eq!(state_col, "succeeded");
+    assert_eq!(acked, 1);
     reopened.close().await?;
     drop((state, temp));
     Ok(())

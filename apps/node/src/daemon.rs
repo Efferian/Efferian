@@ -180,10 +180,10 @@ impl<'a> Runtime<'a> {
                         .await;
                 }
                 Stop::Running => {
-                    // A clean reconnect (such as Hub shutdown 1001) may have queued final
-                    // ReceiptAcks before the close frame while SQLite was busy, even when
-                    // session() exited early with Err(HubConnection).
-                    if matches!(link.outcome(), Some(link::End::Reconnect)) {
+                    // A clean reconnect (such as Hub shutdown 1001) or a local close
+                    // timeout may have queued final ReceiptAcks in `link.inbound`
+                    // while SQLite was busy or writer was stalled.
+                    if matches!(link.outcome(), None | Some(link::End::Reconnect)) {
                         self.drain_acks(&mut link, epoch, &mut window);
                         let drained = tokio::select! {
                             biased;
@@ -945,17 +945,19 @@ impl<'a> Runtime<'a> {
             }
         }
         window.snapshot = None;
-        let mut end = link.end_signal();
-        let flushed = tokio::select! {
-            biased;
-            _ = Link::ended(&mut end) => None,
-            result = tokio::time::timeout(SHUTDOWN_FLUSH, self.flush(&mut link, epoch, &mut window)) => Some(result),
-        };
-        if let Some(Ok(Err(error))) = flushed {
-            diagnostic!("Node shutdown receipt flush stopped: {error}");
-        }
-        if link.outcome().is_none() {
-            link.close(CloseCode::Away).await;
+        if !link.is_closed() {
+            let mut end = link.end_signal();
+            let flushed = tokio::select! {
+                biased;
+                _ = Link::ended(&mut end) => None,
+                result = tokio::time::timeout(SHUTDOWN_FLUSH, self.flush(&mut link, epoch, &mut window)) => Some(result),
+            };
+            if let Some(Ok(Err(error))) = flushed {
+                diagnostic!("Node shutdown receipt flush stopped: {error}");
+            }
+            if !link.is_closed() {
+                link.close(CloseCode::Away).await;
+            }
         }
         let failure = link.finish_if_closed().await;
         self.drain_acks(&mut link, epoch, &mut window);

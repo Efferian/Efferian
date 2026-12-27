@@ -195,6 +195,8 @@ fn malformed_local_receipts_cannot_be_retried_on_another_connection() -> TestRes
     reject(&conn, &busy)?;
     for update in [
         "UPDATE execution_receipts SET request_id='invalid'",
+        "UPDATE execution_receipts SET request_id=replace(request_id,'-','')",
+        "UPDATE execution_receipts SET request_id=upper(request_id)",
         "UPDATE execution_receipts SET loss_reason='storage_pressure'",
         "UPDATE execution_receipts SET error_code='invalid code'",
         "UPDATE execution_receipts SET effect_may_have_occurred=1",
