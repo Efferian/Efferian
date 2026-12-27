@@ -206,6 +206,9 @@ fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
         br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{},"v":2}"#,
         br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{},"payload":{}}"#,
         br#"{"v":2,"epoch":7,"kind":"future_kind","payload":{}}"#,
+        br#"{"v":3,"v":2,"options":{}}"#,
+        br#"{"v":3} null"#,
+        br#"[3]"#,
         br#"[2,7,"sync_complete",{}]"#,
     ] {
         assert_eq!(
@@ -220,14 +223,19 @@ fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
         ),
         Err(BridgeCodecError::UnsupportedVersion(3))
     );
-    // A newer peer can use a message kind unknown to this receiver.
-    assert_eq!(
-        decode_bridge_frame(
-            br#"{"v":3,"epoch":7,"kind":"future_kind","payload":{}}"#,
-            BridgeReceiver::Node
-        ),
-        Err(BridgeCodecError::UnsupportedVersion(3))
-    );
+    // A new version may change the envelope as well as the message kind.
+    for frame in [
+        br#"{"v":3,"epoch":7,"kind":"future_kind","payload":{}}"#.as_slice(),
+        br#"{"v":3,"epoch":7,"kind":"future_kind","payload":{},"options":{}}"#,
+        br#"{"options":{},"v":3}"#,
+    ] {
+        for receiver in [BridgeReceiver::Hub, BridgeReceiver::Node] {
+            assert_eq!(
+                decode_bridge_frame(frame, receiver),
+                Err(BridgeCodecError::UnsupportedVersion(3))
+            );
+        }
+    }
     let no_match = json!({"v":2,"epoch":7,"kind":"hello_ack","payload":{
         "hub_id":HubId::new(), "history_id":HistoryId::new(), "node_id":NodeId::new(), "session_epoch":8
     }});
@@ -431,7 +439,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
     receipt.error_code = Some(max_code.clone());
     assert!(receipt.decode_and_validate_output(4).is_ok());
     let summary = receipt.summary(Some(5))?;
-    assert!(validate_terminal_summary(receipt.state, &summary, true, false).is_ok());
+    assert!(validate_terminal_summary(receipt.state, &summary, true).is_ok());
     let make_event_json = |code: &str| {
         json!({
             "type": "event",
@@ -489,8 +497,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
             ..ExecutionSummary::default()
         };
         assert!(
-            validate_terminal_summary(TerminalExecutionState::Failed, &bad_summary, false, false)
-                .is_err()
+            validate_terminal_summary(TerminalExecutionState::Failed, &bad_summary, false).is_err()
         );
         assert!(
             serde_json::from_value::<ExecutionSummary>(json!({"error_code": bad_code})).is_err()
@@ -505,7 +512,6 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
                 ..ExecutionSummary::default()
             },
             false,
-            false,
         )
         .is_err()
     );
@@ -515,9 +521,9 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
             &ExecutionSummary {
                 effect_may_have_occurred: Some(true),
                 loss_reason: Some(ResultLossReason::RamCap),
+                truncated: true,
                 ..ExecutionSummary::default()
             },
-            true,
             true,
         )
         .is_err()
@@ -998,6 +1004,7 @@ fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Resu
         json!({
             "error_code":"node_restarted",
             "effect_may_have_occurred":true,
+            "truncated":true,
             "loss_reason":"node_restarted"
         })
     );
@@ -1031,9 +1038,6 @@ fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Resu
         pressure.loss_reason,
         Some(ResultLossReason::StoragePressure)
     );
-    assert!(
-        validate_terminal_summary(TerminalExecutionState::Succeeded, &pressure, false, false)
-            .is_ok()
-    );
+    assert!(validate_terminal_summary(TerminalExecutionState::Succeeded, &pressure, false).is_ok());
     Ok(())
 }

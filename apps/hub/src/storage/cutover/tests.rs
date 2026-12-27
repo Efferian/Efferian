@@ -30,7 +30,7 @@ fn plan(f: &Fixture) -> Publication {
             inline_wait_ms: None,
             tool_id: f.tool,
             tool_version: NonZeroU64::MIN,
-            definition_digest: "a".repeat(64),
+            definition_digest: f.definition_digest.clone(),
         }],
         dependencies: Default::default(),
     }

@@ -355,6 +355,58 @@ fn only_runtime_completed_ids_may_leave_running_on_ttl_expiry() -> TestResult {
     Ok(())
 }
 
+fn fill_to_pressure(db: &Database, conn: &mut Connection, percent: u64) -> TestResult {
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    while !pressure(&tx, percent)? {
+        let [id, history, caller, request] = receipt_ids(ExecutionId::new(), db.key());
+        tx.execute(
+            "INSERT INTO execution_receipts(
+                execution_id,origin_history_id,caller_principal_id,request_id,
+                state,started_at_ms,finished_at_ms,effect_may_have_occurred,expires_at_ms)
+             VALUES (?1,?2,?3,?4,'unknown',1,2,1,?5)",
+            params![id, history, caller, request, now + UNACKED_TTL_MS],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn admission_reclaims_acknowledged_receipts_only_at_soft_pressure() -> TestResult {
+    let db = Database::new()?;
+    let mut conn = db.open()?;
+    let ack = db.rejection();
+    reject(&conn, &ack)?;
+    acknowledge(&mut conn, std::slice::from_ref(&ack))?;
+    let mut expired = db.rejection();
+    expired.finished_at_ms -= UNACKED_TTL_MS;
+    reject(&conn, &expired)?;
+    let lookup_receipt = |conn: &Connection, receipt: &ExecuteResPayload| {
+        lookup(conn, receipt.execution_id, receipt.request_key, now_ms())
+    };
+
+    assert!(!pressure(&conn, 75)?);
+    assert!(has_receipt_capacity(&conn)?);
+    assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Known);
+    assert_eq!(lookup_receipt(&conn, &expired)?, Lookup::Known);
+    collect(&conn)?;
+    assert_eq!(lookup_receipt(&conn, &expired)?, Lookup::Missing);
+    assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Known);
+
+    // Populate directly so post-commit maintenance cannot mask admission GC.
+    fill_to_pressure(&db, &mut conn, 75)?;
+    assert!(pressure(&conn, 75)? && !pressure(&conn, 85)?);
+    let pending = recovered_count(&conn, now_ms())?;
+    assert!(has_receipt_capacity(&conn)?);
+    assert_eq!(lookup_receipt(&conn, &ack)?, Lookup::Missing);
+    assert_eq!(recovered_count(&conn, now_ms())?, pending);
+    let next = db.rejection();
+    insert_running(&conn, next.execution_id, next.request_key, now_ms())?;
+    assert_eq!(lookup_receipt(&conn, &next)?, Lookup::Known);
+    Ok(())
+}
+
 #[test]
 fn reserve_protects_ack_writes_and_pressure_cleanup_preserves_the_roster() -> TestResult {
     let db = Database::new()?;
@@ -367,18 +419,7 @@ fn reserve_protects_ack_writes_and_pressure_cleanup_preserves_the_roster() -> Te
     insert_running(&conn, active.execution_id, active.request_key, 0)?;
     reject(&conn, &ack)?;
     reject(&conn, &expiring)?;
-    let tx = conn.transaction()?;
-    while !pressure(&tx, 85)? {
-        let [id, history, caller, request] = receipt_ids(ExecutionId::new(), db.key());
-        tx.execute(
-            "INSERT INTO execution_receipts(
-                execution_id,origin_history_id,caller_principal_id,request_id,
-                state,started_at_ms,finished_at_ms,effect_may_have_occurred,expires_at_ms)
-             VALUES (?1,?2,?3,?4,'unknown',1,2,1,?5)",
-            params![id, history, caller, request, now + UNACKED_TTL_MS],
-        )?;
-    }
-    tx.commit()?;
+    fill_to_pressure(&db, &mut conn, 85)?;
     assert!(!has_receipt_capacity(&conn)?);
     assert_eq!(
         lookup(&conn, active.execution_id, active.request_key, now)?,

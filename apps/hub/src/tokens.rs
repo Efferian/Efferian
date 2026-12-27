@@ -193,25 +193,27 @@ async fn mint_token(
                     "token family does not match principal kind",
                 ));
             }
-            conn.prepare_cached(
-                "INSERT INTO auth_tokens (token_id, principal_id, created_by, label, key_id,
+            tx.check_hard_storage_pressure()?;
+            tx.conn()
+                .prepare_cached(
+                    "INSERT INTO auth_tokens (token_id, principal_id, created_by, label, key_id,
                 verifier_hmac, max_capability, limits_json,
                 withhold_sensitive, expires_at_ms, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?
-            .execute(params![
-                token_id.to_string(),
-                principal_id.to_string(),
-                ctx.caller.principal_id.to_string(),
-                label,
-                key_id,
-                verifier.as_str(),
-                max_capability_text,
-                limits_json,
-                request.withhold_sensitive,
-                request.expires_at_ms,
-                now,
-            ])?;
+                )?
+                .execute(params![
+                    token_id.to_string(),
+                    principal_id.to_string(),
+                    ctx.caller.principal_id.to_string(),
+                    label,
+                    key_id,
+                    verifier.as_str(),
+                    max_capability_text,
+                    limits_json,
+                    request.withhold_sensitive,
+                    request.expires_at_ms,
+                    now,
+                ])?;
             Ok(())
         })
         .await?;

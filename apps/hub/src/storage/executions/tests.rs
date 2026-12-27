@@ -9,14 +9,14 @@ use rusqlite::Connection;
 use super::*;
 use crate::storage::{
     OpenMode, ShutdownReport, StorageConfig, StorageHandle,
-    tests::{Fixture, TestResult, seed_token},
+    tests::{Fixture, TestResult, command, seed_revision, seed_token},
 };
 
 fn second_node(conn: &Connection) -> rusqlite::Result<NodeId> {
     let second = NodeId::new();
     conn.execute(
-        "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac, created_at_ms, updated_at_ms)
-         SELECT ?1, history_id, 1, 'other', 'other-verifier', 0, 0 FROM hub_meta",
+        "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac, allowed_cwd_roots_json, created_at_ms, updated_at_ms)
+         SELECT ?1, history_id, 1, 'other', 'other-verifier', json_array('/work'), 0, 0 FROM hub_meta",
         [second.to_string()],
     )?;
     Ok(second)
@@ -30,7 +30,7 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
     let agent = PrincipalId::new_agent();
     let token = TokenId::new_user_or_agent();
     let account = AccountId::new();
-    let other_node = f.open(OpenMode::Offline)?.run_offline_tx(|conn| {
+    let other_node = f.open(OpenMode::Offline)?.run_offline_tx(|conn| -> TestResult<_> {
         conn.execute(
             "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
              VALUES (?1, 'provider', 'https://example.test', 'explicit', 0, 0)",
@@ -45,26 +45,27 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
         conn.execute(
             "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
                  secret_version, created_at_ms, updated_at_ms, sealed_secret_blob)
-             VALUES (?1, 'private', ?2, 'private', 'secret_kv', 2, 0, 0, X'01')",
+             VALUES (?1, 'shared', ?2, 'shared', 'secret_kv', 7, 0, 0, X'01')",
             params![account.to_string(), f.principal.to_string()],
         )?;
-        conn.execute("UPDATE tools SET last_version = 2", [])?;
-        conn.execute(
-            "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
-                 created_at_ms, stage_expires_at_ms, definition_json)
-             VALUES (?1, 2, ?2, ?2, 0, 100000, '{}')",
-            params![f.tool.to_string(), "b".repeat(64)],
-        )?;
-        second_node(conn)
+        let other = second_node(conn)?;
+        conn.execute("UPDATE tools SET last_version = 2 WHERE tool_id = ?1", [f.tool.to_string()])?;
+        seed_revision(conn, f.tool, 2, command(vec![f.node, other], Some(account)))?;
+        Ok(other)
     })?.value;
     let (handle, runtime) = f.start()?;
     let request = RequestId::new();
-    let two = NonZeroU64::new(2).ok_or("invalid version")?;
+    let tool_version = NonZeroU64::new(2).ok_or("invalid tool version")?;
+    let credential_version = NonZeroU64::new(7).ok_or("invalid credential version")?;
     let action = || {
         let mut write = f.request(request);
         write.key.caller_principal_id = agent;
         write.token = token;
-        write.credential = Some((account, two));
+        write.resource = InvokeResource::ToolTest {
+            tool_id: f.tool,
+            tool_version,
+        };
+        write.credential = Some((account, credential_version));
         write
     };
     let expected = compute_request_digest(&RequestDigestInput {
@@ -73,7 +74,7 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
         edition_id: None,
         public_name: "example",
         tool_id: f.tool,
-        tool_version: NonZeroU64::MIN,
+        tool_version,
         target: Target::Node { node_id: f.node },
         binding_ref: None,
         arguments: &Default::default(),
@@ -114,7 +115,7 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
     let mut changed_version = action();
     changed_version.resource = InvokeResource::ToolTest {
         tool_id: f.tool,
-        tool_version: two,
+        tool_version: NonZeroU64::MIN,
     };
     for changed in [changed_node, changed_kind, changed_version] {
         assert!(matches!(
@@ -133,10 +134,16 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
             let count = tx.conn().query_row(
                 "SELECT count(*) FROM executions WHERE execution_id = ?1 AND request_digest = ?2
                 AND origin_history_id = ?3 AND caller_principal_id = ?4 AND request_id = ?5
-                AND owner_at_accept = ?6 AND account_id = ?7 AND credential_version = 2
+                AND owner_at_accept = ?6 AND account_id = ?7 AND credential_version = 7
                 AND profile_id IS NULL AND edition_id IS NULL AND public_name = 'example'
-                AND executor_kind = 'node' AND node_id = ?8 AND upstream_id IS NULL
-                AND tool_id = ?9 AND tool_version = 1 AND revision = 1 AND result_status = 'none'",
+                AND executor_kind = 'node' AND node_id = ?8 AND node_session_epoch = 1 AND upstream_id IS NULL
+                AND EXISTS (SELECT 1 FROM tool_revisions r
+                    JOIN json_each(r.definition_json, '$.spec.target_selector.node_ids') n
+                    WHERE r.tool_id = executions.tool_id AND r.version = executions.tool_version
+                      AND n.value = executions.node_id
+                      AND r.account_id = executions.account_id AND r.upstream_id IS NULL
+                      AND json_extract(r.definition_json, '$.spec.kind') = 'command')
+                AND tool_id = ?9 AND tool_version = 2 AND revision = 1 AND result_status = 'none'",
                 params![
                     original.execution_id.to_string(),
                     expected,
@@ -477,8 +484,8 @@ async fn output_loss_preserves_the_outcome_and_restarts_do_not_generate_late_eve
         let execution = handle.invoke(f.request(request)).await?.execution_id;
         let receipt = || ReceiptWrite {
             sealed_result_blob: None,
-            result_truncated: true,
             summary: ExecutionSummary {
+                truncated: true,
                 error_code: Some(code.to_owned()),
                 loss_reason: Some(reason),
                 effect_may_have_occurred: Some(true),

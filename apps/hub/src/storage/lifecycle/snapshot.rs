@@ -24,7 +24,7 @@ pub(crate) struct SnapshotSource {
 
 pub(crate) fn snapshot_source(state_dir: &Path) -> Result<SnapshotSource, StorageError> {
     let files = inspect_files(state_dir)?;
-    if files.rollback && (files.wal || files.shm) {
+    if files.rollback && files.wal_format {
         return Err(StorageError::SidecarConflict(super::SIDECARS[2]));
     }
     let conn = Connection::open_with_flags(state_dir.join(DATABASE), RO)?;

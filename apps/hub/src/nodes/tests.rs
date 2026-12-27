@@ -109,6 +109,18 @@ impl Fixture {
             .access_revision)
     }
 
+    async fn empty_events_page(&self, after: &str) -> TestResult<Value> {
+        let (status, page) = self
+            .hub
+            .request_admin(Method::GET, &format!("/v1/events?after={after}"), None)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(page["next_cursor"], after);
+        assert_eq!(page["head_cursor"], after);
+        Ok(page)
+    }
+
     async fn read(&self, node: NodeId, token: &str) -> TestResult<(StatusCode, Value)> {
         self.request(Method::GET, &format!("/v1/nodes/{node}"), token, None)
             .await
@@ -236,6 +248,14 @@ fn response_node(value: &Value) -> TestResult<NodeId> {
 async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() -> TestResult {
     let hub = Fixture::new(Config::default()).await?;
     let initial_revision = hub.revision().await?;
+    let (status, mut page) = hub
+        .hub
+        .request_admin(Method::GET, "/v1/events", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["access_revision"], initial_revision);
+    assert_eq!(page["latest_seq"], 0);
+    let start = json_string(&page, "next_cursor")?;
     let first_ticket = hub.mint(&hub.hub.admin_token, "release-node").await?;
     let (status, body) = hub
         .request(
@@ -253,6 +273,9 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
     assert_eq!(status, StatusCode::OK);
     let node = response_node(&first)?;
     assert_eq!(hub.revision().await?, initial_revision + 1);
+    // Admission changes visibility even when the event position does not move.
+    page["access_revision"] = json!(initial_revision + 1);
+    assert_eq!(hub.empty_events_page(&start).await?, page);
     let old_token = json_string(&first, "node_token")?;
     assert!(hub.token_active(&old_token).await?);
     hub.hub.bridge.sessions().insert(node, 0);
@@ -284,6 +307,13 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
     assert_eq!(hub.revision().await?, initial_revision + 2);
     let (ticket, expires) = hub.rotate(node, 1).await?;
     assert_eq!(expires, 10_001);
+    let (_, revoked) = hub
+        .hub
+        .request_admin(Method::GET, "/v1/events", None)
+        .await?;
+    let head = json_string(&revoked, "head_cursor")?;
+    let mut page = hub.empty_events_page(&head).await?;
+    assert_eq!(page["access_revision"], initial_revision + 2);
     let (status, second) = hub.exchange_rotation(&ticket, node).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response_node(&second)?, node);
@@ -301,6 +331,8 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(hub.revision().await?, initial_revision + 3);
+    page["access_revision"] = json!(initial_revision + 3);
+    assert_eq!(hub.empty_events_page(&head).await?, page);
     let closes = hub.hub.bridge.closes().clone();
     assert_eq!(
         closes,

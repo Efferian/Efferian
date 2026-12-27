@@ -101,7 +101,6 @@ pub(crate) struct ReceiptWrite {
     pub frame_epoch: u64,
     pub summary: ExecutionSummary,
     pub sealed_result_blob: Option<Vec<u8>>,
-    pub result_truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,8 +135,7 @@ impl ReceiptWrite {
             None => false,
         };
         if self.summary.loss_reason == Some(ResultLossReason::StoragePressure)
-            || validate_terminal_summary(self.state, &self.summary, has_blob, self.result_truncated)
-                .is_err()
+            || validate_terminal_summary(self.state, &self.summary, has_blob).is_err()
         {
             return Err(WriteError::Domain(InvalidReceipt));
         }

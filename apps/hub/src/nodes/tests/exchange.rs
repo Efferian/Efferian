@@ -9,6 +9,88 @@ fn assert_conflict((status, problem): (StatusCode, Value), code: &str) {
 }
 
 #[tokio::test]
+async fn ordinary_writes_leave_the_sqlite_reserve_for_revocation() -> TestResult {
+    let f = Fixture::new(toml::from_str("max_page_count = 132")?).await?;
+    let hub = &f.hub;
+    let ticket = f.mint(&hub.admin_token, "pending").await?;
+    let active = f.mint(&hub.admin_token, "active").await?;
+    let node = response_node(&f.exchange(&active).await?.1)?;
+    let (rotation, _) = f.rotate(node, 10_000).await?;
+    let member = json!({"kind":"member"});
+    let (status, created) = hub
+        .request_admin(Method::PUT, "/v1/principals/tester", Some(member.clone()))
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = json_string(&created["principal"], "principal_id")?;
+
+    // Cross the threshold with real API writes, using tags to fill a page quickly.
+    let tags: Vec<_> = (0..64).map(|i| format!("tag{i:060}")).collect();
+    let service = json!({"kind":"service","is_orchestrator":true,"allowed_node_tags":tags});
+    for i in 0..64 {
+        if hub.state.storage.status_snapshot().await?.used_percent >= 85 {
+            break;
+        }
+        let path = format!("/v1/principals/service-{i}");
+        let (status, _) = hub
+            .request_admin(Method::PUT, &path, Some(service.clone()))
+            .await?;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let before = hub.state.storage.status_snapshot().await?;
+    assert!((85..100).contains(&before.used_percent));
+    let check = |(status, problem): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem["code"], error_codes::STORAGE_PRESSURE);
+        assert_eq!(problem["retryable"], true);
+    };
+    for (method, path, body) in [
+        (Method::PUT, "/v1/principals/new", member.clone()),
+        (
+            Method::POST,
+            "/v1/tokens",
+            json!({"principal_id":id,"label":"late"}),
+        ),
+        (
+            Method::POST,
+            "/v1/enrollment/tokens",
+            json!({"target_node_name":"late"}),
+        ),
+        (
+            Method::POST,
+            &format!("/v1/nodes/{node}/reenroll-tokens"),
+            json!({}),
+        ),
+    ] {
+        check(hub.request_admin(method, path, Some(body)).await?);
+    }
+    // A repeat must still recognize the unspent ticket.
+    for _ in 0..2 {
+        check(f.exchange(&ticket).await?);
+        check(f.exchange_rotation(&rotation, node).await?);
+    }
+    let (status, _) = hub
+        .request_admin(Method::PUT, "/v1/principals/tester", Some(member))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hub.state.storage.status_snapshot().await?, before);
+
+    assert_eq!(
+        f.revoke(node, &hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let path = format!("/v1/principals/{id}/disable");
+    assert_eq!(
+        hub.request_admin(Method::POST, &path, None).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    let after = hub.state.storage.status_snapshot().await?;
+    assert_eq!(after.access_revision, before.access_revision + 2);
+    assert_eq!(after.events_head_seq, before.events_head_seq + 2);
+    f.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn exchange_rejects_malformed_intent_without_consuming_the_ticket() -> TestResult {
     let hub = Fixture::new(Config::default()).await?;
     let ticket = hub.mint(&hub.hub.admin_token, "runner").await?;

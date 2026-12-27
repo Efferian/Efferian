@@ -2257,6 +2257,15 @@
         "operationId": "get_v1_openapi_json",
         "parameters": [
           {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "ETag from a previous response",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "X-Efferian-Contract",
             "in": "header",
             "description": "Exact contract version in canonical decimal form.",

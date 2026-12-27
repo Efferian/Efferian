@@ -990,6 +990,7 @@ async fn incompatible_frames_close_before_and_after_roster() -> TestResult {
         let (node, token) = fixture.enrollment(name).await?;
         for (version, offset, expected) in [
             (1, 0, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL),
+            (3, 0, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL),
             (2, 1, BRIDGE_CLOSE_EPOCH_MISMATCH),
             (2, 0, 1002),
         ] {
@@ -1000,15 +1001,13 @@ async fn incompatible_frames_close_before_and_after_roster() -> TestResult {
                 complete(&mut socket, epoch).await?;
                 fixture.ready(node, epoch).await?;
             }
-            // SyncComplete is invalid both before RosterSync and as a duplicate.
-            socket
-                .send(Message::text(
-                    json!({
-                        "v":version,"epoch":epoch+offset,"kind":"sync_complete","payload":{}
-                    })
-                    .to_string(),
-                ))
-                .await?;
+            let frame = if version == 3 {
+                json!({"v":3,"epoch":epoch,"kind":"future","options":{},"payload":{}})
+            } else {
+                // SyncComplete is invalid both before RosterSync and as a duplicate.
+                json!({"v":version,"epoch":epoch+offset,"kind":"sync_complete","payload":{}})
+            };
+            socket.send(Message::text(frame.to_string())).await?;
             assert_eq!(close_code(&mut socket).await?, expected);
             assert_eq!(fixture.epoch(node).await?, epoch);
         }

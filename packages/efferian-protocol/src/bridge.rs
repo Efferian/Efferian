@@ -224,6 +224,7 @@ impl ExecuteResPayload {
             duration_ms,
             error_code: self.error_code.clone(),
             effect_may_have_occurred: Some(self.effect_may_have_occurred),
+            truncated: self.truncated,
             loss_reason: self.loss_reason.map(Into::into),
         })
     }
@@ -405,13 +406,15 @@ struct ReadFrame<'a, T> {
     payload: T,
 }
 
-fn read_frame<'a, T: Deserialize<'a>>(
-    bytes: &'a [u8],
-) -> Result<ReadFrame<'a, T>, BridgeCodecError> {
+fn read_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, BridgeCodecError> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let frame = deserialize_object(&mut decoder).map_err(|_| BridgeCodecError::InvalidFrame)?;
+    let value = deserialize_object(&mut decoder).map_err(|_| BridgeCodecError::InvalidFrame)?;
     decoder.end().map_err(|_| BridgeCodecError::InvalidFrame)?;
-    Ok(frame)
+    Ok(value)
+}
+
+fn read_payload<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, BridgeCodecError> {
+    Ok(read_object::<ReadFrame<T>>(bytes)?.payload)
 }
 
 /// Decode using the receiver role established by the connection.
@@ -422,12 +425,21 @@ pub fn decode_bridge_frame(
     if bytes.len() > MAX_BRIDGE_FRAME_BYTES {
         return Err(BridgeCodecError::FrameTooLarge);
     }
-    let header = read_frame::<IgnoredAny>(bytes)?;
-    if header.v != BRIDGE_PROTOCOL_VERSION {
-        return Err(BridgeCodecError::UnsupportedVersion(header.v));
+    // A different version can change the entire envelope. Only probe the
+    // version separately if the strict header failed, keeping v2 on its fast path.
+    #[derive(Deserialize)]
+    struct Version {
+        v: u32,
     }
-    // Resolve the message kind only after the version check. Otherwise a new
-    // kind can turn a fatal version mismatch into a reconnectable frame error.
+    let header = read_object::<ReadFrame<IgnoredAny>>(bytes);
+    let version = match &header {
+        Ok(frame) => frame.v,
+        Err(_) => read_object::<Version>(bytes)?.v,
+    };
+    if version != BRIDGE_PROTOCOL_VERSION {
+        return Err(BridgeCodecError::UnsupportedVersion(version));
+    }
+    let header = header?;
     let kind: BridgeKind =
         crate::wire::parse_tag(&header.kind).map_err(|_| BridgeCodecError::InvalidFrame)?;
     if kind.receiver() != receiver {
@@ -435,14 +447,14 @@ pub fn decode_bridge_frame(
     }
 
     let message = match kind {
-        BridgeKind::HelloAck => BridgeMessage::HelloAck(read_frame(bytes)?.payload),
-        BridgeKind::ExecuteReq => BridgeMessage::ExecuteReq(read_frame(bytes)?.payload),
-        BridgeKind::CancelReq => BridgeMessage::CancelReq(read_frame(bytes)?.payload),
-        BridgeKind::ReceiptAck => BridgeMessage::ReceiptAck(read_frame(bytes)?.payload),
-        BridgeKind::RosterSync => BridgeMessage::RosterSync(read_frame(bytes)?.payload),
-        BridgeKind::ExecuteAck => BridgeMessage::ExecuteAck(read_frame(bytes)?.payload),
-        BridgeKind::ExecuteRes => BridgeMessage::ExecuteRes(read_frame(bytes)?.payload),
-        BridgeKind::SyncComplete => BridgeMessage::SyncComplete(read_frame(bytes)?.payload),
+        BridgeKind::HelloAck => BridgeMessage::HelloAck(read_payload(bytes)?),
+        BridgeKind::ExecuteReq => BridgeMessage::ExecuteReq(read_payload(bytes)?),
+        BridgeKind::CancelReq => BridgeMessage::CancelReq(read_payload(bytes)?),
+        BridgeKind::ReceiptAck => BridgeMessage::ReceiptAck(read_payload(bytes)?),
+        BridgeKind::RosterSync => BridgeMessage::RosterSync(read_payload(bytes)?),
+        BridgeKind::ExecuteAck => BridgeMessage::ExecuteAck(read_payload(bytes)?),
+        BridgeKind::ExecuteRes => BridgeMessage::ExecuteRes(read_payload(bytes)?),
+        BridgeKind::SyncComplete => BridgeMessage::SyncComplete(read_payload(bytes)?),
     };
 
     let envelope = BridgeEnvelope {

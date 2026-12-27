@@ -221,13 +221,8 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
                 let summary: ExecutionSummary = serde_json::from_str(&summary)
                     .map_err(|_| StorageError::InvalidDatabase("invalid test execution summary"))?;
                 assert!(
-                    validate_terminal_summary(
-                        TerminalExecutionState::Unknown,
-                        &summary,
-                        false,
-                        false
-                    )
-                    .is_ok()
+                    validate_terminal_summary(TerminalExecutionState::Unknown, &summary, false)
+                        .is_ok()
                 );
                 assert_eq!(
                     summary.error_code.as_deref(),

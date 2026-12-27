@@ -31,6 +31,9 @@ strict_struct! {
         pub error_code: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub effect_may_have_occurred: Option<bool>,
+        /// The producer returned only part of its output, even if that part is available.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub loss_reason: Option<ResultLossReason>,
     }
@@ -103,7 +106,6 @@ pub fn validate_terminal_summary(
     state: TerminalExecutionState,
     summary: &ExecutionSummary,
     has_result: bool,
-    truncated: bool,
 ) -> Result<(), ValidationError> {
     let Some(effect) = summary.effect_may_have_occurred else {
         return Err(ValidationError::InvalidReceipt);
@@ -114,7 +116,7 @@ pub fn validate_terminal_summary(
         summary.error_code.as_deref(),
         summary.loss_reason,
         has_result,
-        truncated,
+        summary.truncated,
     )
 }
 

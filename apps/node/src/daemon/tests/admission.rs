@@ -304,6 +304,60 @@ async fn stale_epoch_ack_cannot_settle_a_replayed_receipt() -> TestResult {
     Ok(())
 }
 
+fn reservation_request(
+    temp: &Temp,
+    identity: &Identity,
+) -> TestResult<(ExecuteReqPayload, PathBuf)> {
+    let marker = temp.0.join("work/reservation");
+    let request = request(
+        identity.history_id,
+        &temp.0.join("work/cwd"),
+        &marker,
+        "touch {path}",
+    )?;
+    Ok((request, marker))
+}
+
+async fn refusal(
+    socket: &mut Peer,
+    id: ExecutionId,
+    key: RequestKey,
+    code: &str,
+) -> TestResult<ExecuteResPayload> {
+    let BridgeMessage::ExecuteRes(receipt) = pull(socket).await? else {
+        return Err("missing reservation refusal".into());
+    };
+    assert_eq!(receipt.execution_id, id);
+    assert_eq!(receipt.request_key, key);
+    assert_eq!(receipt.state, TerminalExecutionState::Failed);
+    assert_eq!(receipt.error_code.as_deref(), Some(code));
+    assert!(!receipt.effect_may_have_occurred);
+    Ok(receipt)
+}
+
+async fn block_reservation(
+    peer: &TcpListener,
+    identity: &Identity,
+    state: &LockedState,
+    store: &Store,
+    request: ExecuteReqPayload,
+) -> TestResult<(Peer, rusqlite::Connection)> {
+    let mut socket = enter(peer, identity).await?;
+    ready(&mut socket).await?;
+    let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+    blocker.execute_batch("BEGIN IMMEDIATE")?;
+    send(&mut socket, BridgeMessage::ExecuteReq(request)).await?;
+    // A read can still finish. Wait until the writer has actually queued
+    // the reservation and is waiting to acquire the SQLite write lock.
+    loop {
+        let probe = tokio::time::timeout(Duration::from_millis(50), store.call(|_| Ok(()))).await;
+        let Ok(outcome) = probe else { break };
+        outcome?;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok((socket, blocker))
+}
+
 #[tokio::test]
 async fn superseded_while_reserving_persists_a_refusal_without_starting() -> TestResult {
     let Fixture {
@@ -315,30 +369,12 @@ async fn superseded_while_reserving_persists_a_refusal_without_starting() -> Tes
         hub,
         executor,
     } = Fixture::start().await?;
-    let marker = temp.0.join("work/forbidden");
-    let request = request(
-        identity.history_id,
-        &temp.0.join("work/cwd"),
-        &marker,
-        "touch {path}",
-    )?;
+    let (request, marker) = reservation_request(&temp, &identity)?;
     let id = request.execution_id;
     let key = request.request_key;
     let check = async {
-        let mut first = enter(&peer, &identity).await?;
-        ready(&mut first).await?;
-        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
-        blocker.execute_batch("BEGIN IMMEDIATE")?;
-        send(&mut first, BridgeMessage::ExecuteReq(request)).await?;
-        // A read can still finish. Wait until the writer has actually queued
-        // the reservation and is waiting to acquire the SQLite write lock.
-        loop {
-            let probe =
-                tokio::time::timeout(Duration::from_millis(50), store.call(|_| Ok(()))).await;
-            let Ok(outcome) = probe else { break };
-            outcome?;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let (mut first, blocker) =
+            block_reservation(&peer, &identity, &state, &store, request).await?;
         first.send(close(BRIDGE_CLOSE_SUPERSEDED)).await?;
         handshake::assert_close(&mut first, BRIDGE_CLOSE_SUPERSEDED).await?;
         blocker.execute_batch("ROLLBACK")?;
@@ -347,17 +383,7 @@ async fn superseded_while_reserving_persists_a_refusal_without_starting() -> Tes
             matches!(pull(&mut second).await?, BridgeMessage::RosterSync(roster) if
             roster.pending_receipt_count == 1 && roster.active_execution_ids.is_empty())
         );
-        let BridgeMessage::ExecuteRes(receipt) = pull(&mut second).await? else {
-            return Err("missing refusal for a cancelled reservation".into());
-        };
-        assert_eq!(receipt.execution_id, id);
-        assert_eq!(receipt.request_key, key);
-        assert_eq!(receipt.state, TerminalExecutionState::Failed);
-        assert_eq!(
-            receipt.error_code.as_deref(),
-            Some(error_codes::NODE_WS_BACKPRESSURE)
-        );
-        assert!(!receipt.effect_may_have_occurred);
+        refusal(&mut second, id, key, error_codes::NODE_WS_BACKPRESSURE).await?;
         acknowledge(&mut second, id).await?;
         assert!(matches!(
             pull(&mut second).await?,
@@ -378,6 +404,213 @@ async fn superseded_while_reserving_persists_a_refusal_without_starting() -> Tes
             .await?,
         Lookup::Known
     );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+async fn query_only(store: &Store, enabled: bool) -> Result<(), Error> {
+    store
+        .call(move |conn| {
+            conn.pragma_update(None, "query_only", enabled)?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn failed_cancellation_keeps_the_reservation_until_a_durable_ack() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let (request, marker) = reservation_request(&temp, &identity)?;
+    let id = request.execution_id;
+    let key = request.request_key;
+    let (control, _) = watch::channel(Stop::Running);
+    let mut runtime = Runtime::new(&store, executor, 1);
+    let session = async {
+        let (mut link, epoch) = Connector::new(&hub, 1)
+            .next(&control)
+            .await?
+            .ok_or(Error::Invalid("no handshake"))?;
+        runtime
+            .session(&mut link, &control, epoch, &mut Window::default())
+            .await
+    };
+    let interrupt = async {
+        let (mut first, blocker) =
+            block_reservation(&peer, &identity, &state, &store, request).await?;
+        first.send(close(BRIDGE_CLOSE_SUPERSEDED)).await?;
+        handshake::assert_close(&mut first, BRIDGE_CLOSE_SUPERSEDED).await?;
+        // Queue the write failure between the blocked INSERT and its cancellation.
+        let deny = query_only(&store, true);
+        tokio::pin!(deny);
+        assert!(futures_util::poll!(&mut deny).is_pending());
+        blocker.execute_batch("ROLLBACK")?;
+        deny.await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (status, interrupted) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(session, interrupt)
+    })
+    .await?;
+    interrupted?;
+    assert!(matches!(status, Err(Error::HubConnection)));
+    let expires = store
+        .call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT expires_at_ms FROM execution_receipts
+                 WHERE execution_id=?1 AND state='running' AND acked_by_hub=0",
+                [id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await?;
+    assert!(runtime.pending.expired(expires - 1).is_empty());
+    assert_eq!(runtime.pending.expired(expires), [(id, true)]);
+
+    let replay = async {
+        let mut second = enter(&peer, &identity).await?;
+        assert!(
+            matches!(pull(&mut second).await?, BridgeMessage::RosterSync(roster)
+            if roster.pending_receipt_count == 1 && roster.active_execution_ids.is_empty())
+        );
+        let failure = refusal(&mut second, id, key, error_codes::NODE_STORAGE_ERROR).await?;
+        // The first ACK cannot commit. The same receipt must survive the disconnect.
+        acknowledge(&mut second, id).await?;
+        handshake::assert_close(&mut second, u16::from(CloseCode::Away)).await?;
+        query_only(&store, false).await?;
+        let mut third = enter(&peer, &identity).await?;
+        assert!(
+            matches!(pull(&mut third).await?, BridgeMessage::RosterSync(roster)
+            if roster.pending_receipt_count == 1)
+        );
+        assert_eq!(pull(&mut third).await?, BridgeMessage::ExecuteRes(failure));
+        acknowledge(&mut third, id).await?;
+        assert!(matches!(
+            pull(&mut third).await?,
+            BridgeMessage::SyncComplete(_)
+        ));
+        revoke(&mut third).await
+    };
+    let (status, replayed) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(runtime.run_hub(&hub, control), replay)
+    })
+    .await?;
+    replayed?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    assert!(!marker.exists());
+    store.close().await?;
+
+    let (conn, _) = storage::open_existing(&state, storage::DEFAULT_MAX_PAGE_COUNT)?;
+    let restarted = Store::start(conn).await?;
+    restarted
+        .call(move |conn| {
+            assert_eq!(storage::recovered_count(conn, now_ms())?, 0);
+            assert_eq!(storage::lookup(conn, id, key, now_ms())?, Lookup::Known);
+            assert!(conn.query_row(
+                "SELECT state='failed' AND error_code=?2 AND effect_may_have_occurred=0
+                        AND acked_by_hub=1 AND expires_at_ms<?3
+                 FROM execution_receipts WHERE execution_id=?1",
+                rusqlite::params![id.to_string(), error_codes::NODE_STORAGE_ERROR, expires],
+                |row| row.get::<_, bool>(0),
+            )?);
+            Ok(())
+        })
+        .await?;
+    restarted.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_insert_leaves_only_a_volatile_refusal() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let (request, marker) = reservation_request(&temp, &identity)?;
+    let id = request.execution_id;
+    let key = request.request_key;
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        query_only(&store, true).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(request.clone())).await?;
+        refusal(&mut socket, id, key, error_codes::NODE_STORAGE_ERROR).await?;
+        assert!(!marker.exists());
+        assert_eq!(
+            store
+                .call(move |conn| storage::lookup(conn, id, key, now_ms()))
+                .await?,
+            Lookup::Missing
+        );
+        acknowledge(&mut socket, id).await?;
+        query_only(&store, false).await?;
+        started(&mut socket, request, &marker).await?;
+        revoke(&mut socket).await
+    };
+    let (control, _) = watch::channel(Stop::Running);
+    let node = Runtime::new(&store, executor, 1).run_hub(&hub, control);
+    let (status, peer) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(node, exchange)
+    })
+    .await?;
+    peer?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_settles_an_insert_that_commits_after_the_wait_is_cancelled() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let (request, marker) = reservation_request(&temp, &identity)?;
+    let id = request.execution_id;
+    let key = request.request_key;
+    let (control, _) = watch::channel(Stop::Running);
+    let node = Runtime::new(&store, executor, 1).run_hub(&hub, control.clone());
+    let interrupt = async {
+        let (mut socket, blocker) =
+            block_reservation(&peer, &identity, &state, &store, request).await?;
+        control.send_replace(Stop::Shutdown);
+        handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await?;
+        blocker.execute_batch("ROLLBACK")?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (status, peer) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(node, interrupt)
+    })
+    .await?;
+    peer?;
+    status?;
+    assert!(!marker.exists());
+    let row = store
+        .call(move |conn| storage::lookup(conn, id, key, now_ms()))
+        .await?;
+    assert!(matches!(row, Lookup::Pending(receipt, _) if
+        receipt.state == TerminalExecutionState::Failed && !receipt.effect_may_have_occurred &&
+        receipt.error_code.as_deref() == Some(error_codes::NODE_SHUTTING_DOWN)));
     store.close().await?;
     drop((state, temp));
     Ok(())

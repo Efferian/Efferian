@@ -337,34 +337,34 @@ async fn read(
                 );
             }
         };
-        if let Some(expected) = epoch {
-            if frame.epoch != expected {
-                return (End::Reconnect, Some(CloseRequest::Initiate(EPOCH_MISMATCH)));
+        // Check installation identity before the retryable epoch fence, even
+        // on a repeated hello or while draining after queue overflow.
+        let size_kib = match &frame.message {
+            BridgeMessage::HelloAck(hello) => {
+                if hello.history_id != identity.history_id {
+                    return HISTORY_CHANGED;
+                }
+                if hello.hub_id != identity.hub_id
+                    || hello.node_id != identity.node_id
+                    || frame.epoch == 0
+                {
+                    return INCOMPATIBLE;
+                }
+                epoch.get_or_insert(frame.epoch);
+                0
             }
-        } else {
-            // The codec also enforces equality of the envelope and HelloAck epochs.
-            let BridgeMessage::HelloAck(hello) = &frame.message else {
-                return INCOMPATIBLE;
-            };
-            if hello.history_id != identity.history_id {
-                return HISTORY_CHANGED;
+            _ if epoch.is_none() => return INCOMPATIBLE,
+            BridgeMessage::ExecuteReq(request) => {
+                if request.request_key.origin_history_id != identity.history_id {
+                    return HISTORY_CHANGED;
+                }
+                bytes.len().div_ceil(1024) as u32
             }
-            if hello.hub_id != identity.hub_id
-                || hello.node_id != identity.node_id
-                || frame.epoch == 0
-            {
-                return INCOMPATIBLE;
-            }
-            epoch = Some(frame.epoch);
-        }
-        let size_kib = if let BridgeMessage::ExecuteReq(request) = &frame.message {
-            if request.request_key.origin_history_id != identity.history_id {
-                return HISTORY_CHANGED;
-            }
-            bytes.len().div_ceil(1024) as u32
-        } else {
-            0
+            _ => 0,
         };
+        if epoch != Some(frame.epoch) {
+            return (End::Reconnect, Some(CloseRequest::Initiate(EPOCH_MISMATCH)));
+        }
         if drain_until.is_some() {
             continue;
         }

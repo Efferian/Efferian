@@ -73,7 +73,6 @@ pub(crate) async fn apply_node_result(
         .summary(None)
         .map_err(|_| NodeReceiptError::InvalidPayload)?;
     let terminal_state = payload.state;
-    let result_truncated = payload.truncated;
     let prepared_result = prepare_managed_result(payload, max_output, store_output).await?;
     let sealed_result_blob = if let Some(plaintext) = prepared_result {
         let aad = ExecutionAad {
@@ -98,7 +97,6 @@ pub(crate) async fn apply_node_result(
             state: terminal_state,
             summary,
             sealed_result_blob,
-            result_truncated,
         })
         .await
         .map_err(|error| match error {

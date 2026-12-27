@@ -34,7 +34,7 @@ pub(crate) enum PrincipalCommand {
     Disable { id: PrincipalId },
     /// Enable a principal by ID.
     Enable { id: PrincipalId },
-    /// Remove a principal by ID.
+    /// Remove a disabled managed agent by ID if no references block removal.
     Rm { id: PrincipalId },
 }
 

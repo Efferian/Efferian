@@ -258,10 +258,6 @@ pub fn open_existing(
         }
     }
 
-    if files.rollback {
-        preflight_rollback_journal(path, &expected, config, files.wal)?;
-    }
-
     let conn = Connection::open_with_flags(&database, RW)?;
     if files.wal {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -270,6 +266,9 @@ pub fn open_existing(
     // Check before any read so WAL recovery never surfaces as a raw SQLite error.
     if conn.is_readonly("main")? {
         return Err(StorageError::ReadOnlyDatabase);
+    }
+    if files.rollback {
+        preflight_rollback_journal(path, &expected, config, &files)?;
     }
     let identity = validate_identity(&conn, &expected, config, files.wal)?;
     conn.pragma_update(None, "query_only", false)?;
@@ -330,15 +329,19 @@ fn read_header(database: &Path) -> Result<DatabaseHeader, StorageError> {
 }
 
 #[derive(Default)]
-struct Journals {
+struct DatabaseFiles {
+    wal_format: bool,
     wal: bool,
     shm: bool,
     rollback: bool,
 }
 
-fn inspect_files(path: &Path) -> Result<Journals, StorageError> {
+fn inspect_files(path: &Path) -> Result<DatabaseFiles, StorageError> {
     let header = read_header(&path.join(DATABASE))?;
-    let mut files = Journals::default();
+    let mut files = DatabaseFiles {
+        wal_format: header.wal,
+        ..DatabaseFiles::default()
+    };
     for name in SIDECARS {
         let sidecar = path.join(name);
         if let Some(metadata) = entry_metadata(&sidecar)? {
@@ -370,48 +373,37 @@ fn inspect_files(path: &Path) -> Result<Journals, StorageError> {
     Ok(files)
 }
 
-// SQLite can roll back a hot journal on the first read of an RW connection,
-// even with query_only enabled. Validate the recovered state before giving
-// SQLite write access to the original. An ordinary, cold journal needs no copy.
+// The first read on an RW connection can recover a hot journal even under
+// query_only. Check the recovered state on a copy before reading the original.
 fn preflight_rollback_journal(
     path: &Path,
     expected: &ExpectedHubIdentity,
     config: &StorageConfig,
-    wal_existed: bool,
+    files: &DatabaseFiles,
 ) -> Result<(), StorageError> {
-    let database = path.join(DATABASE);
-    let reader = Connection::open_with_flags(&database, RO)?;
-    match validate_identity(&reader, expected, config, wal_existed) {
-        Ok(_) => return Ok(()),
-        Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
-            if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => {}
-        Err(error) => return Err(error),
+    // A cold journal in rollback mode can be validated in place. In WAL
+    // format even a read-only probe can create missing WAL and SHM files.
+    if !files.wal_format {
+        let reader = Connection::open_with_flags(path.join(DATABASE), RO)?;
+        match validate_identity(&reader, expected, config, false) {
+            Ok(_) => return Ok(()),
+            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+                if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => {}
+            Err(error) => return Err(error),
+        }
     }
-    drop(reader);
-
-    // Check write access before paying for a full database copy into staging.
-    let probe = Connection::open_with_flags(&database, RW)?;
-    if wal_existed {
-        probe.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    }
-    if probe.is_readonly("main")? {
-        return Err(StorageError::ReadOnlyDatabase);
-    }
-    drop(probe);
 
     let scratch = PrivateFs::create_ephemeral_dir(path, STAGING_DIR)?;
-    for name in [DATABASE, SIDECARS[2]] {
+    let sources = [DATABASE, SIDECARS[2]]
+        .into_iter()
+        .chain(files.wal.then_some(WAL_FILE));
+    for name in sources {
         let dest = scratch.path().join(name);
         fs::copy(path.join(name), &dest)?;
         fs::set_permissions(&dest, Permissions::from_mode(0o600))?;
     }
-    if wal_existed {
-        let dest = scratch.path().join(WAL_FILE);
-        fs::copy(path.join(WAL_FILE), &dest)?;
-        fs::set_permissions(&dest, Permissions::from_mode(0o600))?;
-    }
     let copy = Connection::open_with_flags(scratch.path().join(DATABASE), RW)?;
-    validate_identity(&copy, expected, config, wal_existed)?;
+    validate_identity(&copy, expected, config, files.wal)?;
     Ok(())
 }
 

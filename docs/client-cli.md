@@ -34,7 +34,9 @@ efferian token list --principal "$member" -o json
 
 `token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID`. For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
 
-Use `principal disable ID`, `principal enable ID` and `principal rm ID` to manage the lifecycle of a principal. List commands for principals, tokens and Nodes support `--limit`, `--cursor` and `--all`. Pass the returned `next_cursor` unchanged with the same principal, route and filters. A null cursor marks the end. On `410 resync_required` restart the list without a cursor.
+To suspend the member above, run `efferian principal disable "$member"`. Use `principal enable ID` to allow access again. Only disabled managed agents can be removed with `principal rm ID`. The Hub returns `409 resource_in_use` if the principal is ineligible or existing references prevent removal.
+
+List commands for principals, tokens and Nodes support `--limit`, `--cursor` and `--all`. Pass the returned `next_cursor` unchanged with the same principal, route and filters. A null cursor marks the end. On `410 resync_required` restart the list without a cursor.
 
 ```sh
 efferian node enroll lab-node --tag lab --ttl 15m > ./node.ticket

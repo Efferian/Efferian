@@ -370,6 +370,7 @@ async fn admin_status(
     path = "/v1/openapi.json",
     tag = "System",
     security(),
+    params(("If-None-Match" = Option<String>, Header, nullable = false, description = "ETag from a previous response")),
     responses(
         (status = 200, description = "OpenAPI 3.1 document", content_type = "application/json",
             headers(("ETag", description = "Current document version"))),

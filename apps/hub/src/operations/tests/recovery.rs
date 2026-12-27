@@ -61,6 +61,85 @@ fn token_from(path: &Path) -> TestResult<ParsedBearer<TokenId>> {
 }
 
 #[test]
+fn cold_rollback_journal_conflicts_with_wal_format_even_without_a_wal_file() -> TestResult {
+    use rusqlite::config::DbConfig;
+
+    for version in [2, 1, 99] {
+        for keep_wal in [false, true] {
+            let installation = Installation::new()?;
+            let state = &installation.state;
+            let database = state.join(DATABASE);
+            let [wal, shm, journal] = SIDECARS.map(|name| state.join(name));
+            if keep_wal {
+                // Only the WAL will carry the committed version.
+                Connection::open(&database)?.pragma_update(None, "user_version", 0)?;
+            }
+            let conn = Connection::open(&database)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep_wal)?;
+            conn.pragma_update(None, "user_version", version)?;
+            conn.close().map_err(|(_, e)| e)?;
+            if keep_wal {
+                fs::remove_file(&shm)?;
+                assert!(fs::metadata(&wal)?.len() > 0);
+                assert_eq!(&fs::read(&database)?[60..64], &0u32.to_be_bytes());
+            }
+            output::create_private_file(&journal)?.write_all(&[0; 512])?;
+            let original = fs::read(&database)?;
+            assert_eq!(&original[18..20], &[2, 2]);
+            let wal_before = fs::read(&wal).ok();
+            assert_eq!(wal_before.is_some(), keep_wal);
+            let unchanged = || -> TestResult {
+                assert_eq!(fs::read(&database)?, original);
+                assert_eq!(fs::read(&wal).ok(), wal_before);
+                assert!(!shm.exists());
+                assert_eq!(fs::read(&journal)?, [0; 512]);
+                assert!(!state.join(STAGING_DIR).exists());
+                Ok(())
+            };
+
+            let backup = installation.root.join("retry");
+            for _ in 0..2 {
+                assert!(matches!(
+                    snapshot(state, &backup),
+                    Err(OperationError::Storage(StorageError::SidecarConflict(name)))
+                        if name == SIDECARS[2]
+                ));
+                assert!(!backup.exists());
+                unchanged()?;
+            }
+
+            let token = installation.root.join("token");
+            let result = create_token(
+                state,
+                "admin",
+                &token,
+                "offline",
+                &StorageConfig::default(),
+                4,
+            );
+            if version != 2 {
+                assert!(matches!(result, Err(OperationError::Storage(
+                    StorageError::UnsupportedSchemaVersion { found, supported: 2 }
+                )) if found == version));
+                assert!(!token.exists());
+                unchanged()?;
+                continue;
+            }
+            result?;
+            assert!(token.is_file());
+            fs::remove_file(&journal)?;
+            snapshot(state, &backup)?;
+            let copy = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert!(
+                copy.prepare("SELECT 1 FROM auth_tokens WHERE label='offline'")?
+                    .exists([])?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn restore_keeps_snapshot_namespace() -> TestResult {
     let installation = Installation::new()?;
     let root = &installation.root;

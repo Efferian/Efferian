@@ -375,8 +375,19 @@ impl<'a> Runtime<'a> {
         if *control.borrow() != Stop::Running
             || ack_execute(link, epoch, id, started_at_ms).is_err()
         {
-            self.abandon_reservation(error_codes::NODE_WS_BACKPRESSURE)
-                .await;
+            if self
+                .abandon_reservation(error_codes::NODE_WS_BACKPRESSURE)
+                .await
+                .is_err()
+            {
+                // The INSERT committed. Its original deadline and durable ACK
+                // still apply even though SQLite could not record the refusal.
+                self.cache(
+                    Completed::failure(execution, error_codes::NODE_STORAGE_ERROR, false),
+                    Backing::Running,
+                    started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                )?;
+            }
             return Err(Error::HubConnection);
         }
         self.reserving = None;
@@ -393,19 +404,21 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    async fn abandon_reservation(&mut self, code: &'static str) {
-        if let Some(execution) = self.reserving {
-            let result = Completed::failure(execution, code, false).metadata;
-            if let Err(error) = self
-                .store
-                .call(move |conn| storage::reject_running(conn, &result))
-                .await
-            {
-                diagnostic!("Node reservation cancellation failed: {error}");
-                let _ = self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
-            }
-            self.reserving = None;
-        }
+    async fn abandon_reservation(&mut self, code: &'static str) -> Result<(), Error> {
+        let Some(execution) = self.reserving else {
+            return Ok(());
+        };
+        // Stop may interrupt either write. Keep the identity until the
+        // worker answers, so shutdown can settle a queued INSERT in order.
+        let result = Completed::failure(execution, code, false).metadata;
+        let outcome = self
+            .store
+            .call(move |conn| storage::reject_running(conn, &result))
+            .await;
+        self.reserving = None;
+        outcome.inspect_err(|error| {
+            diagnostic!("Node reservation cancellation failed: {error}");
+        })
     }
 
     async fn reject(
@@ -582,7 +595,8 @@ impl<'a> Runtime<'a> {
     async fn fatal(mut self, control: &watch::Sender<Stop>, error: Error) -> Result<(), Error> {
         control.send_replace(Stop::Revoked);
         while self.jobs.join_next().await.is_some() {}
-        self.abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
+        let _ = self
+            .abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
             .await;
         Err(error)
     }
@@ -618,7 +632,8 @@ impl<'a> Runtime<'a> {
                 while jobs.join_next().await.is_some() {}
             },
         );
-        self.abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
+        let _ = self
+            .abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
             .await;
         outcome
     }

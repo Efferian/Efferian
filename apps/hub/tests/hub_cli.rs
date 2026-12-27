@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,58 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+fn make_snapshot(state: &Path, snapshot: &Path) -> Output {
+    hub()
+        .args(["sqlite-snapshot", "--state-dir"])
+        .arg(state)
+        .arg("--out")
+        .arg(snapshot)
+        .output()
+        .unwrap()
+}
+
+fn restore_command(snapshot: &Path, key: &Path, state: &Path) -> Command {
+    let mut command = hub();
+    command
+        .args(["restore", "--state-dir"])
+        .arg(state)
+        .arg("--snapshot")
+        .arg(snapshot)
+        .arg("--master-key")
+        .arg(key);
+    command
+}
+
+fn mint_recovery_token(state: &Path, quota: &str) -> Output {
+    hub()
+        .args(["admin", "create-token", "--state-dir"])
+        .arg(state)
+        .args([
+            "--principal",
+            "recovery-admin",
+            "--out",
+            "-",
+            "--max-active-tokens-per-principal",
+            quota,
+        ])
+        .output()
+        .unwrap()
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Hub process did not exit in time");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct Server {
     child: Child,
     addr: SocketAddr,
@@ -86,21 +138,54 @@ struct Server {
 }
 
 impl Server {
-    fn start(state: &Path, quota: &str, config: Option<&Path>) -> Self {
+    fn command(state: &Path, listen: &str) -> Command {
         let mut command = hub();
-        command.args(["serve", "--state-dir"]).arg(state).args([
-            "--listen",
-            "127.0.0.1:0",
-            "--max-active-tokens-per-principal",
-            quota,
-        ]);
+        command
+            .args(["serve", "--state-dir"])
+            .arg(state)
+            .args(["--listen", listen]);
+        command
+    }
+
+    fn start(state: &Path, quota: &str, config: Option<&Path>) -> Self {
+        let mut command = Self::command(state, "127.0.0.1:0");
+        command.args(["--max-active-tokens-per-principal", quota]);
         if let Some(config) = config {
             command.arg("--config").arg(config);
         }
         Self::spawn(command)
     }
 
-    fn spawn(mut command: Command) -> Self {
+    fn start_recovery(state: &Path, listen: &str) -> Self {
+        // TEST-NET-1 would fail at bind. A wildcard would actually listen.
+        // Both must fail at the recovery check even with a valid Host list.
+        for blocked in ["192.0.2.1:0", "0.0.0.0:0", "[::]:0"] {
+            let mut command = Self::command(state, blocked);
+            command.args(["--allowed-hosts", "hub.example:443"]);
+            let (status, diagnostics) = match Self::try_spawn(command) {
+                Err(failure) => failure,
+                Ok(server) => {
+                    drop(server);
+                    panic!("recovery accepted {blocked}");
+                }
+            };
+            assert_eq!(status.code(), Some(1), "{blocked}: {diagnostics:?}");
+            assert_eq!(
+                diagnostics,
+                ["error: recovery requires a loopback listen address"],
+                "{blocked}"
+            );
+        }
+        let server = Self::spawn(Self::command(state, listen));
+        assert_eq!(server.addr.ip(), listen.parse::<SocketAddr>().unwrap().ip());
+        server
+    }
+
+    fn spawn(command: Command) -> Self {
+        Self::try_spawn(command).unwrap()
+    }
+
+    fn try_spawn(mut command: Command) -> Result<Self, (ExitStatus, Vec<String>)> {
         let mut child = command
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -121,25 +206,26 @@ impl Server {
         let addr = loop {
             match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => {
-                    if let Some(addr) = line.strip_prefix("Hub listening on ") {
-                        break addr.parse().unwrap();
+                    if let Some(addr) = line.strip_prefix("Hub listening on ")
+                        && let Ok(addr) = addr.parse()
+                    {
+                        break addr;
                     }
                     diagnostics.push(line);
                 }
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                Err(_) => {
+                    let status = wait_for_exit(&mut child, deadline);
                     reader.join().unwrap();
-                    panic!("serve failed to start ({error}): {diagnostics:?}");
+                    return Err((status, diagnostics));
                 }
             }
         };
-        Self {
+        Ok(Self {
             child,
             addr,
             diagnostics: recv,
             reader: Some(reader),
-        }
+        })
     }
 
     fn url(&self, resource: &str) -> String {
@@ -160,22 +246,12 @@ impl Server {
                 .unwrap()
                 .success()
         );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                if let Some(reader) = self.reader.take() {
-                    reader.join().unwrap();
-                }
-                let diagnostics = self.diagnostics.try_iter().collect::<Vec<_>>();
-                assert!(status.success(), "{status}: {diagnostics:?}");
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "serve did not stop after {signal}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
+        let status = wait_for_exit(&mut self.child, Instant::now() + Duration::from_secs(15));
+        if let Some(reader) = self.reader.take() {
+            reader.join().unwrap();
         }
+        let diagnostics = self.diagnostics.try_iter().collect::<Vec<_>>();
+        assert!(status.success(), "{status}: {diagnostics:?}");
     }
 }
 
@@ -326,6 +402,13 @@ async fn check_recovery(
             .bearer_auth(fresh)
             .json(&json!({"target_node_name":"runner","tags":[]})),
     ] {
+        let stale = json(
+            pinned(request.try_clone().unwrap(), old),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(stale["code"], "history_changed");
+        assert_eq!(stale["retryable"], false);
         let closed = json(pinned(request, current), StatusCode::SERVICE_UNAVAILABLE).await;
         assert_eq!(closed["code"], "admission_closed");
         assert_eq!(closed["retryable"], false);
@@ -496,17 +579,8 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
     assert!(output.stdout.is_empty());
 
     let snapshot = dir.path("backup.sqlite3");
-    let make_snapshot = || {
-        hub()
-            .args(["sqlite-snapshot", "--state-dir"])
-            .arg(&state)
-            .arg("--out")
-            .arg(&snapshot)
-            .output()
-            .unwrap()
-    };
-    assert!(success(make_snapshot()).is_empty());
-    assert!(!make_snapshot().status.success());
+    assert!(success(make_snapshot(&state, &snapshot)).is_empty());
+    assert!(!make_snapshot(&state, &snapshot).status.success());
     assert_eq!(mode(&snapshot), 0o600);
     server.stop("TERM");
 
@@ -526,56 +600,32 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
     for name in ["first", "second"] {
         let restore = dir.path(name);
         let fresh = token(success(
-            hub()
-                .arg("restore")
-                .arg("--state-dir")
-                .arg(&restore)
-                .arg("--snapshot")
-                .arg(&snapshot)
-                .arg("--master-key")
-                .arg(&key)
-                .output()
-                .unwrap(),
+            restore_command(&snapshot, &key, &restore).output().unwrap(),
         ));
-        let server = Server::start(&restore, "16", None);
+        let server = Server::start_recovery(&restore, "127.0.0.1:0");
         let current = server.info().await;
         assert_eq!(current.hub_id, info.hub_id);
         assert!(!histories.contains(&current.history_id));
         histories.push(current.history_id);
         check_recovery(&server, &current, &info, &fresh, &original).await;
         server.stop("TERM");
-        let server = Server::start(&restore, "16", None);
+        let server = Server::start_recovery(&restore, "[::1]:0");
         let after = server.info().await;
         assert_eq!(after.history_id, current.history_id);
         assert_eq!(after.hub_id, current.hub_id);
-        let sdk = server.sdk(&after, &fresh);
-        assert_eq!(sdk.admin_status().await.unwrap().mode, HubMode::Recovery);
+        check_recovery(&server, &after, &info, &fresh, &original).await;
         if name == "first" {
+            let sdk = server.sdk(&after, &fresh);
             check_cursors(&sdk, &old.next_cursor).await;
         }
         server.stop("TERM");
         assert_eq!(fs::read(&snapshot).unwrap(), bytes);
     }
     let restore = dir.path("second");
-    let mint = |quota: &str| {
-        hub()
-            .args(["admin", "create-token", "--state-dir"])
-            .arg(&restore)
-            .args([
-                "--principal",
-                "recovery-admin",
-                "--out",
-                "-",
-                "--max-active-tokens-per-principal",
-                quota,
-            ])
-            .output()
-            .unwrap()
-    };
-    let denied = mint("1");
+    let denied = mint_recovery_token(&restore, "1");
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
-    let recovery = token(success(mint("2")));
+    let recovery = token(success(mint_recovery_token(&restore, "2")));
     let server = Server::start(&restore, "1", None);
     let info = server.info().await;
     let tokens = json(
@@ -783,15 +833,7 @@ fn init_rejects_a_fifo_output_parent_without_waiting() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Hub init waited on a non-directory output parent");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_exit(&mut child, Instant::now() + Duration::from_secs(5));
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -800,14 +842,14 @@ fn init_rejects_a_fifo_output_parent_without_waiting() {
     assert!(!state.join("hub.sqlite3").exists());
 }
 
+fn closed_stdout() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
 #[test]
 fn failed_stdout_delivery_reports_committed_init_and_mint() {
-    fn closed_stdout() -> Stdio {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        Stdio::from(writer)
-    }
-
     let dir = RunDir::new();
     let state = dir.path("state");
     let init = hub()
@@ -849,6 +891,48 @@ fn failed_stdout_delivery_reports_committed_init_and_mint() {
 }
 
 #[tokio::test]
+async fn failed_restore_stdout_preserves_offline_admin_access() {
+    let dir = RunDir::new();
+    let source = dir.path("source");
+    let snapshot = dir.path("backup.sqlite3");
+    let restored = dir.path("restored");
+    success(
+        hub()
+            .args(["init", "--state-dir"])
+            .arg(&source)
+            .output()
+            .unwrap(),
+    );
+    success(make_snapshot(&source, &snapshot));
+    let failed = restore_command(&snapshot, &source.join("hub.master.key"), &restored)
+        .stdout(closed_stdout())
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.starts_with(concat!(
+        "error: Hub restored in recovery mode, but token output failed. ",
+        "Recover access with admin create-token: could not write the token to stdout: "
+    )));
+    assert!(!stderr.contains("eff_tok_"));
+
+    let recovery = token(success(mint_recovery_token(&restored, "2")));
+    let server = Server::start(&restored, "2", None);
+    let sdk = server.sdk(&server.info().await, &recovery);
+    let me = sdk.me().await.unwrap();
+    assert_eq!(me.principal.name, "recovery-admin");
+    assert_eq!(me.token_scope.label, "offline-admin");
+    assert_eq!(sdk.admin_status().await.unwrap().mode, HubMode::Recovery);
+    let tokens = sdk.list_tokens(&SubjectPageQuery::default()).await.unwrap();
+    assert!(tokens.items.iter().any(|token| {
+        token.principal_id == me.principal.principal_id
+            && token.label == "recovery-bootstrap"
+            && token.revoked_at_ms.is_none()
+    }));
+    server.stop("TERM");
+}
+
+#[tokio::test]
 async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
     let client = client();
     let dir = RunDir::new();
@@ -861,10 +945,8 @@ async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
             .unwrap(),
     );
 
-    let mut command = hub();
-    command.args(["serve", "--state-dir"]).arg(&state).args([
-        "--listen",
-        "127.0.0.1:0",
+    let mut command = Server::command(&state, "127.0.0.1:0");
+    command.args([
         "--allowed-hosts",
         "hub.example:443,127.0.0.1:8080",
         "--allowed-origins",

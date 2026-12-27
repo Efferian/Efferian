@@ -106,6 +106,17 @@ async fn hub_rejects_stale_and_foreign_receipts_without_ack() -> TestResult {
     assert_eq!(close_code(&mut current).await?, BRIDGE_CLOSE_EPOCH_MISMATCH);
     assert_eq!(f.state(job).await?, before);
 
+    // The same old epoch paired with a foreign history is fatal.
+    let (mut current, _) = f.ready_socket(node, &token).await?;
+    let mut stale = job.result();
+    stale.request_key.origin_history_id = HistoryId::new();
+    send(&mut current, epoch, BridgeMessage::ExecuteRes(stale)).await?;
+    assert_eq!(
+        close_code(&mut current).await?,
+        BRIDGE_CLOSE_HISTORY_CHANGED
+    );
+    assert_eq!(f.state(job).await?, before);
+
     // Neither a stale key nor an obsolete frame may finalize a live job.
     let active = f.dispatch(&other_tool, other_epoch).await?;
     active.dispatched(&mut foreign, other_epoch).await?;
@@ -240,24 +251,40 @@ async fn receipt_summary_excludes_diagnostics_and_distinguishes_lost_output() ->
     let (node, token) = fixture.enrollment("summary").await?;
     let tool = fixture.tool(node).await?;
     let (mut socket, epoch) = fixture.ready_socket(node, &token).await?;
-    for (state, code, loss, status) in [
-        (TerminalExecutionState::Succeeded, None, None, "available"),
+    for (state, code, loss, truncated, status) in [
+        (
+            TerminalExecutionState::Succeeded,
+            None,
+            None,
+            false,
+            "available",
+        ),
+        (
+            TerminalExecutionState::Succeeded,
+            None,
+            None,
+            true,
+            "available",
+        ),
         (
             TerminalExecutionState::Failed,
             Some("node_busy"),
             None,
+            false,
             "none",
         ),
         (
             TerminalExecutionState::Succeeded,
             None,
             Some(OutputLossReason::RamCap),
+            true,
             "lost",
         ),
         (
             TerminalExecutionState::Unknown,
             Some("node_restarted"),
             Some(OutputLossReason::NodeRestarted),
+            true,
             "lost",
         ),
     ] {
@@ -267,7 +294,7 @@ async fn receipt_summary_excludes_diagnostics_and_distinguishes_lost_output() ->
         result.state = state;
         result.error_code = code.map(str::to_owned);
         result.loss_reason = loss;
-        result.truncated = loss.is_some();
+        result.truncated = truncated;
         if state != TerminalExecutionState::Succeeded {
             result.exit_code = None;
             result.error_message = Some("private diagnostic".to_owned());
@@ -302,6 +329,10 @@ async fn receipt_summary_excludes_diagnostics_and_distinguishes_lost_output() ->
             }
             assert_eq!((saved.revision, saved.finished, saved.late), (2, 1, 0));
             assert_eq!(saved.summary["loss_reason"], json!(loss));
+            assert_eq!(
+                saved.summary.get("truncated"),
+                truncated.then_some(&Value::Bool(true))
+            );
             assert_eq!(saved.summary["error_code"], json!(code));
             assert_eq!(
                 saved.summary["effect_may_have_occurred"],

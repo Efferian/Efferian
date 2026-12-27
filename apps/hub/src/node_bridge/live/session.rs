@@ -11,8 +11,9 @@ use efferian_protocol::{
     ActorId, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED,
     BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
     BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event,
-    ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HubMode, MAX_NODE_CONCURRENT_EXECUTIONS,
-    NodeId, RosterSyncPayload, decode_bridge_frame, encode_bridge_frame,
+    ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HistoryId, HubMode,
+    MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, decode_bridge_frame,
+    encode_bridge_frame,
 };
 use futures_util::{
     Sink, SinkExt, StreamExt,
@@ -286,11 +287,12 @@ async fn first_roster(
     epoch: u64,
     socket: &mut WebSocket,
 ) -> Result<RosterSyncPayload, u16> {
+    let history_id = *shared.storage.history_id();
     let frame = encode_bridge_frame(&BridgeEnvelope {
         epoch,
         message: BridgeMessage::HelloAck(HelloAckPayload {
             hub_id: *shared.storage.hub_id(),
-            history_id: *shared.storage.history_id(),
+            history_id,
             node_id,
             session_epoch: epoch,
         }),
@@ -302,8 +304,10 @@ async fn first_roster(
         .map_err(|_| CLOSE_AWAY)?;
     loop {
         match socket.next().await {
-            Some(Ok(Message::Text(text))) => return parse_roster(text.as_bytes(), epoch),
-            Some(Ok(Message::Binary(data))) => return parse_roster(&data, epoch),
+            Some(Ok(Message::Text(text))) => {
+                return parse_roster(text.as_bytes(), epoch, history_id);
+            }
+            Some(Ok(Message::Binary(data))) => return parse_roster(&data, epoch, history_id),
             Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| CLOSE_AWAY)?,
             Some(Ok(Message::Pong(_))) => {}
             _ => return Err(CLOSE_AWAY),
@@ -311,18 +315,24 @@ async fn first_roster(
     }
 }
 
-fn parse_roster(data: &[u8], epoch: u64) -> Result<RosterSyncPayload, u16> {
-    match decode(data, epoch)? {
+fn parse_roster(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<RosterSyncPayload, u16> {
+    match decode(data, epoch, history_id)? {
         BridgeMessage::RosterSync(roster) => Ok(roster),
         _ => Err(CLOSE_PROTOCOL),
     }
 }
 
-fn decode(data: &[u8], epoch: u64) -> Result<BridgeMessage, u16> {
+fn decode(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<BridgeMessage, u16> {
     let frame = decode_bridge_frame(data, BridgeReceiver::Hub).map_err(|error| match error {
         BridgeCodecError::UnsupportedVersion(_) => BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
         _ => CLOSE_PROTOCOL,
     })?;
+    // Reconnecting can correct a stale epoch but cannot change the installation history.
+    if let BridgeMessage::ExecuteRes(receipt) = &frame.message
+        && receipt.request_key.origin_history_id != history_id
+    {
+        return Err(BRIDGE_CLOSE_HISTORY_CHANGED);
+    }
     if frame.epoch != epoch {
         return Err(BRIDGE_CLOSE_EPOCH_MISMATCH);
     }
@@ -405,11 +415,12 @@ impl ActiveSession<'_> {
     ) -> u16 {
         let heavy = Arc::new(Semaphore::new(4));
         let acks = Arc::new(Semaphore::new(ack_cap));
+        let history_id = *self.shared.storage.history_id();
         let mut sync_complete = false;
         while let Some(Ok(message)) = stream.next().await {
             let decoded = match message {
-                Message::Text(text) => decode(text.as_bytes(), self.epoch),
-                Message::Binary(data) => decode(&data, self.epoch),
+                Message::Text(text) => decode(text.as_bytes(), self.epoch, history_id),
+                Message::Binary(data) => decode(&data, self.epoch, history_id),
                 Message::Ping(_) => {
                     let _ = flush.try_send(());
                     seen.send_replace(Instant::now());
@@ -434,9 +445,6 @@ impl ActiveSession<'_> {
                     Inbound::Ack(ack, slot)
                 }
                 BridgeMessage::ExecuteRes(receipt) => {
-                    if receipt.request_key.origin_history_id != *self.shared.storage.history_id() {
-                        return BRIDGE_CLOSE_HISTORY_CHANGED;
-                    }
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
                         return CLOSE_OVERLOAD;
                     };

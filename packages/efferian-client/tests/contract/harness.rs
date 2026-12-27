@@ -298,7 +298,7 @@ impl Contract {
                 "{id} duplicate header {name}"
             );
         }
-        self.assert_headers(id, &op, &headers)?;
+        self.assert_headers(id, &op, &headers, expected.header)?;
         let security = op.definition["security"]
             .as_array()
             .ok_or("operation must declare security")?;
@@ -316,14 +316,6 @@ impl Contract {
             token.map(|value| format!("Bearer {value}")),
             "{id} credential"
         );
-        if let Some((name, value)) = expected.header {
-            assert_eq!(
-                headers.get(name).map(String::as_str),
-                Some(value),
-                "{id} {name}"
-            );
-        }
-
         let size: usize = headers
             .get("content-length")
             .map_or(Ok(0), |length| length.parse())?;
@@ -385,6 +377,7 @@ impl Contract {
         id: &str,
         op: &Operation<'_>,
         headers: &BTreeMap<String, String>,
+        optional: Option<(&str, &str)>,
     ) -> TestResult {
         let public = matches!(op.path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
         let feed = matches!(op.path, "/v1/events" | "/v1/events/stream");
@@ -401,7 +394,10 @@ impl Contract {
                 mutating,
                 !public && !feed,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(optional.map(|(name, value)| (name, value, false, true)))
+        {
             let mut matching = declared.iter().filter(|p| {
                 p["in"] == "header"
                     && p["name"]

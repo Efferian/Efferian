@@ -274,7 +274,7 @@ struct PendingEnrollment<'a> {
 }
 
 fn insert_enrollment(
-    tx: &WriteTx<'_>,
+    tx: &mut WriteTx<'_>,
     ticket: PendingEnrollment<'_>,
     limit: usize,
 ) -> NodeWriteResult<()> {
@@ -290,6 +290,7 @@ fn insert_enrollment(
     if count >= limit {
         return Err(ApiError::conflict(error_codes::QUOTA_EXCEEDED).into());
     }
+    tx.check_hard_storage_pressure()?;
     let (name, node_id, tags, manager) = match ticket.target {
         EnrollmentTarget::Name {
             name,
@@ -303,7 +304,7 @@ fn insert_enrollment(
         ),
         EnrollmentTarget::Id(id) => (None, Some(id.to_string()), "[]".to_owned(), None),
     };
-    conn.prepare_cached(
+    tx.conn().prepare_cached(
         "INSERT INTO node_enrollments
             (enrollment_id, key_id, verifier_hmac, target_node_name, target_node_id,
              tags_json, managed_by_principal_id, created_by, expires_at_ms, created_at_ms, history_id)
@@ -388,6 +389,7 @@ pub(super) async fn exchange(
             if record != caller.record || intent != target {
                 return Err(ApiError::conflict(error_codes::ENROLLMENT_TARGET_MISMATCH).into());
             }
+            tx.check_hard_storage_pressure()?;
             let consumed = tx
                 .conn()
                 .prepare_cached(

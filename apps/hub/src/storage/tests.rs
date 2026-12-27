@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use efferian_protocol::{
-    ActorId, EditionId, Event, ExecutionId, ExecutionState, ExecutionSummary, HistoryId, HubId,
-    HubMode, NodeId, PrincipalId, ProfileId, RequestId, RequestKey, Target, TerminalExecutionState,
-    TokenId, ToolId,
+    AccountId, ActorId, DiscoveredUpstreamTool, EditionId, Event, ExecutionId, ExecutionState,
+    ExecutionSummary, HistoryId, HubId, HubMode, InvokeKind, NodeId, PrincipalId, ProfileId,
+    RequestDigestInput, RequestId, RequestKey, Target, TargetSelector, TerminalExecutionState,
+    TokenId, ToolDefinition, ToolId, ToolSpec, UpstreamAccountMode, UpstreamId,
+    canonical_json_sha256, compute_request_digest,
 };
 use futures_util::poll;
 use rusqlite::{Connection, params};
@@ -47,6 +49,7 @@ pub(super) struct Fixture {
     pub(super) token: TokenId,
     pub(super) node: NodeId,
     pub(super) tool: ToolId,
+    pub(super) definition_digest: String,
     config: StorageConfig,
     clock: Arc<TestClock>,
 }
@@ -54,7 +57,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn create(config: StorageConfig) -> TestResult<Self> {
         let hub_id = HubId::new();
-        let fixture = Self {
+        let mut fixture = Self {
             dir: std::env::temp_dir().join(hub_id.to_string()),
             hub_id,
             history_id: HistoryId::new(),
@@ -63,11 +66,12 @@ impl Fixture {
             token: TokenId::new_user_or_agent(),
             node: NodeId::new(),
             tool: ToolId::new(),
+            definition_digest: String::new(),
             config,
             clock: Arc::new(TestClock::default()),
         };
         let mut lock = acquire_state_lock(&fixture.dir)?;
-        create_staged(
+        fixture.definition_digest = create_staged(
             &mut lock,
             NewHubIdentity {
                 hub_id,
@@ -86,22 +90,16 @@ impl Fixture {
                 )?;
                 seed_token(conn, fixture.token, fixture.principal, fixture.principal)?;
                 conn.execute(
-                    "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 1, 'node', 'verifier', 0, 0)",
+                    "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac, allowed_cwd_roots_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 1, 'node', 'verifier', json_array('/work'), 0, 0)",
                     params![fixture.node.to_string(), fixture.history_id.to_string()],
                 )?;
                 conn.execute(
                     "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
                      VALUES (?1, 'example', 'command', ?2, 1, 0, 0)",
-                    params![fixture.tool.to_string(),fixture.principal.to_string()],
+                    params![fixture.tool.to_string(), fixture.principal.to_string()],
                 )?;
-                conn.execute(
-                    "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
-                      created_at_ms, stage_expires_at_ms, definition_json)
-                     VALUES (?1, 1, ?2, ?2, 0, 100000, '{}')",
-                    params![fixture.tool.to_string(),"a".repeat(64)],
-                )?;
-                Ok::<_, rusqlite::Error>(())
+                seed_revision(conn, fixture.tool, 1, command(vec![fixture.node], None))
             },
             || Ok(()),
         )?;
@@ -130,6 +128,7 @@ impl Fixture {
         let edition = self.edition_id;
         let caller = self.principal;
         let tool = self.tool;
+        let digest = self.definition_digest.clone();
         handle.execute_work(0, move |tx| {
             tx.conn().execute(
                 "INSERT INTO profiles(profile_id, slug, active_edition_id, last_edition_id, last_version, created_at_ms, updated_at_ms)
@@ -138,7 +137,7 @@ impl Fixture {
             )?;
             let bindings = serde_json::json!([{
                 "public_name": "example", "execution_mode": "auto",
-                "tool_id": tool, "tool_version": 1, "definition_digest": "a".repeat(64),
+                "tool_id": tool, "tool_version": 1, "definition_digest": digest,
             }]);
             tx.conn().execute(
                 "INSERT INTO profile_editions(edition_id, profile_id, history_id, version, discovery_mode,
@@ -197,7 +196,6 @@ impl Fixture {
                 effect_may_have_occurred: Some(true),
                 ..ExecutionSummary::default()
             },
-            result_truncated: false,
         }
     }
 
@@ -214,6 +212,76 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+pub(super) fn command(node_ids: Vec<NodeId>, account_id: Option<AccountId>) -> ToolSpec {
+    ToolSpec::Command {
+        program: "/bin/echo".into(),
+        args: vec![],
+        cwd: "/work".into(),
+        env: Default::default(),
+        account_id,
+        target_selector: TargetSelector::Fixed { node_ids },
+        runtime_ms: 30_000,
+        max_output_bytes: 4096,
+    }
+}
+
+pub(super) fn seed_revision(
+    conn: &Connection,
+    tool: ToolId,
+    version: u64,
+    spec: ToolSpec,
+) -> TestResult<String> {
+    let schema = serde_json::json!({"type": "object"});
+    let (discovered, contract_digest) = if let ToolSpec::UpstreamRef {
+        upstream_id,
+        upstream_tool_name,
+        ..
+    } = &spec
+    {
+        let contract = serde_json::json!({"name": upstream_tool_name, "inputSchema": schema});
+        let digest = canonical_json_sha256(&contract)?;
+        conn.execute(
+            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_at_ms,
+                 discovered_tools_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'explicit', 0, ?4, 0, 0)",
+            params![
+                upstream_id.to_string(),
+                format!("provider-{version}"),
+                format!("https://provider-{version}.example.test"),
+                serde_json::to_string(&[contract])?
+            ],
+        )?;
+        let discovered = DiscoveredUpstreamTool {
+            upstream_id: *upstream_id,
+            tool_name: upstream_tool_name.clone(),
+            description: None,
+            input_schema: schema.clone(),
+            annotations: None,
+        };
+        (Some(discovered), Some(digest))
+    } else {
+        (None, None)
+    };
+    let definition = ToolDefinition {
+        description: Some("Example tool".into()),
+        input_schema: discovered.is_none().then_some(schema),
+        annotations: None,
+        spec,
+    };
+    let frozen =
+        definition.freeze_revision(discovered.as_ref(), 30_000, 30_000, &Default::default())?;
+    let data = serde_json::to_value(frozen.definition)?;
+    let digest = canonical_json_sha256(&data)?;
+    conn.execute(
+        "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
+            upstream_id, contract_digest, account_id, created_at_ms, stage_expires_at_ms, definition_json)
+         VALUES (?1, ?2, ?3, ?4, json_extract(?5, '$.spec.upstream_id'), ?6,
+            json_extract(?5, '$.spec.account_id'), 0, 100000, ?5)",
+        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data.to_string(), contract_digest],
+    )?;
+    Ok(digest)
 }
 
 pub(super) fn seed_token(
@@ -2048,14 +2116,10 @@ async fn stage_waiter_update_notifies_without_removing_waiter() -> TestResult {
 }
 
 #[tokio::test]
-async fn composable_execution_primitives_enforce_active_editions_replay_and_upstream_running()
--> TestResult {
-    use efferian_protocol::UpstreamId;
+async fn disabled_profile_rejects_new_invocations_but_allows_replay() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    f.set_wall_ms(1_234);
     let (handle, runtime) = f.start()?;
     let profile = f.seed_profile(&handle).await?;
-    let upstream = UpstreamId::new();
     let request = RequestId::new();
     let build = |id| {
         let mut invoke = f.request(id);
@@ -2066,15 +2130,15 @@ async fn composable_execution_primitives_enforce_active_editions_replay_and_upst
         invoke
     };
     let first = handle.invoke(build(request)).await?;
-    handle.execute_work(0, move |tx| {
-        tx.conn().execute("UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = 1", [])?;
-        tx.conn().execute(
-            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'upstream', 'https://example.test', 'explicit', 0, 0)",
-            [upstream.to_string()],
-        )?;
-        Ok::<_,WriteTxError<Infallible>>(())
-    }).await?;
+    handle
+        .execute_work(0, |tx| {
+            tx.conn().execute(
+                "UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = 1",
+                [],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
     assert!(matches!(
         handle.invoke(build(RequestId::new())).await,
         Err(WriteError::Domain(InvokeWriteError::BindingUnavailable))
@@ -2082,37 +2146,94 @@ async fn composable_execution_primitives_enforce_active_editions_replay_and_upst
     let replay = handle.invoke(build(request)).await?;
     assert!(replay.replayed);
     assert_eq!(replay.execution_id, first.execution_id);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
 
-    // Upstream target starts directly in Running with started_at_ms and ExecutionStarted event.
+#[tokio::test]
+async fn upstream_execution_records_the_selected_revision_target_and_digest() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let tool = ToolId::new();
+    let providers = [(1, UpstreamId::new()), (2, UpstreamId::new())];
+    f.open(OpenMode::Offline)?.run_offline_tx(|conn| -> TestResult {
+        conn.execute(
+            "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'remote', 'upstream_ref', ?2, 2, 0, 0)",
+            params![tool.to_string(), f.principal.to_string()],
+        )?;
+        for (version, upstream_id) in providers {
+            seed_revision(conn, tool, version, ToolSpec::UpstreamRef {
+                upstream_id,
+                upstream_tool_name: "run".into(),
+                account_mode: UpstreamAccountMode::None,
+                shared_account_id: None,
+                runtime_ms: 30_000,
+            })?;
+        }
+        Ok(())
+    })?;
+    f.set_wall_ms(1_234);
+    let (handle, runtime) = f.start()?;
     let mut live_events = handle.subscribe_events()?;
-    let mut upstream_req = f.request(RequestId::new());
-    upstream_req.target = Target::Upstream {
-        upstream_id: upstream,
-    };
-    upstream_req.node_epoch = None;
-    let upstream_out = handle.invoke(upstream_req).await?;
-    assert_eq!(upstream_out.snapshot.state, ExecutionState::Running);
-    let waiter = upstream_out.waiter.ok_or("missing upstream waiter")?;
-    assert_eq!(waiter.borrow().state, ExecutionState::Running);
-    let started_at: Option<i64> = handle
-        .read_snapshot(move |conn| {
-            conn.query_row(
-                "SELECT started_at_ms FROM executions WHERE execution_id = ?1",
-                [upstream_out.execution_id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(StorageError::from)
-        })
-        .await?;
-    assert_eq!(started_at, Some(1_234));
-    let started_event = live_events.recv().await?;
-    assert!(matches!(
-        started_event.envelope.event,
-        Event::ExecutionStarted(ref payload)
-            if payload.execution_id == upstream_out.execution_id
-                && payload.state == ExecutionState::Running
-                && payload.node_id.is_none()
-    ));
+    for (version, upstream_id) in providers {
+        let tool_version = NonZeroU64::new(version).ok_or("invalid version")?;
+        let target = Target::Upstream { upstream_id };
+        let upstream_req = InvokeWrite {
+            resource: InvokeResource::ToolTest {
+                tool_id: tool,
+                tool_version,
+            },
+            public_name: "remote".into(),
+            target,
+            node_epoch: None,
+            ..f.request(RequestId::new())
+        };
+        let expected = compute_request_digest(&RequestDigestInput {
+            invoke_kind: InvokeKind::ToolTest,
+            profile_id: None,
+            edition_id: None,
+            public_name: "remote",
+            tool_id: tool,
+            tool_version,
+            target,
+            binding_ref: None,
+            arguments: &upstream_req.arguments,
+        })?;
+        let upstream_out = handle.invoke(upstream_req).await?;
+        assert_eq!(upstream_out.snapshot.state, ExecutionState::Running);
+        let waiter = upstream_out.waiter.ok_or("missing upstream waiter")?;
+        assert_eq!(waiter.borrow().state, ExecutionState::Running);
+        let recorded = handle
+            .read_snapshot(move |conn| {
+                conn.query_row(
+                    "SELECT e.started_at_ms, e.tool_id, e.tool_version, e.upstream_id, e.request_digest
+                     FROM executions e
+                     JOIN tool_revisions r ON (r.tool_id, r.version) = (e.tool_id, e.tool_version)
+                     JOIN tools t ON t.tool_id = r.tool_id
+                     WHERE e.execution_id = ?1 AND e.executor_kind = 'upstream'
+                       AND e.node_id IS NULL AND e.node_session_epoch IS NULL
+                       AND t.kind = 'upstream_ref' AND r.upstream_id = e.upstream_id
+                       AND e.public_name = 'remote' AND e.invoke_kind = 'tool_test'
+                       AND json_extract(r.definition_json, '$.spec.upstream_id') = e.upstream_id",
+                    [upstream_out.execution_id.to_string()],
+                    |row| Ok((row.get::<_, i64>(0)?, id::<ToolId>(row, 1)?, row.get::<_, u64>(2)?,
+                        id::<UpstreamId>(row, 3)?, row.get::<_, String>(4)?)),
+                )
+                .map_err(StorageError::from)
+            })
+            .await?;
+        assert_eq!(recorded, (1_234, tool, version, upstream_id, expected));
+        let started_event = live_events.recv().await?;
+        assert!(matches!(
+            started_event.envelope.event,
+            Event::ExecutionStarted(ref payload)
+                if payload.execution_id == upstream_out.execution_id
+                    && payload.state == ExecutionState::Running
+                    && payload.upstream_id == Some(upstream_id)
+                    && payload.tool_id == tool
+                    && payload.node_id.is_none()
+        ));
+    }
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
@@ -2194,7 +2315,6 @@ fn receipt_prepare_enforces_error_code_and_summary_invariants() {
             ..ExecutionSummary::default()
         },
         sealed_result_blob: None,
-        result_truncated: false,
     };
     assert!(base().prepare().is_ok());
 
@@ -2229,7 +2349,6 @@ fn receipt_prepare_enforces_error_code_and_summary_invariants() {
 
     let mut discarded_not_truncated = base();
     discarded_not_truncated.summary.loss_reason = Some(efferian_protocol::ResultLossReason::RamCap);
-    discarded_not_truncated.result_truncated = false;
     assert!(matches!(
         discarded_not_truncated.prepare(),
         Err(WriteError::Domain(InvalidReceipt))

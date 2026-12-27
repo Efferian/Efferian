@@ -259,32 +259,46 @@ fn an_offline_commit_reports_incomplete_checkpoint_without_losing_its_value() ->
 fn quota_preflight_preserves_larger_uncheckpointed_wal_without_a_wal_index() -> TestResult {
     let db = TestDb::new(StorageConfig::default())?;
     db.create(|_| Ok(()))?;
+    let main = fs::read(db.path())?;
     let conn = Connection::open(db.path())?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    let pages = || conn.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0));
+    let main_pages = pages()?;
     conn.execute("INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
         VALUES ('a', 'a', 'https://example.test', 'static', hex(zeroblob(300000)), 0, 0)", [])?;
+    let committed_pages = pages()?;
+    let limit = main_pages.midpoint(committed_pages);
+    assert!(
+        main_pages < limit && limit < committed_pages,
+        "main={main_pages} limit={limit} committed={committed_pages}"
+    );
     conn.close().map_err(|(_, e)| e)?;
     fs::remove_file(db.dir.join("hub.sqlite3-shm"))?;
     let wal = db.dir.join("hub.sqlite3-wal");
-    let before = (fs::read(db.path())?, fs::read(&wal)?);
-    let small = StorageConfig {
-        max_page_count: 64,
-        ..db.config.clone()
+    let before_wal = fs::read(&wal)?;
+    assert!(!before_wal.is_empty());
+    assert_eq!(fs::read(db.path())?, main);
+    let open = |max_page_count| {
+        open_existing(
+            acquire_state_lock(&db.dir)?,
+            OpenMode::Serve,
+            db.expected(),
+            &StorageConfig {
+                max_page_count,
+                ..db.config.clone()
+            },
+            Arc::clone(&db.clock),
+        )
     };
-    let result = open_existing(
-        acquire_state_lock(&db.dir)?,
-        OpenMode::Serve,
-        db.expected(),
-        &small,
-        Arc::clone(&db.clock),
-    );
     assert!(matches!(
-        result,
-        Err(StorageError::QuotaBelowCurrentPages { requested: 64, .. })
+        open(limit),
+        Err(StorageError::QuotaBelowCurrentPages { requested, actual_page_count })
+            if requested == limit && actual_page_count == committed_pages
     ));
-    assert_eq!((fs::read(db.path())?, fs::read(&wal)?), before);
-    assert_eq!(db.open(OpenMode::Serve)?.hub_id(), &db.id);
+    assert_eq!(fs::read(db.path())?, main);
+    assert_eq!(fs::read(&wal)?, before_wal);
+    assert_eq!(open(committed_pages)?.hub_id(), &db.id);
     Ok(())
 }
 

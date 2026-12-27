@@ -378,6 +378,13 @@ pub(super) fn upsert_principal(
         if requested.is_orchestrator && !current.is_orchestrator {
             check_managed_quota(tx.conn(), Some(&requested), config, 0)?;
         }
+        // A pure reduction of permissions must remain possible at the hard limit.
+        if !requested
+            .allowed_node_tags
+            .is_subset(&current.allowed_node_tags)
+        {
+            tx.check_hard_storage_pressure()?;
+        }
         update_principal(tx, &current, &requested, now)?;
         tx.bump_access_revision()?;
         Ok(PrincipalPutResponse {
@@ -386,6 +393,7 @@ pub(super) fn upsert_principal(
         })
     } else {
         check_managed_quota(tx.conn(), manager.as_ref(), config, 1)?;
+        tx.check_hard_storage_pressure()?;
         insert_principal(tx.conn(), &requested, &name, now)?;
         tx.bump_access_revision()?;
         Ok(PrincipalPutResponse {

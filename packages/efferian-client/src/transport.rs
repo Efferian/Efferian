@@ -16,7 +16,7 @@ use rustls_pki_types::{
     pem::{PemObject, SectionKind},
 };
 use serde::de::DeserializeOwned;
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, time::Instant};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -292,25 +292,17 @@ impl HubClient {
             Auth::Enrollment(token) => token.expose_secret(),
             Auth::Node(token) => token.expose_secret(),
         };
-        if mutating {
-            match auth {
-                Auth::Api => {
-                    self.transport
-                        .verified
-                        .get_or_try_init(|| async { self.info().await.map(|_| ()) })
-                        .await?;
-                }
-                Auth::Enrollment(_) | Auth::Node(_) => {
-                    self.info().await?;
-                }
-            }
-        }
-
         let mut request = self
             .transport
             .client
             .request(method, url)
             .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
+        if mutating {
+            let remaining = self.verify_before_write(&auth).await?;
+            if !matches!(auth, Auth::Node(_)) {
+                request = request.timeout(remaining);
+            }
+        }
         if let Some(id) = self.transport.hub_id {
             request = request.header(HEADER_HUB_ID, id.to_string());
         }
@@ -329,13 +321,48 @@ impl HubClient {
         Ok(request.header(AUTHORIZATION, header))
     }
 
+    // Every caller has its own budget, including time queued behind another
+    // clone's check. A failed check never initializes the shared cell.
+    async fn verify_before_write(&self, auth: &Auth<'_>) -> Result<Duration, ClientError> {
+        let started = Instant::now();
+        let budget = self.transport.json_timeout;
+        let elapsed = || ClientError::Timeout("checking the Hub identity");
+        let remaining = || {
+            budget
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(elapsed)
+        };
+        match auth {
+            Auth::Api => {
+                let check = self.transport.verified.get_or_try_init(|| async {
+                    remaining()?;
+                    self.info().await.map(drop)
+                });
+                tokio::time::timeout(budget, check)
+                    .await
+                    .map_err(|_| elapsed())??;
+            }
+            Auth::Enrollment(_) | Auth::Node(_) => {
+                self.info().await?;
+            }
+        }
+        remaining()
+    }
+
     pub(crate) async fn send(
         &self,
         request: RequestBuilder,
         timeout: RequestTimeout,
     ) -> Result<Response, ClientError> {
         let result = match timeout {
-            RequestTimeout::Json => request.timeout(self.transport.json_timeout).send().await,
+            RequestTimeout::Json => {
+                let mut request = request.build().map_err(ClientError::http)?;
+                request
+                    .timeout_mut()
+                    .get_or_insert(self.transport.json_timeout);
+                self.transport.client.execute(request).await
+            }
             RequestTimeout::Handshake => {
                 tokio::time::timeout(self.handshake_timeout(), request.send())
                     .await

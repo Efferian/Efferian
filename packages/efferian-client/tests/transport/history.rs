@@ -7,10 +7,15 @@ use tokio::time::timeout;
 use super::*;
 
 async fn setup(pins: Pins) -> TestResult<(TcpListener, HubClient)> {
+    setup_with_timeout(pins, Duration::from_secs(5)).await
+}
+
+async fn setup_with_timeout(pins: Pins, budget: Duration) -> TestResult<(TcpListener, HubClient)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let client = HubClient::builder(format!("http://{}", listener.local_addr()?))
         .hub_id(pins.hub)
         .history_id(pins.history)
+        .json_timeout(budget)
         .build()?
         .with_api_token(ApiToken::new("principal-token")?);
     Ok((listener, client))
@@ -192,6 +197,55 @@ async fn concurrent_writes_share_only_their_own_transport_check() -> TestResult 
     )
     .await?;
     assert!(matches!(result, Err(ClientError::HistoryChanged)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_timeout_includes_waiting_for_a_shared_identity_check() -> TestResult {
+    let budget = Duration::from_millis(400);
+    let (listener, client) = setup_with_timeout(Pins::new(), budget).await?;
+    // No answer to the first anonymous GET. Waiters must not take turns
+    // spending an entire request timeout on a fresh GET.
+    let writes = (0..8).map(|_| client.revoke_node(NodeId::new()));
+    let stalled = async {
+        let (mut socket, _) = listener.accept().await?;
+        let request = read_request(&mut socket).await?;
+        assert!(request.starts_with("GET /v1/info "));
+        assert!(request_header(&request, "Authorization").is_err());
+        Ok::<_, Box<dyn Error + Send + Sync>>(socket)
+    };
+    let (results, socket) = timeout(budget * 3, async {
+        tokio::join!(futures_util::future::join_all(writes), stalled)
+    })
+    .await?;
+    drop(socket?);
+    for result in results {
+        assert!(matches!(result, Err(error) if error.is_transport()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_timeout_leaves_only_the_remaining_budget_after_info() -> TestResult {
+    let pins = Pins::new();
+    let budget = Duration::from_millis(900);
+    let (listener, client) = setup_with_timeout(pins, budget).await?;
+    // Both responses individually fit the budget, but their sum does not.
+    let serve = async {
+        let (mut socket, _) = listener.accept().await?;
+        tokio::time::sleep(budget * 2 / 3).await;
+        answer_info(&mut socket, "", &pins.info()).await?;
+        let (mut socket, _) = listener.accept().await?;
+        let request = read_request(&mut socket).await?;
+        assert!(request.starts_with("POST /v1/nodes/"));
+        pins.assert_pinned(&request)?;
+        tokio::time::sleep(budget * 2 / 3).await;
+        // The client may have closed the connection at its deadline.
+        let _ = reply(&mut socket, "204 No Content", "", b"").await;
+        Ok(())
+    };
+    let result = exchange(serve, client.revoke_node(NodeId::new())).await?;
+    assert!(matches!(result, Err(error) if error.is_transport()));
     Ok(())
 }
 

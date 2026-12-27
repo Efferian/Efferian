@@ -1,5 +1,5 @@
 use efferian_platform::PrivateFs;
-use efferian_protocol::{BRIDGE_CLOSE_SUPERSEDED, OutputLossReason};
+use efferian_protocol::{BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_SUPERSEDED, OutputLossReason};
 use serde_json::{Value, json};
 
 use super::*;
@@ -64,15 +64,7 @@ impl Restart {
     }
 
     fn hello(&self) -> Value {
-        json!({
-            "v": 2, "kind": "hello_ack", "epoch": 1,
-            "payload": {
-                "hub_id": self.identity.hub_id,
-                "history_id": self.identity.history_id,
-                "node_id": self.identity.node_id,
-                "session_epoch": 1
-            }
-        })
+        hello_ack(&self.identity, 1)
     }
 
     async fn rejected(&self, frame: Message, close: Option<u16>) -> TestResult {
@@ -103,9 +95,23 @@ impl Restart {
     }
 }
 
+fn hello_ack(identity: &Identity, epoch: u64) -> Value {
+    json!({
+        "v": 2, "kind": "hello_ack", "epoch": epoch,
+        "payload": {
+            "hub_id": identity.hub_id,
+            "history_id": identity.history_id,
+            "node_id": identity.node_id,
+            "session_epoch": epoch
+        }
+    })
+}
+
 pub(super) async fn assert_close(socket: &mut Peer, expected: u16) -> TestResult {
-    let next = socket.next().await.ok_or("no close reply")??;
-    assert!(matches!(next, Message::Close(Some(frame)) if u16::from(frame.code) == expected));
+    let Message::Close(Some(frame)) = socket.next().await.ok_or("no close reply")?? else {
+        return Err("expected a WebSocket close code".into());
+    };
+    assert_eq!(u16::from(frame.code), expected);
     Ok(())
 }
 
@@ -280,7 +286,21 @@ async fn malformed_recovered_receipt_stops_after_one_connection() -> TestResult 
 }
 
 #[tokio::test]
-async fn queue_overflow_without_a_terminal_frame_allows_reconnect() -> TestResult {
+async fn queue_overflow_allows_reconnect_unless_a_fatal_frame_follows() -> TestResult {
+    async fn overflow(socket: &mut Peer, epoch: u64) -> TestResult {
+        for _ in 0..=link::capacity(4) {
+            send_at(
+                socket,
+                epoch,
+                BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                    execution_ids: vec![ExecutionId::new()],
+                }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     let fixture = Fixture::start().await?;
     let (control, _) = watch::channel(Stop::Running);
     let mut connections = Connector::new(&fixture.hub, 4);
@@ -291,9 +311,7 @@ async fn queue_overflow_without_a_terminal_frame_allows_reconnect() -> TestResul
         );
         let (mut link, epoch) = first?.ok_or("no first session")?;
         let mut socket = socket?;
-        for _ in 0..=link::capacity(4) {
-            acknowledge(&mut socket, ExecutionId::new()).await?;
-        }
+        overflow(&mut socket, epoch).await?;
         Link::ended(&mut link.end_signal()).await;
         assert_eq!(link.inbound.len(), link::capacity(4));
         assert!(ack_execute(&link, epoch, ExecutionId::new(), now_ms()).is_err());
@@ -304,8 +322,20 @@ async fn queue_overflow_without_a_terminal_frame_allows_reconnect() -> TestResul
             connections.next(&control),
             enter_at(&fixture.peer, &fixture.identity, 2)
         );
-        assert!(matches!(next?, Some((_, 2))));
-        drop(socket?);
+        let (mut link, epoch) = next?.ok_or("no second session")?;
+        assert_eq!(epoch, 2);
+        let mut socket = socket?;
+        overflow(&mut socket, epoch).await?;
+        let mut frame = hello_ack(&fixture.identity, epoch);
+        frame["payload"]["history_id"] = json!(HistoryId::new());
+        socket.send(Message::text(frame.to_string())).await?;
+        assert_close(&mut socket, BRIDGE_CLOSE_HISTORY_CHANGED).await?;
+        assert_eq!(link.inbound.len(), link::capacity(4));
+        assert!(matches!(
+            link.finish_if_closed().await,
+            Some(Error::Fatal(_))
+        ));
+        assert!(*control.borrow() == Stop::Revoked);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     tokio::time::timeout(Duration::from_secs(3), check).await??;
@@ -314,7 +344,78 @@ async fn queue_overflow_without_a_terminal_frame_allows_reconnect() -> TestResul
 }
 
 #[tokio::test]
+async fn repeated_hello_checks_identity_before_epoch_after_sync() -> TestResult {
+    for (field, value, epoch, code) in [
+        (
+            "history_id",
+            json!(HistoryId::new()),
+            1,
+            BRIDGE_CLOSE_HISTORY_CHANGED,
+        ),
+        (
+            "history_id",
+            json!(HistoryId::new()),
+            2,
+            BRIDGE_CLOSE_HISTORY_CHANGED,
+        ),
+        (
+            "hub_id",
+            json!(HubId::new()),
+            1,
+            BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+        ),
+        (
+            "node_id",
+            json!(NodeId::new()),
+            1,
+            BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+        ),
+    ] {
+        let fixture = Fixture::start().await?;
+        let mut frame = hello_ack(&fixture.identity, epoch);
+        frame["payload"][field] = value;
+        reject_after_sync(fixture, frame, code).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn future_frame_with_new_fields_is_fatal_after_sync() -> TestResult {
+    let frame = json!({"v":3,"epoch":1,"kind":"future","options":{},"payload":{}});
+    reject_after_sync(
+        Fixture::start().await?,
+        frame,
+        BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+    )
+    .await
+}
+
+async fn reject_after_sync(fixture: Fixture, frame: Value, code: u16) -> TestResult {
+    let check = async {
+        let mut socket = enter(&fixture.peer, &fixture.identity).await?;
+        ready(&mut socket).await?;
+        socket.send(Message::text(frame.to_string())).await?;
+        assert_close(&mut socket, code).await
+    };
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&fixture.store, fixture.executor, 4);
+    let (status, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(runtime.run_hub(&fixture.hub, control), check)
+    })
+    .await?;
+    peer?;
+    assert!(matches!(status, Err(Error::Fatal(_))), "{status:?}");
+    fixture.store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_rejects_execute_req_with_wrong_origin_history() -> TestResult {
+    reject_foreign_request(false).await?;
+    reject_foreign_request(true).await
+}
+
+async fn reject_foreign_request(stale_epoch: bool) -> TestResult {
     let Fixture {
         temp,
         state,
@@ -331,19 +432,35 @@ async fn node_rejects_execute_req_with_wrong_origin_history() -> TestResult {
         &marker,
         "touch {path}",
     )?;
-    let task = tokio::spawn(async move {
+    let check = async {
         let mut socket = enter(&peer, &identity).await?;
         ready(&mut socket).await?;
+        if stale_epoch {
+            // Only the epoch differs. The Node must reconnect and synchronize.
+            let mut local = wrong.clone();
+            local.request_key.origin_history_id = identity.history_id;
+            send_at(&mut socket, 2, BridgeMessage::ExecuteReq(local)).await?;
+            assert_close(&mut socket, BRIDGE_CLOSE_EPOCH_MISMATCH).await?;
+            socket = enter_at(&peer, &identity, 2).await?;
+            assert!(matches!(
+                pull_at(&mut socket, 2).await?,
+                BridgeMessage::RosterSync(_)
+            ));
+            assert!(matches!(
+                pull_at(&mut socket, 2).await?,
+                BridgeMessage::SyncComplete(_)
+            ));
+        }
         send(&mut socket, BridgeMessage::ExecuteReq(wrong)).await?;
         assert_close(&mut socket, BRIDGE_CLOSE_HISTORY_CHANGED).await
-    });
+    };
     let (control, _) = watch::channel(Stop::Running);
-    let status = tokio::time::timeout(
-        Duration::from_secs(3),
-        Runtime::new(&store, executor, 4).run_hub(&hub, control),
-    )
+    let runtime = Runtime::new(&store, executor, 4);
+    let (status, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(runtime.run_hub(&hub, control), check)
+    })
     .await?;
-    task.await??;
+    peer?;
     assert!(matches!(status, Err(Error::Fatal(_))));
     assert!(!marker.exists());
     assert_eq!(
