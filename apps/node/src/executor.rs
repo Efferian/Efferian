@@ -214,6 +214,14 @@ impl Completed {
         }
     }
 
+    fn stopped_before_start(execution: ExecutionIdentity, stop: Stop) -> Self {
+        if stop == Stop::Cancel {
+            Self::new(execution, TerminalExecutionState::Cancelled, true, None)
+        } else {
+            Self::failure(execution, error_codes::NODE_SHUTTING_DOWN, false)
+        }
+    }
+
     fn timed_out(execution: ExecutionIdentity) -> Self {
         Self::new(
             execution,

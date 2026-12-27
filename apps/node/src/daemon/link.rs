@@ -17,6 +17,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, Utf8Bytes,
+    error::ProtocolError,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -311,6 +312,9 @@ async fn read(
         let message = match message {
             Ok(message) => message,
             Err(WsError::Capacity(_) | WsError::Utf8(_)) if epoch.is_none() => return INCOMPATIBLE,
+            Err(WsError::Protocol(error)) if epoch.is_none() && is_frame_protocol_error(&error) => {
+                return INCOMPATIBLE;
+            }
             Err(_) => break,
         };
         let bytes = match &message {
@@ -328,7 +332,9 @@ async fn read(
         };
         let frame = match decode_bridge_frame(bytes, BridgeReceiver::Node) {
             Ok(frame) => frame,
-            Err(BridgeCodecError::UnsupportedVersion(_)) => return INCOMPATIBLE,
+            Err(BridgeCodecError::UnsupportedVersion(_) | BridgeCodecError::EpochMismatch) => {
+                return INCOMPATIBLE;
+            }
             Err(_) if epoch.is_none() => return INCOMPATIBLE,
             Err(_) => {
                 return (
@@ -421,6 +427,23 @@ async fn write(
 }
 
 pub(super) const EPOCH_MISMATCH: CloseCode = CloseCode::Library(BRIDGE_CLOSE_EPOCH_MISMATCH);
+
+fn is_frame_protocol_error(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::NonZeroReservedBits
+            | ProtocolError::UnmaskedFrameFromClient
+            | ProtocolError::MaskedFrameFromServer
+            | ProtocolError::FragmentedControlFrame
+            | ProtocolError::ControlFrameTooBig
+            | ProtocolError::UnknownControlFrameType(_)
+            | ProtocolError::UnknownDataFrameType(_)
+            | ProtocolError::UnexpectedContinueFrame
+            | ProtocolError::ExpectedFragment(_)
+            | ProtocolError::InvalidOpcode(_)
+            | ProtocolError::InvalidCloseSequence
+    )
+}
 
 async fn close_requested(closing: &mut watch::Receiver<Option<CloseRequest>>) -> CloseRequest {
     closing

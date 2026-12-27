@@ -43,7 +43,7 @@ struct Cli {
     /// Override the configuration directory.
     #[arg(long, global = true, value_name = "PATH")]
     config_dir: Option<PathBuf>,
-    /// Select human-readable text or machine-readable JSON.
+    /// Select human-readable text or machine-readable JSON (credentials always print raw; events always print JSON/NDJSON).
     #[arg(short = 'o', long, global = true, value_enum, default_value = "text")]
     output: Output,
     #[command(subcommand)]

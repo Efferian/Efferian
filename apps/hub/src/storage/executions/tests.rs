@@ -89,6 +89,13 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
             },
             Some(1),
         ),
+        // Command revision has upstream_id = NULL, so targeting an active upstream fails.
+        (
+            Target::Upstream {
+                upstream_id: upstream,
+            },
+            None,
+        ),
     ] {
         let invalid = InvokeWrite {
             target,
@@ -100,6 +107,57 @@ async fn invocation_key_is_history_local_and_the_recorded_action_determines_the_
             Err(WriteError::Domain(InvokeWriteError::TargetUnavailable))
         ));
     }
+    // Upstream tool revision pinned to `upstream` must reject a different upstream or a node.
+    let other_upstream = UpstreamId::new();
+    let upstream_tool = ToolId::new();
+    handle
+        .execute_work(0, move |tx| -> Result<(), WriteTxError<Infallible>> {
+            tx.conn().execute(
+                "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'provider-two', 'https://other.example.test', 'explicit', 0, 0)",
+                [other_upstream.to_string()],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'remote-tool', 'upstream_ref', ?2, 1, 0, 0)",
+                params![upstream_tool.to_string(), f.principal.to_string()],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
+                     upstream_id, contract_digest, created_at_ms, stage_expires_at_ms, definition_json)
+                 VALUES (?1, 1, ?2, ?2, ?3, ?2, 0, 9999999999, '{}')",
+                params![
+                    upstream_tool.to_string(),
+                    "0".repeat(64),
+                    upstream.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+    for (target, epoch) in [
+        (
+            Target::Upstream {
+                upstream_id: other_upstream,
+            },
+            None,
+        ),
+        (Target::Node { node_id: f.node }, Some(1)),
+    ] {
+        let mut mismatched = action();
+        mismatched.key.request_id = RequestId::new();
+        mismatched.resource = InvokeResource::ToolTest {
+            tool_id: upstream_tool,
+            tool_version: NonZeroU64::MIN,
+        };
+        mismatched.target = target;
+        mismatched.node_epoch = epoch;
+        assert!(matches!(
+            handle.invoke(mismatched).await,
+            Err(WriteError::Domain(InvokeWriteError::TargetUnavailable))
+        ));
+    }
+    assert_eq!(handle.status_snapshot().await?.events_head_seq, 0);
     assert_eq!(handle.status_snapshot().await?.active_waiters_count, 0);
     let original = handle.invoke(action()).await?;
     assert!(!original.replayed);

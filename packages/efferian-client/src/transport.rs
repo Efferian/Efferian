@@ -1,4 +1,13 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use efferian_protocol::{
     API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
@@ -16,7 +25,7 @@ use rustls_pki_types::{
     pem::{PemObject, SectionKind},
 };
 use serde::de::DeserializeOwned;
-use tokio::{sync::OnceCell, time::Instant};
+use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -73,10 +82,46 @@ pub(crate) enum Auth<'a> {
 pub(crate) enum RequestTimeout {
     Json,
     Handshake,
+    Opening(Duration),
+}
+
+type ProbeFuture = Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send>>;
+
+#[derive(Default)]
+struct IdentityCheck {
+    verified: AtomicBool,
+    waiters: AtomicUsize,
+    in_flight: Mutex<Option<ProbeFuture>>,
+}
+
+struct ActiveWaiter<'a>(&'a IdentityCheck);
+
+impl Drop for ActiveWaiter<'_> {
+    fn drop(&mut self) {
+        if self.0.waiters.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Ok(mut slot) = self.0.in_flight.try_lock()
+            && self.0.waiters.load(Ordering::Acquire) == 0
+        {
+            *slot = None;
+        }
+    }
+}
+
+struct ProbeGuard<'a> {
+    slot: tokio::sync::MutexGuard<'a, Option<ProbeFuture>>,
+    check: &'a IdentityCheck,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.check.waiters.load(Ordering::Acquire) == 1 {
+            *self.slot = None;
+        }
+    }
 }
 
 struct HubTransport {
-    verified: OnceCell<()>,
+    identity: IdentityCheck,
     client: reqwest::Client,
     base_url: Url,
     hub_id: Option<HubId>,
@@ -200,7 +245,7 @@ impl HubClientBuilder {
                 base_url,
                 hub_id: self.hub_id,
                 history_id: self.history_id,
-                verified: OnceCell::new(),
+                identity: IdentityCheck::default(),
                 json_timeout: self.json_timeout,
                 handshake_timeout: self.handshake_timeout,
                 event_idle_timeout: self.event_idle_timeout,
@@ -278,6 +323,15 @@ impl HubClient {
         path: &[&str],
         auth: Auth<'_>,
     ) -> Result<RequestBuilder, ClientError> {
+        Ok(self.request_with_deadline(method, path, auth).await?.0)
+    }
+
+    pub(crate) async fn request_with_deadline(
+        &self,
+        method: Method,
+        path: &[&str],
+        auth: Auth<'_>,
+    ) -> Result<(RequestBuilder, Option<Instant>), ClientError> {
         let url = self.url(path)?;
         let mutating = method != Method::GET || !matches!(auth, Auth::Api);
         if mutating && (self.transport.hub_id.is_none() || self.transport.history_id.is_none()) {
@@ -297,8 +351,10 @@ impl HubClient {
             .client
             .request(method, url)
             .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
+        let mut deadline = None;
         if mutating {
-            let remaining = self.verify_before_write(&auth).await?;
+            let (remaining, limit) = self.verify_before_write(&auth).await?;
+            deadline = Some(limit);
             if !matches!(auth, Auth::Node(_)) {
                 request = request.timeout(remaining);
             }
@@ -318,36 +374,97 @@ impl HubClient {
         let mut header =
             HeaderValue::from_str(&bearer).map_err(|_| ClientError::InvalidCredential)?;
         header.set_sensitive(true);
-        Ok(request.header(AUTHORIZATION, header))
+        Ok((request.header(AUTHORIZATION, header), deadline))
     }
 
     // Every caller has its own budget, including time queued behind another
-    // clone's check. A failed check never initializes the shared cell.
-    async fn verify_before_write(&self, auth: &Auth<'_>) -> Result<Duration, ClientError> {
-        let started = Instant::now();
-        let budget = self.transport.json_timeout;
+    // clone's check. A failed check never initializes the shared probe, and
+    // dropping one caller keeps the in-flight probe alive for remaining waiters.
+    async fn verify_before_write(
+        &self,
+        auth: &Auth<'_>,
+    ) -> Result<(Duration, Instant), ClientError> {
+        let budget = match auth {
+            Auth::Node(_) => self.transport.handshake_timeout,
+            Auth::Api | Auth::Enrollment(_) => self.transport.json_timeout,
+        };
+        let deadline = Instant::now() + budget;
         let elapsed = || ClientError::Timeout("checking the Hub identity");
         let remaining = || {
-            budget
-                .checked_sub(started.elapsed())
+            deadline
+                .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or_else(elapsed)
         };
         match auth {
-            Auth::Api => {
-                let check = self.transport.verified.get_or_try_init(|| async {
-                    remaining()?;
-                    self.info().await.map(drop)
-                });
-                tokio::time::timeout(budget, check)
-                    .await
-                    .map_err(|_| elapsed())??;
-            }
+            Auth::Api => self.ensure_api_verified(deadline).await?,
             Auth::Enrollment(_) | Auth::Node(_) => {
-                self.info().await?;
+                let budget = remaining()?;
+                self.info_with_timeout(budget).await?;
             }
         }
-        remaining()
+        Ok((remaining()?, deadline))
+    }
+
+    async fn ensure_api_verified(&self, deadline: Instant) -> Result<(), ClientError> {
+        if self.transport.identity.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let elapsed = || ClientError::Timeout("checking the Hub identity");
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(elapsed)
+        };
+        self.transport
+            .identity
+            .waiters
+            .fetch_add(1, Ordering::AcqRel);
+        let _waiter = ActiveWaiter(&self.transport.identity);
+        let slot = tokio::time::timeout(remaining()?, self.transport.identity.in_flight.lock())
+            .await
+            .map_err(|_| elapsed())?;
+        if self.transport.identity.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = ProbeGuard {
+            slot,
+            check: &self.transport.identity,
+        };
+        if guard.slot.is_none() {
+            remaining()?;
+        }
+        let probe = guard.slot.get_or_insert_with(|| {
+            let anon = HubClient {
+                transport: Arc::clone(&self.transport),
+                api_token: None,
+            };
+            Box::pin(async move {
+                anon.info_with_timeout(anon.transport.json_timeout)
+                    .await
+                    .map(drop)
+            })
+        });
+        match tokio::time::timeout(remaining()?, probe.as_mut()).await {
+            Ok(Ok(())) => {
+                *guard.slot = None;
+                self.transport
+                    .identity
+                    .verified
+                    .store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                *guard.slot = None;
+                Err(error)
+            }
+            Err(_) => Err(elapsed()),
+        }
+    }
+
+    pub(crate) fn json_timeout(&self) -> Duration {
+        self.transport.json_timeout
     }
 
     pub(crate) async fn send(
@@ -368,6 +485,9 @@ impl HubClient {
                     .await
                     .map_err(|_| ClientError::Timeout("opening the connection"))?
             }
+            RequestTimeout::Opening(timeout) => tokio::time::timeout(timeout, request.send())
+                .await
+                .map_err(|_| ClientError::Timeout("opening the connection"))?,
         };
         result.map_err(ClientError::http)
     }

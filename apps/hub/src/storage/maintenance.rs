@@ -141,11 +141,15 @@ impl StorageHandle {
 }
 
 impl WriteTx<'_> {
-    /// Read the current transaction's page usage after the replay lookup.
-    pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
+    pub(super) fn observe_storage_pressure(&mut self) -> Result<StoragePressure, StorageError> {
         let current = storage_pressure(self.conn(), self.config.max_page_count)?;
         self.note_pressure_observation(current);
-        if current == StoragePressure::Hard {
+        Ok(current)
+    }
+
+    /// Read the current transaction's page usage after the replay lookup.
+    pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
+        if self.observe_storage_pressure()? == StoragePressure::Hard {
             return Err(WriteTxError::StoragePressure);
         }
         Ok(())

@@ -22,7 +22,7 @@ use axum::{
 use bytes::Bytes;
 use efferian_protocol::{
     API_CONTRACT_VERSION, EnrollmentId, GrantId, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID,
-    HEADER_HUB_ID, HubId, NodeId, PrincipalId, PrincipalKind, ProblemDetails, TokenId,
+    HEADER_HUB_ID, HubId, HubMode, NodeId, PrincipalId, PrincipalKind, ProblemDetails, TokenId,
 };
 use futures_util::StreamExt;
 use http::{

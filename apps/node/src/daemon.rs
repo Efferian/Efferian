@@ -189,11 +189,13 @@ impl<'a> Runtime<'a> {
             tokio::select! {
                 biased;
                 result = &mut op => return result,
-                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
+                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                    let _ = self.completed(result).await;
+                }
                 _ = self.gc.tick() => tokio::select! {
                     biased;
                     result = &mut op => return result,
-                    () = self.collect() => {},
+                    () = self.collect(None) => {},
                 }
             }
         }
@@ -201,7 +203,7 @@ impl<'a> Runtime<'a> {
 
     async fn roster(&mut self, link: &Link, epoch: u64) -> Result<Snapshot, Error> {
         let now = now_ms();
-        self.expire_pending(now).await?;
+        self.expire_pending(now, None).await?;
         // Only this loop changes active and pending. Completed jobs join after
         // this snapshot. Cached terminals are counted solely by the disk scan.
         let mut roster = self.executor.roster().clone();
@@ -254,9 +256,17 @@ impl<'a> Runtime<'a> {
                     let Some(received) = received else { break };
                     self.handle(link, epoch, window, received.frame.message, control).await?;
                 }
-                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
-                _ = self.gc.tick(), if window.snapshot.is_none() => self.collect().await,
+                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                    self.completed(result).await?;
+                }
+                _ = self.gc.tick(), if window.snapshot.is_none() => self.collect(Some(window)).await,
             }
+        }
+        // A clean reconnect (such as Hub shutdown 1001) may have queued final
+        // ReceiptAcks before the close frame while SQLite was busy.
+        if matches!(link.outcome(), Some(link::End::Reconnect)) {
+            self.drain_acks(link, epoch, window);
+            self.persist_acks(window).await?;
         }
         Ok(())
     }
@@ -459,24 +469,46 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn completed(&mut self, result: Result<Completed, tokio::task::JoinError>) {
+    async fn completed(
+        &mut self,
+        result: Result<Completed, tokio::task::JoinError>,
+    ) -> Result<(), Error> {
         match result {
             Ok(result) => {
                 let id = result.metadata.execution_id;
                 if let Some(active) = self.active.remove(&id) {
-                    self.pending.insert(
-                        result,
-                        Backing::Running,
-                        active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
-                    );
+                    let expires = active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS);
+                    let backing = if result.metadata.state == TerminalExecutionState::Failed
+                        && !result.metadata.effect_may_have_occurred
+                        && result.metadata.error_code.is_some()
+                    {
+                        let receipt = result.metadata.clone();
+                        match self
+                            .store
+                            .call(move |conn| storage::reject_running(conn, &receipt))
+                            .await
+                        {
+                            Ok(()) => Backing::Terminal,
+                            Err(error) => {
+                                diagnostic!("Node pre-start outcome could not be saved: {error}");
+                                Backing::Running
+                            }
+                        }
+                    } else {
+                        Backing::Running
+                    };
+                    if !self.pending.insert(result, backing, expires) {
+                        return Err(Error::Invalid("Node pending refusals exceeded the limit"));
+                    }
                 }
             }
             Err(error) => diagnostic!("Node action task stopped: {error}"),
         }
+        Ok(())
     }
 
-    async fn collect(&mut self) {
-        if let Err(error) = self.expire_pending(now_ms()).await {
+    async fn collect(&mut self, window: Option<&Window>) {
+        if let Err(error) = self.expire_pending(now_ms(), window).await {
             diagnostic!("Node receipt expiry failed: {error}");
         }
         if let Err(error) = self.store.call(|conn| storage::collect(conn)).await {
@@ -484,8 +516,19 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    async fn expire_pending(&mut self, now: i64) -> Result<(), Error> {
-        let expired = self.pending.expired(now);
+    async fn expire_pending(&mut self, now: i64, window: Option<&Window>) -> Result<(), Error> {
+        // Keep receipts that currently hold wire credit or a pending ACK write
+        // so GC cannot delete a row out from under an in-flight ACK batch.
+        let expired: Vec<_> = self
+            .pending
+            .expired(now)
+            .into_iter()
+            .filter(|&(id, _)| {
+                !window.is_some_and(|window| {
+                    window.in_flight.contains_key(&id) || window.acknowledged.contains_key(&id)
+                })
+            })
+            .collect();
         let durable: Vec<_> = expired
             .iter()
             .filter_map(|&(id, durable)| durable.then_some(id))
@@ -499,6 +542,16 @@ impl<'a> Runtime<'a> {
             self.pending.remove(id);
         }
         Ok(())
+    }
+
+    fn drain_acks(&mut self, link: &mut Link, epoch: u64, window: &mut Window) {
+        while let Ok(received) = link.inbound.try_recv() {
+            if received.frame.epoch == epoch
+                && let BridgeMessage::ReceiptAck(ack) = received.frame.message
+            {
+                self.stage_acks(window, ack);
+            }
+        }
     }
 
     fn stage_acks(&mut self, window: &mut Window, ack: ReceiptAckPayload) {
@@ -660,6 +713,7 @@ impl<'a> Runtime<'a> {
             link.close(CloseCode::Away).await;
         }
         let failure = link.finish_if_closed().await;
+        self.drain_acks(&mut link, epoch, &mut window);
         drop(link);
         if let Err(error) = self.persist_acks(&mut window).await {
             diagnostic!("Node shutdown receipt metadata could not be saved: {error}");

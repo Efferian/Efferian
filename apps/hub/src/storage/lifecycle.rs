@@ -213,6 +213,10 @@ fn publish_staged<E>(
     }
     close_writer(conn)?;
     file.sync_all().map_err(StorageError::from)?;
+    let source_dir = source.parent().ok_or(StorageError::InvalidDatabase(
+        "staged database has no parent directory",
+    ))?;
+    let staging = File::open(source_dir).map_err(StorageError::from)?;
     let parent = File::open(path).map_err(StorageError::from)?;
     ensure_unpublished(path)?;
     #[cfg(test)]
@@ -225,8 +229,10 @@ fn publish_staged<E>(
     #[cfg(test)]
     super::tests::stage_point("post-link");
 
-    // From here on the published name can already be durable.
+    // From here on the published name can already be durable. Sync both the
+    // staging directory (for the unlink) and the state directory (for the link).
     fs::remove_file(source)
+        .and_then(|()| staging.sync_all())
         .and_then(|()| parent.sync_all())
         .map_err(StorageError::PublishedDurabilityUnknown)?;
     #[cfg(test)]

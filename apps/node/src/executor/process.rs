@@ -233,10 +233,10 @@ pub(super) async fn run(
     mut control: watch::Receiver<Stop>,
 ) -> Completed {
     if *control.borrow() != Stop::Running {
-        return Completed::stopped(execution, *control.borrow());
+        return Completed::stopped_before_start(execution, *control.borrow());
     }
     if *stop.borrow() != Stop::Running {
-        return Completed::stopped(execution, *stop.borrow());
+        return Completed::stopped_before_start(execution, *stop.borrow());
     }
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_SPAWN_FAILED, false);

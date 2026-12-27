@@ -32,7 +32,7 @@ efferian token create "$member" --label smoke --ttl 15m > ./member.token
 efferian token list --principal "$member" -o json
 ```
 
-`token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID`. For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
+`token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID` using the same `--config-dir` and `--context`. For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
 
 To suspend the member above, run `efferian principal disable "$member"`. Use `principal enable ID` to allow access again. Only disabled managed agents can be removed with `principal rm ID`. The Hub returns `409 resource_in_use` if the principal is ineligible or existing references prevent removal.
 

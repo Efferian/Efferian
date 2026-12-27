@@ -1,5 +1,7 @@
 mod identity;
 
+use std::time::Duration;
+
 use efferian_protocol::API_CONTRACT_VERSION;
 use reqwest::{
     Method, StatusCode as Status,
@@ -26,6 +28,13 @@ impl HubClient {
 
     /// Check the Hub contract and any configured pins without sending credentials.
     pub async fn info(&self) -> Result<HubInfo, ClientError> {
+        self.info_with_timeout(self.json_timeout()).await
+    }
+
+    pub(crate) async fn info_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<HubInfo, ClientError> {
         // Check the version before applying this contract's required fields.
         // An older Hub may have no history ID at all.
         #[derive(Deserialize)]
@@ -35,7 +44,10 @@ impl HubClient {
         }
 
         let response = self
-            .send(self.public_get("info")?, RequestTimeout::Json)
+            .send(
+                self.public_get("info")?.timeout(timeout),
+                RequestTimeout::Json,
+            )
             .await?;
         let body = bounded_body(expect_status(response, OK).await?, 16 * 1024).await?;
         let declared: Contract = decode_object(&body)?;

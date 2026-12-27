@@ -222,6 +222,120 @@ async fn json_timeout_includes_waiting_for_a_shared_identity_check() -> TestResu
     for result in results {
         assert!(matches!(result, Err(error) if error.is_transport()));
     }
+    // Waiters must share the single in-flight probe without cascading extra /v1/info requests.
+    let extra = timeout(Duration::from_millis(80), listener.accept()).await;
+    assert!(
+        extra.is_err(),
+        "skewed waiters must not open extra /v1/info probes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_leading_caller_keeps_shared_info_probe_alive() -> TestResult {
+    let pins = Pins::new();
+    let budget = Duration::from_millis(800);
+    let (listener, client) = setup_with_timeout(pins, budget).await?;
+    let (info_accepted_tx, info_accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_info_tx, release_info_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let request = read_request(&mut socket).await?;
+        assert!(request.starts_with("GET /v1/info "));
+        assert!(request_header(&request, "Authorization").is_err());
+        let _ = info_accepted_tx.send(());
+        let _ = release_info_rx.await;
+        reply(
+            &mut socket,
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            pins.info().to_string().as_bytes(),
+        )
+        .await?;
+        drop(socket);
+
+        let (mut socket, _) = listener.accept().await?;
+        let request = read_request(&mut socket).await?;
+        assert!(
+            request.starts_with("POST /v1/nodes/"),
+            "expected single /v1/info then mutation, got {request}"
+        );
+        pins.assert_pinned(&request)?;
+        reply(&mut socket, "204 No Content", "", b"").await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+
+    let c1 = client.clone();
+    let leader = tokio::spawn(async move { c1.revoke_node(NodeId::new()).await });
+    timeout(Duration::from_secs(2), info_accepted_rx).await??;
+
+    // Queue a second caller behind the in-flight probe, then abort the leader.
+    let c2 = client.clone();
+    let follower = tokio::spawn(async move { c2.revoke_node(NodeId::new()).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    leader.abort();
+    let _ = leader.await;
+    let _ = release_info_tx.send(());
+
+    timeout(Duration::from_secs(2), follower).await???;
+    timeout(Duration::from_secs(2), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_connect_uses_handshake_timeout_instead_of_json_timeout() -> TestResult {
+    let pins = Pins::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let node = NodeToken::new("node-token")?;
+
+    // 1. Short handshake_timeout bounds a stalled /v1/info even with a long json_timeout.
+    let fast_handshake = HubClient::builder(format!("http://{}", listener.local_addr()?))
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .json_timeout(Duration::from_secs(10))
+        .handshake_timeout(Duration::from_millis(200))
+        .build()?;
+    let started = tokio::time::Instant::now();
+    let stalled = async {
+        let (mut socket, _) = listener.accept().await?;
+        let req = read_request(&mut socket).await?;
+        assert!(req.starts_with("GET /v1/info "));
+        Ok::<_, Box<dyn Error + Send + Sync>>(socket)
+    };
+    let (res, sock) = timeout(Duration::from_secs(2), async {
+        tokio::join!(fast_handshake.bridge_connect(&node), stalled)
+    })
+    .await?;
+    drop(sock?);
+    assert!(matches!(res, Err(error) if error.is_transport()));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // 2. Zero json_timeout does not prevent bridge_connect when handshake_timeout is positive.
+    let zero_json = HubClient::builder(format!("http://{}", listener.local_addr()?))
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .json_timeout(Duration::ZERO)
+        .handshake_timeout(Duration::from_secs(2))
+        .build()?;
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let req = read_request(&mut stream).await?;
+        assert!(req.starts_with("GET /v1/bridge/connect "));
+        let problem = ProblemDetails::new(503, "admission_closed", "Closed", false, TraceId::new());
+        reply(
+            &mut stream,
+            "503 Service Unavailable",
+            "Content-Type: application/problem+json\r\n",
+            &serde_json::to_vec(&problem)?,
+        )
+        .await?;
+        Ok(())
+    };
+    let res = exchange(serve, zero_json.bridge_connect(&node)).await?;
+    let err = res.err().ok_or("expected 503 rejection")?;
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(503));
     Ok(())
 }
 

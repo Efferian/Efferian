@@ -216,6 +216,17 @@ fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
             Err(BridgeCodecError::InvalidFrame)
         );
     }
+    for bytes in [
+        b"{\"v\":3,\"options\":\"\xff\"}".as_slice(),
+        b"{\"v\":3,\"payload\":\"\xff\"}",
+    ] {
+        for receiver in [BridgeReceiver::Hub, BridgeReceiver::Node] {
+            assert_eq!(
+                decode_bridge_frame(bytes, receiver),
+                Err(BridgeCodecError::InvalidFrame)
+            );
+        }
+    }
     assert_eq!(
         decode_bridge_frame(
             br#"{"v":3,"epoch":7,"kind":"sync_complete","payload":{}}"#,

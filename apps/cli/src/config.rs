@@ -278,7 +278,9 @@ impl ContextStore {
         let mut current = self.read()?;
         let latest = current.contexts.get(name);
         let conflicts = match (old_context, latest) {
-            (Some(old), Some(latest)) => !old.trust_matches(latest),
+            (Some(old), Some(latest)) => {
+                !old.trust_matches(latest) || old.token_file != latest.token_file
+            }
             (None, Some(_)) | (Some(_), None) => true,
             (None, None) => false,
         };
@@ -294,11 +296,16 @@ impl ContextStore {
 
         // Encode first so a full config cannot leave a newly written credential behind.
         let bytes = encode_config(&current)?;
-        PrivateFs::write_private_file_atomic(
+        if let Err(error) = PrivateFs::write_private_file_atomic(
             &directory,
             &token_file,
             token.expose_secret().as_bytes(),
-        )?;
+        ) {
+            if published(&error) {
+                let _ = fs::remove_file(directory.join(&token_file));
+            }
+            return Err(error.into());
+        }
         if let Err(error) = write_config(&directory, &current, &bytes) {
             if !published(&error) {
                 let _ = fs::remove_file(directory.join(&token_file));

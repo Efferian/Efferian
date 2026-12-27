@@ -1014,3 +1014,52 @@ async fn incompatible_frames_close_before_and_after_roster() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn bridge_register_respects_hard_storage_pressure_and_preserves_revocation() -> TestResult {
+    let config: Config = toml::from_str("max_page_count = 132")?;
+    let mut hub = TestHub::start("live-bridge-pressure", config, 10_000).await?;
+    let (live, url, server) = Fixture::bind(&mut hub, 64).await?;
+    let fixture = Fixture {
+        hub,
+        live,
+        url,
+        server,
+    };
+    let (node, token) = fixture.enrollment("flapper").await?;
+    // Push SQLite to >= 85% hard storage pressure.
+    fixture
+        .hub
+        .write(|conn| {
+            for id in 0..132u32 {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+                if (count - free) * 100 >= 85 * 132 {
+                    break;
+                }
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(2048)), 0, 0)",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    let before = fixture.hub.state.storage.status_snapshot().await?;
+    assert!((85..100).contains(&before.used_percent));
+
+    // Connecting under hard pressure closes with 1013 without bumping epoch or events.
+    let mut socket = fixture.connect(&token).await?;
+    assert_eq!(close_code(&mut socket).await?, CLOSE_OVERLOAD);
+    assert_eq!(fixture.epoch(node).await?, 0);
+    assert_eq!(fixture.hub.state.storage.status_snapshot().await?, before);
+
+    // Revoking the node still succeeds using the emergency reserve.
+    let (status, _) = fixture
+        .hub
+        .request_admin(Method::POST, &format!("/v1/nodes/{node}/revoke"), None)
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    Ok(())
+}

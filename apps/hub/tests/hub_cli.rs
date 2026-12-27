@@ -719,6 +719,16 @@ async fn enrollment_and_revocation_preserve_node_identity() {
     };
     let unauthorized = json(handshake(&admin, "12"), StatusCode::UNAUTHORIZED).await;
     assert_eq!(unauthorized["code"], "unauthenticated");
+    let plain_get = pinned(client.get(server.url("bridge/connect")), &info)
+        .bearer_auth(old_node_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_get.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(plain_get.headers()["upgrade"], "websocket");
+    assert_eq!(plain_get.headers()["sec-websocket-version"], "13");
+    let plain_body: Value = plain_get.json().await.unwrap();
+    assert_eq!(plain_body["code"], "invalid_input");
     let malformed = json(handshake(old_node_token, "12"), StatusCode::BAD_REQUEST).await;
     assert_eq!(malformed["code"], "invalid_input");
     let upgraded = handshake(old_node_token, "13").send().await.unwrap();

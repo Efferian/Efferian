@@ -425,6 +425,11 @@ pub fn decode_bridge_frame(
     if bytes.len() > MAX_BRIDGE_FRAME_BYTES {
         return Err(BridgeCodecError::FrameTooLarge);
     }
+    // Bridge frames are JSON (UTF-8). Reject invalid UTF-8 up front so a
+    // fallback version probe skipping unknown fields cannot accept corrupt bytes.
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(BridgeCodecError::InvalidFrame);
+    }
     // A different version can change the entire envelope. Only probe the
     // version separately if the strict header failed, keeping v2 on its fast path.
     #[derive(Deserialize)]

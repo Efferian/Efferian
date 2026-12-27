@@ -277,6 +277,23 @@ impl WriteTx<'_> {
             }
             _ => return Err(unavailable()),
         };
+        let matches_revision: bool = self
+            .conn()
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM tool_revisions
+                 WHERE tool_id = ?1 AND version = ?2 AND upstream_id IS ?3)",
+            )?
+            .query_row(
+                params![
+                    action.tool_id.to_string(),
+                    signed(action.tool_version.get())?,
+                    upstream.map(|id| id.to_string()),
+                ],
+                |row| row.get(0),
+            )?;
+        if !matches_revision {
+            return Err(unavailable());
+        }
         let (account, credential_version) = match request.credential {
             Some((account, version)) => (Some(account.to_string()), Some(signed(version.get())?)),
             None => (None, None),

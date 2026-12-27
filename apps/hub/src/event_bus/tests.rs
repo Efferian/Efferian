@@ -663,6 +663,85 @@ async fn live_frame_waits_for_refresh() -> TestResult {
 }
 
 #[tokio::test]
+async fn ping_releases_stream_catchup_and_general_permits_during_backpressure() -> TestResult {
+    let hub = TestHub::start("event-ping-permits", Config::default(), 10_000).await?;
+    let (_, token) = mint(&hub, hub.admin_id, None).await?;
+    let mut first = stream(&hub, "/v1/events/stream", &token).await?;
+    let mut second = stream(&hub, "/v1/events/stream", &token).await?;
+
+    let release = Arc::new(Semaphore::new(0));
+    let (ready, mut waiting) = tokio::sync::mpsc::channel(6);
+    let mut blockers = Vec::new();
+    for _ in 0..6 {
+        let storage = hub.state.storage.clone();
+        let release = Arc::clone(&release);
+        let ready = ready.clone();
+        let rt = tokio::runtime::Handle::current();
+        blockers.push(tokio::spawn(async move {
+            storage
+                .read_snapshot::<_, StorageError>(move |_| {
+                    let _ = ready.blocking_send(());
+                    rt.block_on(release.acquire())
+                        .map_err(|_| StorageError::ShuttingDown)?
+                        .forget();
+                    Ok(())
+                })
+                .await
+        }));
+    }
+    let result: TestResult = async {
+        for _ in 0..6 {
+            timeout(TEST_TIMEOUT, waiting.recv())
+                .await?
+                .ok_or("missing reader barrier")?;
+        }
+        append(&hub, [Event::ProfilePublished(ProfileId::new())]).await?;
+        // Both streams enter read_stream_snapshot and wait on the saturated RO lane.
+        if first.frame().now_or_never().is_some() || second.frame().now_or_never().is_some() {
+            return Err("stream bypassed saturated RO pool".into());
+        }
+        // Trigger Ping on both streams and then stop polling them (simulating
+        // two slow TCP clients stalled after receiving the Ping frame).
+        pause();
+        advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        if ndjson(&mut first).await? != Some(json!({"type": "ping"})) {
+            return Err("first stream did not emit ping".into());
+        }
+        if ndjson(&mut second).await? != Some(json!({"type": "ping"})) {
+            return Err("second stream did not emit ping".into());
+        }
+        Ok(())
+    }
+    .await;
+    release.add_permits(6);
+    for blocker in blockers {
+        blocker.await??;
+    }
+    result?;
+
+    // Neither paused stream may hold a stream_catchup or general permit.
+    // A third stream must open and read immediately while first/second stay unpolled.
+    let mut third = timeout(TEST_TIMEOUT, stream(&hub, "/v1/events/stream", &token)).await??;
+    let frame = timeout(TEST_TIMEOUT, ndjson(&mut third))
+        .await??
+        .ok_or("third stream missed initial event")?;
+    assert_eq!(frame["event"]["seq"], 1);
+    drop(third);
+
+    // Once the slow clients resume reading, they still receive event 1 without loss or duplication.
+    for (name, body) in [("first", &mut first), ("second", &mut second)] {
+        let frame = timeout(TEST_TIMEOUT, ndjson(body))
+            .await??
+            .ok_or(format!("{name} stream missed pending event after ping"))?;
+        assert_eq!(frame["event"]["seq"], 1);
+    }
+    drop((first, second));
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pings_ignore_filtered_traffic_and_a_quiet_expired_stream_ends() -> TestResult {
     let hub = TestHub::start("event-ping", Config::default(), 10_000).await?;
     let (_, token) = mint(&hub, hub.admin_id, Some(30_000)).await?;

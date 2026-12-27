@@ -15,8 +15,8 @@ use efferian_protocol::{
 };
 use futures_util::future::BoxFuture;
 use http::{
-    HeaderValue, StatusCode,
-    header::{SEC_WEBSOCKET_VERSION, UPGRADE},
+    HeaderMap, HeaderValue, StatusCode,
+    header::{SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE},
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -161,6 +161,7 @@ pub(crate) fn routes() -> RouteGroups {
 async fn connect(
     State(state): State<AppState>,
     NodeCaller(credential): NodeCaller,
+    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
     if !state.is_accepting() {
@@ -169,11 +170,17 @@ async fn connect(
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => {
-            // Match the handshake contract before the bridge sees a request.
+            // Match the handshake contract before the bridge sees a request:
+            // plain non-upgrade requests and non-upgradable transports return 426,
+            // while malformed WebSocket handshake attempts return 400.
             let status = rejection.into_response().status();
-            if status == StatusCode::UPGRADE_REQUIRED {
+            let attempted_upgrade = headers.contains_key(UPGRADE)
+                || headers.contains_key(SEC_WEBSOCKET_VERSION)
+                || headers.contains_key(SEC_WEBSOCKET_KEY);
+            if status == StatusCode::UPGRADE_REQUIRED || !attempted_upgrade {
                 let mut response =
-                    ApiError::new(status, error_codes::INVALID_INPUT).into_response();
+                    ApiError::new(StatusCode::UPGRADE_REQUIRED, error_codes::INVALID_INPUT)
+                        .into_response();
                 response
                     .headers_mut()
                     .insert(UPGRADE, HeaderValue::from_static("websocket"));

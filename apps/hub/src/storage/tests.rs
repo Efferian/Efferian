@@ -700,16 +700,46 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
     assert!(replay.replayed);
     assert_eq!(replay.execution_id, accepted.execution_id);
     assert!(handle.revoke_token(ActorId::Hub(f.hub_id), f.token).await?);
+    // Finalization must still commit even when the result blob exceeds the
+    // remaining 15% reserve (~112 KiB at CAP = 192), dropping the blob inline
+    // as lost(storage_pressure) instead of failing with SQLITE_FULL.
+    let mut receipt = f.receipt(
+        accepted.execution_id,
+        request,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 160 * 1024]);
     assert_eq!(
-        handle
-            .apply_receipt(f.receipt(
-                accepted.execution_id,
-                request,
-                TerminalExecutionState::Succeeded
-            ))
-            .await?,
+        handle.apply_receipt(receipt).await?,
         ReceiptOutcome::AppliedTerminal
     );
+    let (state, result_status, result_bytes, has_blob, summary_json): (
+        String,
+        String,
+        i64,
+        bool,
+        String,
+    ) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [accepted.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(state, "succeeded");
+    assert_eq!(result_status, "lost");
+    assert_eq!(result_bytes, 0);
+    assert!(!has_blob);
+    let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+    assert_eq!(summary.exit_code, Some(42));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
     let (handle, runtime) = f.start()?;

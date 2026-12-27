@@ -1,6 +1,7 @@
 use efferian_protocol::HistoryId;
 
 use super::*;
+use crate::storage::StorageError;
 
 fn assert_conflict((status, problem): (StatusCode, Value), code: &str) {
     assert_eq!(status, StatusCode::CONFLICT);
@@ -72,6 +73,12 @@ async fn ordinary_writes_leave_the_sqlite_reserve_for_revocation() -> TestResult
         .request_admin(Method::PUT, "/v1/principals/tester", Some(member))
         .await?;
     assert_eq!(status, StatusCode::OK);
+    let enable_path = format!("/v1/principals/{id}/enable");
+    // Enabling an already-active principal is a no-op and remains 204.
+    assert_eq!(
+        hub.request_admin(Method::POST, &enable_path, None).await?.0,
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(hub.state.storage.status_snapshot().await?, before);
 
     assert_eq!(
@@ -86,6 +93,45 @@ async fn ordinary_writes_leave_the_sqlite_reserve_for_revocation() -> TestResult
     let after = hub.state.storage.status_snapshot().await?;
     assert_eq!(after.access_revision, before.access_revision + 2);
     assert_eq!(after.events_head_seq, before.events_head_seq + 2);
+    // Re-enabling a disabled principal under hard pressure is rejected so
+    // disable/enable toggling cannot fill the emergency reserve with events.
+    check(hub.request_admin(Method::POST, &enable_path, None).await?);
+    assert_eq!(hub.state.storage.status_snapshot().await?, after);
+    f.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exchange_rechecks_live_mode_in_writer() -> TestResult {
+    let f = Fixture::new(Config::default()).await?;
+    let ticket = f.mint(&f.hub.admin_token, "late-mode").await?;
+    let before = f.hub.state.storage.status_snapshot().await?;
+    let (status, problem) = f
+        .change_after_read(f.exchange(&ticket), |conn| {
+            conn.execute("UPDATE hub_meta SET mode = 'recovery' WHERE id = 1", [])?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], error_codes::ADMISSION_CLOSED);
+    assert_eq!(problem["retryable"], false);
+    assert_eq!(f.hub.state.storage.status_snapshot().await?, before);
+    // Ticket stays unconsumed and no node was created.
+    let (consumed, nodes): (i64, i64) = f
+        .hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            let consumed = conn.query_row(
+                "SELECT count(*) FROM node_enrollments WHERE consumed_at_ms IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            let nodes = conn.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?;
+            Ok::<_, StorageError>((consumed, nodes))
+        })
+        .await?;
+    assert_eq!((consumed, nodes), (0, 0));
     f.shutdown().await;
     Ok(())
 }

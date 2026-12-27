@@ -127,6 +127,12 @@ pub(super) async fn run(
     mut stop: watch::Receiver<Stop>,
     mut control: watch::Receiver<Stop>,
 ) -> Completed {
+    if *control.borrow() != Stop::Running {
+        return Completed::stopped_before_start(execution, *control.borrow());
+    }
+    if *stop.borrow() != Stop::Running {
+        return Completed::stopped_before_start(execution, *stop.borrow());
+    }
     let Ok(start) = MonotonicClock::now() else {
         return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
     };

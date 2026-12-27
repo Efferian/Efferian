@@ -8,7 +8,6 @@ use axum::body::Body;
 use bytes::Bytes;
 use efferian_authz::{AuthContext, can_observe_event};
 use efferian_protocol::{EventCursor, EventStreamFrame};
-use futures_util::{Stream, StreamExt, stream::try_unfold};
 use hyper::body::{Body as HttpBody, Frame};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
@@ -39,6 +38,7 @@ pub(super) fn body(
         events,
         cursor,
         page: Some(Page::new(initial.events.latest_seq, initial.events)),
+        pending: None,
     };
     let stream = EventStream {
         context,
@@ -47,9 +47,7 @@ pub(super) fn body(
         ping,
         expiry,
         clock: reader.clock.clone(),
-        // Keep the pending read and its event when a ping or an unrelated
-        // revocation wins the select. No connection is held between frames.
-        feed: Box::pin(try_unfold(feed, Feed::next)),
+        feed,
     };
     Body::new(NdjsonBody {
         next: Some(Box::pin(stream.next_frame())),
@@ -101,40 +99,48 @@ struct EventStream {
     clock: Arc<dyn StorageClock>,
     ping: Interval,
     expiry: Option<Pin<Box<Sleep>>>,
-    feed: Pin<Box<dyn Stream<Item = Result<EventStreamFrame, PageError>> + Send>>,
+    feed: Feed,
 }
 
 impl EventStream {
     async fn next_frame(mut self) -> Option<(Self, EventStreamFrame)> {
-        let frame = loop {
-            tokio::select! {
-                biased;
-                _ = self.shutdown.wait_for(|stopped| *stopped) => return None,
-                signal = self.revocations.recv() => {
-                    if signal.map_or(true, |signal| signal.affects_caller(&self.context)) {
-                        return None;
+        // Pin the in-flight feed step inside this frame wait so unrelated
+        // revocations do not restart it, while a Ping drops it before returning
+        // to Hyper so no RO pool permit stays pinned during network backpressure.
+        let frame = {
+            let feed_next = self.feed.next();
+            tokio::pin!(feed_next);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.wait_for(|stopped| *stopped) => return None,
+                    signal = self.revocations.recv() => {
+                        if signal.map_or(true, |signal| signal.affects_caller(&self.context)) {
+                            return None;
+                        }
+                    }
+                    _ = poll_expiry(&mut self.expiry) => {
+                        let deadline = self.context.token.expires_at_ms?;
+                        if !self.context.token.is_active(self.clock.wall_now_ms()) {
+                            return None;
+                        }
+                        self.expiry = Some(expiry_sleep(self.clock.as_ref(), deadline));
+                    }
+                    _ = self.ping.tick() => break EventStreamFrame::Ping {},
+                    item = &mut feed_next => match item {
+                        Ok(Some(frame)) => break frame,
+                        Ok(None) => return None,
+                        Err(PageError::Events(EventsReadError::ResyncRequired {
+                            oldest_available_seq,
+                            latest_seq,
+                        })) => {
+                            break EventStreamFrame::ResyncRequired { oldest_available_seq, latest_seq };
+                        }
+                        Err(_) => return None,
                     }
                 }
-                _ = poll_expiry(&mut self.expiry) => {
-                    let deadline = self.context.token.expires_at_ms?;
-                    if !self.context.token.is_active(self.clock.wall_now_ms()) {
-                        return None;
-                    }
-                    self.expiry = Some(expiry_sleep(self.clock.as_ref(), deadline));
-                }
-                _ = self.ping.tick() => break EventStreamFrame::Ping {},
-                item = self.feed.next() => match item? {
-                    Ok(frame) => break frame,
-                    Err(PageError::Events(EventsReadError::ResyncRequired {
-                        oldest_available_seq,
-                        latest_seq,
-                    })) => {
-                        break EventStreamFrame::ResyncRequired { oldest_available_seq, latest_seq };
-                    }
-                    Err(_) => return None,
-                }
+                tokio::task::consume_budget().await;
             }
-            tokio::task::consume_budget().await;
         };
         if !self.can_send_frame() {
             return None;
@@ -171,12 +177,18 @@ async fn poll_expiry(sleep: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
+enum Pending {
+    Event(Arc<StoredEvent>),
+    Page(Option<i64>),
+}
+
 struct Feed {
     opening: Arc<AuthContext>,
     reader: Arc<EventReader>,
     events: broadcast::Receiver<Arc<StoredEvent>>,
     cursor: EventCursor,
     page: Option<Page>,
+    pending: Option<Pending>,
 }
 
 struct Page {
@@ -198,73 +210,84 @@ impl Page {
 }
 
 impl Feed {
-    async fn next(mut self) -> Result<Option<(EventStreamFrame, Self)>, PageError> {
+    async fn next(&mut self) -> Result<Option<EventStreamFrame>, PageError> {
         loop {
             tokio::task::consume_budget().await;
+            if let Some(pending) = self.pending.as_ref() {
+                match pending {
+                    Pending::Event(event) => {
+                        let allowed = self.reader.can_still_observe(event.auth).await?;
+                        self.cursor.seq = event.envelope.seq;
+                        let frame = if allowed {
+                            let next_cursor = self
+                                .cursor
+                                .encode()
+                                .map_err(|_| EventsReadError::InvalidCursor)?;
+                            Some(EventStreamFrame::Event {
+                                event: event.envelope.clone(),
+                                next_cursor,
+                            })
+                        } else {
+                            None
+                        };
+                        self.pending = None;
+                        if let Some(frame) = frame {
+                            return Ok(Some(frame));
+                        }
+                        continue;
+                    }
+                    Pending::Page(through) => {
+                        let through = *through;
+                        let page = self
+                            .reader
+                            .read(Some(self.cursor.clone()), through, CATCH_UP_LIMIT)
+                            .await?
+                            .events;
+                        self.page = Some(Page::new(through.unwrap_or(page.latest_seq), page));
+                        self.pending = None;
+                        continue;
+                    }
+                }
+            }
+
             if let Some(page) = &mut self.page {
                 if let Some(event) = page.items.next() {
-                    if let Some(frame) = self.observe(&event).await? {
-                        return Ok(Some((frame, self)));
-                    }
+                    self.stage_event(Arc::new(event));
                     continue;
                 }
                 let more = page.has_more.then_some(page.through);
                 self.cursor.seq = page.scanned_through;
                 self.page = None;
                 if let Some(through) = more {
-                    self.read_page(Some(through)).await?;
+                    self.pending = Some(Pending::Page(Some(through)));
                     continue;
                 }
             }
 
             match self.events.recv().await {
-                Ok(event) => {
-                    if let Some(frame) = self.observe(&event).await? {
-                        return Ok(Some((frame, self)));
-                    }
+                Ok(event) => self.stage_event(event),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.pending = Some(Pending::Page(None));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => self.read_page(None).await?,
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
             }
         }
     }
 
-    async fn read_page(&mut self, through: Option<i64>) -> Result<(), PageError> {
-        let page = self
-            .reader
-            .read(Some(self.cursor.clone()), through, CATCH_UP_LIMIT)
-            .await?
-            .events;
-        self.page = Some(Page::new(through.unwrap_or(page.latest_seq), page));
-        Ok(())
-    }
-
-    async fn observe(
-        &mut self,
-        event: &StoredEvent,
-    ) -> Result<Option<EventStreamFrame>, PageError> {
+    fn stage_event(&mut self, event: Arc<StoredEvent>) {
         if event.envelope.history_id != self.cursor.history_id
             || event.envelope.source_id != self.cursor.hub_id
             || event.envelope.seq <= self.cursor.seq
         {
-            return Ok(None);
+            return;
         }
-        self.cursor.seq = event.envelope.seq;
-        // A grant cannot widen an open stream. A buffered or live event still
-        // needs fresh authorization after backpressure, even without a signal.
-        if !self.reader.includes(event.auth.kind)
-            || !can_observe_event(&self.opening, &event.auth)
-            || !self.reader.can_still_observe(event.auth).await?
+        // A grant cannot widen an open stream. Filter against the opening scope
+        // synchronously, then recheck current authorization before emitting.
+        if !self.reader.includes(event.auth.kind) || !can_observe_event(&self.opening, &event.auth)
         {
-            return Ok(None);
+            self.cursor.seq = event.envelope.seq;
+            return;
         }
-        let next_cursor = self
-            .cursor
-            .encode()
-            .map_err(|_| EventsReadError::InvalidCursor)?;
-        Ok(Some(EventStreamFrame::Event {
-            event: event.envelope.clone(),
-            next_cursor,
-        }))
+        self.pending = Some(Pending::Event(event));
     }
 }

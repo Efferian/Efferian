@@ -534,6 +534,10 @@ fn update_principal(
 }
 
 pub(super) fn enable_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> WriteResult<()> {
+    if target.disabled_at_ms.is_none() {
+        return Ok(());
+    }
+    tx.check_hard_storage_pressure()?;
     let changed = tx
         .conn()
         .prepare_cached(

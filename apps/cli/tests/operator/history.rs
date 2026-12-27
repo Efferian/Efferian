@@ -302,9 +302,21 @@ fn login_never_overwrites_a_concurrent_trust_edit_or_removal() -> TestResult {
     let config = harness.directory.join("config.toml");
     let prior = fs::read_to_string(&config)?;
     let token = credential_path(&harness.directory, "default")?;
+    let replaced_token_file = prior
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("token_file = '")
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .ok_or("missing token_file")?
+        .to_owned();
     for updated in [
         prior.replace(&hub, &format!("{hub}/proxy")),
         prior.replace(&harness.hub_id.to_string(), &HubId::new().to_string()),
+        prior.replace(
+            &replaced_token_file,
+            "tok-01900000-0000-7000-8000-000000000001.secret",
+        ),
         format!("{prior}ca_cert_pem = 'changed'\n"),
         format!("{prior}allow_insecure_http = true\n"),
         "version = 2\n".to_owned(),

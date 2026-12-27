@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn_with_state};
 use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
-use efferian_protocol::{HubMode, PrincipalKind, error_codes as code};
+use efferian_protocol::{PrincipalKind, error_codes as code};
 use http::StatusCode;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -82,7 +82,12 @@ impl AppState {
 
 /// Recheck operational admission inside the write transaction.
 pub(crate) fn require_live(tx: &WriteTx<'_>) -> ApiResult<()> {
-    if tx.hub_mode != HubMode::Live {
+    let live: bool = tx
+        .conn()
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+        .map_err(|_| ApiError::internal())?;
+    if !live {
         return Err(ApiError::admission_closed());
     }
     Ok(())

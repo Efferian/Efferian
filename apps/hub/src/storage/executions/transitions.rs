@@ -3,13 +3,14 @@ use std::{collections::HashSet, convert::Infallible};
 use efferian_protocol::{
     ActorId, EditionId, Event, ExecuteAckPayload, ExecutionEventPayload, ExecutionId,
     ExecutionState, ExecutionSummary, HistoryId, HubMode, NodeId, ProfileId, RequestKey,
-    ResultStatus, RosterSyncPayload, TerminalExecutionState, ToolId, error_codes as code,
+    ResultLossReason, ResultStatus, RosterSyncPayload, TerminalExecutionState, ToolId,
+    error_codes as code,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, json_write_error, opt_id, scalar, scalar_text};
-use super::super::{StorageError, WriteError, next_revision};
+use super::super::{StorageError, StoragePressure, WriteError, next_revision};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
 pub(crate) struct ReceiptTarget {
@@ -350,6 +351,19 @@ impl WriteTx<'_> {
         blob: Option<&[u8]>,
         receipt_seen: bool,
     ) -> Result<(), StorageError> {
+        // Under hard storage pressure, drop the result blob inline rather than
+        // risking SQLITE_FULL and stalling execution finalization / ReceiptAck.
+        let blob = match blob {
+            Some(bytes) => {
+                if self.observe_storage_pressure()? == StoragePressure::Hard {
+                    summary.loss_reason = Some(ResultLossReason::StoragePressure);
+                    None
+                } else {
+                    Some(bytes)
+                }
+            }
+            None => None,
+        };
         let now = self.now_ms();
         summary.duration_ms = Some(row.duration_ms(now));
         let summary_json = serde_json::to_string(&summary).map_err(json_write_error)?;

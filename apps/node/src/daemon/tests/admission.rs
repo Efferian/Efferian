@@ -615,3 +615,200 @@ async fn shutdown_settles_an_insert_that_commits_after_the_wait_is_cancelled() -
     drop((state, temp));
     Ok(())
 }
+
+#[tokio::test]
+async fn spawn_failure_persists_before_restart_without_becoming_unknown() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let cwd = temp.0.join("work/cwd");
+    let marker = temp.0.join("work/never");
+    let mut request = request(identity.history_id, &cwd, &marker, "true")?;
+    request.action = ResolvedAction::Command {
+        program: "/nonexistent-efferian-binary-for-spawn-test".to_owned(),
+        args: vec![],
+        cwd: cwd.to_string_lossy().into_owned(),
+        env: Default::default(),
+    };
+    let id = request.execution_id;
+    let key = request.request_key;
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&store, executor, 1);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(request)).await?;
+        assert!(
+            matches!(pull(&mut socket).await?, BridgeMessage::ExecuteAck(ack) if ack.execution_id == id)
+        );
+        let receipt = refusal(&mut socket, id, key, error_codes::NODE_SPAWN_FAILED).await?;
+        assert!(!receipt.effect_may_have_occurred);
+        // Simulate abrupt stop before ReceiptAck is sent.
+        revoke(&mut socket).await
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    store.close().await?;
+
+    // Reopen Node storage as a fresh process restart: recovery must keep the
+    // durable pre-start failure instead of converting it to unknown/node_restarted.
+    let (conn, _) = storage::open_existing(&state, storage::DEFAULT_MAX_PAGE_COUNT)?;
+    let restarted = Store::start(conn).await?;
+    let recovered = restarted
+        .call(move |conn| storage::lookup(conn, id, key, now_ms()))
+        .await?;
+    assert!(matches!(
+        recovered,
+        Lookup::Pending(receipt, _)
+            if receipt.state == TerminalExecutionState::Failed
+                && !receipt.effect_may_have_occurred
+                && receipt.error_code.as_deref() == Some(error_codes::NODE_SPAWN_FAILED)
+                && receipt.loss_reason.is_none()
+    ));
+    restarted.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expire_pending_preserves_in_flight_window_receipts() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        store,
+        executor,
+        ..
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 1);
+    let exec = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let started = now_ms();
+    store
+        .call(move |conn| storage::insert_running(conn, exec.id, exec.key, started))
+        .await?;
+    let completed = Completed::new(exec, TerminalExecutionState::Succeeded, true, None);
+    let metadata = completed.metadata.clone();
+    let expires = started.saturating_add(storage::UNACKED_TTL_MS);
+    assert!(runtime.pending.insert(completed, Backing::Running, expires));
+
+    let mut window = Window::default();
+    window.in_flight.insert(
+        exec.id,
+        Flight {
+            frames: 1,
+            metadata,
+            durable: true,
+            sent_at: MonotonicClock::now()?,
+        },
+    );
+    // Past TTL while still in_flight: GC must keep the row so the pending ACK succeeds.
+    runtime
+        .expire_pending(expires + 1_000, Some(&window))
+        .await?;
+    assert!(runtime.pending.get(exec.id).is_some());
+    runtime.stage_acks(
+        &mut window,
+        ReceiptAckPayload {
+            execution_ids: vec![exec.id],
+        },
+    );
+    runtime.persist_acks(&mut window).await?;
+    assert!(runtime.pending.get(exec.id).is_none());
+    let after = store
+        .call(move |conn| storage::lookup(conn, exec.id, exec.key, now_ms()))
+        .await?;
+    assert_eq!(after, Lookup::Known);
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_reconnect_drains_queued_receipt_ack_before_dropping_link() -> TestResult {
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let (req_a, marker_a) = reservation_request(&temp, &identity)?;
+    let (req_b, marker_b) = reservation_request(&temp, &identity)?;
+    let id_a = req_a.execution_id;
+    let id_b = req_b.execution_id;
+    let key_b = req_b.request_key;
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&store, executor, 2);
+    let exchange = async {
+        let mut socket = enter(&peer, &identity).await?;
+        ready(&mut socket).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
+        send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
+        let mut results = 0;
+        while results < 2 {
+            match pull(&mut socket).await? {
+                BridgeMessage::ExecuteAck(_) => {}
+                BridgeMessage::ExecuteRes(_) => results += 1,
+                other => return Err(format!("unexpected frame {other:?}").into()),
+            }
+        }
+        // Hold SQLite so persist_acks(A) blocks while ACK(B) + Close(1001) arrive.
+        let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        acknowledge(&mut socket, id_a).await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        acknowledge(&mut socket, id_b).await?;
+        socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "".into(),
+            })))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        blocker.execute_batch("ROLLBACK")?;
+        drop(blocker);
+
+        // On reconnect, neither A nor B should be pending anymore.
+        let mut second = enter(&peer, &identity).await?;
+        assert!(matches!(
+            pull(&mut second).await?,
+            BridgeMessage::RosterSync(roster) if roster.pending_receipt_count == 0
+        ));
+        assert!(matches!(
+            pull(&mut second).await?,
+            BridgeMessage::SyncComplete(_)
+        ));
+        revoke(&mut second).await
+    };
+    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(runtime.run_hub(&hub, control), exchange)
+    })
+    .await?;
+    peer_res?;
+    assert!(matches!(status, Err(Error::Revoked)));
+    assert!(marker_a.exists() && marker_b.exists());
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, id_b, key_b, now_ms()))
+            .await?,
+        Lookup::Known
+    );
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}

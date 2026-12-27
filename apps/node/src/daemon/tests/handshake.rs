@@ -370,12 +370,83 @@ async fn repeated_hello_checks_identity_before_epoch_after_sync() -> TestResult 
             1,
             BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
         ),
+        (
+            "session_epoch",
+            json!(2),
+            1,
+            BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+        ),
     ] {
         let fixture = Fixture::start().await?;
         let mut frame = hello_ack(&fixture.identity, epoch);
         frame["payload"][field] = value;
         reject_after_sync(fixture, frame, code).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_frame_ws_protocol_error_is_fatal() -> TestResult {
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+    let fixture = Fixture::start().await?;
+    let info_body = json!({
+        "hub_id": fixture.identity.hub_id,
+        "history_id": fixture.identity.history_id,
+        "contract_version": 2,
+        "version": "0.1.0",
+    })
+    .to_string();
+
+    let server = async {
+        // 1. Anonymous GET /v1/info
+        let (mut s1, _) = fixture.peer.accept().await?;
+        let mut buf = [0u8; 4096];
+        let _ = s1.read(&mut buf).await?;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{info_body}",
+            info_body.len()
+        );
+        s1.write_all(resp.as_bytes()).await?;
+        drop(s1);
+
+        // 2. WebSocket upgrade followed by a server-masked frame (RFC 6455 protocol violation).
+        let (mut s2, _) = fixture.peer.accept().await?;
+        let n = s2.read(&mut buf).await?;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let key = req
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .ok_or("missing websocket key")?;
+        let accept = derive_accept_key(key.as_bytes());
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        s2.write_all(upgrade.as_bytes()).await?;
+        // FIN + Text opcode (0x81), MASK bit set + len 0 (0x80), 4-byte mask key.
+        s2.write_all(&[0x81, 0x80, 0x11, 0x22, 0x33, 0x44]).await?;
+        s2.flush().await?;
+        // Ensure no second connect attempt is made.
+        let extra = tokio::time::timeout(Duration::from_millis(200), fixture.peer.accept()).await;
+        assert!(
+            extra.is_err(),
+            "node must not reconnect after first-frame WS protocol error"
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (control, _) = watch::channel(Stop::Running);
+    let runtime = Runtime::new(&fixture.store, fixture.executor, 4);
+    let (status, server_res) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(runtime.run_hub(&fixture.hub, control), server)
+    })
+    .await?;
+    server_res?;
+    assert!(matches!(status, Err(Error::Fatal(_))), "{status:?}");
+    fixture.store.close().await?;
     Ok(())
 }
 
