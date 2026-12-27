@@ -647,6 +647,10 @@ impl WriteTx<'_> {
         &self.savepoint
     }
 
+    pub(super) fn savepoint(&mut self) -> rusqlite::Result<Savepoint<'_>> {
+        self.savepoint.savepoint()
+    }
+
     pub(crate) fn now_ms(&self) -> i64 {
         self.now_ms
     }

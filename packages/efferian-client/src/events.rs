@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ClientError, HubClient,
-    transport::{Auth, RequestTimeout, expect_status_before},
+    transport::{Auth, RequestTimeout, deadline_after, expect_status_before},
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -59,7 +59,7 @@ impl HubClient {
         after: Option<&str>,
         kinds: &[EventKind],
     ) -> Result<EventStream, ClientError> {
-        let deadline = tokio::time::Instant::now() + self.handshake_timeout();
+        let deadline = deadline_after(self.handshake_timeout())?;
         let request = self
             .request(Method::GET, &["events", "stream"], Auth::Api)
             .await?

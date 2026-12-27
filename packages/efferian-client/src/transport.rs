@@ -474,7 +474,7 @@ impl HubClient {
             Auth::Node(_) => self.transport.handshake_timeout,
             Auth::Api | Auth::Enrollment(_) => self.transport.json_timeout,
         };
-        let deadline = Instant::now() + budget;
+        let deadline = deadline_after(budget)?;
         let elapsed = || ClientError::Timeout("checking the Hub identity");
         let remaining = || {
             deadline
@@ -675,6 +675,12 @@ pub(crate) async fn expect_status(
         });
     }
     Err(ClientError::UnexpectedHttpStatus(status))
+}
+
+pub(crate) fn deadline_after(budget: Duration) -> Result<Instant, ClientError> {
+    Instant::now()
+        .checked_add(budget)
+        .ok_or(ClientError::InvalidTimeout)
 }
 
 pub(crate) async fn expect_status_before(

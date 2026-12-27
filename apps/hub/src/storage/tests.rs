@@ -835,6 +835,123 @@ async fn soft_pressure_drops_oversized_result_blob_before_piercing_reserve() -> 
 }
 
 #[tokio::test]
+async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_prior_result()
+-> TestResult {
+    const CAP: u32 = 192;
+    let f = Fixture::create(StorageConfig {
+        max_page_count: CAP,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let earlier_req = RequestId::new();
+    let earlier = handle.invoke(f.request(earlier_req)).await?;
+    let mut earlier_receipt = f.receipt(
+        earlier.execution_id,
+        earlier_req,
+        TerminalExecutionState::Succeeded,
+    );
+    earlier_receipt.sealed_result_blob = Some(vec![0x11; 1500]);
+    assert_eq!(
+        handle.apply_receipt(earlier_receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+
+    let target_req = RequestId::new();
+    let target = handle.invoke(f.request(target_req)).await?;
+
+    // Fill to exact 162/192 pages (84% Soft): one projected page
+    // (163/192 = 84%) still passes the pre-write estimate, whereas splitting
+    // the 1-page `executions` table B-tree into 1 interior root + 2 leaves
+    // (+2 pages -> 164/192 = 85%) crosses Hard.
+    handle
+        .execute_work(0, |tx| {
+            let conn = tx.conn();
+            let mut id = 0_u32;
+            loop {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                let used = count - free;
+                if used >= 162 {
+                    assert_eq!(used, 162, "expected exact 84% boundary before receipt");
+                    break;
+                }
+                let payload_bytes = if 162 - used > 2 { 2048 } else { 1024 };
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(?2)), 0, 0)",
+                    params![id, payload_bytes],
+                )?;
+                id += 1;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let before = handle.status_snapshot().await?;
+    assert_eq!(before.storage_pressure, StoragePressure::Soft);
+    assert_eq!(before.page_count - before.freelist_count, 162);
+
+    // 3300 bytes projects +1 page (163/192 = 84% Soft), while storing it inline
+    // beside `earlier` splits the single-page `executions` B-tree into root +
+    // two leaves (+2 pages -> 164/192 = 85% Hard).
+    let mut receipt = f.receipt(
+        target.execution_id,
+        target_req,
+        TerminalExecutionState::Succeeded,
+    );
+    receipt.sealed_result_blob = Some(vec![0x5a; 3300]);
+    assert_eq!(
+        handle.apply_receipt(receipt).await?,
+        ReceiptOutcome::AppliedTerminal
+    );
+
+    let after = handle.status_snapshot().await?;
+    assert_ne!(
+        after.storage_pressure,
+        StoragePressure::Hard,
+        "rolling back the split blob must keep Hub below Hard pressure"
+    );
+
+    let target_row: (String, String, i64, bool, String) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, result_status, result_bytes, sealed_result_blob IS NOT NULL, summary_json
+                 FROM executions WHERE execution_id = ?1",
+                [target.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(target_row.0, "succeeded");
+    assert_eq!(target_row.1, "lost");
+    assert_eq!(target_row.2, 0);
+    assert!(!target_row.3);
+    let summary: ExecutionSummary = serde_json::from_str(&target_row.4)?;
+    assert_eq!(
+        summary.loss_reason,
+        Some(efferian_protocol::ResultLossReason::StoragePressure)
+    );
+
+    let earlier_row: (String, i64, Option<Vec<u8>>) = handle
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT result_status, result_bytes, sealed_result_blob
+                 FROM executions WHERE execution_id = ?1",
+                [earlier.execution_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(earlier_row.0, "available");
+    assert_eq!(earlier_row.1, 1500);
+    assert_eq!(earlier_row.2.as_deref(), Some([0x11; 1500].as_slice()));
+
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_replay_uses_the_original_edition_after_publication_and_restart() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
     let (handle, runtime) = f.start()?;

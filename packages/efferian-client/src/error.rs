@@ -32,6 +32,8 @@ pub enum ClientError {
     InvalidCursor,
     #[error("invalid Hub API path segment")]
     InvalidPathSegment,
+    #[error("timeout duration exceeds supported range")]
+    InvalidTimeout,
     #[error("invalid CA certificate bundle")]
     InvalidCaBundle,
     #[error("could not configure the HTTP client's TLS provider")]

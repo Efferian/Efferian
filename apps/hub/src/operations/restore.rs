@@ -43,7 +43,7 @@ pub(crate) fn restore(
     require_no_sidecars(args.snapshot)?;
     protect_snapshot(args.snapshot, args.state_dir)?;
     if args.admin_token_out != Path::new("-")
-        && !same_entry(parent_dir(args.admin_token_out), args.state_dir)?
+        && !same_entry(parent_dir(args.admin_token_out), args.state_dir, false)?
     {
         protect_snapshot(args.snapshot, args.admin_token_out)?;
     }
@@ -105,8 +105,18 @@ fn parent_dir(path: &Path) -> &Path {
 
 // Compare parent identities so aliases work even when the named entry
 // (e.g. the new installation directory) does not exist yet.
-fn same_entry(left: &Path, right: &Path) -> Result<bool, OperationError> {
-    if left.file_name() != right.file_name() {
+fn same_entry(left: &Path, right: &Path, ignore_ascii_case: bool) -> Result<bool, OperationError> {
+    let (Some(left_name), Some(right_name)) = (left.file_name(), right.file_name()) else {
+        return Ok(false);
+    };
+    let names_match = if ignore_ascii_case {
+        left_name
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(right_name.as_encoded_bytes())
+    } else {
+        left_name == right_name
+    };
+    if !names_match {
         return Ok(false);
     }
     let directory = |path: &Path| {
@@ -118,7 +128,7 @@ fn same_entry(left: &Path, right: &Path) -> Result<bool, OperationError> {
 
 fn protect_snapshot(snapshot: &Path, target: &Path) -> Result<(), OperationError> {
     for path in sidecars(snapshot) {
-        if same_entry(&path, target)? {
+        if same_entry(&path, target, true)? {
             return Err(invalid_output(target, "reserved snapshot sidecar filename"));
         }
     }

@@ -1545,6 +1545,24 @@ async fn online_shutdown_preserves_http_connect_failure_without_synthesizing_unk
 
     let (stop_tx, stop_rx) = watch::channel(Stop::Running);
     let (started_tx, started_rx) = oneshot::channel();
+    // Run the HTTP action to completion first so we deterministically verify:
+    // (1) http::run drops `started` without sending (so shutdown cannot synthesize Unknown/true),
+    // (2) spawning the pre-computed outcome into JoinSet without yielding exercises
+    //     shutdown's `entry.started.await` -> `awaiting_immediate` path rather than `try_join_next()`.
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        prepared.run(stop_rx, control.subscribe(), started_tx),
+    )
+    .await?;
+    assert_eq!(outcome.metadata.state, TerminalExecutionState::Failed);
+    assert!(!outcome.metadata.effect_may_have_occurred);
+    assert_eq!(
+        outcome.metadata.error_code.as_deref(),
+        Some(error_codes::NODE_HTTP_CONNECT_FAILED)
+    );
+    // Leave `started_rx` unpolled so `shutdown()` itself awaits it and verifies
+    // `http::run` dropped `started` without signalling `Ok(())`.
+
     let mut runtime = Runtime::new(&store, executor, 1);
     runtime.active.insert(
         id,
@@ -1555,12 +1573,7 @@ async fn online_shutdown_preserves_http_connect_failure_without_synthesizing_unk
             started: started_rx,
         },
     );
-    runtime
-        .jobs
-        .spawn(prepared.run(stop_rx, control.subscribe(), started_tx));
-    // Give the HTTP action time to finish with NODE_EGRESS_DENIED/false in JoinSet
-    // before Stop::Shutdown triggers online shutdown without polling join_next().
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    runtime.jobs.spawn(async move { outcome });
     control.send_replace(Stop::Shutdown);
 
     let peer_task = async {
@@ -1736,8 +1749,60 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
             .pending
             .insert(fourth_completed, Backing::Terminal, expired_at)
     );
+    // 5th disk terminal whose SQLite row is already expired while its RAM TTL is
+    // still future, directly proving `protected_ids` includes `disk_terminal_ids()`.
+    let fifth = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let mut fifth_completed = Completed::failure(fifth, error_codes::NODE_BUSY, false);
+    fifth_completed.metadata.finished_at_ms = expired_at;
+    let fifth_meta = fifth_completed.metadata.clone();
+    store
+        .call(move |conn| storage::reject(conn, &fifth_meta))
+        .await?;
+    assert!(runtime.pending.insert(
+        fifth_completed,
+        Backing::Terminal,
+        now_ms().saturating_add(60_000),
+    ));
+    // Extra disk-only expired row (not in RAM) to prove `has_receipt_capacity`
+    // actually triggers `storage::collect` under >= 75% pressure during execute().
+    let disk_only = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let mut disk_only_meta = Completed::failure(disk_only, error_codes::NODE_BUSY, false).metadata;
+    disk_only_meta.finished_at_ms = expired_at;
+    let disk_only_copy = disk_only_meta.clone();
+    let history_id = identity.history_id;
+    store
+        .call(move |conn| {
+            storage::reject(conn, &disk_only_copy)?;
+            conn.pragma_update(None, "max_page_count", 64u32)?;
+            // Fill to >= 75% and < 85% with unexpired rows so pressure GC activates.
+            let mut filler_idx = 0usize;
+            loop {
+                let pages: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                let free: u64 =
+                    conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                if pages.saturating_sub(free) * 100 >= 64 * 75 {
+                    assert!(pages.saturating_sub(free) * 100 < 64 * 85);
+                    break;
+                }
+                let filler = ExecutionIdentity {
+                    id: ExecutionId::new(),
+                    key: fixture_key(history_id),
+                };
+                storage::insert_running(conn, filler.id, filler.key, now_ms())?;
+                filler_idx += 1;
+                assert!(filler_idx < 5000, "failed to reach 75% fill");
+            }
+            Ok(())
+        })
+        .await?;
 
-    // Trigger admission via execute() with a fresh request on a live link.
+    // Trigger admission via execute() under real >= 75% pressure on a live link.
     let (control, _) = watch::channel(Stop::Running);
     let (link, epoch, socket) = {
         let mut connector = Connector::new(&hub, 4);
@@ -1751,7 +1816,7 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
     runtime
         .execute(&link, epoch, incoming, &control, &mut window)
         .await?;
-    // 4th expired unprotected receipt must be evicted cleanly from both RAM and SQLite.
+    // 4th expired unprotected receipt must be evicted from both RAM and SQLite.
     assert!(runtime.pending.get(fourth.id).is_none());
     assert_eq!(
         store
@@ -1759,7 +1824,21 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
             .await?,
         Lookup::Missing
     );
-    // All 3 in-flight receipts must remain on disk so their ACK batch commits cleanly.
+    // Unprotected disk-only expired row must have been deleted by pressure GC.
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, disk_only.id, disk_only.key, now_ms()))
+            .await?,
+        Lookup::Missing
+    );
+    // 5th cached disk terminal must survive pressure GC via `disk_terminal_ids()`.
+    assert!(matches!(
+        store
+            .call(move |conn| storage::lookup(conn, fifth.id, fifth.key, expired_at))
+            .await?,
+        Lookup::Pending(..)
+    ));
+    // All 3 in-flight receipts must survive pressure GC so their ACK batch commits cleanly.
     runtime.stage_acks(
         &mut window,
         ReceiptAckPayload {
@@ -1767,7 +1846,190 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
         },
     );
     runtime.persist_acks(&mut window).await?;
-    for exec in in_flight_execs {
+    control.send_replace(Stop::Revoked);
+    drop((link, socket));
+    let _ = runtime.fatal(&control, Error::Revoked).await;
+    store.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fatal_persists_more_than_channel_capacity_pre_start_failures_and_reservation() -> TestResult
+{
+    let Fixture {
+        temp,
+        state,
+        identity,
+        store,
+        executor,
+        ..
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 24);
+    let now = now_ms();
+    let mut execs = Vec::new();
+    for _ in 0..19 {
+        let exec = ExecutionIdentity {
+            id: ExecutionId::new(),
+            key: fixture_key(identity.history_id),
+        };
+        store
+            .call(move |conn| storage::insert_running(conn, exec.id, exec.key, now))
+            .await?;
+        let (stop_tx, _stop_rx) = watch::channel(Stop::Running);
+        let (_started_tx, started_rx) = oneshot::channel();
+        runtime.active.insert(
+            exec.id,
+            Active {
+                key: exec.key,
+                started_at_ms: now,
+                stop: stop_tx,
+                started: started_rx,
+            },
+        );
+        runtime
+            .jobs
+            .spawn(async move { Completed::failure(exec, error_codes::NODE_SPAWN_FAILED, false) });
+        execs.push(exec);
+    }
+    // Include an interrupted reservation alongside 19 pre-start failures (20 total > 16 queue cap).
+    let reserved = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    store
+        .call(move |conn| storage::insert_running(conn, reserved.id, reserved.key, now))
+        .await?;
+    runtime.reserving = Some(reserved);
+
+    // Hold SQLite locked so fatal() must return immediately via a single batched
+    // FIFO enqueue without blocking 5s or overflowing the 16-slot store channel.
+    let blocker = rusqlite::Connection::open(state.path().join("node.sqlite3"))?;
+    blocker.execute_batch("BEGIN IMMEDIATE")?;
+    let (control, _) = watch::channel(Stop::Running);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.fatal(&control, Error::Revoked),
+    )
+    .await?;
+    assert!(matches!(outcome, Err(Error::Revoked)));
+    blocker.execute_batch("ROLLBACK")?;
+    drop(blocker);
+    store.close().await?;
+
+    // Reopen fresh DB: all 20 rows must be Failed/false (zero converted to unknown/node_restarted).
+    let (conn, _) = storage::open_existing(&state, storage::DEFAULT_MAX_PAGE_COUNT)?;
+    let reopened = Store::start(conn).await?;
+    for exec in execs {
+        assert!(matches!(
+            reopened
+                .call(move |conn| storage::lookup(conn, exec.id, exec.key, now_ms()))
+                .await?,
+            Lookup::Pending(receipt, _)
+                if receipt.state == TerminalExecutionState::Failed
+                    && !receipt.effect_may_have_occurred
+                    && receipt.error_code.as_deref() == Some(error_codes::NODE_SPAWN_FAILED)
+        ));
+    }
+    assert!(matches!(
+        reopened
+            .call(move |conn| storage::lookup(conn, reserved.id, reserved.key, now_ms()))
+            .await?,
+        Lookup::Pending(receipt, _)
+            if receipt.state == TerminalExecutionState::Failed
+                && !receipt.effect_may_have_occurred
+                && receipt.error_code.as_deref() == Some(error_codes::NODE_SHUTTING_DOWN)
+    ));
+    reopened.close().await?;
+    drop((state, temp));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_connection_drops_expired_unprotected_pending_after_cancelled_expire() -> TestResult
+{
+    let Fixture {
+        temp,
+        state,
+        identity,
+        peer,
+        store,
+        hub,
+        executor,
+    } = Fixture::start().await?;
+    let mut runtime = Runtime::new(&store, executor, 4);
+    let expired_at = now_ms() - storage::UNACKED_TTL_MS - 5_000;
+    let mut window = Window::default();
+    let mut in_flight = Vec::new();
+    for _ in 0..3 {
+        let exec = ExecutionIdentity {
+            id: ExecutionId::new(),
+            key: fixture_key(identity.history_id),
+        };
+        let mut completed = Completed::failure(exec, error_codes::NODE_BUSY, false);
+        completed.metadata.finished_at_ms = expired_at;
+        let meta = completed.metadata.clone();
+        store.call(move |conn| storage::reject(conn, &meta)).await?;
+        window.in_flight.insert(
+            exec.id,
+            Flight {
+                frames: 1,
+                metadata: completed.metadata.clone(),
+                durable: true,
+                sent_at: MonotonicClock::now()?,
+            },
+        );
+        assert!(
+            runtime
+                .pending
+                .insert(completed, Backing::Terminal, expired_at)
+        );
+        in_flight.push(exec);
+    }
+    // Simulate SIGTERM cancelling `expire_pending` after `expire_completed` already
+    // deleted the 4th expired receipt on disk while it remained in `runtime.pending`.
+    let fourth = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(identity.history_id),
+    };
+    let mut fourth_completed = Completed::failure(fourth, error_codes::NODE_BUSY, false);
+    fourth_completed.metadata.finished_at_ms = expired_at;
+    assert!(
+        runtime
+            .pending
+            .insert(fourth_completed, Backing::Terminal, expired_at)
+    );
+
+    let (control, _) = watch::channel(Stop::Running);
+    let (link, epoch, mut socket) = {
+        let mut connector = Connector::new(&hub, 4);
+        let connect = connector.next(&control);
+        let accept = async { enter(&peer, &identity).await };
+        let (connected, socket) = tokio::join!(connect, accept);
+        let (link, epoch) = connected?.ok_or("missing link")?;
+        (link, epoch, socket?)
+    };
+    let in_flight_ids: Vec<ExecutionId> = in_flight.iter().map(|e| e.id).collect();
+    let peer_task = async {
+        send(
+            &mut socket,
+            BridgeMessage::ReceiptAck(ReceiptAckPayload {
+                execution_ids: in_flight_ids,
+            }),
+        )
+        .await?;
+        // finish_connection must close cleanly without sending the expired 4th receipt.
+        handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (finish_res, peer_res) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.finish_connection(link, epoch, window), peer_task)
+    })
+    .await?;
+    peer_res?;
+    finish_res?;
+    assert!(runtime.pending.get(fourth.id).is_none());
+    for exec in in_flight {
         assert_eq!(
             store
                 .call(move |conn| storage::lookup(conn, exec.id, exec.key, now_ms()))
@@ -1775,9 +2037,6 @@ async fn pressure_admission_keeps_in_flight_and_expires_queued_fourth_terminal()
             Lookup::Known
         );
     }
-    control.send_replace(Stop::Revoked);
-    drop((link, socket));
-    let _ = runtime.fatal(&control, Error::Revoked).await;
     store.close().await?;
     drop((state, temp));
     Ok(())

@@ -146,7 +146,11 @@ fn restore_keeps_snapshot_namespace() -> TestResult {
     let alias = root.join("alias");
     symlink(&root.0, &alias)?;
     for directory in [&root.0, &alias] {
-        for target in output::sidecars(&directory.join("snapshot")) {
+        let mut conflicts: Vec<PathBuf> = output::sidecars(&directory.join("snapshot")).into();
+        for suffix in ["-WAL", "-SHM", "-JOURNAL"] {
+            conflicts.push(directory.join(format!("snapshot{suffix}")));
+        }
+        for target in conflicts {
             assert!(installation.recover(&target).is_err());
             assert!(!target.exists());
             let state = root.join("would-conflict");
@@ -156,6 +160,17 @@ fn restore_keeps_snapshot_namespace() -> TestResult {
             assert!(!target.exists());
         }
     }
+    // Reserved state filenames must also be rejected case-insensitively.
+    let reserved_case = root.join("reserved-case");
+    assert!(
+        restore(
+            installation.request(&reserved_case, &reserved_case.join("HUB.SQLITE3")),
+            &StorageConfig::default(),
+            4,
+        )
+        .is_err()
+    );
+    assert!(!reserved_case.join("HUB.SQLITE3").exists());
     let bytes = fs::read(&installation.backup)?;
     let (source, _) = open_test(&installation.state)?;
     fs::set_permissions(&installation.key, Permissions::from_mode(0o400))?;

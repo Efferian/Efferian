@@ -130,11 +130,12 @@ pub(super) async fn run(
         output_limit,
         mut stop,
         mut control,
-        started: _,
+        started,
     } = ctx;
-    // HTTP actions cancel immediately on shutdown (zero grace period), so we
-    // leave `started` unsent and let shutdown collect the exact outcome
-    // (including DNS/connect pre-start failures without synthesizing Unknown).
+    // HTTP actions cancel immediately on shutdown (zero grace period), so drop
+    // `started` on entry and let shutdown collect the exact outcome (including
+    // DNS/connect pre-start failures without synthesizing Unknown).
+    drop(started);
     if *control.borrow() != Stop::Running {
         return Completed::stopped_before_start(execution, *control.borrow());
     }

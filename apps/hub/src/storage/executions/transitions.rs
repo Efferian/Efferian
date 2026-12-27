@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, json_write_error, opt_id, scalar, scalar_text};
-use super::super::{StorageError, WriteError, next_revision};
+use super::super::{StorageError, StoragePressure, WriteError, next_revision, storage_pressure};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
 pub(crate) struct ReceiptTarget {
@@ -351,50 +351,70 @@ impl WriteTx<'_> {
         blob: Option<&[u8]>,
         receipt_seen: bool,
     ) -> Result<(), StorageError> {
-        // Drop the result blob inline whenever current or projected usage would
-        // enter the 85% hard reserve, avoiding SQLITE_FULL and stalled ReceiptAck.
-        let blob = match blob {
-            Some(bytes) => {
-                if self.would_hit_hard_pressure(bytes.len())? {
-                    summary.loss_reason = Some(ResultLossReason::StoragePressure);
-                    None
-                } else {
-                    Some(bytes)
-                }
+        // Fast path: drop the result blob inline whenever current or projected
+        // usage would already enter the 85% hard reserve.
+        let mut blob = match blob {
+            Some(bytes) if self.would_hit_hard_pressure(bytes.len())? => {
+                summary.loss_reason = Some(ResultLossReason::StoragePressure);
+                None
             }
-            None => None,
+            other => other,
         };
         let now = self.now_ms();
         summary.duration_ms = Some(row.duration_ms(now));
-        let summary_json = serde_json::to_string(&summary).map_err(json_write_error)?;
         let state = ExecutionState::from(state);
-        let result_status = if summary.loss_reason.is_some() {
-            ResultStatus::Lost
-        } else if blob.is_some() {
-            ResultStatus::Available
-        } else {
-            ResultStatus::None
-        };
         // A Node's own unknown outcome has already consumed its receipt. A
         // repeated delivery must not look like the first late receipt.
         let late_at = (receipt_seen && state == ExecutionState::Unknown).then_some(now);
-        self.conn()
-            .prepare_cached(
-                "UPDATE executions SET state = ?1, summary_json = ?2, sealed_result_blob = ?3,
-                 result_bytes = ?4, result_status = ?5, finished_at_ms = ?6,
-                 revision = ?7, late_receipt_at_ms = ?8 WHERE execution_id = ?9",
-            )?
-            .execute(params![
-                scalar_text(state)?,
-                summary_json,
-                blob,
-                blob.map_or(0, <[u8]>::len),
-                scalar_text(result_status)?,
+        let next_rev = next_revision(row.revision)?;
+        let exec_id = row.id.to_string();
+        if let Some(bytes) = blob {
+            let cap = self.config.max_page_count;
+            let sp = self.savepoint()?;
+            write_finished_execution(
+                &sp,
+                &exec_id,
+                state,
+                &summary,
+                Some(bytes),
                 now,
-                next_revision(row.revision)?,
+                next_rev,
                 late_at,
-                row.id.to_string(),
-            ])?;
+            )?;
+            let post = storage_pressure(&sp, cap)?;
+            if post == StoragePressure::Hard {
+                // B-tree leaf or ptrmap splits pushed actual usage into the 85%
+                // hard reserve; roll back the blob and finalize without it so
+                // earlier fresh results are not evicted by hard-pressure GC.
+                drop(sp);
+                summary.loss_reason = Some(ResultLossReason::StoragePressure);
+                blob = None;
+                write_finished_execution(
+                    self.conn(),
+                    &exec_id,
+                    state,
+                    &summary,
+                    None,
+                    now,
+                    next_rev,
+                    late_at,
+                )?;
+            } else {
+                sp.commit()?;
+                self.note_pressure_observation(post);
+            }
+        } else {
+            write_finished_execution(
+                self.conn(),
+                &exec_id,
+                state,
+                &summary,
+                None,
+                now,
+                next_rev,
+                late_at,
+            )?;
+        }
         if blob.is_some() {
             self.note_result_blob_written();
         }
@@ -414,4 +434,45 @@ impl WriteTx<'_> {
         );
         Ok(())
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single UPDATE statement binding for finish_active"
+)]
+fn write_finished_execution(
+    conn: &Connection,
+    exec_id: &str,
+    state: ExecutionState,
+    summary: &ExecutionSummary,
+    blob: Option<&[u8]>,
+    now: i64,
+    next_rev: i64,
+    late_at: Option<i64>,
+) -> Result<(), StorageError> {
+    let summary_json = serde_json::to_string(summary).map_err(json_write_error)?;
+    let result_status = if summary.loss_reason.is_some() {
+        ResultStatus::Lost
+    } else if blob.is_some() {
+        ResultStatus::Available
+    } else {
+        ResultStatus::None
+    };
+    conn.prepare_cached(
+        "UPDATE executions SET state = ?1, summary_json = ?2, sealed_result_blob = ?3,
+         result_bytes = ?4, result_status = ?5, finished_at_ms = ?6,
+         revision = ?7, late_receipt_at_ms = ?8 WHERE execution_id = ?9",
+    )?
+    .execute(params![
+        scalar_text(state)?,
+        summary_json,
+        blob,
+        blob.map_or(0, <[u8]>::len),
+        scalar_text(result_status)?,
+        now,
+        next_rev,
+        late_at,
+        exec_id,
+    ])?;
+    Ok(())
 }

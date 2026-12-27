@@ -115,7 +115,11 @@ impl FileOutput {
         }
         let state_meta = fs::metadata(state_dir)
             .map_err(|error| path_io("inspect state directory", state_dir, error))?;
-        if same_inode(&parent_meta, &state_meta) && RESERVED.contains(&name) {
+        if same_inode(&parent_meta, &state_meta)
+            && RESERVED
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
             return Err(invalid_output(path, "reserved Hub state filename"));
         }
         let state_dir = fs::canonicalize(state_dir)

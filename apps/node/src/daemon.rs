@@ -233,26 +233,7 @@ impl<'a> Runtime<'a> {
                     let Some((id, receipt)) = self.take_completed(result) else {
                         continue;
                     };
-                    // Queue reject_running synchronously before racing `op`, so even if
-                    // `op` returns fatal on the next poll (or SQLite is locked), the
-                    // pre-start failure is already in the writer's FIFO queue.
-                    let queued = {
-                        let copy = receipt.clone();
-                        self.store
-                            .try_enqueue(move |conn| storage::reject_running(conn, &copy))
-                    };
-                    let save = async {
-                        match queued {
-                            Some(rx) => rx
-                                .await
-                                .unwrap_or(Err(Error::Invalid("Node database worker stopped"))),
-                            None => {
-                                self.store
-                                    .call(move |conn| storage::reject_running(conn, &receipt))
-                                    .await
-                            }
-                        }
-                    };
+                    let save = self.settle_pre_start(id, receipt, None);
                     tokio::pin!(save);
                     tokio::select! {
                         biased;
@@ -264,23 +245,12 @@ impl<'a> Runtime<'a> {
                                 tokio::select! {
                                     biased;
                                     _ = control_end(&mut stop) => return Ok(Some(session)),
-                                    saved = &mut save => {
-                                        if saved.is_ok() {
-                                            self.pending.mark_settled(id);
-                                        }
-                                        return Ok(Some(session));
-                                    }
+                                    () = &mut save => return Ok(Some(session)),
                                 }
                             }
                             other => return other,
                         },
-                        saved = &mut save => {
-                            if saved.is_ok() {
-                                self.pending.mark_settled(id);
-                            } else if let Err(error) = saved {
-                                diagnostic!("Node pre-start outcome could not be saved: {error}");
-                            }
-                        }
+                        () = &mut save => {},
                     }
                 }
                 _ = self.gc.tick() => tokio::select! {
@@ -632,8 +602,25 @@ impl<'a> Runtime<'a> {
             .filter(|(_, meta)| is_pre_start_failure(meta))
             .map(|(id, meta)| (id, meta.clone()))
             .collect();
-        for (id, receipt) in unsettled {
-            self.settle_pre_start(id, receipt, None).await;
+        if unsettled.is_empty() {
+            return;
+        }
+        let ids: Vec<ExecutionId> = unsettled.iter().map(|(id, _)| *id).collect();
+        let receipts: Vec<ExecuteResPayload> =
+            unsettled.into_iter().map(|(_, receipt)| receipt).collect();
+        match self
+            .store
+            .call(move |conn| storage::reject_running_batch(conn, &receipts))
+            .await
+        {
+            Ok(()) => {
+                for id in ids {
+                    self.pending.mark_settled(id);
+                }
+            }
+            Err(error) => {
+                diagnostic!("Node pre-start outcomes could not be saved: {error}");
+            }
         }
     }
 
@@ -793,22 +780,29 @@ impl<'a> Runtime<'a> {
         while let Some(result) = self.jobs.join_next().await {
             self.take_completed(result);
         }
-        // Enqueue without blocking revocation on a locked SQLite writer; the
-        // FIFO store worker drains these writes before `store.close()`.
-        let unsettled: Vec<ExecuteResPayload> = self
+        // Enqueue all unsettled pre-start failures and any interrupted reservation
+        // as a single batched FIFO write so revocation never blocks on a locked
+        // SQLite writer and never overflows the store channel at high concurrency.
+        let mut batch: Vec<ExecuteResPayload> = self
             .pending
             .running_metadata()
             .filter(|(_, meta)| is_pre_start_failure(meta))
             .map(|(_, meta)| meta.clone())
             .collect();
-        for receipt in unsettled {
-            let _ = self
-                .store
-                .try_enqueue(move |conn| storage::reject_running(conn, &receipt));
+        if let Some(execution) = self.reserving.take() {
+            batch.push(
+                Completed::failure(execution, error_codes::NODE_SHUTTING_DOWN, false).metadata,
+            );
         }
-        let _ = self
-            .abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
-            .await;
+        if !batch.is_empty()
+            && !self.store.try_enqueue(move |conn| {
+                if let Err(err) = storage::reject_running_batch(conn, &batch) {
+                    diagnostic!("Node fatal pre-start batch failed: {err}");
+                }
+            })
+        {
+            diagnostic!("Node fatal pre-start batch could not be queued");
+        }
         Err(error)
     }
 
@@ -859,9 +853,10 @@ impl<'a> Runtime<'a> {
                     }
                 }
             }
-            // Persist known pre-start failures on disk before sending ExecuteRes
-            // (design-05 §3.1). Running OS processes (Unknown/true) and already-finished
-            // jobs do not touch SQLite here, so shutdown flush stays non-blocking.
+            // Persist known pre-start failures on disk before sending ExecuteRes so
+            // a crash before ACK cannot leave them as running. Running OS processes
+            // (Unknown/true) and already-finished jobs do not touch SQLite here, so
+            // shutdown flush stays non-blocking.
             self.persist_unsettled_pre_start_failures().await;
             let mut jobs = std::mem::take(&mut self.jobs);
             let (outcome, ()) = tokio::join!(self.finish_connection(link, epoch, window), async {
@@ -891,7 +886,14 @@ impl<'a> Runtime<'a> {
         mut window: Window,
     ) -> Result<(), Error> {
         // Recovered receipts still on disk can be replayed on the next start.
-        // The shutdown window sends the in-memory receipts independently of SQLite.
+        // Drop expired unprotected RAM entries before flushing in case SIGTERM
+        // cancelled expire_pending after expire_completed was already queued.
+        let now = now_ms();
+        for (id, _) in self.pending.expired(now) {
+            if !window.in_flight.contains_key(&id) && !window.acknowledged.contains_key(&id) {
+                self.pending.remove(id);
+            }
+        }
         window.snapshot = None;
         let mut end = link.end_signal();
         let flushed = tokio::select! {

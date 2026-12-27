@@ -66,17 +66,8 @@ impl Store {
         Ok(store)
     }
 
-    pub fn try_enqueue<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
-    ) -> Option<oneshot::Receiver<Result<T, Error>>> {
-        let (reply, result) = oneshot::channel();
-        self.queue
-            .try_send(Box::new(move |conn| {
-                let _ = reply.send(operation(conn));
-            }))
-            .ok()
-            .map(|()| result)
+    pub fn try_enqueue(&self, operation: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+        self.queue.try_send(Box::new(operation)).is_ok()
     }
 
     pub async fn call<T: Send + 'static>(
@@ -259,6 +250,44 @@ pub(crate) fn reject_running(conn: &Connection, result: &ExecuteResPayload) -> R
         return Err(Error::Invalid("no matching running reservation"));
     }
     maintain_after_commit(conn);
+    Ok(())
+}
+
+/// Persist a batch of pre-start failures in one SQLite transaction, skipping
+/// rows that were already settled earlier without aborting the batch.
+pub(crate) fn reject_running_batch(
+    conn: &mut Connection,
+    receipts: &[ExecuteResPayload],
+) -> Result<(), Error> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut statement = tx.prepare_cached(
+            "UPDATE execution_receipts
+             SET state='failed', error_code=?5, effect_may_have_occurred=0, finished_at_ms=?6
+             WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
+                 AND request_id=?4 AND state='running'",
+        )?;
+        for result in receipts {
+            let [id, history, caller, request] =
+                receipt_ids(result.execution_id, result.request_key);
+            updated += statement.execute(params![
+                id,
+                history,
+                caller,
+                request,
+                rejection_code(result)?,
+                result.finished_at_ms
+            ])?;
+        }
+    }
+    tx.commit()?;
+    if updated > 0 {
+        maintain_after_commit(conn);
+    }
     Ok(())
 }
 

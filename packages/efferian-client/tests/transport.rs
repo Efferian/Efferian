@@ -663,6 +663,43 @@ async fn stream_events_bounds_stalled_problem_body_by_handshake_timeout() -> Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn extreme_timeouts_return_invalid_timeout_without_panicking_or_opening_network() -> TestResult
+{
+    let pins = Pins::new();
+    let stream_client = HubClient::builder("http://127.0.0.1:1")
+        .handshake_timeout(Duration::MAX)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    assert!(matches!(
+        stream_client.stream_events(None, &[]).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+
+    let bridge_client = HubClient::builder("http://127.0.0.1:1")
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .handshake_timeout(Duration::MAX)
+        .build()?;
+    let node_token = NodeToken::new("node-credential")?;
+    assert!(matches!(
+        bridge_client.bridge_connect(&node_token).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+
+    let json_client = HubClient::builder("http://127.0.0.1:1")
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .json_timeout(Duration::MAX)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    assert!(matches!(
+        json_client.revoke_node(NodeId::new()).await,
+        Err(ClientError::InvalidTimeout)
+    ));
+    Ok(())
+}
+
 async fn chunk(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     stream
         .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
