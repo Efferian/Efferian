@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use efferian_authz::{MAX_ORCHESTRATOR_AGENT_TOKEN_TTL_MS, MAX_ORCHESTRATOR_ENROLLMENT_TTL_MS};
-use efferian_protocol::ssrf::EgressPolicy;
 use serde::{Deserialize, Deserializer};
 
 use crate::storage::{SqliteSynchronous, StorageConfig};
@@ -114,24 +113,15 @@ pub struct Config {
     pub max_active_tokens_per_principal: usize,
     sqlite_synchronous: SqliteSynchronous,
     max_page_count: u32,
-    allowed_egress_cidrs: Vec<String>,
-    allow_insecure_http_egress: bool,
     pub max_tcp_connections: usize,
     pub max_pre_auth_in_flight: usize,
     pub max_app_requests: usize,
     pub max_requests_per_principal: usize,
     pub max_control_requests: usize,
-    pub max_runtime_ms: u64,
-    pub upstream_hard_timeout_ms: u64,
-    pub deadline_grace_ms: u64,
     pub max_node_concurrent_executions: usize,
     pub max_concurrent_waiters: usize,
-    pub max_concurrent_waiters_per_principal: usize,
     pub max_event_streams: usize,
     pub max_event_streams_per_principal: usize,
-    pub max_concurrent_upstream_executions: usize,
-    pub max_concurrent_upstream_executions_per_upstream: usize,
-    pub max_concurrent_upstream_executions_per_principal: usize,
     pub max_managed_agents_per_member: usize,
     pub max_managed_agents_per_orchestrator: usize,
     pub max_active_nodes_per_orchestrator: usize,
@@ -150,24 +140,15 @@ impl Default for Config {
             max_active_tokens_per_principal: 64,
             sqlite_synchronous: SqliteSynchronous::Full,
             max_page_count: StorageConfig::default().max_page_count,
-            allowed_egress_cidrs: Vec::new(),
-            allow_insecure_http_egress: false,
             max_tcp_connections: 2048,
             max_pre_auth_in_flight: 128,
             max_app_requests: 1024,
             max_requests_per_principal: 64,
             max_control_requests: 64,
-            max_runtime_ms: 300_000,
-            upstream_hard_timeout_ms: 300_000,
-            deadline_grace_ms: 30_000,
             max_node_concurrent_executions: 64,
             max_concurrent_waiters: 512,
-            max_concurrent_waiters_per_principal: 32,
             max_event_streams: 256,
             max_event_streams_per_principal: 8,
-            max_concurrent_upstream_executions: 256,
-            max_concurrent_upstream_executions_per_upstream: 32,
-            max_concurrent_upstream_executions_per_principal: 16,
             max_managed_agents_per_member: 16,
             max_managed_agents_per_orchestrator: 256,
             max_active_nodes_per_orchestrator: 256,
@@ -247,41 +228,20 @@ impl Config {
         );
         overlay!(sqlite_synchronous, "SQLITE_SYNCHRONOUS");
         overlay!(max_page_count, "MAX_PAGE_COUNT");
-        overlay!(allowed_egress_cidrs, "ALLOWED_EGRESS_CIDRS", parse_csv);
-        overlay!(allow_insecure_http_egress, "ALLOW_INSECURE_HTTP_EGRESS");
         overlay!(max_tcp_connections, "MAX_TCP_CONNECTIONS");
         overlay!(max_pre_auth_in_flight, "MAX_PRE_AUTH_IN_FLIGHT");
         overlay!(max_app_requests, "MAX_APP_REQUESTS");
         overlay!(max_requests_per_principal, "MAX_REQUESTS_PER_PRINCIPAL");
         overlay!(max_control_requests, "MAX_CONTROL_REQUESTS");
-        overlay!(max_runtime_ms, "MAX_RUNTIME_MS");
-        overlay!(upstream_hard_timeout_ms, "UPSTREAM_HARD_TIMEOUT_MS");
-        overlay!(deadline_grace_ms, "DEADLINE_GRACE_MS");
         overlay!(
             max_node_concurrent_executions,
             "MAX_NODE_CONCURRENT_EXECUTIONS"
         );
         overlay!(max_concurrent_waiters, "MAX_CONCURRENT_WAITERS");
-        overlay!(
-            max_concurrent_waiters_per_principal,
-            "MAX_CONCURRENT_WAITERS_PER_PRINCIPAL"
-        );
         overlay!(max_event_streams, "MAX_EVENT_STREAMS");
         overlay!(
             max_event_streams_per_principal,
             "MAX_EVENT_STREAMS_PER_PRINCIPAL"
-        );
-        overlay!(
-            max_concurrent_upstream_executions,
-            "MAX_CONCURRENT_UPSTREAM_EXECUTIONS"
-        );
-        overlay!(
-            max_concurrent_upstream_executions_per_upstream,
-            "MAX_CONCURRENT_UPSTREAM_EXECUTIONS_PER_UPSTREAM"
-        );
-        overlay!(
-            max_concurrent_upstream_executions_per_principal,
-            "MAX_CONCURRENT_UPSTREAM_EXECUTIONS_PER_PRINCIPAL"
         );
         overlay!(
             max_managed_agents_per_member,
@@ -366,16 +326,6 @@ impl Config {
         }
     }
 
-    pub fn egress_policy(&self) -> Result<EgressPolicy, ConfigError> {
-        let cidrs: Vec<_> = self
-            .allowed_egress_cidrs
-            .iter()
-            .map(String::as_str)
-            .collect();
-        EgressPolicy::from_cidrs(&cidrs, self.allow_insecure_http_egress)
-            .map_err(|_| ConfigError::InvalidSetting("allowed_egress_cidrs"))
-    }
-
     fn validate_values(&self) -> Result<(), ConfigError> {
         if self
             .state_dir
@@ -383,34 +333,6 @@ impl Config {
             .is_some_and(|path| path.as_os_str().is_empty())
         {
             return Err(ConfigError::InvalidSetting("state_dir"));
-        }
-        self.egress_policy()?;
-        // Tokio backs both the global dispatcher and the per-peer SDK channel
-        // with semaphores. Leave room for discovery and control requests.
-        for (key, limit, reserve) in [
-            (
-                "max_concurrent_upstream_executions",
-                self.max_concurrent_upstream_executions,
-                crate::upstream_dispatch::MAX_CONNECTIONS,
-            ),
-            (
-                "max_concurrent_upstream_executions_per_upstream",
-                self.max_concurrent_upstream_executions_per_upstream,
-                crate::upstream_dispatch::CONTROL_REQUEST_SLOTS,
-            ),
-        ] {
-            if !(1..=tokio::sync::Semaphore::MAX_PERMITS - reserve).contains(&limit) {
-                return Err(ConfigError::InvalidSetting(key));
-            }
-        }
-        for (key, value, minimum) in [
-            ("max_runtime_ms", self.max_runtime_ms, 1),
-            ("upstream_hard_timeout_ms", self.upstream_hard_timeout_ms, 1),
-            ("deadline_grace_ms", self.deadline_grace_ms, 30_000),
-        ] {
-            if value < minimum {
-                return Err(ConfigError::InvalidSetting(key));
-            }
         }
         for (key, limit) in [
             ("max_tcp_connections", self.max_tcp_connections),
@@ -422,10 +344,6 @@ impl Config {
             ),
             ("max_control_requests", self.max_control_requests),
             ("max_concurrent_waiters", self.max_concurrent_waiters),
-            (
-                "max_concurrent_waiters_per_principal",
-                self.max_concurrent_waiters_per_principal,
-            ),
             ("max_event_streams", self.max_event_streams),
             (
                 "max_event_streams_per_principal",
@@ -447,10 +365,6 @@ impl Config {
             ));
         }
         for (key, limit) in [
-            (
-                "max_concurrent_upstream_executions_per_principal",
-                self.max_concurrent_upstream_executions_per_principal,
-            ),
             (
                 "max_active_tokens_per_principal",
                 self.max_active_tokens_per_principal,
@@ -664,11 +578,6 @@ mod tests {
         let bad_cases: &[fn(&mut Config)] = &[
             |c| c.max_tcp_connections = 0,
             |c| c.max_tcp_connections = tokio::sync::Semaphore::MAX_PERMITS + 1,
-            |c| c.max_concurrent_upstream_executions = tokio::sync::Semaphore::MAX_PERMITS,
-            |c| {
-                c.max_concurrent_upstream_executions_per_upstream =
-                    tokio::sync::Semaphore::MAX_PERMITS
-            },
             |c| c.max_pre_auth_in_flight = 0,
             |c| c.max_app_requests = 0,
             |c| c.max_control_requests = 0,

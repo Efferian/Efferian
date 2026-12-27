@@ -3,12 +3,17 @@
     reason = "fixtures require known frames and state"
 )]
 
-use std::{convert::Infallible, future::pending};
+mod receipts;
+
+use std::{convert::Infallible, future::pending, num::NonZeroU64};
 
 use efferian_protocol::{
-    BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
-    BridgeReceiver, ExecuteResPayload, ExecutionId, HelloAckPayload, PlatformOs, RosterSyncPayload,
-    SyncCompletePayload, TerminalExecutionState, decode_bridge_frame,
+    API_CONTRACT_VERSION, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED,
+    BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
+    BridgeReceiver, ExecuteResPayload, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID,
+    HelloAckPayload, HistoryId, HubId, PlatformOs, PrincipalId, RequestId, RequestKey,
+    RosterSyncPayload, SyncCompletePayload, Target, TerminalExecutionState, TokenId,
+    ToolDefinition, ToolId, canonical_json_sha256, decode_bridge_frame,
 };
 use futures_util::{SinkExt, StreamExt, poll};
 use http::{Method, header::AUTHORIZATION};
@@ -16,7 +21,6 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::oneshot,
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -28,8 +32,8 @@ use super::*;
 use crate::{
     config::Config,
     http as hub_http, http_transport,
-    storage::{PriorityKind, StorageError, WriteTxError},
-    test_support::{TestHub, TestResult},
+    storage::{InvokeResource, InvokeWrite, PriorityKind, StorageError, WriteTxError},
+    test_support::{TestHub, TestResult, pause_writer, wait_for_queue},
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -99,7 +103,7 @@ impl Fixture {
                 ticket["enrollment_token"]
                     .as_str()
                     .ok_or("ticket missing")?,
-                Some(json!({})),
+                Some(json!({"kind":"new"})),
             )
             .await?;
         assert_eq!(status, StatusCode::OK);
@@ -113,7 +117,33 @@ impl Fixture {
     }
 
     async fn upgrade(&self, token: &str) -> TestResult<Result<Socket, StatusCode>> {
+        let storage = &self.hub.state.storage;
+        self.upgrade_with(
+            token,
+            Some(API_CONTRACT_VERSION),
+            Some(*storage.hub_id()),
+            Some(*storage.history_id()),
+        )
+        .await
+    }
+
+    async fn upgrade_with(
+        &self,
+        token: &str,
+        version: Option<u32>,
+        hub_id: Option<HubId>,
+        history_id: Option<HistoryId>,
+    ) -> TestResult<Result<Socket, StatusCode>> {
         let mut request = self.url.as_str().into_client_request()?;
+        for (header, value) in [
+            (HEADER_CONTRACT_VERSION, version.map(|v| v.to_string())),
+            (HEADER_HUB_ID, hub_id.map(|id| id.to_string())),
+            (HEADER_HISTORY_ID, history_id.map(|id| id.to_string())),
+        ] {
+            if let Some(value) = value {
+                request.headers_mut().insert(header, value.parse()?);
+            }
+        }
         request
             .headers_mut()
             .insert(AUTHORIZATION, format!("Bearer {token}").parse()?);
@@ -135,38 +165,137 @@ impl Fixture {
             .map_err(|status| format!("unexpected HTTP {status}").into())
     }
 
-    async fn tool(&self, node: NodeId) -> TestResult {
-        let (status, response) = self.hub.request_admin(Method::PUT, "/v1/tools/echo", Some(json!({
+    async fn ready_socket(&self, node: NodeId, token: &str) -> TestResult<(Socket, u64)> {
+        let mut socket = self.connect(token).await?;
+        let greeting = hello(&mut socket).await?;
+        assert_eq!(greeting.hub_id, *self.hub.state.storage.hub_id());
+        assert_eq!(greeting.history_id, *self.hub.state.storage.history_id());
+        assert_eq!(greeting.node_id, node);
+        let epoch = greeting.session_epoch;
+        roster(&mut socket, epoch, vec![]).await?;
+        complete(&mut socket, epoch).await?;
+        self.ready(node, epoch).await?;
+        Ok((socket, epoch))
+    }
+
+    // The catalog and invocation endpoints are closed. Seed an exact tool
+    // revision, then use the real admission and dispatch paths directly.
+    async fn tool(&self, node: NodeId) -> TestResult<TestTool> {
+        let id = ToolId::new();
+        let data = json!({
             "description":"Bridge fixture tool","input_schema":{"type":"object"},
             "spec":{"kind":"command","program":"/bin/echo","cwd":"/work","args":[],"env":{},
                 "target_selector":{"kind":"fixed","node_ids":[node]},"runtime_ms":30_000,"max_output_bytes":4}
-        }))).await?;
-        assert_eq!(status, StatusCode::CREATED, "{response}");
-        Ok(())
+        });
+        let digest = canonical_json_sha256(&data)?;
+        let schema = canonical_json_sha256(&data["input_schema"])?;
+        let definition: ToolDefinition = serde_json::from_value(data.clone())?;
+        let caller = self.hub.admin_id;
+        self.hub.write(move |conn| {
+            conn.execute(
+                "INSERT INTO tools(tool_id,slug,kind,created_by,last_version,created_at_ms,updated_at_ms)
+                 VALUES(?1,?1,'command',?2,1,1,1)",
+                params![id.to_string(), caller.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO tool_revisions(tool_id,version,definition_digest,input_schema_sha256,
+                      created_at_ms,stage_expires_at_ms,definition_json)
+                 VALUES(?1,1,?2,?3,1,1000000,?4)",
+                params![id.to_string(), digest, schema, data.to_string()],
+            )?;
+            Ok(())
+        }).await?;
+        let token = self
+            .hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                conn.query_row(
+                    "SELECT token_id FROM auth_tokens WHERE principal_id = ?1",
+                    [caller.to_string()],
+                    |row| crate::storage::id(row, 0),
+                )
+                .map_err(StorageError::from)
+            })
+            .await?;
+        Ok(TestTool {
+            node,
+            id,
+            definition,
+            token,
+        })
     }
 
-    async fn invoke(&self, expected: StatusCode) -> TestResult<Value> {
-        let (status, reply) = self
-            .hub
-            .request_admin(
-                Method::POST,
-                "/v1/tools/echo/test",
-                Some(json!({
-                    "wait_ms":0,
-                })),
-            )
-            .await?;
-        assert_eq!(status, expected, "{reply}");
-        Ok(reply)
+    fn key(&self) -> RequestKey {
+        RequestKey {
+            origin_history_id: *self.hub.state.storage.history_id(),
+            caller_principal_id: self.hub.admin_id,
+            request_id: RequestId::new(),
+        }
     }
 
-    async fn state(&self, id: ExecutionId) -> TestResult<Value> {
-        let (status, reply) = self
+    async fn dispatch(&self, tool: &TestTool, epoch: u64) -> TestResult<Job> {
+        let key = self.key();
+        let outcome = self
             .hub
-            .request_admin(Method::GET, &format!("/v1/executions/{id}"), None)
+            .state
+            .storage
+            .invoke(InvokeWrite {
+                key,
+                token: tool.token,
+                resource: InvokeResource::ToolTest {
+                    tool_id: tool.id,
+                    tool_version: NonZeroU64::MIN,
+                },
+                public_name: "echo".to_owned(),
+                target: Target::Node { node_id: tool.node },
+                node_epoch: Some(epoch),
+                binding_ref: None,
+                arguments: Default::default(),
+                credential: None,
+                deadline_at_ms: 70_000,
+            })
             .await?;
-        assert_eq!(status, StatusCode::OK, "{reply}");
-        Ok(reply)
+        let job = Job {
+            id: outcome.execution_id,
+            key,
+        };
+        self.live
+            .try_send_execute(tool.node, epoch, tool.request(job)?)
+            .unwrap();
+        Ok(job)
+    }
+
+    async fn state(&self, job: Job) -> TestResult<Execution> {
+        Ok(self.hub.state.storage.read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT state, revision, summary_json, result_status, sealed_result_blob,
+                    (SELECT count(*) FROM events WHERE aggregate_id=?1 AND kind='execution.finished'),
+                    (SELECT count(*) FROM events WHERE aggregate_id=?1 AND kind='execution.late_receipt')
+                 FROM executions WHERE execution_id=?1",
+                [job.id.to_string()],
+                |row| Ok(Execution {
+                    state: row.get(0)?, revision: row.get(1)?, summary: crate::storage::json(row, 2)?,
+                    result_status: row.get(3)?, blob: row.get(4)?, finished: row.get(5)?, late: row.get(6)?,
+                }),
+            ).map_err(StorageError::from)
+        }).await?)
+    }
+
+    async fn epoch(&self, node: NodeId) -> TestResult<u64> {
+        Ok(self
+            .hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                conn.query_row(
+                    "SELECT session_epoch FROM nodes WHERE node_id=?1",
+                    [node.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::from)
+            })
+            .await?)
     }
 
     async fn ready(&self, id: NodeId, epoch: u64) -> TestResult {
@@ -208,14 +337,17 @@ async fn data(socket: &mut Socket) -> TestResult<BridgeEnvelope> {
 }
 
 async fn hello(socket: &mut Socket) -> TestResult<HelloAckPayload> {
-    match data(socket).await?.message {
-        BridgeMessage::HelloAck(hello) => Ok(hello),
+    let frame = data(socket).await?;
+    match frame.message {
+        BridgeMessage::HelloAck(hello) if hello.session_epoch == frame.epoch && frame.epoch > 0 => {
+            Ok(hello)
+        }
         _ => Err("expected HelloAck".into()),
     }
 }
 
 async fn roster(socket: &mut Socket, epoch: u64, active: Vec<ExecutionId>) -> TestResult {
-    roster_with_cap(socket, epoch, active, 4).await
+    roster_with_cap(socket, epoch, active, 4, 0).await
 }
 
 async fn roster_with_cap(
@@ -223,6 +355,7 @@ async fn roster_with_cap(
     epoch: u64,
     active: Vec<ExecutionId>,
     cap: u32,
+    pending_receipt_count: u32,
 ) -> TestResult {
     send(
         socket,
@@ -233,7 +366,7 @@ async fn roster_with_cap(
             allowed_cwd_roots: vec!["/work".into()],
             max_concurrent_executions: cap,
             active_execution_ids: active,
-            pending_receipt_count: 0,
+            pending_receipt_count,
         }),
     )
     .await
@@ -246,60 +379,106 @@ async fn close_code(socket: &mut Socket) -> TestResult<u16> {
     }
 }
 
-fn terminal(id: ExecutionId) -> BridgeMessage {
-    BridgeMessage::ExecuteRes(ExecuteResPayload {
-        execution_id: id,
-        state: TerminalExecutionState::Succeeded,
-        effect_may_have_occurred: true,
-        exit_code: Some(0),
-        http_status: None,
-        error_code: None,
-        error_message: None,
-        stdout_b64: Some("YWJjZGVmZ2g=".into()),
-        stderr_b64: None,
-        truncated: false,
-        output_discarded_reason: None,
-        finished_at_ms: 10_001,
-    })
+async fn complete(socket: &mut Socket, epoch: u64) -> TestResult {
+    send(
+        socket,
+        epoch,
+        BridgeMessage::SyncComplete(SyncCompletePayload {}),
+    )
+    .await
+}
+
+struct TestTool {
+    node: NodeId,
+    id: ToolId,
+    definition: ToolDefinition,
+    token: TokenId,
+}
+
+impl TestTool {
+    fn request(&self, job: Job) -> TestResult<ExecuteReqPayload> {
+        Ok(self.definition.resolve_managed(
+            job.id,
+            job.key,
+            &Default::default(),
+            None,
+            30_000,
+            &Default::default(),
+        )?)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    id: ExecutionId,
+    key: RequestKey,
+}
+
+#[derive(Debug, PartialEq)]
+struct Execution {
+    state: String,
+    revision: u64,
+    summary: Value,
+    result_status: String,
+    blob: Option<Vec<u8>>,
+    finished: u64,
+    late: u64,
+}
+
+impl Job {
+    fn result(self) -> ExecuteResPayload {
+        ExecuteResPayload {
+            execution_id: self.id,
+            request_key: self.key,
+            state: TerminalExecutionState::Succeeded,
+            effect_may_have_occurred: true,
+            exit_code: Some(0),
+            http_status: None,
+            error_code: None,
+            error_message: None,
+            stdout_b64: Some("YWJjZA==".into()),
+            stderr_b64: None,
+            truncated: false,
+            loss_reason: None,
+            finished_at_ms: 10_001,
+        }
+    }
+
+    fn terminal(self) -> BridgeMessage {
+        BridgeMessage::ExecuteRes(self.result())
+    }
+
+    async fn dispatched(self, socket: &mut Socket, epoch: u64) -> TestResult {
+        let frame = data(socket).await?;
+        assert_eq!(frame.epoch, epoch);
+        assert!(matches!(frame.message, BridgeMessage::ExecuteReq(request)
+            if request.execution_id == self.id && request.request_key == self.key));
+        Ok(())
+    }
+
+    async fn acknowledged(self, socket: &mut Socket, epoch: u64) -> TestResult {
+        let ack = data(socket).await?;
+        assert_eq!(ack.epoch, epoch);
+        assert!(
+            matches!(ack.message, BridgeMessage::ReceiptAck(ack) if ack.execution_ids == [self.id])
+        );
+        Ok(())
+    }
 }
 
 #[tokio::test]
 async fn sync_complete_fences_old_work_and_replays_cancel_before_admission() -> TestResult {
     let fixture = Fixture::start().await?;
     let (node, token) = fixture.enrollment("bridge").await?;
-    fixture.tool(node).await?;
-    let mut old = fixture.connect(&token).await?;
-    let old_epoch = hello(&mut old).await?.session_epoch;
-    roster(&mut old, old_epoch, vec![]).await?;
-    send(
-        &mut old,
-        old_epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, old_epoch).await?;
-
-    let active: ExecutionId = serde_json::from_value(
-        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-    )?;
-    let lost: ExecutionId = serde_json::from_value(
-        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-    )?;
-    for id in [active, lost] {
-        let request = data(&mut old).await?;
-        assert!(
-            matches!(request.message, BridgeMessage::ExecuteReq(request) if request.execution_id == id)
-        );
+    let tool = fixture.tool(node).await?;
+    let (mut old, old_epoch) = fixture.ready_socket(node, &token).await?;
+    let active = fixture.dispatch(&tool, old_epoch).await?;
+    let lost = fixture.dispatch(&tool, old_epoch).await?;
+    for job in [active, lost] {
+        job.dispatched(&mut old, old_epoch).await?;
     }
-    assert!(
-        fixture
-            .hub
-            .state
-            .storage
-            .subscribe_waiter(lost)
-            .await?
-            .is_some()
-    );
+    let storage = &fixture.hub.state.storage;
+    assert!(storage.subscribe_waiter(lost.id).await?.is_some());
 
     let mut current = fixture.connect(&token).await?;
     let epoch = hello(&mut current).await?.session_epoch;
@@ -309,100 +488,102 @@ async fn sync_complete_fences_old_work_and_replays_cancel_before_admission() -> 
         .live
         .close_session(node, old_epoch, BridgeCloseReason::Superseded);
     assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Syncing);
-    let reply = fixture.invoke(StatusCode::SERVICE_UNAVAILABLE).await?;
-    assert_eq!(reply["code"], "node_offline");
-    assert_eq!(reply["retryable"], true);
-    let (status, _) = fixture
-        .hub
-        .request_admin(
-            Method::POST,
-            &format!("/v1/executions/{active}/cancel"),
-            None,
-        )
-        .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
-
-    roster(&mut current, epoch, vec![active]).await?;
-    send(
-        &mut current,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
+    assert_eq!(
+        fixture
+            .live
+            .try_send_execute(node, epoch, tool.request(active)?),
+        Err(NodeSendError::Closed)
+    );
+    assert!(storage.cancel_execution(active.id).await?);
+    roster(&mut current, epoch, vec![active.id]).await?;
+    complete(&mut current, epoch).await?;
     fixture.ready(node, epoch).await?;
-    let new: ExecutionId = serde_json::from_value(
-        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-    )?;
+    let foreign = Job {
+        key: RequestKey {
+            origin_history_id: HistoryId::new(),
+            ..active.key
+        },
+        ..active
+    };
+    assert_eq!(
+        fixture
+            .live
+            .try_send_execute(node, epoch, tool.request(foreign)?),
+        Err(NodeSendError::Closed)
+    );
+    let new = fixture.dispatch(&tool, epoch).await?;
     let cancellation = data(&mut current).await?;
     assert!(
-        matches!(cancellation.message, BridgeMessage::CancelReq(cancel) if cancel.execution_id == active)
+        matches!(cancellation.message, BridgeMessage::CancelReq(cancel) if cancel.execution_id == active.id)
     );
-    let dispatch = data(&mut current).await?;
-    assert_eq!(dispatch.epoch, epoch);
-    assert!(matches!(dispatch.message, BridgeMessage::ExecuteReq(req) if req.execution_id == new));
-    assert_eq!(fixture.state(active).await?["state"], "running");
-    let lost_result = fixture.state(lost).await?;
-    assert_eq!(lost_result["state"], "unknown");
-    assert_eq!(lost_result["summary"]["error_code"], "node_execution_lost");
-    assert!(
-        fixture
-            .hub
-            .state
-            .storage
-            .subscribe_waiter(lost)
-            .await?
-            .is_none()
-    );
-
-    // A terminal execution accepts an oversized late receipt for its old
-    // revision. The receipt leaves the stored result alone.
-    for _ in 0..2 {
-        send(&mut current, epoch, terminal(lost)).await?;
-        let ack = data(&mut current).await?;
-        assert!(
-            matches!(ack.message, BridgeMessage::ReceiptAck(ack) if ack.execution_ids == [lost])
-        );
-    }
-    assert_eq!(fixture.state(lost).await?, lost_result);
-    let occurrences: i64 = fixture.hub.state.storage.read_snapshot(move |conn| {
-        conn.query_row("SELECT count(*) FROM events WHERE kind='execution.late_receipt' AND aggregate_id=?1",
-            [lost.to_string()], |row| row.get(0)).map_err(StorageError::from)
-    }).await?;
-    assert_eq!(occurrences, 1);
-
-    send(&mut current, old_epoch, terminal(new)).await?;
+    new.dispatched(&mut current, epoch).await?;
+    let resumed = fixture.state(active).await?;
+    assert_eq!(resumed.state, "running");
+    assert_eq!(resumed.revision, 3);
+    let unknown = fixture.state(lost).await?;
+    assert_eq!(unknown.state, "unknown");
+    assert_eq!(unknown.revision, 2);
+    assert_eq!(unknown.summary["error_code"], "node_execution_lost");
+    assert!(storage.subscribe_waiter(lost.id).await?.is_none());
+    send(&mut current, old_epoch, new.terminal()).await?;
     assert_eq!(close_code(&mut current).await?, BRIDGE_CLOSE_EPOCH_MISMATCH);
-    assert_eq!(fixture.state(new).await?["state"], "accepted");
+    assert_eq!(fixture.state(new).await?.state, "accepted");
     Ok(())
 }
 
 #[tokio::test]
-async fn valid_upgrade_rechecks_revocation_and_rotated_verifier_in_the_writer() -> TestResult {
+async fn valid_upgrade_rechecks_credentials_history_and_mode_in_the_writer() -> TestResult {
     let fixture = Fixture::start().await?;
-    for (name, statement) in [
+    for (name, statement, close) in [
         (
             "revoke",
-            "UPDATE nodes SET revoked_at_ms=10_001 WHERE node_id=?1",
+            "UPDATE nodes SET revoked_at_ms=10001 WHERE node_id=?1",
+            BRIDGE_CLOSE_NODE_REVOKED,
         ),
         (
             "rotate",
             "UPDATE nodes SET credential_hmac=printf('%064d', 0) WHERE node_id=?1",
+            BRIDGE_CLOSE_NODE_REVOKED,
+        ),
+        (
+            "manager",
+            "UPDATE principals SET disabled_at_ms=10001
+             WHERE principal_id=(SELECT managed_by_principal_id FROM nodes WHERE node_id=?1)",
+            BRIDGE_CLOSE_NODE_REVOKED,
+        ),
+        (
+            "history",
+            "UPDATE nodes SET history_id='hist_00000000000070008000000000000000' WHERE node_id=?1",
+            BRIDGE_CLOSE_HISTORY_CHANGED,
+        ),
+        (
+            "overflow",
+            "UPDATE nodes SET session_epoch=9223372036854775807 WHERE node_id=?1",
+            CLOSE_OVERLOAD,
+        ),
+        (
+            "mode",
+            "UPDATE hub_meta SET mode='recovery' WHERE id=1 AND ?1 IS NOT NULL",
+            BRIDGE_CLOSE_HISTORY_CHANGED,
         ),
     ] {
         let (node, token) = fixture.enrollment(name).await?;
-        let storage = fixture.hub.state.storage.clone();
-        let (entered, started) = oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let writer = tokio::spawn(async move {
-            storage
-                .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
-                    let _ = entered.send(());
-                    let _ = blocked.recv_timeout(Duration::from_secs(5));
-                    Ok(())
-                })
-                .await
-        });
-        started.await?;
+        if name == "manager" {
+            let manager = PrincipalId::new_service();
+            fixture.hub.write(move |conn| {
+                conn.execute(
+                    "INSERT INTO principals(principal_id,name,kind,is_orchestrator,created_at_ms,updated_at_ms)
+                     VALUES(?1,'orchestrator','service',1,1,1)",
+                    [manager.to_string()],
+                )?;
+                conn.execute(
+                    "UPDATE nodes SET managed_by_principal_id=?1 WHERE node_id=?2",
+                    params![manager.to_string(), node.to_string()],
+                )?;
+                Ok(())
+            }).await?;
+        }
+        let (release, writer) = pause_writer(&fixture.hub.state.storage).await?;
         let mut socket = fixture.connect(&token).await?;
         // RO authentication produced a 101 while the writer was held. Commit an
         // invalidation on the priority lane before the handshake work can run.
@@ -415,10 +596,10 @@ async fn valid_upgrade_rechecks_revocation_and_rotated_verifier_in_the_writer() 
         );
         tokio::pin!(invalidate);
         assert!(poll!(&mut invalidate).is_pending());
-        release.send(())?;
-        writer.await??;
+        release.send(()).map_err(|_| "writer stopped")?;
+        writer.await?;
         invalidate.await?;
-        assert_eq!(close_code(&mut socket).await?, BRIDGE_CLOSE_NODE_REVOKED);
+        assert_eq!(close_code(&mut socket).await?, close);
         assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Offline);
         let connected: (u64, Option<i64>) = fixture
             .hub
@@ -433,16 +614,27 @@ async fn valid_upgrade_rechecks_revocation_and_rotated_verifier_in_the_writer() 
                 .map_err(StorageError::from)
             })
             .await?;
-        assert_eq!(connected, (0, None));
+        assert_eq!(
+            connected,
+            (
+                if name == "overflow" {
+                    i64::MAX as u64
+                } else {
+                    0
+                },
+                None
+            )
+        );
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready() -> TestResult {
-    let fixture = Fixture::start().await?;
-    let node = NodeId::new();
-    let (sender, mut receiver) = mpsc::channel(2);
+fn session_queue() -> (
+    SessionIo,
+    mpsc::Receiver<Outgoing>,
+    watch::Receiver<Option<u16>>,
+) {
+    let (sender, receiver) = mpsc::channel(2);
     let (close, watch) = watch::channel(None);
     let io = SessionIo {
         outgoing: sender,
@@ -450,6 +642,14 @@ async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready(
         data_budget: Arc::new(Semaphore::new(8)),
         data_slots: Arc::new(Semaphore::new(1)),
     };
+    (io, receiver, watch)
+}
+
+#[tokio::test]
+async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let node = NodeId::new();
+    let (io, mut receiver, watch) = session_queue();
     fixture.live.shared.registry().nodes.insert(
         node,
         Session {
@@ -510,30 +710,9 @@ async fn blocked_result_worker_keeps_pong_live_and_bounds_heavy_frames() -> Test
 
     let fixture = Fixture::start().await?;
     let (node, token) = fixture.enrollment("backpressure").await?;
-    let mut socket = fixture.connect(&token).await?;
-    let epoch = hello(&mut socket).await?.session_epoch;
-    roster(&mut socket, epoch, vec![]).await?;
-    send(
-        &mut socket,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, epoch).await?;
+    let (mut socket, epoch) = fixture.ready_socket(node, &token).await?;
 
-    let storage = fixture.hub.state.storage.clone();
-    let (entered, started) = oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let writer = tokio::spawn(async move {
-        storage
-            .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
-                let _ = entered.send(());
-                let _ = blocked.recv_timeout(Duration::from_secs(4));
-                Ok(())
-            })
-            .await
-    });
-    started.await?;
+    let (release, writer) = pause_writer(&fixture.hub.state.storage).await?;
     for _ in 0..4 {
         send(
             &mut socket,
@@ -546,15 +725,33 @@ async fn blocked_result_worker_keeps_pong_live_and_bounds_heavy_frames() -> Test
         .await?;
     }
     for _ in 0..4 {
-        send(&mut socket, epoch, terminal(ExecutionId::new())).await?;
+        send(
+            &mut socket,
+            epoch,
+            Job {
+                id: ExecutionId::new(),
+                key: fixture.key(),
+            }
+            .terminal(),
+        )
+        .await?;
     }
     let challenge = bytes::Bytes::from_static(b"writer-stalled");
     socket.send(Message::Ping(challenge.clone())).await?;
     assert_eq!(receive(&mut socket).await?, Message::Pong(challenge));
-    send(&mut socket, epoch, terminal(ExecutionId::new())).await?;
+    send(
+        &mut socket,
+        epoch,
+        Job {
+            id: ExecutionId::new(),
+            key: fixture.key(),
+        }
+        .terminal(),
+    )
+    .await?;
     let closed = close_code(&mut socket).await?;
-    release.send(())?;
-    writer.await??;
+    release.send(()).map_err(|_| "writer stopped")?;
+    writer.await?;
     assert_eq!(closed, CLOSE_OVERLOAD);
     Ok(())
 }
@@ -565,30 +762,9 @@ async fn peer_close_before_registration_preserves_the_live_epoch() -> TestResult
 
     let fixture = Fixture::start().await?;
     let (node, token) = fixture.enrollment("disconnect-before-register").await?;
-    let mut healthy = fixture.connect(&token).await?;
-    let epoch = hello(&mut healthy).await?.session_epoch;
-    roster(&mut healthy, epoch, vec![]).await?;
-    send(
-        &mut healthy,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, epoch).await?;
+    let (mut healthy, epoch) = fixture.ready_socket(node, &token).await?;
 
-    let storage = fixture.hub.state.storage.clone();
-    let (entered, started) = oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let writer = tokio::spawn(async move {
-        storage
-            .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
-                let _ = entered.send(());
-                let _ = blocked.recv_timeout(Duration::from_secs(4));
-                Ok(())
-            })
-            .await
-    });
-    started.await?;
+    let (release, writer) = pause_writer(&fixture.hub.state.storage).await?;
     let mut peer = fixture.connect(&token).await?;
     let close = Message::Close(Some(CloseFrame {
         code: CloseCode::Normal,
@@ -596,8 +772,8 @@ async fn peer_close_before_registration_preserves_the_live_epoch() -> TestResult
     }));
     peer.send(close.clone()).await?;
     let echoed = receive(&mut peer).await?;
-    release.send(())?;
-    writer.await??;
+    release.send(()).map_err(|_| "writer stopped")?;
+    writer.await?;
     assert_eq!(echoed, close);
     fixture.hub.state.storage.work_barrier().await?;
     assert_eq!(
@@ -627,46 +803,27 @@ async fn peer_close_before_registration_preserves_the_live_epoch() -> TestResult
 async fn cancellation_backlog_from_larger_hub_cap_replays_before_ready() -> TestResult {
     let mut fixture = Fixture::with_cap(80).await?;
     let (node, token) = fixture.enrollment("smaller-cap").await?;
-    fixture.tool(node).await?;
+    let tool = fixture.tool(node).await?;
     let mut previous = fixture.connect(&token).await?;
     let epoch = hello(&mut previous).await?.session_epoch;
-    roster_with_cap(&mut previous, epoch, vec![], 80).await?;
-    send(
-        &mut previous,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
+    roster_with_cap(&mut previous, epoch, vec![], 80, 0).await?;
+    complete(&mut previous, epoch).await?;
     fixture.ready(node, epoch).await?;
     let mut active = Vec::new();
     for _ in 0..70 {
-        let id: ExecutionId = serde_json::from_value(
-            fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-        )?;
-        active.push(id);
-        assert!(
-            matches!(data(&mut previous).await?.message, BridgeMessage::ExecuteReq(request) if request.execution_id == id)
-        );
+        let job = fixture.dispatch(&tool, epoch).await?;
+        job.dispatched(&mut previous, epoch).await?;
+        active.push(job.id);
     }
     fixture.restart_bridge(1).await?;
     for id in &active {
-        let (status, _) = fixture
-            .hub
-            .request_admin(Method::POST, &format!("/v1/executions/{id}/cancel"), None)
-            .await?;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(fixture.hub.state.storage.cancel_execution(*id).await?);
     }
-
     let mut current = fixture.connect(&token).await?;
     let next_epoch = hello(&mut current).await?.session_epoch;
     assert_eq!(next_epoch, epoch + 1);
-    roster_with_cap(&mut current, next_epoch, active.clone(), 80).await?;
-    send(
-        &mut current,
-        next_epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
+    roster_with_cap(&mut current, next_epoch, active.clone(), 80, 0).await?;
+    complete(&mut current, next_epoch).await?;
     fixture.ready(node, next_epoch).await?;
     let mut expected: std::collections::HashSet<_> = active.into_iter().collect();
     for _ in 0..70 {
@@ -693,21 +850,7 @@ async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission
         tokio::time::timeout(Duration::from_secs(1), fixture.upgrade("invalid")).await??;
     assert!(matches!(unauthenticated, Err(StatusCode::UNAUTHORIZED)));
     assert!(fixture.live.shared.registry().reconnect.is_empty());
-    let epoch: u64 = fixture
-        .hub
-        .state
-        .storage
-        .read_snapshot(move |conn| {
-            conn.query_row(
-                "SELECT session_epoch FROM nodes WHERE node_id=?1",
-                [node.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(StorageError::from)
-        })
-        .await?;
-    assert_eq!(epoch, 0);
-
+    assert_eq!(fixture.epoch(node).await?, 0);
     let before = Instant::now();
     assert!(matches!(
         fixture.upgrade(&token).await?,
@@ -735,24 +878,29 @@ async fn http_upgrade_authentication_and_reconnect_limits_use_separate_admission
 }
 
 #[tokio::test]
-async fn hub_shutdown_closes_live_socket_without_a_disconnect_event() -> TestResult {
+async fn hub_shutdown_drains_an_accepted_receipt_without_a_disconnect_event() -> TestResult {
     let fixture = Fixture::start().await?;
     let (node, token) = fixture.enrollment("shutdown-live").await?;
-    let mut socket = fixture.connect(&token).await?;
-    let epoch = hello(&mut socket).await?.session_epoch;
-    roster(&mut socket, epoch, vec![]).await?;
-    send(
-        &mut socket,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, epoch).await?;
+    let tool = fixture.tool(node).await?;
+    let (mut socket, epoch) = fixture.ready_socket(node, &token).await?;
+    let job = fixture.dispatch(&tool, epoch).await?;
+    job.dispatched(&mut socket, epoch).await?;
+    let (release, writer) = pause_writer(&fixture.hub.state.storage).await?;
+    send(&mut socket, epoch, job.terminal()).await?;
+    wait_for_queue(&fixture.hub.state.storage, 1).await?;
 
     fixture.live.begin_shutdown();
+    assert!(fixture.live.ready_node(node).is_none());
+    release.send(()).map_err(|_| "writer stopped")?;
     let closing = fixture.live.shutdown_graceful(true);
-    let ((), code) = tokio::join!(closing, close_code(&mut socket));
+    let drain = async {
+        job.acknowledged(&mut socket, epoch).await?;
+        close_code(&mut socket).await
+    };
+    let ((), code) = tokio::join!(closing, drain);
+    writer.await?;
     assert_eq!(code?, CLOSE_AWAY);
+    assert_eq!(fixture.state(job).await?.state, "succeeded");
     assert!(fixture.live.shared.registry().sockets.is_empty());
     assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Offline);
     fixture.hub.state.storage.work_barrier().await?;
@@ -777,37 +925,12 @@ async fn hub_shutdown_closes_live_socket_without_a_disconnect_event() -> TestRes
 async fn receipt_overload_closes_the_socket_without_acknowledging_uncommitted_work() -> TestResult {
     let fixture = Fixture::start().await?;
     let (node, token) = fixture.enrollment("receipt-overload").await?;
-    fixture.tool(node).await?;
-    let mut socket = fixture.connect(&token).await?;
-    let epoch = hello(&mut socket).await?.session_epoch;
-    roster(&mut socket, epoch, vec![]).await?;
-    send(
-        &mut socket,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, epoch).await?;
-    let id: ExecutionId = serde_json::from_value(
-        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-    )?;
-    assert!(
-        matches!(data(&mut socket).await?.message, BridgeMessage::ExecuteReq(req) if req.execution_id == id)
-    );
+    let tool = fixture.tool(node).await?;
+    let (mut socket, epoch) = fixture.ready_socket(node, &token).await?;
+    let job = fixture.dispatch(&tool, epoch).await?;
+    job.dispatched(&mut socket, epoch).await?;
 
-    let storage = fixture.hub.state.storage.clone();
-    let (entered, started) = oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let writer = tokio::spawn(async move {
-        storage
-            .execute_work(0, move |_| -> Result<_, WriteTxError<Infallible>> {
-                let _ = entered.send(());
-                let _ = blocked.recv_timeout(Duration::from_secs(4));
-                Ok(())
-            })
-            .await
-    });
-    started.await?;
+    let (release, writer) = pause_writer(&fixture.hub.state.storage).await?;
     let storage = &fixture.hub.state.storage;
     let mut queued = Vec::new();
     for _ in 0..256 {
@@ -815,63 +938,80 @@ async fn receipt_overload_closes_the_socket_without_acknowledging_uncommitted_wo
         assert!(poll!(work.as_mut()).is_pending());
         queued.push(work);
     }
-    let BridgeMessage::ExecuteRes(mut receipt) = terminal(id) else {
-        return Err("expected receipt fixture".into());
-    };
+    let mut receipt = job.result();
     receipt.stdout_b64 = None;
     send(&mut socket, epoch, BridgeMessage::ExecuteRes(receipt)).await?;
     let code = close_code(&mut socket).await?;
-    release.send(())?;
-    writer.await??;
+    release.send(()).map_err(|_| "writer stopped")?;
+    writer.await?;
     assert_eq!(code, CLOSE_OVERLOAD);
-    assert_eq!(fixture.state(id).await?["state"], "accepted");
+    assert_eq!(fixture.state(job).await?.state, "accepted");
     drop(queued);
     Ok(())
 }
 
 #[tokio::test]
-async fn receipt_for_a_settled_execution_survives_deletion_of_its_revision() -> TestResult {
+async fn contract_and_pins_are_checked_before_handshake_admission() -> TestResult {
     let fixture = Fixture::start().await?;
-    let (node, token) = fixture.enrollment("retired-revision").await?;
-    fixture.tool(node).await?;
-    let mut old = fixture.connect(&token).await?;
-    let epoch = hello(&mut old).await?.session_epoch;
-    roster(&mut old, epoch, vec![]).await?;
-    send(
-        &mut old,
-        epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, epoch).await?;
-    let id: ExecutionId = serde_json::from_value(
-        fixture.invoke(StatusCode::ACCEPTED).await?["execution_id"].clone(),
-    )?;
-    assert!(
-        matches!(data(&mut old).await?.message, BridgeMessage::ExecuteReq(req) if req.execution_id == id)
-    );
-
-    let mut current = fixture.connect(&token).await?;
-    let next_epoch = hello(&mut current).await?.session_epoch;
-    roster(&mut current, next_epoch, vec![]).await?;
-    send(
-        &mut current,
-        next_epoch,
-        BridgeMessage::SyncComplete(SyncCompletePayload {}),
-    )
-    .await?;
-    fixture.ready(node, next_epoch).await?;
-    let settled = fixture.state(id).await?;
-    assert_eq!(settled["state"], "unknown");
-    let (status, _) = fixture
-        .hub
-        .request_admin(Method::DELETE, "/v1/tools/echo", None)
+    let (node, token) = fixture.enrollment("pinned").await?;
+    let storage = &fixture.hub.state.storage;
+    let hub = Some(*storage.hub_id());
+    let history = Some(*storage.history_id());
+    let permits = Arc::clone(&fixture.live.shared.handshakes)
+        .acquire_many_owned(128)
         .await?;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    for (contract, hub, history, expected) in [
+        (None, hub, history, StatusCode::UPGRADE_REQUIRED),
+        (Some(1), hub, history, StatusCode::UPGRADE_REQUIRED),
+        (Some(2), None, history, StatusCode::BAD_REQUEST),
+        (Some(2), hub, None, StatusCode::BAD_REQUEST),
+        (Some(2), Some(HubId::new()), history, StatusCode::CONFLICT),
+        (Some(2), hub, Some(HistoryId::new()), StatusCode::CONFLICT),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.upgrade_with(&token, contract, hub, history),
+        )
+        .await??;
+        assert!(matches!(response, Err(status) if status == expected));
+    }
+    assert!(fixture.live.shared.registry().reconnect.is_empty());
+    assert_eq!(fixture.epoch(node).await?, 0);
+    drop(permits);
+    let (_socket, epoch) = fixture.ready_socket(node, &token).await?;
+    assert_eq!(epoch, 1);
+    Ok(())
+}
 
-    send(&mut current, next_epoch, terminal(id)).await?;
-    let ack = data(&mut current).await?;
-    assert!(matches!(ack.message, BridgeMessage::ReceiptAck(ack) if ack.execution_ids == [id]));
-    assert_eq!(fixture.state(id).await?, settled);
+#[tokio::test]
+async fn incompatible_frames_close_before_and_after_roster() -> TestResult {
+    let fixture = Fixture::start().await?;
+    for (name, ready) in [("before-roster", false), ("after-roster", true)] {
+        let (node, token) = fixture.enrollment(name).await?;
+        for (version, offset, expected) in [
+            (1, 0, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL),
+            (2, 1, BRIDGE_CLOSE_EPOCH_MISMATCH),
+            (2, 0, 1002),
+        ] {
+            let mut socket = fixture.connect(&token).await?;
+            let epoch = hello(&mut socket).await?.session_epoch;
+            if ready {
+                roster(&mut socket, epoch, vec![]).await?;
+                complete(&mut socket, epoch).await?;
+                fixture.ready(node, epoch).await?;
+            }
+            // SyncComplete is invalid both before RosterSync and as a duplicate.
+            socket
+                .send(Message::text(
+                    json!({
+                        "v":version,"epoch":epoch+offset,"kind":"sync_complete","payload":{}
+                    })
+                    .to_string(),
+                ))
+                .await?;
+            assert_eq!(close_code(&mut socket).await?, expected);
+            assert_eq!(fixture.epoch(node).await?, epoch);
+        }
+    }
     Ok(())
 }

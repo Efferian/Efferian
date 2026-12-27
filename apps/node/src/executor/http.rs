@@ -1,14 +1,14 @@
 use std::{error::Error as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use efferian_protocol::{
-    EgressPolicy, ExecuteReqPayload, ExecutionId, HttpMethod, ResolvedAction,
-    TerminalExecutionState, error_codes, is_allowed_egress_ip,
+    EgressPolicy, ExecuteReqPayload, HttpMethod, ResolvedAction, TerminalExecutionState,
+    error_codes, is_allowed_egress_ip,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header::HOST};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::watch;
 
-use super::{Capture, Completed, MonotonicClock, Stop, deadline, stopped};
+use super::{Capture, Completed, ExecutionIdentity, MonotonicClock, Stop, deadline, stopped};
 use crate::Error;
 
 pub(super) fn client(policy: EgressPolicy) -> Result<reqwest::Client, Error> {
@@ -121,21 +121,21 @@ fn insert_header(
 pub(super) async fn run(
     client: reqwest::Client,
     request: reqwest::Request,
-    id: ExecutionId,
+    execution: ExecutionIdentity,
     runtime: Duration,
     output_limit: usize,
     mut stop: watch::Receiver<Stop>,
     mut control: watch::Receiver<Stop>,
 ) -> Completed {
     let Ok(start) = MonotonicClock::now() else {
-        return Completed::failure(id, error_codes::NODE_HTTP_CONNECT_FAILED, false);
+        return Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false);
     };
     let mut capture = Capture::new(output_limit);
     let mut result = tokio::select! {
         biased;
-        signal = stopped(&mut stop, &mut control) => Completed::stopped(id, signal),
-        () = deadline(start, runtime) => Completed::timed_out(id),
-        result = send(client, request, id, &mut capture) => result,
+        signal = stopped(&mut stop, &mut control) => Completed::stopped(execution, signal),
+        () = deadline(start, runtime) => Completed::timed_out(execution),
+        result = send(client, request, execution, &mut capture) => result,
     };
     result.capture(capture);
     result
@@ -144,12 +144,12 @@ pub(super) async fn run(
 async fn send(
     client: reqwest::Client,
     request: reqwest::Request,
-    id: ExecutionId,
+    execution: ExecutionIdentity,
     capture: &mut Capture,
 ) -> Completed {
     let mut response = match client.execute(request).await {
         Ok(response) => response,
-        Err(error) => return request_failed(id, &error),
+        Err(error) => return request_failed(execution, &error),
     };
     let status = response.status().as_u16();
     loop {
@@ -161,26 +161,32 @@ async fn send(
                 }
             }
             Ok(None) => break,
-            Err(_) => return Completed::failure(id, error_codes::NODE_HTTP_REQUEST_FAILED, true),
+            Err(_) => {
+                return Completed::failure(execution, error_codes::NODE_HTTP_REQUEST_FAILED, true);
+            }
         }
     }
-    let mut result = Completed::new(id, TerminalExecutionState::Succeeded, true, None);
+    let mut result = if response.status().is_success() {
+        Completed::new(execution, TerminalExecutionState::Succeeded, true, None)
+    } else {
+        Completed::failure(execution, error_codes::HTTP_STATUS, true)
+    };
     result.metadata.http_status = Some(status);
     result
 }
 
-fn request_failed(id: ExecutionId, error: &reqwest::Error) -> Completed {
+fn request_failed(execution: ExecutionIdentity, error: &reqwest::Error) -> Completed {
     let mut current = error.source();
     while let Some(source) = current {
         if source.is::<ResolutionRejected>() {
-            return Completed::failure(id, error_codes::NODE_EGRESS_DENIED, false);
+            return Completed::failure(execution, error_codes::NODE_EGRESS_DENIED, false);
         }
         current = source.source();
     }
     if error.is_connect() {
-        Completed::failure(id, error_codes::NODE_HTTP_CONNECT_FAILED, false)
+        Completed::failure(execution, error_codes::NODE_HTTP_CONNECT_FAILED, false)
     } else {
-        Completed::failure(id, error_codes::NODE_HTTP_REQUEST_FAILED, true)
+        Completed::failure(execution, error_codes::NODE_HTTP_REQUEST_FAILED, true)
     }
 }
 #[cfg(test)]

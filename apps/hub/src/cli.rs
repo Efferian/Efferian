@@ -4,13 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
+use efferian_protocol::HubMode;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
 use crate::config::{self, Authority, Config, CsvList, Origin, Overrides};
-use crate::egress::EgressClient;
-use crate::execution::state::{finish_upstreams_for_shutdown, recover_upstreams, sweep_deadlines};
 use crate::http::{self, AppState};
 use crate::http_transport;
 use crate::node_bridge::LiveNodeBridge;
@@ -54,6 +53,20 @@ enum Command {
         #[command(subcommand)]
         command: Admin,
     },
+    /// Restore a snapshot into a new state directory with work admission closed.
+    Restore {
+        #[command(flatten)]
+        settings: Settings,
+        #[arg(long, value_name = "PATH")]
+        snapshot: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        master_key: PathBuf,
+        #[arg(long, default_value = "recovery-admin", value_name = "NAME")]
+        recovery_admin_name: String,
+        /// Write the recovery token to a new private file, or use - for stdout.
+        #[arg(long, default_value = "-", value_name = "PATH|-")]
+        admin_token_out: PathBuf,
+    },
     /// Back up the live SQLite database to a new file.
     SqliteSnapshot {
         #[arg(long, value_name = "DIR")]
@@ -72,6 +85,19 @@ struct Settings {
     config: Option<PathBuf>,
     #[arg(long, value_name = "N")]
     max_active_tokens_per_principal: Option<usize>,
+}
+
+impl Settings {
+    fn load(self) -> Result<Config, config::ConfigError> {
+        Config::load(
+            self.config.as_deref(),
+            Overrides {
+                state_dir: self.state_dir,
+                max_active_tokens_per_principal: self.max_active_tokens_per_principal,
+                ..Overrides::default()
+            },
+        )
+    }
 }
 
 #[derive(Subcommand)]
@@ -182,19 +208,32 @@ fn run(command: Command) -> CommandResult {
                     label,
                 },
         } => {
-            let config = Config::load(
-                settings.config.as_deref(),
-                Overrides {
-                    state_dir: settings.state_dir,
-                    max_active_tokens_per_principal: settings.max_active_tokens_per_principal,
-                    ..Overrides::default()
-                },
-            )?;
+            let config = settings.load()?;
             operations::create_token(
                 config.state_dir()?,
                 &principal,
                 &out,
                 &label,
+                &config.storage_config(),
+                config.max_active_tokens_per_principal,
+            )?;
+        }
+        Command::Restore {
+            settings,
+            snapshot,
+            master_key,
+            recovery_admin_name,
+            admin_token_out,
+        } => {
+            let config = settings.load()?;
+            operations::restore(
+                operations::Restore {
+                    snapshot: &snapshot,
+                    master_key: &master_key,
+                    state_dir: config.state_dir()?,
+                    recovery_admin_name: &recovery_admin_name,
+                    admin_token_out: &admin_token_out,
+                },
                 &config.storage_config(),
                 config.max_active_tokens_per_principal,
             )?;
@@ -211,26 +250,22 @@ async fn serve(config: Config) -> CommandResult {
     let terminate = signal(SignalKind::terminate())?;
     let state_dir = config.state_dir()?.to_path_buf();
     let storage_config = config.storage_config();
-    let egress = EgressClient::new(config.egress_policy()?)?;
     let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new()?);
     let startup_clock = Arc::clone(&clock);
     let (opened, vault) = tokio::task::spawn_blocking(move || {
-        operations::open_existing(
-            &state_dir,
-            OpenMode::ServeAutoMigrate,
-            &storage_config,
-            startup_clock,
-        )
+        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)
     })
     .await??;
-    let (storage, runtime) =
-        tokio::task::spawn_blocking(move || opened.migrate_and_start_runtime()).await??;
+    if opened.hub_mode() == HubMode::Recovery && !config.listen.ip().is_loopback() {
+        return Err("recovery requires a loopback listen address".into());
+    }
+    let (storage, runtime) = tokio::task::spawn_blocking(move || opened.start_runtime()).await??;
     let bridge = Arc::new(LiveNodeBridge::new(
         storage.clone(),
         Arc::clone(&vault),
         config.max_node_concurrent_executions,
     ));
-    let app = AppState::new(storage, vault, clock, Arc::new(config), bridge, egress);
+    let app = AppState::new(storage, vault, clock, Arc::new(config), bridge);
     let server_result = serve_running(app, &runtime, interrupt, terminate).await;
     match runtime.shutdown().await {
         ShutdownReport::Complete => {}
@@ -254,7 +289,6 @@ async fn serve_running(
     mut interrupt: tokio::signal::unix::Signal,
     mut terminate: tokio::signal::unix::Signal,
 ) -> CommandResult {
-    recover_upstreams(&app.storage).await?;
     let listener = TcpListener::bind(app.config.listen).await?;
     let bound = listener.local_addr()?;
     let router = http::router(app.clone(), bound.port())?;
@@ -263,7 +297,6 @@ async fn serve_running(
         let _ = http_stop.await;
     });
     tokio::pin!(server);
-    let sweeper = tokio::spawn(deadline_sweeper(app.clone()));
     eprintln!("Hub listening on {bound}");
 
     let (writer_healthy, already_stopped) = tokio::select! {
@@ -273,7 +306,7 @@ async fn serve_running(
         _ = terminate.recv() => (true, None),
         result = &mut server => (true, Some(result)),
     };
-    app.execution.stop();
+    app.stop();
     app.bridge.begin_shutdown();
     let _ = stop_http.send(());
 
@@ -284,10 +317,7 @@ async fn serve_running(
                 None => server.await,
             }
         },
-        async {
-            let _ = sweeper.await;
-            cleanup_dispatchers(&app, writer_healthy).await
-        },
+        drain_bridge(&app, writer_healthy),
     );
     if !writer_healthy {
         return Err("Hub database writer stopped unexpectedly".into());
@@ -297,56 +327,24 @@ async fn serve_running(
     Ok(())
 }
 
-pub(crate) async fn cleanup_dispatchers(app: &AppState, writer_healthy: bool) -> CommandResult {
+async fn drain_bridge(app: &AppState, writer_healthy: bool) -> CommandResult {
     let barrier = if writer_healthy {
         app.storage.work_barrier().await
     } else {
         Ok(())
     };
     let can_flush_receipts = writer_healthy && barrier.is_ok();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    tokio::join!(
-        drain_dispatcher(deadline, app.bridge.shutdown_graceful(can_flush_receipts)),
-        async {
-            // Workers drop incomplete calls on stop. Leave the SDK alive for
-            // validated replies already queued for delivery and persistence.
-            drain_dispatcher(deadline, app.execution.wait_upstreams_drained()).await;
-            // shutdown() stops live I/O synchronously even if the budget expired.
-            drain_dispatcher(deadline, app.upstream.shutdown(deadline)).await;
-        },
-    );
+    if tokio::time::timeout(
+        Duration::from_secs(2),
+        app.bridge.shutdown_graceful(can_flush_receipts),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("Bridge shutdown deadline elapsed");
+    }
     barrier?;
-    if writer_healthy {
-        finish_upstreams_for_shutdown(app).await?;
-    }
     Ok(())
-}
-
-async fn drain_dispatcher(
-    deadline: tokio::time::Instant,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
-    if tokio::time::timeout_at(deadline, shutdown).await.is_err() {
-        tracing::warn!("Dispatcher shutdown deadline elapsed");
-    }
-}
-
-async fn deadline_sweeper(app: AppState) {
-    let mut shutdown = app.execution.shutdown_receiver();
-    let period = Duration::from_secs(10);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            () = async { let _ = shutdown.wait_for(|&stopping| stopping).await; } => return,
-            _ = interval.tick() => {
-                if let Err(error) = sweep_deadlines(&app).await {
-                    tracing::warn!(%error, "Execution deadline sweep did not complete");
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -354,6 +352,45 @@ mod tests {
     mod shutdown;
 
     use super::*;
+
+    #[test]
+    fn restore_requires_both_source_paths_and_accepts_settings() -> CommandResult {
+        for flag in ["--snapshot", "--master-key"] {
+            assert!(matches!(
+                Cli::try_parse_from(["efferian-hub", "restore", flag, "source"]),
+                Err(error) if error.kind() == ErrorKind::MissingRequiredArgument
+            ));
+        }
+        let parsed = Cli::try_parse_from([
+            "efferian-hub",
+            "restore",
+            "--snapshot",
+            "backup",
+            "--master-key",
+            "key",
+            "--config",
+            "config.toml",
+            "--max-active-tokens-per-principal",
+            "5",
+        ])?;
+        let Command::Restore {
+            settings,
+            snapshot,
+            master_key,
+            recovery_admin_name,
+            admin_token_out,
+        } = parsed.command
+        else {
+            return Err("expected restore subcommand".into());
+        };
+        assert_eq!(snapshot, PathBuf::from("backup"));
+        assert_eq!(master_key, PathBuf::from("key"));
+        assert_eq!(settings.config, Some(PathBuf::from("config.toml")));
+        assert_eq!(settings.max_active_tokens_per_principal, Some(5));
+        assert_eq!(recovery_admin_name, "recovery-admin");
+        assert_eq!(admin_token_out, PathBuf::from("-"));
+        Ok(())
+    }
 
     #[test]
     fn serve_parses_csv_allowed_hosts_and_allowed_origins_without_panicking()

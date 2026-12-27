@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use efferian_protocol::{HistoryId, HubId, HubMode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use super::access::bump_access_revision;
 use super::actor::{MAX_WORK_BYTES, WriteTx, WriteTxError};
 use super::lifecycle::{OpenedDb, WAL_FILE, WalCheckpointOutcome, truncate_checkpoint};
+use super::next_revision;
 use super::{PAGE_SIZE, StorageError, StorageHandle};
 
 const GC_ROWS: usize = 32;
@@ -30,6 +33,11 @@ pub enum StoragePressure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct StorageStatus {
+    pub hub_id: HubId,
+    pub history_id: HistoryId,
+    pub mode: HubMode,
+    pub access_revision: u64,
+    pub history_floor_seq: i64,
     pub page_count: u32,
     pub freelist_count: u32,
     pub max_page_count: u32,
@@ -74,6 +82,10 @@ fn pressure(percent: u32) -> StoragePressure {
     }
 }
 
+pub(crate) fn storage_pressure(conn: &Connection, cap: u32) -> rusqlite::Result<StoragePressure> {
+    Ok(pressure(Pages::read(conn)?.percent(cap)))
+}
+
 impl StorageHandle {
     pub async fn status_snapshot(&self) -> Result<StorageStatus, StorageError> {
         self.status_snapshot_with(|_| Ok(()))
@@ -90,20 +102,29 @@ impl StorageHandle {
         E: From<StorageError> + Send + 'static,
     {
         let cap = self.max_page_count();
+        let hub_id = *self.hub_id();
+        let history_id = *self.history_id();
+        let mode = self.hub_mode();
         let waiters = Arc::clone(&self.active_waiters);
         self.read_snapshot(move |conn| {
             let details = read(conn)?;
             let pages = Pages::read(conn).map_err(StorageError::from)?;
             let mut meta = conn
                 .prepare_cached(
-                    "SELECT events_head_seq, events_pruned_through_seq FROM hub_meta WHERE id = 1",
+                    "SELECT events_head_seq, events_pruned_through_seq, history_floor_seq, access_revision
+                     FROM hub_meta WHERE id = 1",
                 )
                 .map_err(StorageError::from)?;
-            let (events_head_seq, events_pruned_through_seq) = meta
-                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+            let (events_head_seq, events_pruned_through_seq, history_floor_seq, access_revision) = meta
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
                 .map_err(StorageError::from)?;
             let used_percent = pages.percent(cap);
             let status = StorageStatus {
+                hub_id,
+                history_id,
+                mode,
+                access_revision,
+                history_floor_seq,
                 page_count: pages.count,
                 freelist_count: pages.free,
                 max_page_count: cap,
@@ -122,7 +143,7 @@ impl StorageHandle {
 impl WriteTx<'_> {
     /// Read the current transaction's page usage after the replay lookup.
     pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
-        let current = pressure(Pages::read(self.conn())?.percent(self.config.max_page_count));
+        let current = storage_pressure(self.conn(), self.config.max_page_count)?;
         self.note_pressure_observation(current);
         if current == StoragePressure::Hard {
             return Err(WriteTxError::StoragePressure);
@@ -370,7 +391,7 @@ impl Maintenance {
         let now = db.clock.wall_now_ms();
         match lane {
             GcLane::Purge => {
-                self.purge_pending = gc_transaction(conn, purge_agent_children)?;
+                self.purge_pending = gc_transaction(conn, |tx| purge_agent_children(tx, now))?;
                 self.reactive_vacuum_pending = true;
                 self.sample(db)?;
             }
@@ -390,12 +411,13 @@ impl Maintenance {
             GcLane::Soft => {
                 let at_hard = self.used_percent >= 85;
                 let grace_ms = db.config.soft_pressure_grace_ms;
+                let finished_before = if at_hard || grace_ms == 0 {
+                    i64::MAX
+                } else {
+                    now.saturating_sub(grace_ms)
+                };
                 let changed = gc_transaction(conn, |tx| {
-                    if at_hard || grace_ms == 0 {
-                        expire_results(tx, i64::MAX)
-                    } else {
-                        expire_results_with_grace(tx, now, now.saturating_sub(grace_ms))
-                    }
+                    expire_results_with_grace(tx, now, finished_before)
                 })?;
                 if changed != 0 {
                     self.reactive_vacuum_pending = true;
@@ -463,7 +485,7 @@ impl Maintenance {
                 stmt.execute([grace_cutoff])
             }
             GcStep::Agent => {
-                claim_agent(tx, now.saturating_sub(db.config.agent_gc_age_ms)).map(usize::from)
+                claim_agent(tx, now, now.saturating_sub(db.config.agent_gc_age_ms)).map(usize::from)
             }
         })?;
         if step == GcStep::Events {
@@ -588,68 +610,42 @@ fn gc_transaction<T>(
     Ok(value)
 }
 
-fn accumulate_rows(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<usize> {
-    let mut count = 0;
+// Finish scanning before writing to the same table. All selected row IDs and
+// checked revisions belong to this transaction, and no blob leaves SQLite.
+fn bounded_rows<T>(
+    mut rows: rusqlite::Rows<'_>,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut batch = Vec::new();
     let mut remaining = MAX_WORK_BYTES as u64;
     while let Some(row) = rows.next()? {
         let bytes: u64 = row.get(0)?;
-        // Always process one legacy or anomalously large row to make progress.
-        if count != 0 && bytes > remaining {
+        // Always process one anomalously large row to make progress.
+        if !batch.is_empty() && bytes > remaining {
             break;
         }
-        count += 1;
+        batch.push(read(row)?);
         remaining = remaining.saturating_sub(bytes);
     }
-    Ok(count)
+    Ok(batch)
 }
 
-const SELECT_RESULT_BYTES: &str = "SELECT result_bytes FROM executions
+const SELECT_RESULT_BYTES: &str = "SELECT result_bytes, rowid, revision FROM executions
     WHERE sealed_result_blob IS NOT NULL AND result_expires_at_ms <= ?1
     ORDER BY result_expires_at_ms, execution_id LIMIT ?2";
 
-const UPDATE_EXPIRED_RESULTS: &str = "UPDATE executions
-    SET sealed_result_blob = NULL, result_bytes = 0, result_expired = 1
-    WHERE execution_id IN (
-        SELECT execution_id FROM executions
-        WHERE sealed_result_blob IS NOT NULL AND result_expires_at_ms <= ?1
-        ORDER BY result_expires_at_ms, execution_id LIMIT ?2
-    )";
-
-const SELECT_RESULT_BYTES_GRACE: &str = "SELECT result_bytes FROM executions
+const SELECT_RESULT_BYTES_GRACE: &str = "SELECT result_bytes, rowid, revision FROM executions
     WHERE sealed_result_blob IS NOT NULL
       AND (result_expires_at_ms <= ?1 OR finished_at_ms IS NULL OR finished_at_ms <= ?2)
     ORDER BY result_expires_at_ms, execution_id LIMIT ?3";
 
-const UPDATE_EXPIRED_RESULTS_GRACE: &str = "UPDATE executions
-    SET sealed_result_blob = NULL, result_bytes = 0, result_expired = 1
-    WHERE execution_id IN (
-        SELECT execution_id FROM executions
-        WHERE sealed_result_blob IS NOT NULL
-          AND (result_expires_at_ms <= ?1 OR finished_at_ms IS NULL OR finished_at_ms <= ?2)
-        ORDER BY result_expires_at_ms, execution_id LIMIT ?3
-    )";
-
-const SELECT_EXECUTION_BYTES: &str = "SELECT result_bytes FROM executions
+const SELECT_EXECUTION_BYTES: &str = "SELECT result_bytes, rowid FROM executions
     WHERE expires_at_ms <= ?1 AND state NOT IN ('accepted', 'running')
     ORDER BY expires_at_ms, rowid LIMIT ?2";
 
-const DELETE_EXPIRED_EXECUTIONS: &str = "DELETE FROM executions
-    WHERE execution_id IN (
-        SELECT execution_id FROM executions
-        WHERE expires_at_ms <= ?1 AND state NOT IN ('accepted', 'running')
-        ORDER BY expires_at_ms, rowid LIMIT ?2
-    )";
-
-fn expire_results(conn: &Connection, cutoff: i64) -> rusqlite::Result<usize> {
-    let count = {
-        let mut stmt = conn.prepare_cached(SELECT_RESULT_BYTES)?;
-        accumulate_rows(stmt.query(params![cutoff, GC_ROWS])?)?
-    };
-    if count == 0 {
-        return Ok(0);
-    }
-    let mut update = conn.prepare_cached(UPDATE_EXPIRED_RESULTS)?;
-    update.execute(params![cutoff, count])
+fn expire_results(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare_cached(SELECT_RESULT_BYTES)?;
+    release_results(conn, now, stmt.query(params![now, GC_ROWS])?)
 }
 
 fn expire_results_with_grace(
@@ -657,27 +653,53 @@ fn expire_results_with_grace(
     now: i64,
     finished_before: i64,
 ) -> rusqlite::Result<usize> {
-    let count = {
-        let mut stmt = conn.prepare_cached(SELECT_RESULT_BYTES_GRACE)?;
-        accumulate_rows(stmt.query(params![now, finished_before, GC_ROWS])?)?
-    };
-    if count == 0 {
+    let mut stmt = conn.prepare_cached(SELECT_RESULT_BYTES_GRACE)?;
+    release_results(
+        conn,
+        now,
+        stmt.query(params![now, finished_before, GC_ROWS])?,
+    )
+}
+
+fn release_results(
+    conn: &Connection,
+    now: i64,
+    rows: rusqlite::Rows<'_>,
+) -> rusqlite::Result<usize> {
+    let batch = bounded_rows(rows, |row| {
+        Ok((row.get::<_, i64>(1)?, next_revision(row.get(2)?)?))
+    })?;
+    if batch.is_empty() {
         return Ok(0);
     }
-    let mut update = conn.prepare_cached(UPDATE_EXPIRED_RESULTS_GRACE)?;
-    update.execute(params![now, finished_before, count])
+    // A pressure pass can contain both expired and unexpired results. The
+    // eligibility cutoff never changes the actual expiry time of a result.
+    let mut update = conn.prepare_cached(
+        "UPDATE executions SET sealed_result_blob = NULL, result_bytes = 0, revision = ?2,
+          result_status = CASE WHEN result_expires_at_ms <= ?1 THEN 'expired' ELSE 'lost' END,
+          summary_json = CASE WHEN result_expires_at_ms <= ?1 THEN summary_json
+                         ELSE json_set(summary_json, '$.loss_reason', 'storage_pressure') END
+         WHERE rowid = ?3",
+    )?;
+    for (rowid, revision) in &batch {
+        update.execute(params![now, revision, rowid])?;
+    }
+    Ok(batch.len())
 }
 
 fn expire_executions(conn: &Connection, cutoff: i64) -> rusqlite::Result<usize> {
-    let count = {
-        let mut stmt = conn.prepare_cached(SELECT_EXECUTION_BYTES)?;
-        accumulate_rows(stmt.query(params![cutoff, GC_ROWS])?)?
-    };
-    if count == 0 {
+    let mut stmt = conn.prepare_cached(SELECT_EXECUTION_BYTES)?;
+    let batch = bounded_rows(stmt.query(params![cutoff, GC_ROWS])?, |row| {
+        row.get::<_, i64>(1)
+    })?;
+    if batch.is_empty() {
         return Ok(0);
     }
-    let mut delete = conn.prepare_cached(DELETE_EXPIRED_EXECUTIONS)?;
-    delete.execute(params![cutoff, count])
+    let mut delete = conn.prepare_cached("DELETE FROM executions WHERE rowid = ?1")?;
+    for rowid in &batch {
+        delete.execute([rowid])?;
+    }
+    Ok(batch.len())
 }
 
 fn prune_events(conn: &Connection, now: i64, excess: usize) -> rusqlite::Result<usize> {
@@ -716,6 +738,7 @@ fn purging_principal(conn: &Connection) -> rusqlite::Result<Option<String>> {
 const CLAIM_AGENT: &str = "SELECT p.principal_id FROM principals p
     WHERE p.kind = 'agent' AND p.managed_by_principal_id IS NOT NULL AND p.disabled_at_ms <= ?1
       AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.caller_principal_id = p.principal_id)
+      AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.owner_at_accept = p.principal_id)
       AND NOT EXISTS (SELECT 1 FROM auth_tokens t
                       WHERE t.created_by = p.principal_id AND t.principal_id != p.principal_id)
       AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.owner_principal_id = p.principal_id)
@@ -730,7 +753,7 @@ const CLAIM_AGENT: &str = "SELECT p.principal_id FROM principals p
       AND NOT EXISTS (SELECT 1 FROM tools t WHERE t.created_by = p.principal_id)
     ORDER BY p.disabled_at_ms, p.principal_id LIMIT 1";
 
-fn claim_agent(conn: &Connection, cutoff: i64) -> rusqlite::Result<bool> {
+fn claim_agent(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<bool> {
     let candidate = {
         let mut stmt = conn.prepare_cached(CLAIM_AGENT)?;
         stmt.query_row([cutoff], |row| row.get::<_, String>(0))
@@ -752,28 +775,38 @@ fn claim_agent(conn: &Connection, cutoff: i64) -> rusqlite::Result<bool> {
         "UPDATE principals SET name = '~purging:' || principal_id WHERE principal_id = ?1",
     )?;
     rename.execute([&principal])?;
+    bump_access_revision(conn, now)?;
     Ok(true)
 }
 
-fn purge_agent_children(conn: &Connection) -> rusqlite::Result<bool> {
+fn purge_agent_children(conn: &Connection, now: i64) -> rusqlite::Result<bool> {
     let Some(principal) = purging_principal(conn)? else {
         return Ok(false);
     };
-    for query in [
+    let mut tokens = conn.prepare_cached(
         "DELETE FROM auth_tokens WHERE token_id IN (
-             SELECT token_id FROM auth_tokens WHERE principal_id = ?1 LIMIT 32)",
+             SELECT token_id FROM auth_tokens WHERE principal_id = ?1 LIMIT ?2)",
+    )?;
+    if tokens.execute(params![principal, GC_ROWS])? != 0 {
+        return Ok(true);
+    }
+    for query in [
         "DELETE FROM grants WHERE grant_id IN (
-             SELECT grant_id FROM grants WHERE principal_id = ?1 LIMIT 32)",
+             SELECT grant_id FROM grants WHERE principal_id = ?1 LIMIT ?2)",
         "DELETE FROM account_bindings WHERE rowid IN (
-             SELECT rowid FROM account_bindings WHERE principal_id = ?1 LIMIT 32)",
+             SELECT rowid FROM account_bindings WHERE principal_id = ?1 LIMIT ?2)",
     ] {
         let mut stmt = conn.prepare_cached(query)?;
-        if stmt.execute([&principal])? != 0 {
+        // Reserve one row for the revision. Empty batches don't change access.
+        if stmt.execute(params![principal, GC_ROWS - 1])? != 0 {
+            bump_access_revision(conn, now)?;
             return Ok(true);
         }
     }
     let mut delete = conn.prepare_cached("DELETE FROM principals WHERE principal_id = ?1")?;
-    delete.execute([&principal])?;
+    if delete.execute([&principal])? != 0 {
+        bump_access_revision(conn, now)?;
+    }
     Ok(false)
 }
 

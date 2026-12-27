@@ -1,9 +1,16 @@
+mod recovery;
+mod snapshots;
+
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
+
+use efferian_protocol::HubMode;
+use rusqlite::OpenFlags;
 
 use super::*;
 use crate::test_support::{TestDir, TestResult};
@@ -11,7 +18,7 @@ use crate::test_support::{TestDir, TestResult};
 fn open_test(state: &Path) -> Result<(OpenedDb, Arc<Vault>), OperationError> {
     open_existing(
         state,
-        OpenMode::OfflineExactVersion,
+        OpenMode::Offline,
         &StorageConfig::default(),
         Arc::new(SystemStorageClock::new()?),
     )
@@ -47,27 +54,29 @@ fn init_preflight_preserves_existing_entries_and_creates_no_key_on_refusal() -> 
     }
     assert_eq!(fs::read_link(&dangling)?, Path::new("missing"));
 
-    let staged = state.join(STAGING);
+    let staged = state.join(STAGING_DIR);
     symlink("missing", &staged)?;
     let token = root.join("admin.token");
     assert!(matches!(
         init(&state, "admin", &token, &config),
-        Err(OperationError::Storage(StorageError::SidecarConflict(name))) if name == STAGING
+        Err(OperationError::Storage(StorageError::SidecarConflict(name))) if name == STAGING_DIR
     ));
     assert_eq!(fs::read_link(&staged)?, Path::new("missing"));
     assert!(!state.join(MASTER_KEY).exists());
     fs::remove_file(staged)?;
 
-    let staging_output = alias.join(STAGING).join("nested");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&staging_output)?;
-    assert!(matches!(
-        init(&state, "admin", &staging_output.join("key"), &config),
-        Err(OperationError::InvalidOutput { .. })
-    ));
-    assert!(!state.join(MASTER_KEY).exists());
+    for name in [STAGING_DIR, RESTORE_STAGING_DIR] {
+        let staging_output = alias.join(name).join("nested");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&staging_output)?;
+        assert!(matches!(
+            init(&state, "admin", &staging_output.join("key"), &config),
+            Err(OperationError::InvalidOutput { .. })
+        ));
+        assert!(!state.join(MASTER_KEY).exists());
+    }
 
     init(&state, "admin", &token, &config)?;
     assert_eq!(fs::metadata(&state)?.mode() & 0o777, 0o700);
@@ -89,7 +98,7 @@ fn init_preflight_preserves_existing_entries_and_creates_no_key_on_refusal() -> 
 
     let db = Connection::open_with_flags(state.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let seed = db.query_row(
-        "SELECT p.name, p.kind, g.capability, g.scope_kind, t.label, t.verifier_hmac
+        "SELECT p.name, p.kind, g.capability, t.limits_json, t.label, t.verifier_hmac
          FROM principals p JOIN grants g USING (principal_id) JOIN auth_tokens t USING (principal_id)
          WHERE g.created_by = p.principal_id AND t.created_by = p.principal_id",
         [],
@@ -98,15 +107,15 @@ fn init_preflight_preserves_existing_entries_and_creates_no_key_on_refusal() -> 
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
             ))
         },
     )?;
     assert_eq!(
-        (&*seed.0, &*seed.1, &*seed.2, &*seed.3, &*seed.4),
-        ("admin", "admin", "admin", "global", "bootstrap")
+        (&*seed.0, &*seed.1, &*seed.2, seed.3, &*seed.4),
+        ("admin", "admin", "admin", None, "bootstrap")
     );
     assert_eq!(seed.5.len(), 64);
     assert!(!bootstrap.contains(&seed.5));
@@ -224,7 +233,7 @@ fn an_incomplete_checkpoint_does_not_hide_the_committed_token() -> TestResult {
 }
 
 #[test]
-fn online_snapshot_has_one_publisher_and_restores_only_with_its_key() -> TestResult {
+fn online_snapshot_has_one_publisher_and_cannot_serve() -> TestResult {
     let root = TestDir::new("operations")?;
     let state = root.join("state");
     let backup = root.join("backup.sqlite3");
@@ -291,9 +300,38 @@ fn online_snapshot_has_one_publisher_and_restores_only_with_its_key() -> TestRes
     let restored_key = restore.join(MASTER_KEY);
     fs::copy(state.join(MASTER_KEY), &restored_key)?;
     fs::set_permissions(&restored_key, Permissions::from_mode(0o400))?;
-    let (opened, _) = open_test(&restore)?;
-    assert_eq!(opened.hub_id().to_string(), hub_id);
-    drop(opened);
+    let original = fs::read(&restored_db)?;
+    for mode in [OpenMode::Serve, OpenMode::Offline] {
+        assert!(matches!(
+            open_existing(
+                &restore,
+                mode,
+                &StorageConfig::default(),
+                Arc::new(SystemStorageClock::new()?)
+            ),
+            Err(OperationError::Storage(StorageError::SnapshotCannotServe))
+        ));
+    }
+    let out = root.join("refused.token");
+    assert!(matches!(
+        create_token(
+            &restore,
+            "admin",
+            &out,
+            "offline",
+            &StorageConfig::default(),
+            2
+        ),
+        Err(OperationError::Storage(StorageError::SnapshotCannotServe))
+    ));
+    assert!(!out.exists());
+    assert!(matches!(
+        snapshot(&restore, &out),
+        Err(OperationError::Storage(StorageError::SnapshotCannotServe))
+    ));
+    assert!(!out.exists());
+    assert_eq!(fs::read(&restored_db)?, original);
+    require_no_sidecars(&restored_db)?;
 
     // A foreign but well-formed master key must fail the stored identity check.
     let foreign = root.join("foreign");
@@ -405,5 +443,49 @@ fn symlink_state_dir_non_regular_files_and_preflight_order_fail_without_side_eff
         |row| row.get(0),
     )?;
     assert_eq!(stored_label, exact_128);
+    Ok(())
+}
+
+#[test]
+fn init_quota_before_key() -> TestResult {
+    let dir = TestDir::new("init-quota")?;
+    let state = dir.join("state");
+    let token = dir.join("bootstrap");
+    let limited = StorageConfig {
+        max_page_count: 90,
+        ..StorageConfig::default()
+    };
+    let failed = init(&state, "admin", &token, &limited);
+    assert!(
+        matches!(
+            failed,
+            Err(OperationError::Storage(StorageError::Sqlite(ref error)))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+        ),
+        "{failed:?}"
+    );
+    assert!(!state.join(MASTER_KEY).exists());
+    assert!(!state.join(DATABASE).exists());
+    assert!(!state.join(STAGING_DIR).exists());
+    assert!(!token.exists());
+
+    init(&state, "admin", &token, &StorageConfig::default())?;
+    let (opened, _) = open_test(&state)?;
+    assert_eq!(opened.hub_mode(), HubMode::Live);
+    let history_id = *opened.history_id();
+    let hub_id = *opened.hub_id();
+    drop(opened);
+    let (reopened, _) = open_test(&state)?;
+    assert_eq!(reopened.hub_id(), &hub_id);
+    assert_eq!(reopened.history_id(), &history_id);
+    reopened.run_offline_tx(|tx| {
+        assert!(tx.query_row(
+            "SELECT access_revision = 0 AND history_floor_seq = 0 AND events_head_seq = 0
+                 AND events_pruned_through_seq = 0 AND mode = 'live' FROM hub_meta",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        Ok::<_, rusqlite::Error>(())
+    })?;
     Ok(())
 }

@@ -7,9 +7,12 @@ use axum::{
 };
 use bytes::Bytes;
 use efferian_authz::authorize_admin;
-use efferian_protocol::{HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, CONTRACT_UPGRADE_TOKEN, HistoryId, HubId, PROBLEM_JSON_MEDIA_TYPE,
+    ProblemDetails,
+};
 use http::{
-    HeaderMap, StatusCode,
+    HeaderMap, Method, StatusCode,
     header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH},
 };
 use serde::Serialize;
@@ -17,9 +20,11 @@ use sha2::{Digest, Sha256};
 use utoipa::{
     Modify, OpenApi, ToSchema,
     openapi::{
-        Content, Ref,
-        path::Operation,
+        Content, Ref, RefOr, Required,
+        header::Header,
+        path::{Operation, ParameterBuilder, ParameterIn},
         response::ResponseBuilder,
+        schema::{ObjectBuilder, Schema, Type},
         security::{Http, HttpAuthScheme, SecurityScheme},
     },
 };
@@ -28,7 +33,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::storage::StorageStatus;
 use crate::vault::auth::refresh_api;
 
-use super::{ApiCaller, ApiResult, AppState, RouteGroups};
+use super::{ApiCaller, ApiResult, AppState, RouteGroups, admission, cursor_schema, headers};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -68,26 +73,85 @@ pub(super) fn admin_routes() -> RouteGroups {
 
 pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
     for (template, path) in &mut doc.paths.paths {
-        for (method, operation, checks_body) in [
-            ("get", &mut path.get, false),
-            ("head", &mut path.head, false),
-            ("options", &mut path.options, false),
-            ("trace", &mut path.trace, false),
-            ("post", &mut path.post, true),
-            ("put", &mut path.put, true),
-            ("patch", &mut path.patch, true),
-            ("delete", &mut path.delete, true),
+        for (method, operation) in [
+            (Method::GET, &mut path.get),
+            (Method::HEAD, &mut path.head),
+            (Method::OPTIONS, &mut path.options),
+            (Method::TRACE, &mut path.trace),
+            (Method::POST, &mut path.post),
+            (Method::PUT, &mut path.put),
+            (Method::PATCH, &mut path.patch),
+            (Method::DELETE, &mut path.delete),
         ] {
             if let Some(operation) = operation {
-                operation.operation_id = Some(operation_id(method, template));
-                document_operation_errors(operation, checks_body);
+                operation.operation_id = Some(operation_id(&method, template));
+                document_parameters(operation, &method, template);
+                document_operation_errors(operation, &method, template);
             }
         }
     }
 }
 
-fn operation_id(method: &str, template: &str) -> String {
-    let mut id = method.to_owned();
+fn contract_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .enum_values(Some([API_CONTRACT_VERSION]))
+        .into()
+}
+
+fn document_parameters(operation: &mut Operation, method: &Method, path: &str) {
+    let params = operation.parameters.get_or_insert_with(Vec::new);
+    for param in params.iter_mut() {
+        if param.parameter_in == ParameterIn::Query
+            && matches!(param.name.as_str(), "cursor" | "after")
+        {
+            param.schema = Some(cursor_schema().into());
+        }
+    }
+    let pins = headers::requires_pins(method, path);
+    let history = if matches!(path, "/v1/events" | "/v1/events/stream") {
+        "Omit to validate a cursor against the current history. An explicitly stale history returns 409."
+    } else {
+        "Expected history."
+    };
+    for (name, required, schema, description) in [
+        (
+            "X-Efferian-Contract",
+            headers::requires_contract(method, path),
+            contract_schema(),
+            "Exact contract version in canonical decimal form.",
+        ),
+        (
+            "X-Efferian-Hub",
+            pins,
+            Ref::from_schema_name("HubId").into(),
+            "Expected Hub identity.",
+        ),
+        (
+            "X-Efferian-History",
+            pins,
+            Ref::from_schema_name("HistoryId").into(),
+            history,
+        ),
+    ] {
+        params.push(
+            ParameterBuilder::new()
+                .name(name)
+                .parameter_in(ParameterIn::Header)
+                .required(if required {
+                    Required::True
+                } else {
+                    Required::False
+                })
+                .schema(Some(schema))
+                .description(Some(description))
+                .build(),
+        );
+    }
+}
+
+fn operation_id(method: &Method, template: &str) -> String {
+    let mut id = method.as_str().to_ascii_lowercase();
     for segment in template.trim_start_matches('/').split('/') {
         id.push('_');
         if segment.starts_with('{') {
@@ -100,13 +164,23 @@ fn operation_id(method: &str, template: &str) -> String {
     id
 }
 
-fn document_operation_errors(operation: &mut Operation, checks_body: bool) {
+fn document_operation_errors(operation: &mut Operation, method: &Method, path: &str) {
     use StatusCode as Status;
 
     let mut problems = vec![
-        (Status::BAD_REQUEST, "A request header or input is invalid."),
+        (
+            Status::BAD_REQUEST,
+            "invalid_input for malformed headers, missing required identity pins or invalid input.",
+        ),
         (Status::FORBIDDEN, "The request is forbidden."),
-        (Status::CONFLICT, "The request targets a different Hub."),
+        (
+            Status::CONFLICT,
+            "hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+        ),
+        (
+            Status::UPGRADE_REQUIRED,
+            "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+        ),
     ];
     if operation
         .security
@@ -124,11 +198,23 @@ fn document_operation_errors(operation: &mut Operation, checks_body: bool) {
             ),
             (
                 Status::SERVICE_UNAVAILABLE,
-                "The Hub is temporarily unable to admit the request.",
+                if admission::requires_live(method, path) {
+                    "admission_closed in recovery is not retryable. The Hub may also be overloaded."
+                } else {
+                    "The Hub is temporarily unable to admit the request."
+                },
             ),
         ]);
     }
-    if checks_body || operation.request_body.is_some() {
+    if operation
+        .parameters
+        .iter()
+        .flatten()
+        .any(|param| param.name == "cursor")
+    {
+        problems.push((Status::GONE, "resync_required for a different Hub, history, subject, route or filter. Restart the list without a cursor."));
+    }
+    if headers::is_mutation(method) || operation.request_body.is_some() {
         problems.extend([
             (
                 Status::REQUEST_TIMEOUT,
@@ -152,13 +238,12 @@ fn document_operation_errors(operation: &mut Operation, checks_body: bool) {
     }
 
     for (status, description) in problems {
-        operation
+        let response = operation
             .responses
             .responses
             .entry(status.as_str().to_owned())
             .or_insert_with(|| {
                 ResponseBuilder::new()
-                    .description(description)
                     .content(
                         PROBLEM_JSON_MEDIA_TYPE,
                         Content::new(Some(Ref::from_schema_name("ProblemDetails"))),
@@ -166,6 +251,32 @@ fn document_operation_errors(operation: &mut Operation, checks_body: bool) {
                     .build()
                     .into()
             });
+        // Keep route-specific errors and headers when the shared policy can
+        // reject a request with the same HTTP status.
+        if let RefOr::T(response) = response {
+            if !response.description.is_empty() {
+                if !response.description.ends_with('.') {
+                    response.description.push('.');
+                }
+                response.description.push(' ');
+            }
+            response.description.push_str(description);
+            if status == Status::UPGRADE_REQUIRED {
+                let mut protocols = vec![CONTRACT_UPGRADE_TOKEN];
+                if path == headers::BRIDGE_PATH {
+                    response.description.push_str(" A failed WebSocket handshake returns invalid_input with Upgrade websocket and Sec-WebSocket-Version 13.");
+                    protocols.push("websocket");
+                }
+                response.headers.insert(
+                    "Upgrade".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(protocols)),
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -188,6 +299,9 @@ async fn health() -> Json<HubHealth> {
 #[derive(Serialize, ToSchema)]
 struct HubInfo {
     hub_id: HubId,
+    history_id: HistoryId,
+    #[schema(schema_with = contract_schema)]
+    contract_version: u32,
     version: &'static str,
 }
 
@@ -201,6 +315,8 @@ struct HubInfo {
 async fn info(State(state): State<AppState>) -> Json<HubInfo> {
     Json(HubInfo {
         hub_id: *state.storage.hub_id(),
+        history_id: *state.storage.history_id(),
+        contract_version: API_CONTRACT_VERSION,
         version: env!("CARGO_PKG_VERSION"),
     })
 }
@@ -244,7 +360,7 @@ async fn admin_status(
         storage,
         gc_error_count: state.storage.gc_error_count(),
         online_nodes_count: state.bridge.online_nodes_count(),
-        upstream_pool_connections: state.upstream.pool_connections_count(),
+        upstream_pool_connections: 0,
         active_upstream_executions,
     }))
 }

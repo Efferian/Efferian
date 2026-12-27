@@ -9,7 +9,7 @@ use std::{
 use efferian_platform::{MonoInstant, MonotonicClock};
 use efferian_protocol::{
     BridgeMessage, ExecuteAckPayload, ExecuteReqPayload, ExecuteResPayload, ExecutionId, NodeId,
-    ReceiptAckPayload, SyncCompletePayload, TerminalExecutionState, error_codes,
+    ReceiptAckPayload, RequestKey, SyncCompletePayload, TerminalExecutionState, error_codes,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -22,20 +22,17 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use crate::{
     Error,
     config::Settings,
-    executor::{Completed, Executor, Stop, deadline},
+    executor::{Completed, ExecutionIdentity, Executor, Stop, deadline},
     hub::Hub,
     now_ms, read_token,
-    storage::{self, LockedState, Store},
+    storage::{self, LockedState, Lookup, Store},
 };
 
-use link::{End, Link};
-use pending::PendingAckMap;
+use link::{Connector, Link};
+use pending::{Backing, PendingAckMap};
 
 const RECEIPT_WINDOW: usize = 3;
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
-const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
 pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
@@ -73,16 +70,18 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
     drop(token);
     let concurrency = settings.max_concurrent as usize;
     let max_pages = settings.max_page_count;
-    let conn = storage::open_validated_writer(&state, max_pages)?;
     let executor = Executor::new(settings, state.path())?;
-    let store = Store::start(conn)?;
-    let outcome = if let Err(error) = store.call(|conn| storage::recovered_count(conn)).await {
-        Err(error)
-    } else {
-        Runtime::new(&store, executor, concurrency)
-            .run(&hub, control)
-            .await
+    let mut connections = Connector::new(&hub, concurrency);
+    let Some(initial) = connections.next(&control).await? else {
+        return Ok(());
     };
+    // Finish recovery once under node.lock, even if the first connection
+    // disappears while SQLite is busy. Reconnects reuse this same writer.
+    let conn = storage::open_validated_writer(&state, max_pages)?;
+    let store = Store::start(conn).await?;
+    let outcome = Runtime::new(&store, executor, concurrency)
+        .run(connections, initial, control)
+        .await;
     let checkpoint = store.close().await;
     drop(state);
     drop(signals);
@@ -103,29 +102,16 @@ struct Runtime<'a> {
     concurrency: usize,
     pending_limit: usize,
     active: HashMap<ExecutionId, Active>,
+    reserving: Option<ExecutionIdentity>,
     pending: PendingAckMap,
     jobs: JoinSet<Completed>,
     gc: Interval,
 }
 
 struct Active {
+    key: RequestKey,
     started_at_ms: i64,
     stop: watch::Sender<Stop>,
-}
-
-enum SessionEnd {
-    Shutdown,
-    Revoked,
-    Reconnect,
-}
-
-impl From<End> for SessionEnd {
-    fn from(end: End) -> Self {
-        match end {
-            End::Reconnect => Self::Reconnect,
-            End::Revoked => Self::Revoked,
-        }
-    }
 }
 
 impl<'a> Runtime<'a> {
@@ -139,162 +125,104 @@ impl<'a> Runtime<'a> {
             concurrency,
             pending_limit: (concurrency * 4).clamp(256, 2048),
             active: HashMap::new(),
+            reserving: None,
             pending: PendingAckMap::default(),
             jobs: JoinSet::new(),
             gc,
         }
     }
 
-    async fn run(mut self, hub: &Hub, control: watch::Sender<Stop>) -> Result<(), Error> {
+    async fn run(
+        mut self,
+        mut connections: Connector<'_>,
+        mut session: (Link, u64),
+        control: watch::Sender<Stop>,
+    ) -> Result<(), Error> {
         let mut stop = control.subscribe();
-        let mut backoff = INITIAL_BACKOFF;
         loop {
-            let connected = self.while_offline(hub.connect(), &mut stop).await;
-            let mut link = match connected {
-                None => return self.stop_offline(&control).await,
-                Some(Err(Error::Revoked)) => return self.revoke(&control).await,
-                Some(Err(error)) => {
-                    diagnostic!("Node bridge connection: {error}");
-                    if self.backoff(backoff, &mut stop).await {
-                        return self.stop_offline(&control).await;
-                    }
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    continue;
-                }
-                Some(Ok(socket)) => {
-                    Link::start(socket, (self.concurrency * 2).max(16) + 8, control.clone())
-                }
-            };
+            let (mut link, epoch) = session;
             let connected_at = Instant::now();
-            let mut epoch = None;
             let mut window = Window::default();
-            // A terminal shutdown can interrupt any awaited database reply.
-            // Once queued, a storage operation owns its metadata and can finish
-            // independently while executor cleanup and the WS flush proceed.
-            let status = tokio::select! {
+            // The reader can stop the executors even while a write is in flight.
+            let result = tokio::select! {
                 biased;
-                status = control_end(&mut stop) => status,
-                status = self.connected(hub, &mut link, &control, &mut epoch, &mut window) => status,
+                _ = control_end(&mut stop) => Ok(()),
+                result = self.session(&mut link, &control, epoch, &mut window) => result,
             };
-            match status {
-                SessionEnd::Shutdown => {
-                    return self
-                        .shutdown(epoch.map(|epoch| (link, epoch, window)))
-                        .await;
+            if let Err(error) = result {
+                if matches!(error, Error::Fatal(_) | Error::Revoked) {
+                    return self.fatal(&control, error).await;
                 }
-                SessionEnd::Revoked => return self.revoke(&control).await,
-                SessionEnd::Reconnect => {
-                    drop(link);
-                    if connected_at.elapsed() >= ACK_TIMEOUT {
-                        backoff = INITIAL_BACKOFF;
-                    }
-                    if self.backoff(backoff, &mut stop).await {
-                        return self.stop_offline(&control).await;
-                    }
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
+                diagnostic!("Node bridge session stopped: {error}");
             }
+            if *control.borrow() == Stop::Running && link.outcome().is_none() {
+                // A local failure (for example a receipt deadline) can race
+                // with a terminal frame. Let the reader finish before retrying.
+                link.close(CloseCode::Away).await;
+            }
+            if let Some(error) = link.finish_if_closed().await {
+                return self.fatal(&control, error).await;
+            }
+            let reason = *control.borrow();
+            match reason {
+                Stop::Shutdown | Stop::Cancel => {
+                    let channel = window.started.then_some((link, epoch, window));
+                    return self.shutdown(channel).await;
+                }
+                Stop::Revoked => return self.fatal(&control, Error::Revoked).await,
+                Stop::Running => drop(link),
+            }
+            if connected_at.elapsed() >= ACK_TIMEOUT {
+                connections.reset_backoff();
+            }
+            session = match self.while_offline(connections.next(&control)).await {
+                Ok(Some(session)) => session,
+                Ok(None) => return self.shutdown(None).await,
+                Err(error) => return self.fatal(&control, error).await,
+            };
         }
     }
 
-    async fn while_offline<T>(
-        &mut self,
-        op: impl Future<Output = T>,
-        stop: &mut watch::Receiver<Stop>,
-    ) -> Option<T> {
-        if *stop.borrow() != Stop::Running {
-            return None;
-        }
+    async fn while_offline<T>(&mut self, op: impl Future<Output = T>) -> T {
         tokio::pin!(op);
         loop {
             tokio::select! {
                 biased;
-                result = &mut op => return Some(result),
-                _ = control_end(stop) => return None,
+                result = &mut op => return result,
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
-                _ = self.gc.tick() => self.collect().await,
+                _ = self.gc.tick() => tokio::select! {
+                    biased;
+                    result = &mut op => return result,
+                    () = self.collect() => {},
+                }
             }
         }
     }
 
-    async fn backoff(&mut self, backoff: Duration, stop: &mut watch::Receiver<Stop>) -> bool {
-        let max = backoff.as_millis() as u64;
-        let mut random = [0; 8];
-        let delay = if getrandom::fill(&mut random).is_ok() {
-            u64::from_ne_bytes(random) % (max + 1)
-        } else {
-            max
-        };
-        self.while_offline(tokio::time::sleep(Duration::from_millis(delay)), stop)
-            .await
-            .is_none()
-    }
-
-    async fn connected(
-        &mut self,
-        hub: &Hub,
-        link: &mut Link,
-        control: &watch::Sender<Stop>,
-        epoch: &mut Option<u64>,
-        window: &mut Window,
-    ) -> SessionEnd {
-        let mut link_end = link.end_signal();
-        let first = self.while_offline(tokio::time::timeout(HELLO_TIMEOUT, async {
-            tokio::select! {
-                biased;
-                end = Link::ended(&mut link_end) => Err(end),
-                frame = link.inbound.recv() => frame.map(|frame| frame.frame).ok_or(End::Reconnect),
-            }
-        }), &mut control.subscribe()).await;
-        let hello = match first {
-            None if link.outcome() == Some(End::Revoked) => return SessionEnd::Revoked,
-            None => return SessionEnd::Shutdown,
-            Some(Ok(Err(end))) => return end.into(),
-            Some(Ok(Ok(frame))) => frame,
-            Some(Err(_)) => return SessionEnd::Reconnect,
-        };
-        let BridgeMessage::HelloAck(hello) = hello.message else {
-            return SessionEnd::Reconnect;
-        };
-        if hello.hub_id != hub.identity().hub_id
-            || hello.node_id != hub.identity().node_id
-            || hello.session_epoch == 0
-        {
-            diagnostic!("Bridge HelloAck does not match the enrolled Node identity");
-            return SessionEnd::Reconnect;
-        }
-        let current = hello.session_epoch;
-        if let Err(error) = self.expire_pending(now_ms()).await {
-            diagnostic!("Node receipt expiry failed: {error}");
-            return link.outcome().unwrap_or(End::Reconnect).into();
-        }
-        // Only this loop mutates active and pending. The jobs can finish
-        // independently and will be collected after this snapshot.
+    async fn roster(&mut self, link: &Link, epoch: u64) -> Result<Snapshot, Error> {
+        let now = now_ms();
+        self.expire_pending(now).await?;
+        // Only this loop changes active and pending. Completed jobs join after
+        // this snapshot. Cached terminals are counted solely by the disk scan.
         let mut roster = self.executor.roster().clone();
         roster
             .active_execution_ids
             .extend(self.active.keys().copied());
-        let recovered = match self.store.call(|conn| storage::recovered_count(conn)).await {
-            Ok(count) => count,
-            Err(error) => {
-                diagnostic!("Node roster read failed: {error}");
-                return SessionEnd::Reconnect;
-            }
-        };
-        let snapshot = Snapshot {
-            memory: self.pending.ids().collect(),
-            recovered_cursor: Some(i64::MIN),
-        };
-        roster.pending_receipt_count = recovered.saturating_add(self.pending.len() as u32);
-        if link
-            .send(current, BridgeMessage::RosterSync(roster))
-            .is_err()
-        {
-            return SessionEnd::Reconnect;
-        }
-        *epoch = Some(current);
-        window.snapshot = Some(snapshot);
-        self.session(link, control, current, window).await
+        let memory = self.pending.replay_ids();
+        let recovered = self
+            .store
+            .call(move |conn| storage::recovered_count(conn, now))
+            .await?;
+        roster.pending_receipt_count = recovered
+            .checked_add(memory.len() as u32)
+            .ok_or(Error::Invalid("too many pending Node receipts"))?;
+        link.send(epoch, BridgeMessage::RosterSync(roster))?;
+        Ok(Snapshot {
+            memory,
+            now,
+            recovered_cursor: i64::MIN,
+            recovered,
+        })
     }
 
     async fn session(
@@ -303,41 +231,34 @@ impl<'a> Runtime<'a> {
         control: &watch::Sender<Stop>,
         epoch: u64,
         window: &mut Window,
-    ) -> SessionEnd {
+    ) -> Result<(), Error> {
+        if link.outcome().is_some() {
+            return Ok(());
+        }
+        window.snapshot = Some(self.roster(link, epoch).await?);
+        window.started = true;
         let mut end = link.end_signal();
-        loop {
-            if let Some(end) = link.outcome() {
-                return end.into();
-            }
-            if let Err(error) = self.pump(link, epoch, window).await {
-                diagnostic!("Node receipt delivery failed: {error}");
-                return link.outcome().unwrap_or(End::Reconnect).into();
-            }
+        while link.outcome().is_none() {
+            self.pump(link, epoch, window).await?;
             let until = window.next_deadline();
             tokio::select! {
                 biased;
-                end = Link::ended(&mut end) => return end.into(),
+                _ = Link::ended(&mut end) => break,
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
                         diagnostic!("Node ReceiptAck timed out for execution {id}");
                     }
-                    return SessionEnd::Reconnect;
+                    break;
                 }
                 received = link.inbound.recv() => {
-                    let Some(received) = received else { return link.outcome().unwrap_or(End::Reconnect).into() };
-                    if received.frame.epoch != epoch {
-                        link.close(link::EPOCH_MISMATCH).await;
-                        return SessionEnd::Reconnect;
-                    }
-                    if let Err(error) = self.handle(link, epoch, window, received.frame.message, control).await {
-                        diagnostic!("Node bridge input could not be applied: {error}");
-                        return link.outcome().unwrap_or(End::Reconnect).into();
-                    }
+                    let Some(received) = received else { break };
+                    self.handle(link, epoch, window, received.frame.message, control).await?;
                 }
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => self.completed(result),
-                _ = self.gc.tick() => self.collect().await,
+                _ = self.gc.tick(), if window.snapshot.is_none() => self.collect().await,
             }
         }
+        Ok(())
     }
 
     async fn handle(
@@ -360,7 +281,7 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             BridgeMessage::ExecuteReq(request) if window.snapshot.is_none() => {
-                self.execute(link, epoch, request, control).await
+                self.execute(link, epoch, request, control, window).await
             }
             _ => Err(Error::Invalid("unexpected bridge message")),
         }
@@ -372,68 +293,98 @@ impl<'a> Runtime<'a> {
         epoch: u64,
         request: ExecuteReqPayload,
         control: &watch::Sender<Stop>,
+        window: &mut Window,
     ) -> Result<(), Error> {
-        let id = request.execution_id;
+        let execution @ ExecutionIdentity { id, key } = ExecutionIdentity::from(&request);
         if let Some(active) = self.active.get(&id) {
-            return ack_execute(link, epoch, id, active.started_at_ms);
-        }
-        if self.pending.get(id).is_some() {
+            if active.key == key {
+                ack_execute(link, epoch, id, active.started_at_ms)?;
+            }
             return Ok(());
         }
-        match self
-            .store
-            .call(move |conn| storage::contains(conn, id))
-            .await
+        if let Some(receipt) = self.pending.get(id) {
+            if receipt.result.metadata.request_key == key {
+                window.replay(link, epoch, &receipt.result)?;
+            }
+            return Ok(());
+        }
+        // Collisions in either direction cannot authorize an ACK, a replay,
+        // or a new operation. Volatile replies have no SQLite counterpart.
+        if self.pending.contains_request(key)
+            || self.active.values().any(|entry| entry.key == key)
+            // GC may have just expired an entry that still holds wire credit.
+            || window.in_flight.contains_key(&id)
+            || window.in_flight.values().any(|sent| sent.metadata.request_key == key)
         {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(_) => return self.reject(id, error_codes::NODE_STORAGE_ERROR),
+            return Ok(());
+        }
+
+        let admission = self
+            .store
+            .call(move |conn| {
+                let existing = storage::lookup(conn, id, key, now_ms())?;
+                let pressure = existing == Lookup::Missing && !storage::has_receipt_capacity(conn)?;
+                Ok((existing, pressure))
+            })
+            .await;
+        match admission {
+            Ok((Lookup::Known | Lookup::Collision, _)) => return Ok(()),
+            Ok((Lookup::Pending(receipt, expires), _)) => {
+                return self.cache(
+                    Completed::from_metadata(receipt),
+                    Backing::Terminal,
+                    expires,
+                );
+            }
+            Ok((Lookup::Missing, true)) => {
+                return self.volatile(execution, error_codes::NODE_STORAGE_PRESSURE);
+            }
+            Ok((Lookup::Missing, false)) => {}
+            Err(_) => return self.volatile(execution, error_codes::NODE_STORAGE_ERROR),
         }
         if *control.borrow() != Stop::Running || link.outcome().is_some() {
             return Ok(());
         }
+
         if let Err(code) = self.executor.validate(&request) {
-            return self.reject(id, code);
+            return self.reject(execution, code).await;
         }
         if self.active.len() >= self.concurrency
-            || self.active.len() + self.pending.durable_len() >= self.pending_limit
+            || self.active.len() + self.pending.reserved_len() >= self.pending_limit
         {
-            return self.reject(id, error_codes::NODE_BUSY);
-        }
-        match self
-            .store
-            .call(|conn| storage::has_receipt_capacity(conn))
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return self.reject(id, error_codes::NODE_STORAGE_PRESSURE),
-            Err(_) => return self.reject(id, error_codes::NODE_STORAGE_ERROR),
+            return self.reject(execution, error_codes::NODE_BUSY).await;
         }
         let prepared = match self.executor.prepare(request) {
             Ok(prepared) => prepared,
-            Err(code) => return self.reject(id, code),
+            Err(code) => return self.reject(execution, code).await,
         };
+
+        // A stop can interrupt the await after the write was queued. Remember
+        // this reservation until we can hand the accepted action to its task.
         let started_at_ms = now_ms();
+        self.reserving = Some(execution);
         if self
             .store
-            .call(move |conn| storage::insert_running(conn, id, started_at_ms))
+            .call(move |conn| storage::insert_running(conn, id, key, started_at_ms))
             .await
             .is_err()
         {
-            return self.reject(id, error_codes::NODE_STORAGE_ERROR);
+            self.reserving = None;
+            return self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
         }
-        if let Err(error) = ack_execute(link, epoch, id, started_at_ms) {
-            self.pending.insert(
-                Completed::failure(id, error_codes::NODE_WS_BACKPRESSURE, false),
-                true,
-                started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
-            );
-            return Err(error);
+        if *control.borrow() != Stop::Running
+            || ack_execute(link, epoch, id, started_at_ms).is_err()
+        {
+            self.abandon_reservation(error_codes::NODE_WS_BACKPRESSURE)
+                .await;
+            return Err(Error::HubConnection);
         }
+        self.reserving = None;
         let (stop, receiver) = watch::channel(Stop::Running);
         self.active.insert(
             id,
             Active {
+                key,
                 started_at_ms,
                 stop,
             },
@@ -442,15 +393,56 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn reject(&mut self, id: ExecutionId, code: &str) -> Result<(), Error> {
-        if self.pending.insert(
-            Completed::failure(id, code, false),
-            false,
-            now_ms().saturating_add(storage::UNACKED_TTL_MS),
-        ) {
+    async fn abandon_reservation(&mut self, code: &'static str) {
+        if let Some(execution) = self.reserving {
+            let result = Completed::failure(execution, code, false).metadata;
+            if let Err(error) = self
+                .store
+                .call(move |conn| storage::reject_running(conn, &result))
+                .await
+            {
+                diagnostic!("Node reservation cancellation failed: {error}");
+                let _ = self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
+            }
+            self.reserving = None;
+        }
+    }
+
+    async fn reject(
+        &mut self,
+        execution: ExecutionIdentity,
+        code: &'static str,
+    ) -> Result<(), Error> {
+        let result = Completed::failure(execution, code, false);
+        let receipt = result.metadata.clone();
+        let expires = receipt
+            .finished_at_ms
+            .saturating_add(storage::UNACKED_TTL_MS);
+        if self
+            .store
+            .call(move |conn| storage::reject(conn, &receipt))
+            .await
+            .is_err()
+        {
+            return self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
+        }
+        self.cache(result, Backing::Terminal, expires)
+    }
+
+    fn volatile(&mut self, execution: ExecutionIdentity, code: &'static str) -> Result<(), Error> {
+        let result = Completed::failure(execution, code, false);
+        let expires = result
+            .metadata
+            .finished_at_ms
+            .saturating_add(storage::UNACKED_TTL_MS);
+        self.cache(result, Backing::Volatile, expires)
+    }
+
+    fn cache(&mut self, result: Completed, backing: Backing, expires: i64) -> Result<(), Error> {
+        if self.pending.insert(result, backing, expires) {
             Ok(())
         } else {
-            Err(Error::Invalid("Node volatile receipts exceeded the limit"))
+            Err(Error::Invalid("Node pending refusals exceeded the limit"))
         }
     }
 
@@ -461,7 +453,7 @@ impl<'a> Runtime<'a> {
                 if let Some(active) = self.active.remove(&id) {
                     self.pending.insert(
                         result,
-                        true,
+                        Backing::Running,
                         active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
                     );
                 }
@@ -502,7 +494,7 @@ impl<'a> Runtime<'a> {
                 continue;
             };
             if sent.durable {
-                window.acknowledged.insert(id, sent.metadata);
+                window.acknowledged.insert(id, Some(sent.metadata));
             } else {
                 self.pending.remove(id);
             }
@@ -510,39 +502,58 @@ impl<'a> Runtime<'a> {
     }
 
     async fn persist_acks(&mut self, window: &mut Window) -> Result<(), Error> {
-        if window.acknowledged.is_empty() {
+        // Keep the IDs in the window if shutdown interrupts the await.
+        // The worker still owns this batch and a flush must not queue it twice.
+        let receipts: Vec<_> = window
+            .acknowledged
+            .values_mut()
+            .filter_map(Option::take)
+            .collect();
+        if receipts.is_empty() {
             return Ok(());
         }
-        let receipts: Vec<_> = window.acknowledged.values().cloned().collect();
+        let committed: Vec<_> = receipts.iter().map(|r| r.execution_id).collect();
         self.store
             .call(move |conn| storage::acknowledge(conn, &receipts))
             .await?;
-        for (id, _) in window.acknowledged.drain() {
+        for id in committed {
+            window.acknowledged.remove(&id);
             self.pending.remove(id);
         }
         Ok(())
     }
 
     async fn pump(&self, link: &Link, epoch: u64, window: &mut Window) -> Result<(), Error> {
-        while window.in_flight.len() < RECEIPT_WINDOW {
+        while window.has_credit() {
             if let Some(snapshot) = window.snapshot.as_mut() {
                 if let Some(id) = snapshot.memory.pop_front() {
                     if let Some(receipt) = self.pending.get(id) {
-                        window.push(link, epoch, &receipt.result, receipt.durable)?;
+                        window.push(
+                            link,
+                            epoch,
+                            &receipt.result,
+                            receipt.backing != Backing::Volatile,
+                        )?;
                     }
                     continue;
                 }
-                if let Some(cursor) = snapshot.recovered_cursor {
-                    if let Some((row, receipt)) = self
+                if snapshot.recovered != 0 {
+                    let cursor = snapshot.recovered_cursor;
+                    let now = snapshot.now;
+                    let (row, receipt) = self
                         .store
-                        .call(move |conn| storage::recovered_after(conn, cursor))
+                        .call(move |conn| storage::recovered_after(conn, cursor, now))
                         .await?
+                        .ok_or(Error::Invalid("incomplete Node receipt snapshot"))?;
+                    if let Some(cached) = self.pending.get(receipt.execution_id)
+                        && (cached.backing != Backing::Terminal
+                            || cached.result.metadata.request_key != receipt.request_key)
                     {
-                        snapshot.recovered_cursor = Some(row);
-                        window.push(link, epoch, &Completed::from_metadata(receipt), true)?;
-                    } else {
-                        snapshot.recovered_cursor = None;
+                        return Err(Error::Invalid("conflicting Node receipt identities"));
                     }
+                    snapshot.recovered_cursor = row;
+                    snapshot.recovered -= 1;
+                    window.push(link, epoch, &Completed::from_metadata(receipt), true)?;
                     continue;
                 }
                 if !window.in_flight.is_empty() {
@@ -558,36 +569,37 @@ impl<'a> Runtime<'a> {
             let Some(receipt) = next.and_then(|id| self.pending.get(id)) else {
                 break;
             };
-            window.push(link, epoch, &receipt.result, receipt.durable)?;
+            window.push(
+                link,
+                epoch,
+                &receipt.result,
+                receipt.backing != Backing::Volatile,
+            )?;
         }
         Ok(())
     }
 
-    async fn stop_offline(self, control: &watch::Sender<Stop>) -> Result<(), Error> {
-        let state = *control.borrow();
-        if state == Stop::Revoked {
-            self.revoke(control).await
-        } else {
-            self.shutdown(None).await
-        }
-    }
-
-    async fn revoke(mut self, control: &watch::Sender<Stop>) -> Result<(), Error> {
+    async fn fatal(mut self, control: &watch::Sender<Stop>, error: Error) -> Result<(), Error> {
         control.send_replace(Stop::Revoked);
         while self.jobs.join_next().await.is_some() {}
-        Err(Error::Revoked)
+        self.abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
+            .await;
+        Err(error)
     }
 
     async fn shutdown(mut self, connection: Option<(Link, u64, Window)>) -> Result<(), Error> {
         for (&id, active) in &self.active {
             self.pending.insert(
                 Completed::new(
-                    id,
+                    ExecutionIdentity {
+                        id,
+                        key: active.key,
+                    },
                     TerminalExecutionState::Unknown,
                     true,
                     Some(error_codes::NODE_SHUTTING_DOWN),
                 ),
-                true,
+                Backing::Running,
                 active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
             );
         }
@@ -606,6 +618,8 @@ impl<'a> Runtime<'a> {
                 while jobs.join_next().await.is_some() {}
             },
         );
+        self.abandon_reservation(error_codes::NODE_SHUTTING_DOWN)
+            .await;
         outcome
     }
 
@@ -630,13 +644,13 @@ impl<'a> Runtime<'a> {
         if link.outcome().is_none() {
             link.close(CloseCode::Away).await;
         }
-        let outcome = link.outcome();
+        let failure = link.finish_if_closed().await;
         drop(link);
         if let Err(error) = self.persist_acks(&mut window).await {
             diagnostic!("Node shutdown receipt metadata could not be saved: {error}");
         }
-        if outcome == Some(End::Revoked) {
-            return Err(Error::Revoked);
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(())
     }
@@ -666,13 +680,8 @@ impl<'a> Runtime<'a> {
     }
 }
 
-async fn control_end(stop: &mut watch::Receiver<Stop>) -> SessionEnd {
-    let state = stop.wait_for(|state| *state != Stop::Running).await;
-    if state.is_ok_and(|state| *state == Stop::Revoked) {
-        SessionEnd::Revoked
-    } else {
-        SessionEnd::Shutdown
-    }
+async fn control_end(stop: &mut watch::Receiver<Stop>) {
+    let _ = stop.wait_for(|state| *state != Stop::Running).await;
 }
 
 fn ack_execute(link: &Link, epoch: u64, id: ExecutionId, started_at_ms: i64) -> Result<(), Error> {
@@ -694,10 +703,13 @@ async fn ack_timeout(oldest: Option<(ExecutionId, MonoInstant)>) {
 
 struct Snapshot {
     memory: VecDeque<ExecutionId>,
-    recovered_cursor: Option<i64>,
+    now: i64,
+    recovered_cursor: i64,
+    recovered: u32,
 }
 
 struct Flight {
+    frames: usize,
     durable: bool,
     metadata: ExecuteResPayload,
     sent_at: MonoInstant,
@@ -705,13 +717,34 @@ struct Flight {
 
 #[derive(Default)]
 struct Window {
+    started: bool,
     snapshot: Option<Snapshot>,
     in_flight: HashMap<ExecutionId, Flight>,
     // The Hub returned wire credit. Durable results remain replayable until SQLite commits.
-    acknowledged: HashMap<ExecutionId, ExecuteResPayload>,
+    acknowledged: HashMap<ExecutionId, Option<ExecuteResPayload>>,
 }
 
 impl Window {
+    fn has_credit(&self) -> bool {
+        self.in_flight
+            .values()
+            .map(|flight| flight.frames)
+            .sum::<usize>()
+            < RECEIPT_WINDOW
+    }
+
+    fn replay(&mut self, link: &Link, epoch: u64, result: &Completed) -> Result<(), Error> {
+        // Count a repeat against the same bounded window. A retry never
+        // extends the original acknowledgement deadline.
+        if self.has_credit()
+            && let Some(sent) = self.in_flight.get_mut(&result.metadata.execution_id)
+        {
+            link.send(epoch, BridgeMessage::ExecuteRes(result.payload()))?;
+            sent.frames += 1;
+        }
+        Ok(())
+    }
+
     fn push(
         &mut self,
         link: &Link,
@@ -724,6 +757,7 @@ impl Window {
         self.in_flight.insert(
             result.metadata.execution_id,
             Flight {
+                frames: 1,
                 durable,
                 metadata: result.metadata.clone(),
                 sent_at,

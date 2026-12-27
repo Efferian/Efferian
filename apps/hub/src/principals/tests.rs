@@ -4,8 +4,8 @@ use std::time::Duration;
 use axum::Router;
 use efferian_protocol::PrincipalKind::{Admin, Agent, Member, Service};
 use efferian_protocol::{
-    GrantId, HubId, NodeId, PrincipalKind, ProfileId, SecretString, TokenId, ToolDefinition,
-    ToolId, ToolSpec, UpstreamAccountMode, UpstreamId,
+    AccountId, ExecutionId, GrantId, HubId, NodeId, PrincipalKind, RequestId, SecretString,
+    TokenId, ToolId,
 };
 use http::{Method, StatusCode};
 use rusqlite::{Connection, params};
@@ -13,14 +13,13 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::egress::EgressClient;
 use crate::http::{AppState, router};
 use crate::node_bridge::{BridgeCloseReason, NodeDispatcher};
 use crate::storage::{
     OpenMode, RevocationReason, ShutdownReport, StorageClock, StorageConfig, StorageRuntime,
     acquire_state_lock, create_staged, open_existing,
 };
-use crate::test_support::{ManualClock, RecordingBridge, TestDir, TestResult, send_json};
+use crate::test_support::{ManualClock, RecordingBridge, TestDir, TestHub, TestResult, send_json};
 use crate::vault::VaultKeys;
 
 use super::data::principal_kind_name;
@@ -73,9 +72,9 @@ impl Fixture {
                     )?;
                     if kind == Admin {
                         tx.execute(
-                            "INSERT INTO grants (grant_id, principal_id, scope_kind, capability,
+                            "INSERT INTO grants (grant_id, principal_id, capability,
                                                  created_by, created_at_ms)
-                             VALUES (?1, ?2, 'global', 'admin', ?2, 1000)",
+                             VALUES (?1, ?2, 'admin', ?2, 1000)",
                             params![GrantId::new().to_string(), id.to_string()],
                         )?;
                     }
@@ -98,25 +97,24 @@ impl Fixture {
                 seed(tx, &subjects)?;
                 Ok(subjects)
             },
+            || Ok(()),
         )
         .map_err(|error| std::io::Error::other(error.to_string()))?;
         let opened = open_existing(
             lock,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             keys.expected_hub_identity(),
             &schema,
             Arc::clone(&clock) as Arc<dyn StorageClock>,
         )?;
-        let (storage, runtime) = opened.migrate_and_start_runtime()?;
+        let (storage, runtime) = opened.start_runtime()?;
         let bridge = Arc::new(RecordingBridge::new(directory.join("hub.sqlite3")));
-        let egress = EgressClient::new(config.egress_policy()?)?;
         let state = AppState::new(
             storage,
             Arc::new(keys.bind_hub(hub_id)),
             Arc::clone(&clock) as Arc<dyn StorageClock>,
             Arc::new(config),
             Arc::clone(&bridge) as Arc<dyn NodeDispatcher>,
-            egress,
         );
         let api = router(state.clone(), 8080)?;
         Ok(Self {
@@ -138,6 +136,7 @@ impl Fixture {
         body: Option<Value>,
     ) -> TestResult<(StatusCode, Value)> {
         send_json(
+            &self.state,
             &self.api,
             method,
             path,
@@ -355,126 +354,6 @@ async fn promotion_checks_the_current_managed_agent_quota() -> TestResult {
 }
 
 #[tokio::test]
-async fn me_uses_visible_published_profiles_and_the_pinned_tool_version() -> TestResult {
-    let visible_profile = ProfileId::new();
-    let hidden_profile = ProfileId::new();
-    let visible_upstream = UpstreamId::new();
-    let hidden_upstream = UpstreamId::new();
-    let fixture = Fixture::start(
-        Config::default(),
-        &[
-            ("operator", Admin, false),
-            ("member", Member, false),
-            ("delegate", Member, false),
-        ],
-        |tx, subjects| {
-            let admin = subjects[0].id.to_string();
-            let member = subjects[1].id.to_string();
-            for (upstream, slug) in [(visible_upstream, "visible"), (hidden_upstream, "hidden")] {
-                tx.execute(
-                    "INSERT INTO upstreams (upstream_id, slug, url, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 'https://example.test/mcp', 1000, 1000)",
-                    params![upstream.to_string(), slug],
-                )?;
-            }
-            let tool = ToolId::new().to_string();
-            tx.execute(
-                "INSERT INTO tools (tool_id, slug, kind, created_by, current_version,
-                                    created_at_ms, updated_at_ms)
-                 VALUES (?1, 'sample', 'upstream_ref', ?2, 2, 1000, 1000)",
-                params![tool, admin],
-            )?;
-            for (version, upstream_id) in [(1, visible_upstream), (2, hidden_upstream)] {
-                let definition = ToolDefinition {
-                    description: None,
-                    input_schema: Some(json!({"type": "object"})),
-                    annotations: None,
-                    spec: ToolSpec::UpstreamRef {
-                        upstream_id,
-                        upstream_tool_name: "tool".to_owned(),
-                        account_mode: UpstreamAccountMode::CallerBound,
-                        shared_account_id: None,
-                        runtime_ms: 500,
-                    },
-                };
-                tx.execute(
-                    "INSERT INTO tool_revisions (tool_id, version, input_schema_sha256,
-                                                 created_at_ms, definition_json)
-                     VALUES (?1, ?2, 'fixture', 1000, ?3)",
-                    params![tool, version, serde_json::to_string(&definition)?],
-                )?;
-            }
-            for (profile, slug, version) in [
-                (visible_profile, "visible", 1),
-                (hidden_profile, "hidden", 2),
-            ] {
-                tx.execute(
-                    "INSERT INTO profiles (profile_id, slug, discovery_mode, published_version,
-                                           created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 'full', 1, 1000, 1000)",
-                    params![profile.to_string(), slug],
-                )?;
-                let bindings = json!([
-                    {"public_name": "tool", "tool_id": tool, "tool_version": version},
-                    {"public_name": "alias", "tool_id": tool, "tool_version": version}
-                ]);
-                tx.execute(
-                    "INSERT INTO profile_editions (profile_id, version, discovery_mode, published_by,
-                                                    published_at_ms, bindings_json)
-                     VALUES (?1, 1, 'full', ?2, 1000, ?3)",
-                    params![profile.to_string(), admin, bindings.to_string()],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO grants (grant_id, principal_id, scope_kind, capability,
-                                     created_by, created_at_ms)
-                 VALUES (?1, ?2, 'global', 'discover', ?3, 1000)",
-                params![GrantId::new().to_string(), member, admin],
-            )?;
-            tx.execute(
-                "UPDATE auth_tokens SET allowed_profiles_json = ?1 WHERE principal_id = ?2",
-                params![serde_json::to_string(&[visible_profile])?, member],
-            )?;
-            tx.execute(
-                "INSERT INTO grants (grant_id, principal_id, scope_kind, scope_id, capability, created_by, created_at_ms)
-                 VALUES (?1, ?2, 'profile', ?3, 'discover', ?4, 1000)",
-                params![GrantId::new().to_string(), subjects[2].id.to_string(), visible_profile.to_string(), admin],
-            )?;
-            // Make SQLite fail if a query evaluates bindings_json for the hidden profile.
-            tx.execute(
-                "UPDATE profile_editions SET bindings_json = 'unreadable' WHERE profile_id = ?1",
-                [hidden_profile.to_string()],
-            )?;
-            tx.execute_batch(
-                "ALTER TABLE profile_editions RENAME TO stored_editions;
-                 CREATE VIEW profile_editions AS SELECT profile_id, version, disabled_at_ms,
-                    json(bindings_json) AS bindings_json FROM stored_editions;",
-            )?;
-            Ok(())
-        },
-    )?;
-    let (status, body) = fixture.call(1, Method::GET, "/v1/me", None).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["caller_bound_upstreams"],
-        json!([
-            {"upstream_id": visible_upstream, "slug": "visible"}
-        ])
-    );
-    assert_eq!(
-        body["token_scope"]["allowed_profiles"],
-        json!([visible_profile])
-    );
-    let (status, delegate) = fixture.call(2, Method::GET, "/v1/me", None).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        delegate["caller_bound_upstreams"],
-        body["caller_bound_upstreams"]
-    );
-    fixture.stop().await
-}
-
-#[tokio::test]
 async fn simultaneous_disables_leave_a_global_administrator_and_one_committed_event() -> TestResult
 {
     let fixture = Fixture::start(
@@ -501,6 +380,7 @@ async fn simultaneous_disables_leave_a_global_administrator_and_one_committed_ev
         .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["events_head_seq"], 1);
+    assert_eq!(body["access_revision"], 1);
     assert_eq!(body["active_waiters_count"], 0);
     assert_eq!(body["online_nodes_count"], 0);
     assert_eq!(body["upstream_pool_connections"], 0);
@@ -540,8 +420,11 @@ async fn keyset_tracks_binary_id_order_and_visibility() -> TestResult {
         if offset + 1 == expected.len() {
             assert!(actual["next_cursor"].is_null());
         } else {
-            assert_eq!(actual["next_cursor"], expected_id.as_str());
-            path = format!("/v1/principals?limit=1&cursor={expected_id}");
+            let cursor = actual["next_cursor"]
+                .as_str()
+                .ok_or("missing continuation")?;
+            assert!(cursor.starts_with("cur2_"));
+            path = format!("/v1/principals?limit=1&cursor={cursor}");
         }
     }
 
@@ -694,58 +577,8 @@ async fn narrowed_and_non_global_anti_oracle_and_me_owned_agents() -> TestResult
                     params![PrincipalId::new_agent().to_string(), name, owner, manager],
                 )?;
             }
-            // Seed a non-upstream command tool bound to a profile visible to member to verify /v1/me skips it.
-            let profile = ProfileId::new();
-            let cmd_tool = ToolId::new();
             tx.execute(
-                "INSERT INTO tools (tool_id, slug, kind, created_by, current_version, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'cmd', 'command', ?2, 1, 1000, 1000)",
-                params![cmd_tool.to_string(), global_admin],
-            )?;
-            tx.execute(
-                "INSERT INTO tool_revisions (tool_id, version, input_schema_sha256, created_at_ms, definition_json)
-                 VALUES (?1, 1, 'x', 1000, ?2)",
-                params![
-                    cmd_tool.to_string(),
-                    json!({
-                        "description": "A managed fixture tool",
-                        "input_schema": {"type": "object"},
-                        "spec": {
-                            "kind": "command",
-                            "program": "/bin/echo",
-                            "args": [],
-                            "cwd": "/",
-                            "env": {},
-                            "target_selector": {"kind": "tag", "tag": "existing"},
-                            "runtime_ms": 1000,
-                            "max_output_bytes": 4096
-                        }
-                    })
-                    .to_string(),
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO profiles (profile_id, slug, discovery_mode, published_version, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'cmd-prof', 'full', 1, 1000, 1000)",
-                [profile.to_string()],
-            )?;
-            tx.execute(
-                "INSERT INTO profile_editions (profile_id, version, discovery_mode, published_by, published_at_ms, bindings_json)
-                 VALUES (?1, 1, 'full', ?2, 1000, ?3)",
-                params![
-                    profile.to_string(),
-                    global_admin,
-                    json!([{"public_name": "run", "tool_id": cmd_tool, "tool_version": 1}]).to_string()
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO grants (grant_id, principal_id, scope_kind, scope_id, capability, created_by, created_at_ms)
-                 VALUES (?1, ?2, 'profile', ?3, 'discover', ?4, 1000)",
-                params![GrantId::new().to_string(), member, profile.to_string(), global_admin],
-            )?;
-            // Give agent an allowed_nodes restriction to check /v1/me early return.
-            tx.execute(
-                "UPDATE auth_tokens SET allowed_nodes_json = '[]' WHERE principal_id = ?1",
+                "UPDATE auth_tokens SET limits_json = '[]' WHERE principal_id = ?1",
                 [subjects[6].id.to_string()],
             )?;
             Ok(())
@@ -768,6 +601,7 @@ async fn narrowed_and_non_global_anti_oracle_and_me_owned_agents() -> TestResult
     assert_eq!(me_no["owned_agents"], json!([]));
     let (_, me_ag) = fixture.call(6, Method::GET, "/v1/me", None).await?;
     assert_eq!(me_ag["owned_agents"], json!([]));
+    assert_eq!(me_ag["token_scope"]["limits"], json!([]));
     assert_eq!(me_ag["caller_bound_upstreams"], json!([]));
 
     // 2. Anti-oracle: narrowed callers get identical 403 token_narrowed across owned/foreign/missing targets.
@@ -849,8 +683,7 @@ async fn narrowed_and_non_global_anti_oracle_and_me_owned_agents() -> TestResult
 }
 
 #[tokio::test]
-async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_tags_cap()
--> TestResult {
+async fn demotion_and_disable_publish_permission_changes_after_commit() -> TestResult {
     let fixture = Fixture::start(
         Config::default(),
         &[("operator", Admin, false), ("orch", Service, false)],
@@ -864,7 +697,7 @@ async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_
     )?;
     let orch = fixture.principals[1].id;
 
-    // 1. allowed_node_tags cardinality cap: 65 rejected with 400, 64 accepted.
+    // Reject more than 64 enrollment tags.
     let tags_65: Vec<String> = (0..65).map(|i| format!("tag-{i}")).collect();
     let (status, err) = fixture
         .call(
@@ -887,8 +720,23 @@ async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_
         .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // 2. Demotion emits PrincipalPermissionsReduced; unchanged PUT emits nothing.
+    // Removing a tag and demoting the manager both reduce permissions.
     let mut revocations = fixture.state.storage.subscribe_revocations()?;
+    let (status, _) = fixture
+        .call(
+            0,
+            Method::PUT,
+            "/v1/principals/orch",
+            Some(
+                json!({"kind": "service", "is_orchestrator": true, "allowed_node_tags": ["tag-0"]}),
+            ),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        revocations.try_recv()?.reason,
+        RevocationReason::PrincipalPermissionsReduced(orch)
+    );
     let (status, _) = fixture
         .call(
             0,
@@ -915,7 +763,7 @@ async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_
     assert_eq!(unchanged["outcome"], "unchanged");
     assert!(revocations.try_recv().is_err());
 
-    // 3. Disabling principal closes active managed nodes on the bridge with committed epoch.
+    // Disabling a principal closes active managed nodes at the committed epoch.
     let node = NodeId::new();
     let issued_node = fixture.state.vault.issue_node(node)?;
     let verifier = issued_node.verifier.as_str().to_owned();
@@ -924,9 +772,9 @@ async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_
         .storage
         .execute_work(0, move |tx| {
             tx.conn().execute(
-                "INSERT INTO nodes (node_id, name, key_id, credential_hmac, managed_by_principal_id,
+                "INSERT INTO nodes (node_id, name, key_id, history_id, credential_hmac, managed_by_principal_id,
                                     session_epoch, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'managed', 1, ?2, ?3, 4, 1000, 1000)",
+                 VALUES (?1, 'managed', 1, (SELECT history_id FROM hub_meta), ?2, ?3, 4, 1000, 1000)",
                 params![node.to_string(), verifier, orch.to_string()],
             )?;
             Ok::<_, crate::storage::WriteTxError<std::convert::Infallible>>(())
@@ -948,93 +796,170 @@ async fn disable_closes_managed_nodes_demotion_emits_signal_delete_restrict_and_
     assert_eq!(closes[0].through_epoch, 4);
     assert_eq!(closes[0].reason, BridgeCloseReason::NodeRevoked);
 
-    // 4. DELETE disabled managed agent blocked by accounts (ON DELETE RESTRICT) or
-    //    executions (EXISTS pre-check) returns 409 resource_in_use, then succeeds
-    //    with 204 once the blocking row is removed.
-    let operator = fixture.principals[0].id;
+    let (_, status) = fixture
+        .call(0, Method::GET, "/v1/admin/status", None)
+        .await?;
+    assert_eq!(
+        status["access_revision"], 4,
+        "disable and its cascades count once"
+    );
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn deleting_disabled_agents_respects_accounts_and_execution_history() -> TestResult {
+    let hub = TestHub::start("delete-references", Config::default(), 1000).await?;
+    let node = NodeId::new();
+    let operator = hub.admin_id;
     let blocked_acc = PrincipalId::new_agent();
     let blocked_exec = PrincipalId::new_agent();
-    let tok_exec = TokenId::new_user_or_agent();
-    let issued_tok = fixture.state.vault.issue_token(tok_exec)?;
-    let tok_verifier = issued_tok.verifier.as_str().to_owned();
-    fixture
-        .state
-        .storage
-        .execute_work(0, move |tx| {
-            for (pid, name) in [(blocked_acc, "acc-owner"), (blocked_exec, "exec-caller")] {
-                tx.conn().execute(
-                    "INSERT INTO principals (principal_id, name, kind, managed_by_principal_id,
-                                             disabled_at_ms, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 'agent', ?3, 1000, 1000, 1000)",
-                    params![pid.to_string(), name, operator.to_string()],
-                )?;
-            }
-            tx.conn().execute(
-                "INSERT INTO accounts (account_id, slug, owner_principal_id, visibility, kind,
-                                       sealed_secret_blob, created_at_ms, updated_at_ms)
-                 VALUES ('acc_1', 'acc-1', ?1, 'private', 'secret_kv', X'01', 1000, 1000)",
-                [blocked_acc.to_string()],
+    let blocked_owner = PrincipalId::new_agent();
+    let blocked = [blocked_acc, blocked_exec, blocked_owner];
+    let account = AccountId::new();
+    let execution = ExecutionId::new();
+    let tool = ToolId::new();
+    hub.write(move |conn| {
+        for (pid, name) in blocked.into_iter().zip(["acc-owner", "exec-caller", "exec-owner"]) {
+            conn.execute(
+                "INSERT INTO principals (principal_id, name, kind, managed_by_principal_id,
+                                         disabled_at_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'agent', ?3, 1000, 1000, 1000)",
+                params![pid.to_string(), name, operator.to_string()],
             )?;
-            tx.conn().execute(
-                "INSERT INTO auth_tokens (token_id, principal_id, created_by, label, key_id,
-                                          verifier_hmac, created_at_ms)
-                 VALUES (?1, ?2, ?3, 'x', 1, ?4, 1000)",
-                params![
-                    tok_exec.to_string(),
-                    blocked_exec.to_string(),
-                    operator.to_string(),
-                    tok_verifier
-                ],
-            )?;
-            tx.conn().execute(
-                "INSERT INTO executions (execution_id, invoke_kind, request_id, request_digest,
-                    caller_principal_id, caller_token_id, tool_id, tool_version, public_name,
-                    executor_kind, node_id, state, deadline_at_ms, created_at_ms,
-                    result_expires_at_ms, expires_at_ms)
-                 VALUES ('exec_1', 'tool_test', 'req_1', 'd', ?1, ?2, 'tool_1', 1, 't',
-                         'node', ?3, 'succeeded', 1000, 1000, 2000, 2000)",
-                params![
-                    blocked_exec.to_string(),
-                    tok_exec.to_string(),
-                    node.to_string()
-                ],
-            )?;
-            Ok::<_, crate::storage::WriteTxError<std::convert::Infallible>>(())
-        })
-        .await?;
-    for blocked in [blocked_acc, blocked_exec] {
-        let (status, err) = fixture
-            .call(
-                0,
-                Method::DELETE,
-                &format!("/v1/principals/{blocked}"),
-                None,
-            )
+        }
+        conn.execute(
+            "INSERT INTO accounts (account_id, slug, owner_principal_id, visibility, kind,
+                                   sealed_secret_blob, created_at_ms, updated_at_ms)
+             VALUES (?1, 'sample', ?2, 'private', 'secret_kv', X'01', 1000, 1000)",
+            params![account.to_string(), blocked_acc.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, session_epoch,
+                                created_at_ms, updated_at_ms)
+             VALUES (?1, 'managed', (SELECT history_id FROM hub_meta), 'h', 1, 1000, 1000)",
+            [node.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'tool', 'command', ?2, 1, 1000, 1000)",
+            params![tool.to_string(), operator.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                         created_at_ms, stage_expires_at_ms, definition_json)
+             VALUES (?1, 1, 'd', 's', 1000, 2000, '{}')",
+            [tool.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO executions (execution_id, invoke_kind, origin_history_id, request_id, request_digest,
+                caller_principal_id, owner_at_accept, caller_token_id, tool_id, tool_version, public_name,
+                executor_kind, node_id, node_session_epoch, state, deadline_at_ms, created_at_ms,
+                finished_at_ms, result_expires_at_ms, expires_at_ms)
+             VALUES (?1, 'tool_test', (SELECT history_id FROM hub_meta), ?2, 'd', ?3, ?4, ?5, ?6, 1, 't',
+                     'node', ?7, 1, 'succeeded', 1000, 1000, 1000, 2000, 2000)",
+            params![
+                execution.to_string(),
+                RequestId::new().to_string(),
+                blocked_exec.to_string(),
+                blocked_owner.to_string(),
+                TokenId::new_user_or_agent().to_string(),
+                tool.to_string(),
+                node.to_string(),
+            ],
+        )?;
+        Ok(())
+    }).await?;
+    for id in blocked {
+        let (status, err) = hub
+            .request_admin(Method::DELETE, &format!("/v1/principals/{id}"), None)
             .await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
-        assert_eq!(err["code"], "resource_in_use", "{blocked}");
+        assert_eq!(status, StatusCode::CONFLICT, "{id}");
+        assert_eq!(err["code"], "resource_in_use", "{id}");
     }
-    fixture
-        .state
-        .storage
-        .execute_work(0, |tx| {
-            tx.conn()
-                .execute("DELETE FROM accounts WHERE account_id = 'acc_1'", [])?;
-            tx.conn()
-                .execute("DELETE FROM executions WHERE execution_id = 'exec_1'", [])?;
-            Ok::<_, crate::storage::WriteTxError<std::convert::Infallible>>(())
-        })
+    let (_, status) = hub
+        .request_admin(Method::GET, "/v1/admin/status", None)
         .await?;
-    for unblocked in [blocked_acc, blocked_exec] {
-        let (status, _) = fixture
-            .call(
-                0,
-                Method::DELETE,
-                &format!("/v1/principals/{unblocked}"),
-                None,
-            )
+    assert_eq!(status["access_revision"], 0);
+    hub.write(move |conn| {
+        conn.execute(
+            "DELETE FROM accounts WHERE account_id = ?1",
+            [account.to_string()],
+        )?;
+        conn.execute(
+            "DELETE FROM executions WHERE execution_id = ?1",
+            [execution.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    for id in blocked {
+        let (status, _) = hub
+            .request_admin(Method::DELETE, &format!("/v1/principals/{id}"), None)
             .await?;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{unblocked}");
+        assert_eq!(status, StatusCode::NO_CONTENT, "{id}");
     }
-    fixture.stop().await
+    let (_, status) = hub
+        .request_admin(Method::GET, "/v1/admin/status", None)
+        .await?;
+    assert_eq!(status["access_revision"], 3);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn access_revision_tracks_real_changes_and_rolls_back_on_overflow() -> TestResult {
+    let hub = TestHub::start("revision", Config::default(), 1000).await?;
+    let path = "/v1/principals/worker";
+    let create = || {
+        hub.request_admin(
+            Method::PUT,
+            path,
+            Some(json!({
+                "kind": "agent", "managed_by_principal_id": hub.admin_id,
+                "owner_principal_id": hub.admin_id, "inherit_owner_bindings": true
+            })),
+        )
+    };
+    let (status, worker) = create().await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = worker["principal"]["principal_id"]
+        .as_str()
+        .ok_or("missing agent")?;
+    let (_, unchanged) = create().await?;
+    assert_eq!(unchanged["outcome"], "unchanged");
+    let status = || hub.request_admin(Method::GET, "/v1/admin/status", None);
+    assert_eq!(status().await?.1["access_revision"], 1);
+
+    for (action, expected) in [("disable", 2), ("enable", 3)] {
+        for _ in 0..2 {
+            let (response, _) = hub
+                .request_admin(Method::POST, &format!("/v1/principals/{id}/{action}"), None)
+                .await?;
+            assert_eq!(response, StatusCode::NO_CONTENT);
+            assert_eq!(status().await?.1["access_revision"], expected);
+        }
+    }
+    hub.write(|conn| {
+        conn.execute("UPDATE hub_meta SET access_revision = ?1", [i64::MAX])?;
+        Ok(())
+    })
+    .await?;
+    let mut watch = hub.state.storage.subscribe_revocations()?;
+    let (response, _) = hub
+        .request_admin(
+            Method::PUT,
+            path,
+            Some(json!({
+                "kind": "agent", "managed_by_principal_id": hub.admin_id,
+                "owner_principal_id": hub.admin_id, "inherit_owner_bindings": false
+            })),
+        )
+        .await?;
+    assert_eq!(response, StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, actual) = hub.request_admin(Method::GET, path, None).await?;
+    assert_eq!(actual["inherit_owner_bindings"], true);
+    assert_eq!(status().await?.1["access_revision"], i64::MAX);
+    assert!(watch.try_recv().is_err());
+    hub.shutdown().await;
+    Ok(())
 }

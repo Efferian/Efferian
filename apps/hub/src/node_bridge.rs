@@ -13,6 +13,7 @@ use efferian_protocol::{
     BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED, CancelReqPayload, ExecuteReqPayload,
     NodeId, ProblemDetails, error_codes,
 };
+use futures_util::future::BoxFuture;
 use http::{
     HeaderValue, StatusCode,
     header::{SEC_WEBSOCKET_VERSION, UPGRADE},
@@ -22,7 +23,6 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{ApiError, ApiResult, AppState, NodeCaller, RouteGroups};
-use crate::upstream_dispatch::DispatchFuture;
 use crate::vault::auth::VerifiedCredential;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -67,10 +67,18 @@ pub(crate) trait NodeDispatcher: Send + Sync {
     fn online_nodes_count(&self) -> usize;
     fn close_session(&self, node_id: NodeId, through_epoch: u64, reason: BridgeCloseReason);
 
+    #[allow(
+        dead_code,
+        reason = "dispatch is exercised directly until invocation opens"
+    )]
     fn ready_node(&self, _node_id: NodeId) -> Option<ReadyNode> {
         None
     }
 
+    #[allow(
+        dead_code,
+        reason = "dispatch is exercised directly until invocation opens"
+    )]
     fn try_send_execute(
         &self,
         _node_id: NodeId,
@@ -80,6 +88,10 @@ pub(crate) trait NodeDispatcher: Send + Sync {
         Err(NodeSendError::Closed)
     }
 
+    #[allow(
+        dead_code,
+        reason = "cancellation is exercised directly until invocation opens"
+    )]
     fn try_send_cancel(
         &self,
         _node_id: NodeId,
@@ -93,14 +105,14 @@ pub(crate) trait NodeDispatcher: Send + Sync {
         &self,
         _credential: VerifiedCredential<NodeId>,
         _upgrade: WebSocketUpgrade,
-    ) -> DispatchFuture<'_, ApiResult<Response>> {
+    ) -> BoxFuture<'_, ApiResult<Response>> {
         Box::pin(async { Err(ApiError::overloaded()) })
     }
 
     fn begin_shutdown(&self) {}
 
     /// A failed writer precludes waiting for receipt flush.
-    fn shutdown_graceful(&self, _writer_healthy: bool) -> DispatchFuture<'_, ()> {
+    fn shutdown_graceful(&self, _writer_healthy: bool) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 }
@@ -151,7 +163,7 @@ async fn connect(
     NodeCaller(credential): NodeCaller,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    if !state.execution.is_accepting() {
+    if !state.is_accepting() {
         return Err(ApiError::overloaded());
     }
     let upgrade = match upgrade {

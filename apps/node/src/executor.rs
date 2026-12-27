@@ -9,8 +9,8 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use efferian_platform::{FileLock, MonotonicClock, PrivateFs};
 use efferian_protocol::{
-    ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputDiscardedReason, ResolvedAction,
-    TerminalExecutionState, ValidationError, error_codes,
+    ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputLossReason, RequestKey,
+    ResolvedAction, TerminalExecutionState, ValidationError, error_codes,
 };
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -33,8 +33,23 @@ pub(crate) enum Stop {
     Revoked,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExecutionIdentity {
+    pub id: ExecutionId,
+    pub key: RequestKey,
+}
+
+impl From<&ExecuteReqPayload> for ExecutionIdentity {
+    fn from(request: &ExecuteReqPayload) -> Self {
+        Self {
+            id: request.execution_id,
+            key: request.request_key,
+        }
+    }
+}
+
 pub(crate) struct Prepared {
-    id: ExecutionId,
+    execution: ExecutionIdentity,
     operation: Operation,
     runtime: Duration,
     output_limit: usize,
@@ -79,7 +94,7 @@ impl Executor {
     }
 
     pub fn prepare(&self, request: ExecuteReqPayload) -> Result<Prepared, &'static str> {
-        let id = request.execution_id;
+        let execution = ExecutionIdentity::from(&request);
         let runtime = Duration::from_millis(request.runtime_ms);
         let output_limit = request.max_output_bytes as usize;
         let operation = match request.action {
@@ -90,7 +105,7 @@ impl Executor {
             _ => Operation::Process(Box::new(process::prepare(self, request)?)),
         };
         Ok(Prepared {
-            id,
+            execution,
             operation,
             runtime,
             output_limit,
@@ -121,7 +136,7 @@ impl Prepared {
             Operation::Process(process) => {
                 process::run(
                     *process,
-                    self.id,
+                    self.execution,
                     self.runtime,
                     self.output_limit,
                     stop,
@@ -133,7 +148,7 @@ impl Prepared {
                 http::run(
                     client,
                     *request,
-                    self.id,
+                    self.execution,
                     self.runtime,
                     self.output_limit,
                     stop,
@@ -147,13 +162,14 @@ impl Prepared {
 
 impl Completed {
     pub fn new(
-        id: ExecutionId,
+        execution: ExecutionIdentity,
         state: TerminalExecutionState,
         effect: bool,
         code: Option<&str>,
     ) -> Self {
         Self::from_metadata(ExecuteResPayload {
-            execution_id: id,
+            execution_id: execution.id,
+            request_key: execution.key,
             state,
             effect_may_have_occurred: effect,
             exit_code: None,
@@ -163,7 +179,7 @@ impl Completed {
             stdout_b64: None,
             stderr_b64: None,
             truncated: false,
-            output_discarded_reason: None,
+            loss_reason: None,
             finished_at_ms: now_ms(),
         })
     }
@@ -176,16 +192,21 @@ impl Completed {
         }
     }
 
-    pub fn failure(id: ExecutionId, code: &str, effect: bool) -> Self {
-        Self::new(id, TerminalExecutionState::Failed, effect, Some(code))
+    pub fn failure(execution: ExecutionIdentity, code: &str, effect: bool) -> Self {
+        Self::new(
+            execution,
+            TerminalExecutionState::Failed,
+            effect,
+            Some(code),
+        )
     }
 
-    fn stopped(id: ExecutionId, stop: Stop) -> Self {
+    fn stopped(execution: ExecutionIdentity, stop: Stop) -> Self {
         if stop == Stop::Cancel {
-            Self::new(id, TerminalExecutionState::Cancelled, true, None)
+            Self::new(execution, TerminalExecutionState::Cancelled, true, None)
         } else {
             Self::new(
-                id,
+                execution,
                 TerminalExecutionState::Unknown,
                 true,
                 Some(error_codes::NODE_SHUTTING_DOWN),
@@ -193,9 +214,9 @@ impl Completed {
         }
     }
 
-    fn timed_out(id: ExecutionId) -> Self {
+    fn timed_out(execution: ExecutionIdentity) -> Self {
         Self::new(
-            id,
+            execution,
             TerminalExecutionState::TimedOut,
             true,
             Some(error_codes::DEADLINE_EXCEEDED),
@@ -210,7 +231,7 @@ impl Completed {
         self.stdout = None;
         self.stderr = None;
         self.metadata.truncated = true;
-        self.metadata.output_discarded_reason = Some(OutputDiscardedReason::RamCap);
+        self.metadata.loss_reason = Some(OutputLossReason::RamCap);
     }
 
     pub fn payload(&self) -> ExecuteResPayload {
@@ -295,13 +316,26 @@ pub(crate) async fn deadline(start: efferian_platform::MonoInstant, runtime: Dur
 
 #[cfg(test)]
 impl Completed {
-    pub(crate) fn with_fixture_stdout(id: ExecutionId, len: usize) -> Self {
-        let mut result = Self::failure(id, error_codes::NODE_HTTP_REQUEST_FAILED, true);
+    pub(crate) fn with_fixture_stdout(id: ExecutionId, key: RequestKey, len: usize) -> Self {
+        let mut result = Self::failure(
+            ExecutionIdentity { id, key },
+            error_codes::NODE_HTTP_REQUEST_FAILED,
+            true,
+        );
         result.metadata.exit_code = Some(42);
         result.metadata.http_status = Some(503);
         if len > 0 {
             result.stdout = Some(Zeroizing::new(vec![b'x'; len].into_boxed_slice()));
         }
         result
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_key(history_id: efferian_protocol::HistoryId) -> RequestKey {
+    RequestKey {
+        origin_history_id: history_id,
+        caller_principal_id: efferian_protocol::PrincipalId::new_user(),
+        request_id: efferian_protocol::RequestId::new(),
     }
 }

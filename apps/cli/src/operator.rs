@@ -1,11 +1,7 @@
-mod accounts;
-mod catalog;
 mod identity;
 mod nodes;
 
-pub(crate) use accounts::AccountCommand;
-pub(crate) use catalog::{ProfileCommand, ToolCommand, UpstreamCommand};
-pub(crate) use identity::{GrantCommand, PrincipalCommand, TokenCommand};
+pub(crate) use identity::{PrincipalCommand, TokenCommand};
 pub(crate) use nodes::NodeCommand;
 
 use efferian_client::{AdminStatus, OwnIdentity};

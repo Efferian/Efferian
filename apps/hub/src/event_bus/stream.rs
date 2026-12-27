@@ -6,51 +6,50 @@ use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
-use efferian_authz::AuthContext;
-use efferian_protocol::{EventEnvelope, EventStreamFrame};
+use efferian_authz::{AuthContext, can_observe_event};
+use efferian_protocol::{EventCursor, EventStreamFrame};
+use futures_util::{Stream, StreamExt, stream::try_unfold};
 use hyper::body::{Body as HttpBody, Frame};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
-use super::{AuthorizedPage, CATCH_UP_LIMIT, EventKinds, EventReader, PageError};
+use super::{AuthorizedPage, CATCH_UP_LIMIT, EventReader, PageError};
 use crate::storage::{EventsPageRaw, EventsReadError, RevocationWatch, StorageClock, StoredEvent};
 
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(super) fn body(
-    reader: EventReader,
+    reader: Arc<EventReader>,
     shutdown: watch::Receiver<bool>,
-    kinds: EventKinds,
     revocations: RevocationWatch,
     events: broadcast::Receiver<Arc<StoredEvent>>,
-    after: i64,
     initial: AuthorizedPage,
 ) -> Body {
     let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let AuthorizedPage {
-        scope,
-        events: page,
-    } = initial;
-    let expiry = scope
+    let cursor = reader.cursor(&initial);
+    let context = Arc::new(initial.scope);
+    let expiry = context
         .token
         .expires_at_ms
         .map(|deadline| expiry_sleep(reader.clock.as_ref(), deadline));
+    let feed = Feed {
+        opening: Arc::clone(&context),
+        reader: Arc::clone(&reader),
+        events,
+        cursor,
+        page: Some(Page::new(initial.events.latest_seq, initial.events)),
+    };
     let stream = EventStream {
-        context: scope,
-        kinds,
+        context,
         revocations,
         shutdown,
         ping,
         expiry,
         clock: reader.clock.clone(),
-        feed: Feed {
-            reader,
-            events,
-            after,
-            page: Some(Page::new(page.latest_seq, page)),
-            pending: None,
-        },
+        // Keep the pending read and its event when a ping or an unrelated
+        // revocation wins the select. No connection is held between frames.
+        feed: Box::pin(try_unfold(feed, Feed::next)),
     };
     Body::new(NdjsonBody {
         next: Some(Box::pin(stream.next_frame())),
@@ -96,14 +95,13 @@ impl HttpBody for NdjsonBody {
 }
 
 struct EventStream {
-    context: AuthContext,
-    kinds: EventKinds,
+    context: Arc<AuthContext>,
     revocations: RevocationWatch,
     shutdown: watch::Receiver<bool>,
     clock: Arc<dyn StorageClock>,
     ping: Interval,
     expiry: Option<Pin<Box<Sleep>>>,
-    feed: Feed,
+    feed: Pin<Box<dyn Stream<Item = Result<EventStreamFrame, PageError>> + Send>>,
 }
 
 impl EventStream {
@@ -125,16 +123,15 @@ impl EventStream {
                     self.expiry = Some(expiry_sleep(self.clock.as_ref(), deadline));
                 }
                 _ = self.ping.tick() => break EventStreamFrame::Ping {},
-                item = self.feed.next(&self.context, &self.kinds) => match item {
-                    Ok(FeedItem::Event(event)) => break EventStreamFrame::Event { event },
-                    Ok(FeedItem::Skipped) => {}
+                item = self.feed.next() => match item? {
+                    Ok(frame) => break frame,
                     Err(PageError::Events(EventsReadError::ResyncRequired {
                         oldest_available_seq,
                         latest_seq,
                     })) => {
                         break EventStreamFrame::ResyncRequired { oldest_available_seq, latest_seq };
                     }
-                    Ok(FeedItem::Closed) | Err(_) => return None,
+                    Err(_) => return None,
                 }
             }
             tokio::task::consume_budget().await;
@@ -174,14 +171,12 @@ async fn poll_expiry(sleep: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
-type PageRead = Pin<Box<dyn Future<Output = Result<EventsPageRaw, PageError>> + Send>>;
-
 struct Feed {
-    reader: EventReader,
+    opening: Arc<AuthContext>,
+    reader: Arc<EventReader>,
     events: broadcast::Receiver<Arc<StoredEvent>>,
-    after: i64,
+    cursor: EventCursor,
     page: Option<Page>,
-    pending: Option<(Option<i64>, PageRead)>,
 }
 
 struct Page {
@@ -202,72 +197,74 @@ impl Page {
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Move the event into its frame without allocating."
-)]
-enum FeedItem {
-    Event(EventEnvelope),
-    Skipped,
-    Closed,
-}
-
 impl Feed {
-    async fn next(&mut self, ctx: &AuthContext, kinds: &EventKinds) -> Result<FeedItem, PageError> {
+    async fn next(mut self) -> Result<Option<(EventStreamFrame, Self)>, PageError> {
         loop {
-            if let Some((through, pending)) = &mut self.pending {
-                let page = pending.await?;
-                self.page = Some(Page::new(through.unwrap_or(page.latest_seq), page));
-                self.pending = None;
-            }
+            tokio::task::consume_budget().await;
             if let Some(page) = &mut self.page {
                 if let Some(event) = page.items.next() {
-                    return Ok(self.observe(&event, ctx, kinds));
+                    if let Some(frame) = self.observe(&event).await? {
+                        return Ok(Some((frame, self)));
+                    }
+                    continue;
                 }
                 let more = page.has_more.then_some(page.through);
-                self.after = page.scanned_through;
+                self.cursor.seq = page.scanned_through;
                 self.page = None;
                 if let Some(through) = more {
-                    self.read_page(Some(through), kinds);
+                    self.read_page(Some(through)).await?;
                     continue;
                 }
             }
 
             match self.events.recv().await {
-                Ok(event) => return Ok(self.observe(&event, ctx, kinds)),
-                Err(broadcast::error::RecvError::Lagged(_)) => self.read_page(None, kinds),
-                Err(broadcast::error::RecvError::Closed) => return Ok(FeedItem::Closed),
+                Ok(event) => {
+                    if let Some(frame) = self.observe(&event).await? {
+                        return Ok(Some((frame, self)));
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => self.read_page(None).await?,
+                Err(broadcast::error::RecvError::Closed) => return Ok(None),
             }
         }
     }
 
-    fn read_page(&mut self, through: Option<i64>, kinds: &EventKinds) {
-        // Preserve this read across selections of a ping or irrelevant revocation.
-        let after = self.after;
-        let reader = self.reader.clone();
-        let kinds = kinds.clone();
-        self.pending = Some((
-            through,
-            Box::pin(async move {
-                reader
-                    .read(after, through, CATCH_UP_LIMIT, false, &kinds)
-                    .await
-                    .map(|page| page.events)
-            }),
-        ));
+    async fn read_page(&mut self, through: Option<i64>) -> Result<(), PageError> {
+        let page = self
+            .reader
+            .read(Some(self.cursor.clone()), through, CATCH_UP_LIMIT)
+            .await?
+            .events;
+        self.page = Some(Page::new(through.unwrap_or(page.latest_seq), page));
+        Ok(())
     }
 
-    fn observe(&mut self, event: &StoredEvent, ctx: &AuthContext, kinds: &EventKinds) -> FeedItem {
-        if event.envelope.seq <= self.after {
-            return FeedItem::Skipped;
+    async fn observe(
+        &mut self,
+        event: &StoredEvent,
+    ) -> Result<Option<EventStreamFrame>, PageError> {
+        if event.envelope.history_id != self.cursor.history_id
+            || event.envelope.source_id != self.cursor.hub_id
+            || event.envelope.seq <= self.cursor.seq
+        {
+            return Ok(None);
         }
-        self.after = event.envelope.seq;
-        // SQLite pages already passed their fresh snapshot's authorization.
-        // The opening scope also applies here so a grant cannot widen the stream.
-        if kinds.permits(ctx, event) {
-            FeedItem::Event(event.envelope.clone())
-        } else {
-            FeedItem::Skipped
+        self.cursor.seq = event.envelope.seq;
+        // A grant cannot widen an open stream. A buffered or live event still
+        // needs fresh authorization after backpressure, even without a signal.
+        if !self.reader.includes(event.auth.kind)
+            || !can_observe_event(&self.opening, &event.auth)
+            || !self.reader.can_still_observe(event.auth).await?
+        {
+            return Ok(None);
         }
+        let next_cursor = self
+            .cursor
+            .encode()
+            .map_err(|_| EventsReadError::InvalidCursor)?;
+        Ok(Some(EventStreamFrame::Event {
+            event: event.envelope.clone(),
+            next_cursor,
+        }))
     }
 }

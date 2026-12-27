@@ -1,6 +1,6 @@
 use std::fmt;
 
-use efferian_protocol::ProblemDetails;
+use efferian_protocol::{ProblemDetails, error_codes};
 use reqwest::StatusCode;
 
 /// Errors from local validation, transport, or the Hub.
@@ -17,6 +17,19 @@ pub enum ClientError {
     InvalidCredential,
     #[error("this operation requires an API token")]
     MissingApiToken,
+    #[error("this operation requires both a Hub ID and a history ID")]
+    MissingHistoryPin,
+    #[error("incompatible Hub contract (expected {expected}, found {version})",
+        version = .found.map_or_else(|| "no version".to_owned(), |v| v.to_string()))]
+    IncompatibleContract { expected: u32, found: Option<u32> },
+    #[error("the Hub ID does not match the pinned identity")]
+    HubIdentityMismatch,
+    #[error("the Hub history does not match the pinned history")]
+    HistoryChanged,
+    #[error("the enrollment response does not match the expected node")]
+    EnrollmentTargetMismatch,
+    #[error("the Hub returned an invalid cursor")]
+    InvalidCursor,
     #[error("invalid Hub API path segment")]
     InvalidPathSegment,
     #[error("invalid CA certificate bundle")]
@@ -58,6 +71,13 @@ impl ClientError {
     /// Access the original code through [Self::problem].
     pub fn diagnostic_code(&self) -> Option<&str> {
         self.problem().and_then(diagnostic_code)
+    }
+
+    /// Distinguish an incompatible API contract from a rejected WebSocket handshake.
+    pub fn is_incompatible_contract(&self) -> bool {
+        matches!(self, Self::IncompatibleContract { .. })
+            || matches!(self, Self::Problem { status, problem }
+                if *status == StatusCode::UPGRADE_REQUIRED && problem.code == error_codes::INCOMPATIBLE_CONTRACT)
     }
 
     pub fn status(&self) -> Option<StatusCode> {

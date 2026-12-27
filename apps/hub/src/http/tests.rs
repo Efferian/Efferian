@@ -3,14 +3,12 @@
 use std::{
     convert::Infallible,
     fs,
-    future::Future,
     path::PathBuf,
-    pin::Pin,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
 
@@ -19,11 +17,12 @@ use axum::{
     body::Body,
     extract::Request,
     response::{IntoResponse, Response},
-    routing::{any_service, get, post},
+    routing::{get, post},
 };
 use bytes::Bytes;
 use efferian_protocol::{
-    EnrollmentId, GrantId, HubId, NodeId, PrincipalId, PrincipalKind, ProblemDetails, TokenId,
+    API_CONTRACT_VERSION, EnrollmentId, GrantId, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID,
+    HEADER_HUB_ID, HubId, NodeId, PrincipalId, PrincipalKind, ProblemDetails, TokenId,
 };
 use futures_util::StreamExt;
 use http::{
@@ -34,7 +33,6 @@ use http::{
     },
 };
 use http_body_util::BodyExt;
-use hyper::body::Body as _;
 use rusqlite::params;
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -52,12 +50,15 @@ use crate::{
     vault::VaultKeys,
 };
 
-const HUB: HeaderName = HeaderName::from_static("x-efferian-hub");
+const HUB: HeaderName = HeaderName::from_static(HEADER_HUB_ID);
+const HISTORY: HeaderName = HeaderName::from_static(HEADER_HISTORY_ID);
+const CONTRACT: HeaderName = HeaderName::from_static(HEADER_CONTRACT_VERSION);
 
 struct Fixture {
     state: AppState,
     runtime: StorageRuntime,
     dir: DbDir,
+    admin_id: PrincipalId,
     api: HeaderValue,
     enrollment: HeaderValue,
     node: HeaderValue,
@@ -73,6 +74,10 @@ impl Drop for DbDir {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_mode(HubMode::Live)
+    }
+
+    fn with_mode(mode: HubMode) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let hub_id = HubId::new();
         let dir = DbDir(std::env::temp_dir().join(format!("efferian-http-{hub_id}")));
@@ -87,7 +92,9 @@ impl Fixture {
         let storage_config = config.storage_config();
         let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new().unwrap());
         let keys = VaultKeys::derive(Zeroizing::new([42; 32])).unwrap();
-        let identity = keys.new_hub_identity(hub_id);
+        let mut identity = keys.new_hub_identity(hub_id);
+        identity.mode = mode;
+        let history = identity.history_id.to_string();
         let expected = keys.expected_hub_identity();
         let vault = Arc::new(keys.bind_hub(hub_id));
         let admin = PrincipalId::new_for_kind(PrincipalKind::Admin);
@@ -106,8 +113,8 @@ impl Fixture {
                 params![admin.to_string(), now],
             )?;
             tx.execute(
-                "INSERT INTO grants(grant_id, principal_id, scope_kind, capability, created_by, created_at_ms)
-                 VALUES (?1, ?2, 'global', 'admin', ?2, ?3)",
+                "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, 'admin', ?2, ?3)",
                 params![GrantId::new().to_string(), admin.to_string(), now],
             )?;
             tx.execute(
@@ -116,35 +123,27 @@ impl Fixture {
                 params![token.to_string(), admin.to_string(), api.verifier.as_str(), now],
             )?;
             tx.execute(
-                "INSERT INTO node_enrollments(enrollment_id, verifier_hmac, target_node_name, created_by, expires_at_ms, created_at_ms)
-                 VALUES (?1, ?2, 'fresh', ?3, ?4, ?5)",
-                params![enrollment_id.to_string(), enrollment.verifier.as_str(), admin.to_string(), now + 60_000, now],
+                "INSERT INTO node_enrollments(enrollment_id, verifier_hmac, target_node_name, created_by, expires_at_ms, created_at_ms, history_id)
+                 VALUES (?1, ?2, 'fresh', ?3, ?4, ?5, ?6)",
+                params![enrollment_id.to_string(), enrollment.verifier.as_str(), admin.to_string(), now + 60_000, now, history],
             )?;
             tx.execute(
-                "INSERT INTO nodes(node_id, name, credential_hmac, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'active', ?2, ?3, ?3)",
-                params![node_id.to_string(), node.verifier.as_str(), now],
+                "INSERT INTO nodes(node_id, name, credential_hmac, created_at_ms, updated_at_ms, history_id)
+                 VALUES (?1, 'active', ?2, ?3, ?3, ?4)",
+                params![node_id.to_string(), node.verifier.as_str(), now, history],
             )?;
             Ok::<_, StorageError>(())
-        }).unwrap();
+        }, || Ok(())).unwrap();
         let opened = open_existing(
             lock,
-            OpenMode::ServeAutoMigrate,
+            OpenMode::Serve,
             expected,
             &storage_config,
             Arc::clone(&clock),
         )
         .unwrap();
-        let (storage, runtime) = opened.migrate_and_start_runtime().unwrap();
-        let egress = EgressClient::new(config.egress_policy().unwrap()).unwrap();
-        let state = AppState::new(
-            storage,
-            vault,
-            clock,
-            config,
-            Arc::new(OfflineNodeBridge),
-            egress,
-        );
+        let (storage, runtime) = opened.start_runtime().unwrap();
+        let state = AppState::new(storage, vault, clock, config, Arc::new(OfflineNodeBridge));
         let bearer = |secret: efferian_protocol::SecretString| {
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {}", secret.expose_secret())).unwrap();
@@ -155,6 +154,7 @@ impl Fixture {
             state,
             runtime,
             dir,
+            admin_id: admin,
             api: bearer(api.secret),
             enrollment: bearer(enrollment.secret),
             node: bearer(node.secret),
@@ -250,35 +250,6 @@ async fn checked_parameters(
     format!("{name}: {}", query.mode)
 }
 
-#[derive(Clone)]
-struct FakeMcp;
-
-impl Service<Request> for FakeMcp {
-    type Response = Response;
-    type Error = Infallible;
-    type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request) -> Self::Future {
-        Box::pin(async move {
-            assert!(request.extensions().get::<ApiCaller>().is_some());
-            if request.method() == Method::POST {
-                assert_eq!(request.body().size_hint().exact(), Some(MCP_LIMIT as u64));
-                Ok(StatusCode::NO_CONTENT.into_response())
-            } else {
-                Ok((
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    [(ALLOW, HeaderValue::from_static("POST"))],
-                )
-                    .into_response())
-            }
-        })
-    }
-}
-
 fn routes_for_tests(gate: Arc<Gate>) -> RouteGroups {
     RouteGroups {
         application: OpenApiRouter::default()
@@ -290,22 +261,32 @@ fn routes_for_tests(gate: Arc<Gate>) -> RouteGroups {
         enrollment_exchange: OpenApiRouter::default()
             .route("/v1/enrollment/exchange", post(enrollment_json)),
         node_handshake: OpenApiRouter::default().route("/v1/bridge/connect", get(node_only)),
-        mcp: OpenApiRouter::default().route("/mcp/{slug}", any_service(FakeMcp)),
         ..RouteGroups::default()
     }
 }
 
-fn request(method: Method, path: &str, bearer: Option<&HeaderValue>, body: Body) -> Request {
-    let mut request = http::Request::builder()
-        .method(method)
-        .uri(path)
-        .header(HOST, "localhost:8101")
-        .body(body)
-        .unwrap();
-    if let Some(bearer) = bearer {
-        request.headers_mut().insert(AUTHORIZATION, bearer.clone());
+impl Fixture {
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: Option<&HeaderValue>,
+        body: Body,
+    ) -> Request {
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "localhost:8101")
+            .header(CONTRACT, API_CONTRACT_VERSION)
+            .header(HUB, self.state.storage.hub_id().to_string())
+            .header(HISTORY, self.state.storage.history_id().to_string())
+            .body(body)
+            .unwrap();
+        if let Some(bearer) = bearer {
+            request.headers_mut().insert(AUTHORIZATION, bearer.clone());
+        }
+        request
     }
-    request
 }
 
 async fn send(mut router: Router, request: Request) -> Response {
@@ -381,7 +362,7 @@ async fn headers_are_checked_before_credentials_with_health_exception() {
             StatusCode::BAD_REQUEST,
         ),
     ] {
-        let mut req = request(Method::GET, path, None, Body::empty());
+        let mut req = fixture.request(Method::GET, path, None, Body::empty());
         req.headers_mut().insert(HOST, value(host));
         let response = send(router.clone(), req).await;
         assert_eq!(response.status(), status, "{path} with {host}");
@@ -396,7 +377,7 @@ async fn headers_are_checked_before_credentials_with_health_exception() {
         ("null", StatusCode::FORBIDDEN),
         ("https://attacker.example", StatusCode::FORBIDDEN),
     ] {
-        let mut req = request(Method::GET, "/v1/health", None, Body::empty());
+        let mut req = fixture.request(Method::GET, "/v1/health", None, Body::empty());
         req.headers_mut().insert(ORIGIN, value(origin));
         assert_eq!(send(router.clone(), req).await.status(), status, "{origin}");
     }
@@ -405,7 +386,7 @@ async fn headers_are_checked_before_credentials_with_health_exception() {
         (ORIGIN, "https://console.example".to_owned()),
         (HUB, fixture.state.storage.hub_id().to_string()),
     ] {
-        let mut req = request(Method::GET, "/v1/health", None, Body::empty());
+        let mut req = fixture.request(Method::GET, "/v1/health", None, Body::empty());
         req.headers_mut().insert(name.clone(), value(&item));
         req.headers_mut().append(name, value(&item));
         problem(
@@ -416,7 +397,7 @@ async fn headers_are_checked_before_credentials_with_health_exception() {
         .await;
     }
     let (polls, body) = counted_body();
-    let mut req = request(Method::POST, "/v1/test/json", None, body);
+    let mut req = fixture.request(Method::POST, "/v1/test/json", None, body);
     req.headers_mut()
         .insert(HUB, value(&HubId::new().to_string()));
     problem(
@@ -426,7 +407,7 @@ async fn headers_are_checked_before_credentials_with_health_exception() {
     )
     .await;
     assert_eq!(polls.load(Ordering::Relaxed), 0);
-    let mut req = request(Method::GET, "/v1/health", None, Body::empty());
+    let mut req = fixture.request(Method::GET, "/v1/health", None, Body::empty());
     req.headers_mut().insert(HUB, value("malformed id"));
     problem(
         send(router, req).await,
@@ -444,7 +425,7 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
     let router = fixture.router(Arc::clone(&gate));
     let in_progress = tokio::spawn(send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/hold",
             Some(&fixture.api),
@@ -458,7 +439,7 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
         let (polls, body) = counted_body();
         let response = send(
             router.clone(),
-            request(Method::POST, "/v1/test/json", bad, body),
+            fixture.request(Method::POST, "/v1/test/json", bad, body),
         )
         .await;
         problem(response, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED).await;
@@ -467,7 +448,7 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
     let (polls, body) = counted_body();
     let response = send(
         router.clone(),
-        request(Method::POST, "/v1/test/json", Some(&fixture.api), body),
+        fixture.request(Method::POST, "/v1/test/json", Some(&fixture.api), body),
     )
     .await;
     assert!(
@@ -479,7 +460,7 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
 
     let res = send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/control",
             Some(&fixture.api),
@@ -490,13 +471,13 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let res = send(
         router.clone(),
-        request(Method::GET, "/v1/info", None, Body::empty()),
+        fixture.request(Method::GET, "/v1/info", None, Body::empty()),
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     let res = send(
         router.clone(),
-        request(
+        fixture.request(
             Method::GET,
             "/v1/bridge/connect",
             Some(&fixture.node),
@@ -507,7 +488,7 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     gate.release.notify_one();
     assert_eq!(in_progress.await.unwrap().status(), StatusCode::NO_CONTENT);
-    let mut req = request(
+    let mut req = fixture.request(
         Method::POST,
         "/v1/enrollment/exchange",
         Some(&fixture.enrollment),
@@ -528,13 +509,13 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
         let (polls, body) = counted_body();
         let res = send(
             router.clone(),
-            request(method, path, Some(credential), body),
+            fixture.request(method, path, Some(credential), body),
         )
         .await;
         problem(res, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED).await;
         assert_eq!(polls.load(Ordering::Relaxed), 0);
     }
-    let mut dup = request(
+    let mut dup = fixture.request(
         Method::POST,
         "/v1/test/json",
         Some(&fixture.api),
@@ -554,21 +535,33 @@ async fn credentials_and_admission_are_separate_from_body_and_control_routes() {
 async fn malformed_credentials_do_not_need_a_database_reader() {
     let fixture = Fixture::new();
     let router = fixture.router(Arc::new(Gate::default()));
-    let api = fixture.api.clone();
+    let malformed = [
+        fixture.request(Method::POST, "/v1/test/json", None, Body::empty()),
+        fixture.request(
+            Method::POST,
+            "/v1/enrollment/exchange",
+            Some(&fixture.api),
+            Body::empty(),
+        ),
+        fixture.request(
+            Method::GET,
+            "/v1/bridge/connect",
+            Some(&fixture.api),
+            Body::empty(),
+        ),
+    ];
+    let valid = fixture.request(
+        Method::POST,
+        "/v1/test/json",
+        Some(&fixture.api),
+        Body::empty(),
+    );
     fixture.finish().await;
-    for (method, path, bearer) in [
-        (Method::POST, "/v1/test/json", None),
-        (Method::POST, "/v1/enrollment/exchange", Some(&api)),
-        (Method::GET, "/v1/bridge/connect", Some(&api)),
-    ] {
-        let response = send(router.clone(), request(method, path, bearer, Body::empty())).await;
+    for req in malformed {
+        let response = send(router.clone(), req).await;
         problem(response, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED).await;
     }
-    let response = send(
-        router,
-        request(Method::POST, "/v1/test/json", Some(&api), Body::empty()),
-    )
-    .await;
+    let response = send(router, valid).await;
     problem(response, StatusCode::SERVICE_UNAVAILABLE, code::OVERLOADED).await;
 }
 
@@ -587,7 +580,7 @@ async fn canceled_http_request_keeps_pre_auth_slot_until_sqlite_finishes() {
     let router = assemble(state, 8101, routes_for_tests(Arc::new(Gate::default()))).unwrap();
     let authenticating = tokio::spawn(send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/json",
             Some(&fixture.api),
@@ -603,15 +596,15 @@ async fn canceled_http_request_keeps_pre_auth_slot_until_sqlite_finishes() {
     let (polls, body) = counted_body();
     let protected = send(
         router.clone(),
-        request(Method::POST, "/v1/test/json", Some(&fixture.api), body),
+        fixture.request(Method::POST, "/v1/test/json", Some(&fixture.api), body),
     )
     .await;
     let public = send(
         router.clone(),
-        request(Method::GET, "/v1/health", None, Body::empty()),
+        fixture.request(Method::GET, "/v1/health", None, Body::empty()),
     )
     .await;
-    let mut mismatched = request(
+    let mut mismatched = fixture.request(
         Method::POST,
         "/v1/test/control",
         Some(&fixture.api),
@@ -636,7 +629,7 @@ async fn canceled_http_request_keeps_pre_auth_slot_until_sqlite_finishes() {
 }
 
 #[tokio::test]
-async fn exact_body_limits_cover_known_lengths_streams_and_mcp() {
+async fn exact_body_limits_cover_known_lengths_and_streams() {
     let fixture = Fixture::new();
     let router = fixture.router(Arc::new(Gate::default()));
     for (path, limit, bearer) in [
@@ -647,11 +640,11 @@ async fn exact_body_limits_cover_known_lengths_streams_and_mcp() {
             ENROLLMENT_LIMIT,
             &fixture.enrollment,
         ),
-        ("/mcp/profile", MCP_LIMIT, &fixture.api),
     ] {
         for chunked in [false, true] {
             for size in [limit, limit + 1] {
-                let mut req = request(Method::POST, path, Some(bearer), json_body(size, chunked));
+                let mut req =
+                    fixture.request(Method::POST, path, Some(bearer), json_body(size, chunked));
                 req.headers_mut()
                     .insert(CONTENT_TYPE, value("application/json"));
                 if chunked {
@@ -662,9 +655,6 @@ async fn exact_body_limits_cover_known_lengths_streams_and_mcp() {
                         .insert(CONTENT_LENGTH, value(&size.to_string()));
                 }
                 let response = send(router.clone(), req).await;
-                if path.starts_with("/mcp/") {
-                    assert_eq!(response.headers()["x-accel-buffering"], "no");
-                }
                 if size <= limit {
                     assert_eq!(
                         response.status(),
@@ -682,17 +672,6 @@ async fn exact_body_limits_cover_known_lengths_streams_and_mcp() {
             }
         }
     }
-    for method in [Method::GET, Method::DELETE] {
-        let (polls, body) = counted_body();
-        let response = send(
-            router.clone(),
-            request(method, "/mcp/profile", Some(&fixture.api), body),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(response.headers()[ALLOW], "POST");
-        assert_eq!(polls.load(Ordering::Relaxed), 0);
-    }
     fixture.finish().await;
 }
 
@@ -703,7 +682,8 @@ async fn bodyless_mutations_fail_on_first_byte_and_timeouts_become_problems() {
     for method in [Method::POST, Method::DELETE] {
         for length in [1, API_LIMIT + 1] {
             let (polls, body) = counted_body();
-            let mut req = request(method.clone(), "/v1/test/control", Some(&fixture.api), body);
+            let mut req =
+                fixture.request(method.clone(), "/v1/test/control", Some(&fixture.api), body);
             req.headers_mut()
                 .insert(CONTENT_LENGTH, value(&length.to_string()));
             let res = send(router.clone(), req).await;
@@ -718,7 +698,7 @@ async fn bodyless_mutations_fail_on_first_byte_and_timeouts_become_problems() {
             futures_util::stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"x")) })
                 .chain(futures_util::stream::pending()),
         );
-        let mut req = request(method.clone(), "/v1/test/control", Some(&fixture.api), body);
+        let mut req = fixture.request(method.clone(), "/v1/test/control", Some(&fixture.api), body);
         req.headers_mut()
             .insert(TRANSFER_ENCODING, value("chunked"));
         let response = tokio::time::timeout(Duration::from_secs(5), send(router.clone(), req))
@@ -727,7 +707,7 @@ async fn bodyless_mutations_fail_on_first_byte_and_timeouts_become_problems() {
         problem(response, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
 
         let (polls, body) = counted_body();
-        let mut req = request(method, "/v1/test/control", Some(&fixture.api), body);
+        let mut req = fixture.request(method, "/v1/test/control", Some(&fixture.api), body);
         req.headers_mut()
             .insert(TRANSFER_ENCODING, value("chunked"));
         assert_eq!(
@@ -737,11 +717,11 @@ async fn bodyless_mutations_fail_on_first_byte_and_timeouts_become_problems() {
         assert_eq!(polls.load(Ordering::Relaxed), 1);
     }
 
-    for path in ["/v1/test/control", "/v1/test/json", "/mcp/profile"] {
+    for path in ["/v1/test/control", "/v1/test/json"] {
         let body = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
             ReadIdleTimeout,
         )]));
-        let mut req = request(Method::POST, path, Some(&fixture.api), body);
+        let mut req = fixture.request(Method::POST, path, Some(&fixture.api), body);
         req.headers_mut()
             .insert(CONTENT_TYPE, value("application/json"));
         let response = send(router.clone(), req).await;
@@ -756,7 +736,7 @@ async fn extractor_failures_and_routing_errors_are_stable_wire_problems() {
     let fixture = Fixture::new();
     let router = fixture.router(Arc::new(Gate::default()));
     for body in ["{", "{\"unknown\":true}"] {
-        let mut req = request(
+        let mut req = fixture.request(
             Method::POST,
             "/v1/test/json",
             Some(&fixture.api),
@@ -771,7 +751,7 @@ async fn extractor_failures_and_routing_errors_are_stable_wire_problems() {
         )
         .await;
     }
-    let req = request(
+    let req = fixture.request(
         Method::POST,
         "/v1/test/json",
         Some(&fixture.api),
@@ -787,7 +767,7 @@ async fn extractor_failures_and_routing_errors_are_stable_wire_problems() {
         "/v1/test/params/invalid?mode=default",
         "/v1/test/params/1?unknown=value",
     ] {
-        let req = request(Method::GET, path, Some(&fixture.api), Body::empty());
+        let req = fixture.request(Method::GET, path, Some(&fixture.api), Body::empty());
         problem(
             send(router.clone(), req).await,
             StatusCode::BAD_REQUEST,
@@ -797,7 +777,7 @@ async fn extractor_failures_and_routing_errors_are_stable_wire_problems() {
     }
     let res = send(
         router.clone(),
-        request(Method::PUT, "/v1/test/control", None, Body::empty()),
+        fixture.request(Method::PUT, "/v1/test/control", None, Body::empty()),
     )
     .await;
     let allow = res.headers()[ALLOW].to_str().unwrap();
@@ -812,7 +792,7 @@ async fn extractor_failures_and_routing_errors_are_stable_wire_problems() {
 
     let res = send(
         router,
-        request(Method::GET, "/v1/events/stream", None, Body::empty()),
+        fixture.request(Method::GET, "/v1/events/stream", None, Body::empty()),
     )
     .await;
     assert_eq!(res.headers()["x-accel-buffering"], "no");
@@ -826,7 +806,7 @@ async fn openapi_matches_input_and_boundary_response_contracts() {
     let hub = router(fixture.state.clone(), 8101).unwrap();
     let response = send(
         hub,
-        request(Method::GET, "/v1/openapi.json", None, Body::empty()),
+        fixture.request(Method::GET, "/v1/openapi.json", None, Body::empty()),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -912,7 +892,7 @@ async fn openapi_matches_input_and_boundary_response_contracts() {
 async fn openapi_bytes_are_a_per_router_artifact_with_weak_etag_matching() {
     let fixture = Fixture::new();
     let router = router(fixture.state.clone(), 8101).unwrap();
-    let make = || request(Method::GET, "/v1/openapi.json", None, Body::empty());
+    let make = || fixture.request(Method::GET, "/v1/openapi.json", None, Body::empty());
     let res = send(router.clone(), make()).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
@@ -1006,7 +986,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     // Application streaming response holds its permit until body completes/drops.
     let app_res = send(
         router.clone(),
-        request(
+        fixture.request(
             Method::GET,
             "/v1/test/stream",
             Some(&fixture.api),
@@ -1018,7 +998,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::GET,
                 "/v1/test/ok",
                 Some(&fixture.api),
@@ -1038,7 +1018,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     assert_eq!(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::GET,
                 "/v1/test/ok",
                 Some(&fixture.api),
@@ -1053,7 +1033,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     // Control streaming response holds its permit until dropped.
     let ctl_res = send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/ctl-stream",
             Some(&fixture.api),
@@ -1065,7 +1045,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/ctl-ok",
                 Some(&fixture.api),
@@ -1081,7 +1061,7 @@ async fn streaming_response_holds_lane_permits_until_body_finishes_or_drops() {
     assert_eq!(
         send(
             router,
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/ctl-ok",
                 Some(&fixture.api),
@@ -1173,7 +1153,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
 
     let held = tokio::spawn(send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/hold",
             Some(&fixture.api),
@@ -1187,7 +1167,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::GET,
                 "/v1/test/ok",
                 Some(&fixture.api),
@@ -1202,7 +1182,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     assert_eq!(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::GET,
                 "/v1/test/ok",
                 Some(&second_bearer),
@@ -1222,7 +1202,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     for _ in 0..4 {
         exchanges.push(tokio::spawn(send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/enrollment/exchange",
                 Some(&fixture.enrollment),
@@ -1236,7 +1216,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/enrollment/exchange",
                 Some(&fixture.enrollment),
@@ -1251,7 +1231,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     assert_eq!(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::GET,
                 "/v1/test/ok",
                 Some(&second_bearer),
@@ -1306,7 +1286,7 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
         Duration::from_secs(2),
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/control",
                 Some(&fixture.api),
@@ -1328,23 +1308,6 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
 
 #[tokio::test]
 async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
-    use efferian_authz::AuthzError;
-    use efferian_protocol::AccountNotBoundReason;
-
-    let err_res = ApiError::from(AuthzError::AccountNotBound {
-        reason: AccountNotBoundReason::MissingBinding,
-    })
-    .into_response();
-    assert_eq!(err_res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(err_res.headers()[CONTENT_TYPE], "application/problem+json");
-    let err_bytes = err_res.into_body().collect().await.unwrap().to_bytes();
-    let problem: ProblemDetails = serde_json::from_slice(&err_bytes).unwrap();
-    assert_eq!(problem.code, code::ACCOUNT_NOT_BOUND);
-    assert_eq!(
-        problem.extensions.get("reason"),
-        Some(&serde_json::json!("missing_binding"))
-    );
-
     let doc_value: serde_json::Value = serde_json::to_value(openapi_doc()).unwrap();
     for (path, path_item) in doc_value["paths"].as_object().unwrap() {
         for method in ["get", "post", "put", "delete", "patch"] {
@@ -1372,14 +1335,6 @@ async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
     }
     let schemas = &doc_value["components"]["schemas"];
     assert_eq!(
-        schemas["MintToken"]["properties"]["allowed_profiles"]["maxItems"].as_u64(),
-        Some(256)
-    );
-    assert_eq!(
-        schemas["MintToken"]["properties"]["allowed_nodes"]["maxItems"].as_u64(),
-        Some(256)
-    );
-    assert_eq!(
         schemas["PrincipalPut"]["properties"]["allowed_node_tags"]["maxItems"].as_u64(),
         Some(64)
     );
@@ -1396,10 +1351,14 @@ async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
         ("/v1/info", None),
         ("/v1/admin/status", Some(&fixture.api)),
         ("/v1/me", Some(&fixture.api)),
+        ("/v1/nodes", Some(&fixture.api)),
+        ("/v1/principals", Some(&fixture.api)),
+        ("/v1/tokens", Some(&fixture.api)),
+        ("/v1/events", Some(&fixture.api)),
     ] {
         let res = send(
             hub.clone(),
-            request(Method::GET, path, bearer, Body::empty()),
+            fixture.request(Method::GET, path, bearer, Body::empty()),
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK, "{path}");
@@ -1481,7 +1440,7 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     // Member 1 occupies its 1 per-principal control slot; a second call from Member 1 is rejected.
     let held_a = tokio::spawn(send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/ctl-a",
             Some(&member_bearers[0]),
@@ -1494,7 +1453,7 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/ctl-ok",
                 Some(&member_bearers[0]),
@@ -1511,7 +1470,7 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     // while Admin still passes through its reserved control capacity.
     let held_b = tokio::spawn(send(
         router.clone(),
-        request(
+        fixture.request(
             Method::POST,
             "/v1/test/ctl-b",
             Some(&member_bearers[1]),
@@ -1524,7 +1483,7 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     problem(
         send(
             router.clone(),
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/ctl-ok",
                 Some(&member_bearers[2]),
@@ -1539,7 +1498,7 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     assert_eq!(
         send(
             router,
-            request(
+            fixture.request(
                 Method::POST,
                 "/v1/test/ctl-ok",
                 Some(&fixture.api),
@@ -1558,213 +1517,4 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     fixture.finish().await;
 }
 
-#[tokio::test]
-async fn openapi_live_responses_match_schemas_for_catalog_execution_and_events() {
-    use crate::test_support::TestHub;
-
-    let now = efferian_protocol::RequestId::new().timestamp_ms();
-    let hub = TestHub::start("openapi-live-surface", Config::default(), now)
-        .await
-        .unwrap();
-    let doc_value: serde_json::Value = serde_json::to_value(openapi_doc()).unwrap();
-    let validate = |schema_ref: &str, body: &serde_json::Value| {
-        let validator = jsonschema::validator_for(&serde_json::json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$ref": schema_ref,
-            "components": doc_value["components"],
-        }))
-        .unwrap();
-        assert!(validator.is_valid(body), "body failed {schema_ref}: {body}");
-    };
-
-    // Seed upstream, account, binding, node, tool, profile, edition, and an execution.
-    let node_id = NodeId::new();
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO nodes(node_id, name, credential_hmac, created_at_ms, updated_at_ms)
-             VALUES (?1, 'schema-node', 'fixture-hmac', ?2, ?2)",
-            params![node_id.to_string(), now],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-    let (s, upstream) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/upstreams/up",
-            Some(serde_json::json!({"url": "https://example.com/mcp"})),
-        )
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{upstream}");
-    let upstream_id = upstream["upstream"]["upstream_id"].clone();
-    let (s, acct) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/accounts/cred",
-            Some(serde_json::json!({
-                "upstream_id": upstream_id,
-                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "tok"}}
-            })),
-        )
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{acct}");
-    let (s, bind) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/account-bindings/me/up",
-            Some(serde_json::json!({"account_slug": "cred"})),
-        )
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{bind}");
-    let (s, tool) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/tools/cmd",
-            Some(serde_json::json!({
-                "description": "Schema check tool",
-                "input_schema": {"type": "object"},
-                "spec": {
-                    "kind": "command", "program": "/bin/echo", "cwd": "/", "args": [], "env": {},
-                    "target_selector": {"kind": "fixed", "node_ids": [node_id]},
-                    "runtime_ms": 5000, "max_output_bytes": 1024
-                }
-            })),
-        )
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{tool}");
-    let (s, prof) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/profiles/prof",
-            Some(serde_json::json!({
-                "discovery_mode": "full",
-                "bindings": [{
-                    "public_name": "cmd",
-                    "tool_id": tool["tool"]["tool_id"],
-                    "tool_version": 1,
-                    "execution_mode": "async"
-                }]
-            })),
-        )
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{prof}");
-    let (s, ed) = hub
-        .request_admin(Method::POST, "/v1/profiles/prof/publish", None)
-        .await
-        .unwrap();
-    assert_eq!(s, StatusCode::CREATED, "{ed}");
-
-    let exec_id = efferian_protocol::ExecutionId::new();
-    let req_id = efferian_protocol::RequestId::new();
-    let prof_id: String = serde_json::from_value(prof["profile"]["profile_id"].clone()).unwrap();
-    let tool_id: String = serde_json::from_value(tool["tool"]["tool_id"].clone()).unwrap();
-    let admin_id = hub.admin_id;
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO executions(
-                execution_id, invoke_kind, request_id, request_digest,
-                caller_principal_id, caller_token_id, profile_id, profile_version,
-                tool_id, tool_version, public_name, executor_kind, node_id,
-                state, summary_json, result_bytes, result_truncated, result_expired,
-                deadline_at_ms, created_at_ms, started_at_ms, finished_at_ms,
-                result_expires_at_ms, expires_at_ms
-             )
-             SELECT ?1, 'profile', ?2, 'digest',
-                    ?3, token_id, ?4, 1,
-                    ?5, 1, 'cmd', 'node', ?6,
-                    'succeeded', '{\"duration_ms\":12,\"exit_code\":0,\"effect_may_have_occurred\":true}',
-                    0, 0, 0,
-                    ?7, ?8, ?8, ?9,
-                    ?10, ?10
-             FROM auth_tokens WHERE principal_id = ?3 LIMIT 1",
-            params![
-                exec_id.to_string(),
-                req_id.to_string(),
-                admin_id.to_string(),
-                prof_id,
-                tool_id,
-                node_id.to_string(),
-                now + 60_000,
-                now,
-                now + 12,
-                now + 86_400_000,
-            ],
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-
-    let exec_detail_path = format!("/v1/executions/{exec_id}?sensitive=true");
-    for (path, template, expect_non_empty_items) in [
-        ("/v1/upstreams", "/v1/upstreams", true),
-        ("/v1/accounts", "/v1/accounts", true),
-        ("/v1/account-bindings", "/v1/account-bindings", true),
-        ("/v1/tools", "/v1/tools", true),
-        ("/v1/profiles", "/v1/profiles", true),
-        ("/v1/profiles/prof/tools", "/v1/profiles/{slug}/tools", true),
-        (
-            "/v1/profiles/prof/tools/cmd",
-            "/v1/profiles/{slug}/tools/{public_name}",
-            false,
-        ),
-        ("/v1/executions", "/v1/executions", true),
-        (exec_detail_path.as_str(), "/v1/executions/{id}", false),
-        ("/v1/events", "/v1/events", true),
-    ] {
-        let (status, body) = hub.request_admin(Method::GET, path, None).await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{path}: {body}");
-        if expect_non_empty_items {
-            assert!(
-                !body["items"].as_array().unwrap().is_empty(),
-                "expected non-empty items for {path}: {body}"
-            );
-        }
-        let schema_ref =
-            doc_value["paths"][template]["get"]["responses"]["200"]["content"]["application/json"]
-                ["schema"]["$ref"]
-                .as_str()
-                .unwrap();
-        validate(schema_ref, &body);
-    }
-
-    // Validate live NDJSON EventStreamFrame from /v1/events/stream.
-    let stream_res = hub
-        .router
-        .clone()
-        .call(
-            Request::builder()
-                .uri("/v1/events/stream?after=0")
-                .header(HOST, "localhost:8080")
-                .header(AUTHORIZATION, format!("Bearer {}", hub.admin_token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(stream_res.status(), StatusCode::OK);
-    let mut body = stream_res.into_body();
-    let first_chunk = tokio::time::timeout(Duration::from_secs(3), body.frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_data()
-        .unwrap();
-    let line = std::str::from_utf8(&first_chunk)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap();
-    let frame_json: serde_json::Value = serde_json::from_str(line).unwrap();
-    validate("#/components/schemas/EventStreamFrame", &frame_json);
-    drop(body);
-
-    hub.shutdown().await;
-}
+mod contract;

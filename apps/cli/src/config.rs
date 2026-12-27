@@ -8,7 +8,7 @@ use std::{
 use clap::{Args, Subcommand};
 use efferian_client::{ApiToken, HubClient};
 use efferian_platform::{FileLock, PlatformError, PrivateFs};
-use efferian_protocol::{HubId, validate::validate_slug};
+use efferian_protocol::{HistoryId, HubId, validate::validate_slug};
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ use crate::{
 };
 
 const CONFIG_FILE: &str = "config.toml";
+const CONFIG_FORMAT_VERSION: u32 = 2;
 const LOCK_FILE: &str = "config.lock";
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CA_BYTES: u64 = 1024 * 1024;
@@ -47,6 +48,9 @@ pub(crate) struct LoginArgs {
     /// Explicitly allow plain HTTP outside loopback or a downgrade from HTTPS.
     #[arg(long)]
     allow_insecure_http: bool,
+    /// Accept a verified history change on the same Hub.
+    #[arg(long)]
+    accept_history_change: bool,
 }
 
 #[derive(Args)]
@@ -72,13 +76,14 @@ pub(crate) enum ContextCommand {
     Rm { name: String },
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Context {
     pub(crate) hub_url: String,
     pub(crate) hub_id: HubId,
+    pub(crate) history_id: HistoryId,
     token_file: String,
-    pub(crate) default_profile: Option<String>,
+    default_profile: Option<String>,
     pub(crate) ca_cert_pem: Option<String>,
     #[serde(default)]
     pub(crate) allow_insecure_http: bool,
@@ -87,6 +92,7 @@ pub(crate) struct Context {
 impl Context {
     fn trust_matches(&self, other: &Self) -> bool {
         self.hub_id == other.hub_id
+            && self.history_id == other.history_id
             && self.hub_url == other.hub_url
             && self.ca_cert_pem == other.ca_cert_pem
             && self.allow_insecure_http == other.allow_insecure_http
@@ -95,7 +101,8 @@ impl Context {
     fn client(&self, token: ApiToken) -> Result<HubClient> {
         let mut builder = HubClient::builder(&self.hub_url)
             .allow_insecure_http(self.allow_insecure_http)
-            .hub_id(self.hub_id);
+            .hub_id(self.hub_id)
+            .history_id(self.history_id);
         if let Some(pem) = &self.ca_cert_pem {
             builder = builder.ca_cert_pem(pem.as_bytes());
         }
@@ -103,12 +110,29 @@ impl Context {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    version: u32,
     current_context: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "context_tables")]
     contexts: BTreeMap<String, Context>,
+}
+
+// Serde's default struct decoder also accepts arrays in field declaration order.
+// Each stored context must name its Hub and history explicitly.
+fn context_tables<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<BTreeMap<String, Context>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Table(#[serde(deserialize_with = "efferian_protocol::deserialize_object")] Context);
+
+    let tables = BTreeMap::<String, Table>::deserialize(input)?;
+    Ok(tables
+        .into_iter()
+        .map(|(name, Table(context))| (name, context))
+        .collect())
 }
 
 impl Config {
@@ -127,6 +151,7 @@ impl Config {
             name,
             hub_url: &context.hub_url,
             hub_id: context.hub_id,
+            history_id: context.history_id,
             active: self.current_context.as_deref() == Some(name),
             default_profile: context.default_profile.as_deref(),
             custom_ca: context.ca_cert_pem.is_some(),
@@ -140,6 +165,7 @@ struct ContextSummary<'a> {
     name: &'a str,
     hub_url: &'a str,
     hub_id: HubId,
+    history_id: HistoryId,
     active: bool,
     default_profile: Option<&'a str>,
     custom_ca: bool,
@@ -176,13 +202,13 @@ impl ContextStore {
     }
 
     async fn login(&self, args: LoginArgs, name: Option<&str>, output: Output) -> Result<()> {
+        let before = self.read()?;
         let path = match (args.token.token_stdin, args.token.token_file.as_deref()) {
             (true, None) => None,
             (false, Some(path)) => Some(path),
             _ => return Err(CliError::message("select one API token input")),
         };
         let token = read_bearer(path)?;
-        let before = self.read()?;
         let name = name
             .or(before.current_context.as_deref())
             .unwrap_or("default");
@@ -225,10 +251,20 @@ impl ContextStore {
                 "Hub identity changed. Use a different context or remove the saved context first",
             ));
         }
+        if let Some(old) = old_context
+            && old.history_id != info.history_id
+            && !args.accept_history_change
+        {
+            return Err(CliError::message(format!(
+                "Hub history changed from {} to {}. Verify the installation and retry with --accept-history-change",
+                old.history_id, info.history_id
+            )));
+        }
 
         let mut context = Context {
             hub_url: args.hub,
             hub_id: info.hub_id,
+            history_id: info.history_id,
             token_file: format!("tok-{}.secret", Uuid::now_v7()),
             default_profile: None,
             ca_cert_pem,
@@ -243,8 +279,7 @@ impl ContextStore {
         let latest = current.contexts.get(name);
         let conflicts = match (old_context, latest) {
             (Some(old), Some(latest)) => !old.trust_matches(latest),
-            (None, Some(latest)) => !context.trust_matches(latest),
-            (Some(_), None) => true,
+            (None, Some(_)) | (Some(_), None) => true,
             (None, None) => false,
         };
         if conflicts {
@@ -280,8 +315,9 @@ impl ContextStore {
         selected: Option<&str>,
         output: Output,
     ) -> Result<()> {
+        // Validate the on-disk format before creating a writer lock.
+        let config = self.read()?;
         if matches!(command, ContextCommand::List) {
-            let config = self.read()?;
             let summaries = config
                 .contexts
                 .keys()
@@ -290,6 +326,7 @@ impl ContextStore {
             return output.print(&summaries);
         }
 
+        drop(config);
         let directory = PrivateFs::ensure_private_dir(&self.directory)?;
         let lock = writer_lock(&directory).await?;
         let mut config = self.read()?;
@@ -334,12 +371,12 @@ impl ContextStore {
 
     pub(crate) fn connect(&self, selected: Option<&str>) -> Result<(Context, HubClient)> {
         for attempt in 0..TOKEN_READ_ATTEMPTS {
-            let config = self.read()?;
-            let name = config.name(selected)?;
+            let mut config = self.read()?;
+            let name = config.name(selected)?.to_owned();
             let context = config
                 .contexts
-                .get(name)
-                .ok_or_else(|| missing_context(name))?;
+                .remove(&name)
+                .ok_or_else(|| missing_context(&name))?;
             let path = self.directory.join(&context.token_file);
             let bytes = match PrivateFs::read_private_file(&path, MAX_BEARER_BYTES + 2) {
                 Ok(bytes) => Zeroizing::new(bytes),
@@ -348,7 +385,7 @@ impl ContextStore {
             };
             let token = parse_bearer(&bytes)?;
             let client = context.client(ApiToken::new(token.expose_secret())?)?;
-            return Ok((context.clone(), client));
+            return Ok((context, client));
         }
         Err(CliError::message("could not read a consistent context"))
     }
@@ -358,17 +395,29 @@ impl ContextStore {
             match PrivateFs::read_private_file(&self.directory.join(CONFIG_FILE), MAX_CONFIG_BYTES)
             {
                 Ok(bytes) => bytes,
-                Err(error) if not_found(&error) => return Ok(Config::default()),
+                Err(error) if not_found(&error) => {
+                    return Ok(Config {
+                        version: CONFIG_FORMAT_VERSION,
+                        current_context: None,
+                        contexts: BTreeMap::new(),
+                    });
+                }
                 Err(error) => return Err(error.into()),
             };
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| CliError::message("config.toml must contain UTF-8 text"))?;
         let config: Config = toml::from_str(text).map_err(|error| {
-            error.span().map_or_else(
-                || CliError::message("invalid config.toml"),
-                |span| CliError::message(format!("invalid config.toml at byte {}", span.start)),
-            )
+            let location = error.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
+            CliError::message(format!(
+                "invalid config.toml{location}. Expected version = {CONFIG_FORMAT_VERSION} with hub_id and history_id in every context"
+            ))
         })?;
+        if config.version != CONFIG_FORMAT_VERSION {
+            return Err(CliError::message(format!(
+                "unsupported config.toml version {}. Expected version = {CONFIG_FORMAT_VERSION}",
+                config.version
+            )));
+        }
         if let Some(name) = &config.current_context
             && !config.contexts.contains_key(name)
         {

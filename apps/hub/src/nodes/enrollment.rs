@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
@@ -7,14 +7,16 @@ use efferian_authz::{
     authorize_admin, authorize_node_enrollment,
 };
 use efferian_protocol::{
-    EnrollmentId, HubId, NodeId, PrincipalId, ProblemDetails, SecretString, error_codes,
-    validate_node_tag, validate_resource_name,
+    EnrollmentId, ExchangeEnrollment, HistoryId, HubId, NodeId, PrincipalId, ProblemDetails,
+    SecretString, error_codes, validate_node_tag, validate_resource_name,
 };
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::http::{ApiCaller, ApiError, ApiJson, ApiPath, ApiResult, AppState, EnrollmentCaller};
+use crate::http::{
+    ApiCaller, ApiError, ApiJson, ApiPath, ApiResult, AppState, EnrollmentCaller, require_live,
+};
 use crate::node_bridge::{BridgeCloseReason, NodeDispatcher};
 use crate::storage::{PrincipalLiveness, WriteTx, WriteTxError, principal_liveness};
 use crate::vault::{
@@ -50,25 +52,17 @@ pub(super) struct MintReenrollment {
 #[derive(Serialize, ToSchema)]
 pub(super) struct EnrollmentIssued {
     enrollment_id: EnrollmentId,
+    hub_id: HubId,
+    history_id: HistoryId,
     #[schema(value_type = String, format = Password)]
     enrollment_token: SecretString,
     expires_at_ms: i64,
 }
 
-/// An object whose fields are reserved for future protocol extensions.
-#[derive(ToSchema)]
-pub(super) struct ExchangeEnrollment {}
-
-impl<'de> Deserialize<'de> for ExchangeEnrollment {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeMap::<String, IgnoredAny>::deserialize(deserializer)?;
-        Ok(Self {})
-    }
-}
-
 #[derive(Serialize, ToSchema)]
 pub(super) struct EnrollmentExchanged {
     hub_id: HubId,
+    history_id: HistoryId,
     node_id: NodeId,
     #[schema(value_type = String, format = Password)]
     node_token: SecretString,
@@ -109,6 +103,7 @@ pub(super) async fn mint_enrollment(
     let expires_at_ms = state
         .storage
         .execute_work(bytes, move |tx| -> NodeWriteResult<i64> {
+            require_live(tx)?;
             let conn = tx.conn();
             let now = tx.now_ms();
             let ctx = refresh_api(conn, &caller.credential, now)?;
@@ -138,7 +133,7 @@ pub(super) async fn mint_enrollment(
             )?;
             require_available_name(conn, &input.target_node_name, None)?;
             insert_enrollment(
-                conn,
+                tx,
                 PendingEnrollment {
                     id: enrollment_id,
                     key_id,
@@ -152,7 +147,6 @@ pub(super) async fn mint_enrollment(
                     created_at_ms: now,
                     expires_at_ms,
                 },
-                now,
                 state.config.max_pending_enrollments_per_issuer,
             )?;
             Ok(expires_at_ms)
@@ -162,6 +156,8 @@ pub(super) async fn mint_enrollment(
         StatusCode::CREATED,
         Json(EnrollmentIssued {
             enrollment_id,
+            hub_id: *state.storage.hub_id(),
+            history_id: *state.storage.history_id(),
             enrollment_token: secret,
             expires_at_ms,
         }),
@@ -194,11 +190,13 @@ pub(super) async fn mint_reenrollment(
     let expires_at_ms = state
         .storage
         .execute_work(0, move |tx| -> NodeWriteResult<i64> {
+            require_live(tx)?;
             let conn = tx.conn();
             let now = tx.now_ms();
             let ctx = refresh_api(conn, &caller.credential, now)?;
             let expires_at_ms = prepare_reenrollment(&ctx, input.ttl_ms)?;
             let node = stored_node(conn, node_id)?.ok_or_else(ApiError::not_found)?;
+            node.require_history(tx.history_id)?;
             if let Some(manager) = node.target.managed_by_principal_id
                 && principal_liveness(conn, manager)? != PrincipalLiveness::Enabled
             {
@@ -217,7 +215,7 @@ pub(super) async fn mint_reenrollment(
                 None => now,
             };
             insert_enrollment(
-                conn,
+                tx,
                 PendingEnrollment {
                     id: enrollment_id,
                     key_id,
@@ -227,7 +225,6 @@ pub(super) async fn mint_reenrollment(
                     created_at_ms,
                     expires_at_ms,
                 },
-                now,
                 state.config.max_pending_enrollments_per_issuer,
             )?;
             Ok(expires_at_ms)
@@ -237,6 +234,8 @@ pub(super) async fn mint_reenrollment(
         StatusCode::CREATED,
         Json(EnrollmentIssued {
             enrollment_id,
+            hub_id: *state.storage.hub_id(),
+            history_id: *state.storage.history_id(),
             enrollment_token: secret,
             expires_at_ms,
         }),
@@ -275,11 +274,11 @@ struct PendingEnrollment<'a> {
 }
 
 fn insert_enrollment(
-    conn: &Connection,
+    tx: &WriteTx<'_>,
     ticket: PendingEnrollment<'_>,
-    now_ms: i64,
     limit: usize,
 ) -> NodeWriteResult<()> {
+    let conn = tx.conn();
     let issuer = ticket.issuer.to_string();
     let count: usize = conn
         .prepare_cached(
@@ -287,7 +286,7 @@ fn insert_enrollment(
              WHERE created_by = ?1 AND revoked_at_ms IS NULL AND consumed_at_ms IS NULL
                AND expires_at_ms > ?2",
         )?
-        .query_row(params![issuer, now_ms], |row| row.get(0))?;
+        .query_row(params![issuer, tx.now_ms()], |row| row.get(0))?;
     if count >= limit {
         return Err(ApiError::conflict(error_codes::QUOTA_EXCEEDED).into());
     }
@@ -307,8 +306,8 @@ fn insert_enrollment(
     conn.prepare_cached(
         "INSERT INTO node_enrollments
             (enrollment_id, key_id, verifier_hmac, target_node_name, target_node_id,
-             tags_json, managed_by_principal_id, created_by, expires_at_ms, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             tags_json, managed_by_principal_id, created_by, expires_at_ms, created_at_ms, history_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         ticket.id.to_string(),
@@ -321,6 +320,7 @@ fn insert_enrollment(
         issuer,
         ticket.expires_at_ms,
         ticket.created_at_ms,
+        tx.history_id.to_string(),
     ])?;
     Ok(())
 }
@@ -351,32 +351,43 @@ fn require_available_name(
     security(("enrollment_bearer" = [])),
     responses(
         (status = 200, description = "Node credential issued", body = EnrollmentExchanged),
-        (status = 409, description = "Node name is already active or active node quota exceeded", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "Enrollment purpose or node ID differs (enrollment_target_mismatch), node name is active or node quota exceeded", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn exchange(
     State(state): State<AppState>,
     EnrollmentCaller(caller): EnrollmentCaller,
-    ApiJson(_request): ApiJson<ExchangeEnrollment>,
+    ApiJson(intent): ApiJson<ExchangeEnrollment>,
 ) -> ApiResult<Json<EnrollmentExchanged>> {
-    let (node_id, rotation, bytes) = match caller.record {
+    let (node_id, bytes) = match &caller.record {
         EnrollmentRecord::New { name, tags, .. } => {
             let bytes = name.len() + tags.iter().map(String::len).sum::<usize>();
-            (NodeId::new(), false, bytes)
+            (NodeId::new(), bytes)
         }
-        EnrollmentRecord::Reenroll { node_id } => (node_id, true, 0),
+        EnrollmentRecord::Reenroll { node_id } => (*node_id, 0),
     };
     let IssuedCredential {
         key_id,
         verifier,
         secret,
     } = state.vault.issue_node(node_id)?;
-    let hub_id = *state.storage.hub_id();
     state
         .storage
         .execute_work(bytes, move |tx| -> NodeWriteResult<()> {
+            require_live(tx)?;
             let now = tx.now_ms();
             let record = recheck_enrollment(tx.conn(), &caller.credential, now)?;
+            let target = match &record {
+                EnrollmentRecord::New { .. } => ExchangeEnrollment::New {},
+                EnrollmentRecord::Reenroll { node_id } => ExchangeEnrollment::Rotate {
+                    expected_node_id: *node_id,
+                },
+            };
+            // Both the prepared credential and the caller's intent must still
+            // point to this ticket's target before we spend the ticket.
+            if record != caller.record || intent != target {
+                return Err(ApiError::conflict(error_codes::ENROLLMENT_TARGET_MISMATCH).into());
+            }
             let consumed = tx
                 .conn()
                 .prepare_cached(
@@ -399,15 +410,15 @@ pub(super) async fn exchange(
                     name,
                     tags,
                     managed_by,
-                } if !rotation => {
+                } => {
                     check_active_node_quota(tx.conn(), managed_by, limit)?;
                     let tags = serde_json::to_string(&tags).map_err(|_| ApiError::internal())?;
                     tx.conn()
                         .prepare_cached(
                             "INSERT INTO nodes
                             (node_id, name, key_id, credential_hmac, session_epoch, tags_json,
-                             managed_by_principal_id, created_at_ms, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7)",
+                             managed_by_principal_id, created_at_ms, updated_at_ms, history_id)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7, ?8)",
                         )?
                         .execute(params![
                             node_id.to_string(),
@@ -416,22 +427,22 @@ pub(super) async fn exchange(
                             verifier.as_str(),
                             tags,
                             managed_by.map(|id| id.to_string()),
-                            now
+                            now,
+                            tx.history_id.to_string()
                         ])
                         .map_err(classify_node_write)?;
+                    tx.bump_access_revision()?;
                 }
-                EnrollmentRecord::Reenroll { node_id: target_id }
-                    if rotation && target_id == node_id =>
-                {
+                EnrollmentRecord::Reenroll { node_id } => {
                     rotate(tx, state.bridge, node_id, key_id, verifier.as_str(), limit)?;
                 }
-                _ => return Err(CredentialError::Unauthenticated.into()),
             }
             Ok(())
         })
         .await?;
     Ok(Json(EnrollmentExchanged {
-        hub_id,
+        hub_id: *state.storage.hub_id(),
+        history_id: *state.storage.history_id(),
         node_id,
         node_token: secret,
     }))
@@ -447,6 +458,7 @@ fn rotate(
 ) -> NodeWriteResult<()> {
     let conn = tx.conn();
     let node = stored_node(conn, node_id)?.ok_or(CredentialError::Unauthenticated)?;
+    node.require_history(tx.history_id)?;
     if node.revoked_at_ms.is_some() {
         check_active_node_quota(conn, node.target.managed_by_principal_id, limit)?;
     }
@@ -468,6 +480,9 @@ fn rotate(
         node_id.to_string()
     ])
     .map_err(classify_node_write)?;
+    if node.revoked_at_ms.is_some() {
+        tx.bump_access_revision()?;
+    }
     tx.on_commit(move || {
         bridge.close_session(node_id, through_epoch, BridgeCloseReason::Superseded)
     });

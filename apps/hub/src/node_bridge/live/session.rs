@@ -8,17 +8,18 @@ use std::{
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use bytes::Bytes;
 use efferian_protocol::{
-    ActorId, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
-    BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event, ExecuteAckPayload,
-    ExecuteResPayload, HelloAckPayload, MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, ReceiptAckPayload,
-    RosterSyncPayload, decode_bridge_frame, encode_bridge_frame,
+    ActorId, BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED,
+    BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
+    BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event,
+    ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HubMode, MAX_NODE_CONCURRENT_EXECUTIONS,
+    NodeId, RosterSyncPayload, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{
     Sink, SinkExt, StreamExt,
     future::{AbortHandle, Abortable},
     stream::SplitStream,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::Instant,
@@ -31,7 +32,7 @@ use super::{
 };
 use crate::{
     execution::results::{NodeReceiptError, apply_node_result},
-    storage::{ReceiptOutcome, WriteError, WriteTxError},
+    storage::{WriteError, WriteTxError},
     vault::auth::{CredentialError, VerifiedCredential, recheck_node},
 };
 
@@ -203,12 +204,20 @@ async fn register(
                 return Ok(None);
             }
         }
+        if tx.hub_mode != HubMode::Live {
+            return Err(WriteTxError::Domain(CredentialError::HistoryChanged));
+        }
         recheck_node(tx.conn(), &credential).map_err(|error| match error {
             CredentialError::Storage(error) => error.into(),
             error => WriteTxError::Domain(error),
         })?;
-        let epoch: i64 = tx.conn().query_row("SELECT session_epoch FROM nodes WHERE node_id=?1",
-            [node_id.to_string()], |row| row.get(0))?;
+        let epoch: i64 = tx.conn().query_row(
+            "SELECT n.session_epoch FROM nodes n JOIN hub_meta h ON h.id=1
+             WHERE n.node_id=?1 AND n.history_id=?2 AND h.history_id=?2
+               AND h.hub_id=?3 AND h.mode='live'",
+            params![node_id.to_string(), tx.history_id.to_string(), tx.hub_id.to_string()],
+            |row| row.get(0),
+        ).optional()?.ok_or(WriteTxError::Domain(CredentialError::HistoryChanged))?;
         let epoch = epoch.checked_add(1).filter(|&epoch| epoch > 0)
             .ok_or(WriteTxError::InvalidDatabase("node session epoch overflow"))?;
         tx.conn().execute(
@@ -233,6 +242,9 @@ async fn register(
     match result {
         Ok(Some(epoch)) if slot.registered_epoch.load(Ordering::Relaxed) == epoch => Ok(epoch),
         Ok(_) => Err(CLOSE_AWAY),
+        Err(WriteError::Domain(CredentialError::HistoryChanged)) => {
+            Err(BRIDGE_CLOSE_HISTORY_CHANGED)
+        }
         Err(WriteError::Domain(_)) => Err(BRIDGE_CLOSE_NODE_REVOKED),
         Err(WriteError::Storage(crate::storage::StorageError::ShuttingDown)) => Err(CLOSE_AWAY),
         Err(_) => Err(CLOSE_OVERLOAD),
@@ -249,8 +261,13 @@ async fn disconnect(shared: &Arc<Shared>, node_id: NodeId, epoch: u64) {
             }
             let changed = tx.conn().execute(
                 "UPDATE nodes SET last_disconnected_at_ms=?1,updated_at_ms=?1
-             WHERE node_id=?2 AND session_epoch=?3 AND revoked_at_ms IS NULL",
-                params![tx.now_ms(), node_id.to_string(), epoch],
+             WHERE node_id=?2 AND session_epoch=?3 AND history_id=?4 AND revoked_at_ms IS NULL",
+                params![
+                    tx.now_ms(),
+                    node_id.to_string(),
+                    epoch,
+                    tx.history_id.to_string()
+                ],
             )?;
             if changed == 1 {
                 tx.append_event(ActorId::Node(node_id), Event::NodeDisconnected(node_id))?;
@@ -273,6 +290,7 @@ async fn first_roster(
         epoch,
         message: BridgeMessage::HelloAck(HelloAckPayload {
             hub_id: *shared.storage.hub_id(),
+            history_id: *shared.storage.history_id(),
             node_id,
             session_epoch: epoch,
         }),
@@ -301,7 +319,10 @@ fn parse_roster(data: &[u8], epoch: u64) -> Result<RosterSyncPayload, u16> {
 }
 
 fn decode(data: &[u8], epoch: u64) -> Result<BridgeMessage, u16> {
-    let frame = decode_bridge_frame(data, BridgeReceiver::Hub).map_err(|_| CLOSE_PROTOCOL)?;
+    let frame = decode_bridge_frame(data, BridgeReceiver::Hub).map_err(|error| match error {
+        BridgeCodecError::UnsupportedVersion(_) => BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+        _ => CLOSE_PROTOCOL,
+    })?;
     if frame.epoch != epoch {
         return Err(BRIDGE_CLOSE_EPOCH_MISMATCH);
     }
@@ -413,6 +434,9 @@ impl ActiveSession<'_> {
                     Inbound::Ack(ack, slot)
                 }
                 BridgeMessage::ExecuteRes(receipt) => {
+                    if receipt.request_key.origin_history_id != *self.shared.storage.history_id() {
+                        return BRIDGE_CLOSE_HISTORY_CHANGED;
+                    }
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
                         return CLOSE_OVERLOAD;
                     };
@@ -466,22 +490,27 @@ impl ActiveSession<'_> {
                     .await;
                     drop(slot);
                     match result {
-                        Ok(ReceiptOutcome::NotOwnedOrNotFound) => {
+                        Ok(()) => {
+                            if self
+                                .shared
+                                .registry()
+                                .acknowledge(self.node_id, self.epoch, id, pending)
+                                .is_err()
+                            {
+                                return CLOSE_OVERLOAD;
+                            }
+                        }
+                        Err(NodeReceiptError::NotOwnedOrNotFound) => {
                             let _ = writeln!(
                                 std::io::stderr().lock(),
                                 "Node receipt for unowned or missing execution {id}"
                             );
                         }
-                        Ok(_) => {
-                            let message = BridgeMessage::ReceiptAck(ReceiptAckPayload {
-                                execution_ids: vec![id],
-                            });
-                            if self.io.enqueue(self.epoch, message, Some(pending)).is_err() {
-                                return CLOSE_OVERLOAD;
-                            }
+                        Err(NodeReceiptError::HistoryChanged) => {
+                            return BRIDGE_CLOSE_HISTORY_CHANGED;
                         }
                         Err(NodeReceiptError::InvalidPayload) => return CLOSE_PROTOCOL,
-                        Err(_) => return CLOSE_OVERLOAD,
+                        Err(NodeReceiptError::Unavailable) => return CLOSE_OVERLOAD,
                     }
                 }
                 Inbound::SyncComplete(_slot) => {

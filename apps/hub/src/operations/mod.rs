@@ -1,42 +1,42 @@
-//! Local initialization, break-glass token issuance, and online backups.
+//! Local installation, break-glass token issuance, backup and recovery.
 
 mod output;
+mod restore;
+
+pub(crate) use restore::{Restore, restore};
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use efferian_authz::{AuthContext, TokenScope, authorize_admin};
 use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
     GrantId, HubId, PrincipalId, PrincipalKind, TokenId, validate_resource_name,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use crate::storage::{
-    self, OpenMode, OpenedDb, StorageClock, StorageConfig, StorageError, SystemStorageClock,
-    WalCheckpointOutcome, WriteError,
+    self, DATABASE, OpenMode, OpenedDb, RESTORE_STAGING_DIR, SIDECARS, STAGING_DIR, StorageClock,
+    StorageConfig, StorageError, SystemStorageClock, WalCheckpointOutcome, WriteError,
 };
 use crate::vault::auth::{CredentialError, grant_views};
 use crate::vault::{IssuedCredential, Vault, VaultError, VaultKeys};
 
-use output::{FileOutput, TokenOutputPlan, absent, publish_private_file};
+use output::{FileOutput, TokenOutputPlan, absent, publish_private_file, require_no_sidecars};
 
-const DATABASE: &str = "hub.sqlite3";
 const MASTER_KEY: &str = "hub.master.key";
-const STAGING: &str = ".staging-hub-init";
-const SIDECARS: [&str; 3] = ["hub.sqlite3-wal", "hub.sqlite3-shm", "hub.sqlite3-journal"];
-const RESERVED: [&str; 7] = [
+const RESERVED: [&str; 8] = [
     DATABASE,
     SIDECARS[0],
     SIDECARS[1],
     SIDECARS[2],
     MASTER_KEY,
     "hub.lock",
-    STAGING,
+    STAGING_DIR,
+    RESTORE_STAGING_DIR,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,26 @@ pub enum OperationError {
     MasterKeyExists,
     #[error("hub.master.key must contain exactly 32 bytes")]
     MasterKeyLength,
+    #[error("expected a Hub snapshot produced by sqlite-snapshot")]
+    NotASnapshot,
+    #[error("unexpected SQLite sidecar beside a snapshot: {0:?}")]
+    SnapshotSidecar(PathBuf),
+    #[error(
+        "restoring populated catalog or execution state requires recovery reconciliation, which is not yet available"
+    )]
+    PopulatedSnapshotUnsupported,
+    #[error("restore requires less than 75% of the configured SQLite page budget")]
+    InsufficientRestoreHeadroom,
+    #[error("the recovery administrator name is already in use")]
+    RecoveryAdminNameConflict,
+    #[error(
+        "restored database publication may not be durable. Retry from the original snapshot in another new directory: {0}"
+    )]
+    RestoreDurabilityUnknown(#[source] io::Error),
+    #[error(
+        "Hub restored in recovery mode, but token output failed. Recover access with admin create-token: {0}"
+    )]
+    RestoreOutput(#[source] Box<Self>),
     #[error("could not generate a master key")]
     KeyRandomness,
     #[error("invalid output path {path:?}: {reason}")]
@@ -147,42 +167,61 @@ pub fn init(
 
     let mut master_key = Zeroizing::new([0; 32]);
     getrandom::fill(master_key.as_mut()).map_err(|_| OperationError::KeyRandomness)?;
-    publish_private_file(lock.path(), MASTER_KEY, master_key.as_ref())?;
-
-    let keys = VaultKeys::derive(master_key)?;
-    let admin_id = PrincipalId::new_for_kind(PrincipalKind::Admin);
-    let token_id = TokenId::new_for_kind(PrincipalKind::Admin);
-    let credential = keys.issue_token(token_id)?;
-    storage::create_staged(
+    let keys = VaultKeys::derive(master_key.clone())?;
+    let path = lock.path().to_owned();
+    let credential = storage::create_staged(
         &mut lock,
         keys.new_hub_identity(HubId::new()),
         storage_config,
         &clock,
-        |tx| -> Result<(), OperationError> {
+        |tx| {
             let now_ms = tx.query_row(
                 "SELECT created_at_ms FROM hub_meta WHERE id = 1",
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
-            tx.execute(
-                "INSERT INTO principals(principal_id, kind, name, created_at_ms, updated_at_ms)
-                 VALUES (?1, 'admin', ?2, ?3, ?3)",
-                params![admin_id.to_string(), admin_name, now_ms],
-            )?;
-            tx.execute(
-                "INSERT INTO grants(grant_id, principal_id, scope_kind, scope_id, capability,
-                                    created_by, created_at_ms)
-                 VALUES (?1, ?2, 'global', '', 'admin', ?2, ?3)",
-                params![GrantId::new().to_string(), admin_id.to_string(), now_ms],
-            )?;
-            insert_admin_token(tx, admin_id, token_id, &credential, "bootstrap", now_ms)?;
-            Ok(())
+            seed_admin(tx, &keys, admin_name, "bootstrap", now_ms)
         },
+        || publish_private_file(&path, MASTER_KEY, master_key.as_ref()),
     )?;
 
     output
         .write(&credential.secret)
         .map_err(|error| OperationError::InitOutput(Box::new(error)))
+}
+
+fn seed_admin(
+    conn: &Connection,
+    keys: &VaultKeys,
+    admin_name: &str,
+    label: &str,
+    now_ms: i64,
+) -> Result<IssuedCredential, OperationError> {
+    let admin_id = PrincipalId::new_for_kind(PrincipalKind::Admin);
+    let token_id = TokenId::new_for_kind(PrincipalKind::Admin);
+    let credential = keys.issue_token(token_id)?;
+    conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, created_at_ms, updated_at_ms)
+         VALUES (?1, 'admin', ?2, ?3, ?3)",
+        params![admin_id.to_string(), admin_name, now_ms],
+    )?;
+    conn.execute(
+        "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+         VALUES (?1, ?2, 'admin', ?2, ?3)",
+        params![GrantId::new().to_string(), admin_id.to_string(), now_ms],
+    )?;
+    insert_admin_token(conn, admin_id, token_id, &credential, label, now_ms)?;
+    Ok(credential)
+}
+
+fn read_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, OperationError> {
+    let bytes = Zeroizing::new(PrivateFs::read_private_file(path, 32)?);
+    let mut master_key = Zeroizing::new([0; 32]);
+    if bytes.len() != master_key.len() {
+        return Err(OperationError::MasterKeyLength);
+    }
+    master_key.copy_from_slice(&bytes);
+    Ok(master_key)
 }
 
 pub fn open_existing(
@@ -205,16 +244,7 @@ pub fn open_existing(
         }
     }
     let lock = storage::acquire_state_lock(state_dir)?;
-    let bytes = Zeroizing::new(PrivateFs::read_private_file(
-        &lock.path().join(MASTER_KEY),
-        32,
-    )?);
-    let mut master_key = Zeroizing::new([0; 32]);
-    if bytes.len() != master_key.len() {
-        return Err(OperationError::MasterKeyLength);
-    }
-    master_key.copy_from_slice(&bytes);
-    drop(bytes);
+    let master_key = read_master_key(&lock.path().join(MASTER_KEY))?;
     let keys = VaultKeys::derive(master_key)?;
     let opened = storage::open_existing(lock, mode, keys.expected_hub_identity(), config, clock)?;
     let vault = Arc::new(keys.bind_hub(*opened.hub_id()));
@@ -239,7 +269,7 @@ pub fn create_token(
     let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new()?);
     let (opened, vault) = open_existing(
         state_dir,
-        OpenMode::OfflineExactVersion,
+        OpenMode::Offline,
         storage_config,
         Arc::clone(&clock),
     )?;
@@ -270,20 +300,13 @@ pub fn create_token(
 pub fn snapshot(state_dir: &Path, out: &Path) -> Result<(), OperationError> {
     existing_state_dir(state_dir)?;
     let output = FileOutput::preflight(state_dir, out)?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(state_dir.join(DATABASE), flags)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-
-    let _: HubId = conn.query_row("SELECT hub_id FROM hub_meta WHERE id = 1", [], |row| {
-        storage::id(row, 0)
-    })?;
-
+    require_no_sidecars(&output.path)?;
+    let source = storage::snapshot_source(state_dir)?;
     let temporary = output.reserve()?;
-    conn.execute("VACUUM INTO ?1", [temporary.utf8_path()?])?;
-    conn.close().map_err(|(_, error)| error)?;
-    temporary.publish(output)
+    let path = temporary.utf8_path()?;
+    require_no_sidecars(Path::new(path))?;
+    source.write(path)?;
+    temporary.publish_snapshot(output)
 }
 
 fn preflight_init(state_dir: &Path) -> Result<(), OperationError> {
@@ -298,10 +321,10 @@ fn preflight_init(state_dir: &Path) -> Result<(), OperationError> {
             return Err(StorageError::SidecarConflict(name).into());
         }
     }
-    let path = state_dir.join(STAGING);
+    let path = state_dir.join(STAGING_DIR);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(StorageError::SidecarConflict(STAGING).into()),
+        Ok(_) => Err(StorageError::SidecarConflict(STAGING_DIR).into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(path_io("inspect staging directory", &path, error)),
     }
@@ -360,8 +383,7 @@ fn recover_admin(
             token_id,
             principal_id,
             max_capability: None,
-            allowed_profiles: None,
-            allowed_nodes: None,
+            limits: None,
             withhold_sensitive: false,
             expires_at_ms: None,
             revoked_at_ms: None,

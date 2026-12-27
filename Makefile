@@ -28,10 +28,7 @@ test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
 		$(SSH_TEST_IMAGE) "/workspace/target/debug/$$binary" --ignored
 endif
 
-# The Hub's CLI integration test launches the separately built executable.
-test-hub: build-cli
-
-e2e_cli_hub: build-hub build-cli
+e2e_cli_hub: build-hub build-cli build-node
 	+@$(MAKE) exec toolchain=rust command='sh scripts/e2e_cli_hub.sh'
 
 # Workspace gates run in the same offline Cargo container and reuse its target.

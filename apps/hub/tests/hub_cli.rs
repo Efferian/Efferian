@@ -14,7 +14,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use efferian_protocol::{ExecutionId, HubId, NodeId, RequestId, ToolId, UpstreamId};
+use efferian_client::{
+    ApiToken, EventsPage, HubClient, HubInfo, MintToken, PageQuery, SubjectPageQuery,
+};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, EventCursor, EventStreamFrame, HEADER_CONTRACT_VERSION,
+    HEADER_HISTORY_ID, HEADER_HUB_ID, HubId, HubMode, PageCursor,
+};
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
@@ -91,6 +97,10 @@ impl Server {
         if let Some(config) = config {
             command.arg("--config").arg(config);
         }
+        Self::spawn(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
         let mut child = command
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -194,96 +204,216 @@ fn client() -> Client {
         .unwrap()
 }
 
-#[tokio::test]
-async fn startup_recovers_upstream_and_preserves_pending_node_execution() {
-    let client = client();
-    let dir = RunDir::new();
-    let state = dir.path("state");
-    let credential = token(success(
-        hub()
-            .args(["init", "--state-dir"])
-            .arg(&state)
-            .output()
-            .unwrap(),
-    ));
-    let node_execution = ExecutionId::new();
-    let upstream_execution = ExecutionId::new();
-    let conn = rusqlite::Connection::open(state.join("hub.sqlite3")).unwrap();
-    let request_id = RequestId::new();
-    for (execution, request, kind, state, node, upstream) in [
-        (
-            node_execution,
-            request_id,
-            "node",
-            "accepted",
-            Some(NodeId::new()),
-            None,
-        ),
-        (
-            upstream_execution,
-            RequestId::new(),
-            "upstream",
-            "running",
-            None,
-            Some(UpstreamId::new()),
-        ),
-    ] {
-        conn.execute(
-            "INSERT INTO executions (
-                execution_id, invoke_kind, request_id, request_digest, caller_principal_id,
-                caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id,
-                node_session_epoch, upstream_id, state, deadline_at_ms, created_at_ms,
-                result_expires_at_ms, expires_at_ms
-             ) SELECT ?1, 'tool_test', ?2, 'fixture', principal_id, token_id, ?3, 1, 'fixture',
-                 ?4, ?5, CASE WHEN ?5 IS NOT NULL THEN 1 END, ?6, ?7, ?8 + 300000, ?8,
-                 ?8 + 604800000, ?8 + 2592000000 FROM auth_tokens",
-            rusqlite::params![
-                execution.to_string(),
-                request.to_string(),
-                ToolId::new().to_string(),
-                kind,
-                node.map(|id| id.to_string()),
-                upstream.map(|id| id.to_string()),
-                state,
-                request_id.timestamp_ms()
-            ],
-        )
-        .unwrap();
+impl Server {
+    async fn info(&self) -> HubInfo {
+        HubClient::builder(format!("http://{}", self.addr))
+            .build()
+            .unwrap()
+            .info()
+            .await
+            .unwrap()
     }
-    conn.close().unwrap();
 
-    let server = Server::start(&state, "2", None);
-    let recovered = json(
-        client
-            .get(server.url(&format!("executions/{upstream_execution}")))
-            .bearer_auth(&credential),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(recovered["state"], "unknown");
-    assert_eq!(recovered["summary"]["error_code"], "hub_restarted");
-    let status = json(
-        client
-            .get(server.url("admin/status"))
-            .bearer_auth(&credential),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(status["active_waiters_count"], 1);
-    assert_eq!(status["active_upstream_executions"], 0);
-    assert!(status["events_head_seq"].as_u64().unwrap() > 0);
-    server.stop("TERM");
+    fn sdk(&self, info: &HubInfo, bearer: &str) -> HubClient {
+        HubClient::builder(format!("http://{}", self.addr))
+            .hub_id(info.hub_id)
+            .history_id(info.history_id)
+            .build()
+            .unwrap()
+            .with_api_token(ApiToken::new(bearer).unwrap())
+    }
+}
 
-    let server = Server::start(&state, "2", None);
-    let pending = json(
-        client
-            .get(server.url(&format!("executions/{node_execution}")))
-            .bearer_auth(&credential),
-        StatusCode::OK,
+fn pinned(request: RequestBuilder, info: &HubInfo) -> RequestBuilder {
+    request
+        .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION)
+        .header(HEADER_HUB_ID, info.hub_id.to_string())
+        .header(HEADER_HISTORY_ID, info.history_id.to_string())
+}
+
+async fn check_closed_routes(server: &Server, info: &HubInfo, bearer: &str) {
+    let client = client();
+    let sdk = server.sdk(info, bearer);
+    let before = sdk.admin_status().await.unwrap();
+    for path in ["/mcp/ci", "/v1/profiles/ci/publish"] {
+        let post = || {
+            client
+                .post(format!("http://{}{path}", server.addr))
+                .bearer_auth(bearer)
+        };
+        json(pinned(post(), info), StatusCode::NOT_FOUND).await;
+        json(
+            post().header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        json(post(), StatusCode::UPGRADE_REQUIRED).await;
+    }
+    let after = sdk.admin_status().await.unwrap();
+    assert_eq!(after.access_revision, before.access_revision);
+    assert_eq!(after.storage.events_head_seq, 0);
+}
+
+async fn advance(sdk: &HubClient, count: usize) -> EventsPage {
+    let principal_id = sdk.me().await.unwrap().principal.principal_id;
+    for i in 0..count {
+        let limits = (i % 2 == 0).then(Vec::new);
+        let minted = sdk
+            .mint_token(&MintToken {
+                principal_id,
+                label: format!("test-{i}"),
+                max_capability: None,
+                limits: limits.clone(),
+                withhold_sensitive: None,
+                expires_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let me = sdk.with_api_token(minted.token).me().await.unwrap();
+        assert_eq!(me.token_scope.limits, limits);
+        let page = sdk
+            .list_tokens(&SubjectPageQuery {
+                principal_id: Some(principal_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|t| t.token_id == minted.token_id)
+            .unwrap();
+        assert_eq!(item.limits, limits);
+        sdk.revoke_token(minted.token_id).await.unwrap();
+    }
+    sdk.events(None, None, &[]).await.unwrap()
+}
+
+async fn check_recovery(
+    server: &Server,
+    current: &HubInfo,
+    old: &HubInfo,
+    fresh: &str,
+    original: &str,
+) {
+    let client = client();
+    let sdk = server.sdk(current, fresh);
+    let status = sdk.admin_status().await.unwrap();
+    assert_eq!(status.mode, HubMode::Recovery);
+    assert_eq!(status.history_floor_seq, 0);
+    assert_eq!(status.storage.events_head_seq, 0);
+    json(
+        pinned(client.get(server.url("me")), current).bearer_auth(original),
+        StatusCode::UNAUTHORIZED,
     )
     .await;
-    assert_eq!(pending["state"], "accepted");
-    server.stop("TERM");
+    let me = sdk.me().await.unwrap();
+    let revoke = server.url(&format!("tokens/{}/revoke", me.token_scope.token_id));
+    let stale = json(
+        pinned(client.post(revoke), old).bearer_auth(fresh),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["code"], "history_changed");
+    for request in [
+        client.post(server.url("enrollment/exchange")),
+        client
+            .get(server.url("bridge/connect"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket"),
+        client
+            .post(server.url("enrollment/tokens"))
+            .bearer_auth(fresh)
+            .json(&json!({"target_node_name":"runner","tags":[]})),
+    ] {
+        let closed = json(pinned(request, current), StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(closed["code"], "admission_closed");
+        assert_eq!(closed["retryable"], false);
+    }
+    let after = sdk.admin_status().await.unwrap();
+    assert_eq!(after.storage.events_head_seq, 0);
+    assert_eq!(after.access_revision, status.access_revision);
+}
+
+async fn check_cursors(sdk: &HubClient, old: &str) {
+    let fresh = advance(sdk, 7).await;
+    assert_eq!(fresh.latest_seq, 7);
+    assert_eq!(advance(sdk, 2).await.latest_seq, 9);
+    let original = EventCursor::parse(old).unwrap();
+    let current = EventCursor::parse(&fresh.next_cursor).unwrap();
+    assert_eq!(original.seq, 7);
+    assert_eq!(current.seq, 7);
+    assert_ne!(original.history_id, current.history_id);
+
+    // Keep the new administrator and filters fixed to isolate history fencing.
+    let changed = EventCursor {
+        history_id: original.history_id,
+        ..current.clone()
+    }
+    .encode()
+    .unwrap();
+    for stale in [old, &changed] {
+        let page_error = sdk.events(Some(stale), None, &[]).await.unwrap_err();
+        let stream_error = sdk.stream_events(Some(stale), &[]).await.err().unwrap();
+        for err in [page_error, stream_error] {
+            assert_eq!(err.status(), Some(StatusCode::GONE));
+            let problem = err.problem().unwrap();
+            assert_eq!(problem.code, "resync_required");
+            assert_eq!(problem.extensions["oldest_available_seq"], 1);
+            assert_eq!(problem.extensions["latest_seq"], 9);
+        }
+    }
+    let invalid = sdk.events(Some("7"), None, &[]).await.unwrap_err();
+    assert_eq!(invalid.status(), Some(StatusCode::BAD_REQUEST));
+
+    let mut query = SubjectPageQuery {
+        page: PageQuery {
+            limit: Some(1),
+            cursor: None,
+        },
+        ..Default::default()
+    };
+    let tokens = sdk.list_tokens(&query).await.unwrap();
+    let mut page_cursor = PageCursor::parse(&tokens.next_cursor.unwrap()).unwrap();
+    page_cursor.history_id = original.history_id;
+    query.page.cursor = Some(page_cursor.encode().unwrap());
+    assert_eq!(
+        sdk.list_tokens(&query).await.unwrap_err().status(),
+        Some(StatusCode::GONE)
+    );
+
+    let page = sdk
+        .events(Some(&fresh.next_cursor), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
+        [8, 9]
+    );
+    assert_eq!(page.next_cursor, page.head_cursor);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut frames = sdk
+            .stream_events(Some(&fresh.next_cursor), &[])
+            .await
+            .unwrap();
+        for expected in page.items {
+            let frame = frames.next_frame().await.unwrap().unwrap();
+            let EventStreamFrame::Event { event, next_cursor } = frame else {
+                panic!("expected a replayed event")
+            };
+            assert_eq!(event, expected);
+            assert_eq!(event.history_id, current.history_id);
+            assert_eq!(
+                EventCursor::parse(&next_cursor).unwrap(),
+                EventCursor {
+                    seq: event.seq,
+                    ..current.clone()
+                }
+            );
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -316,14 +446,15 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
     )
     .await;
     assert_eq!(health["status"], "ok");
+    let info = server.info().await;
+    assert_eq!(info.contract_version, API_CONTRACT_VERSION);
     let me = json(
-        client.get(server.url("me")).bearer_auth(&original),
+        pinned(client.get(server.url("me")), &info).bearer_auth(&original),
         StatusCode::OK,
     )
     .await;
     assert_eq!(me["principal"]["kind"], "admin");
-    let token_id = me["token_scope"]["token_id"].as_str().unwrap();
-    let info = json(client.get(server.url("info")), StatusCode::OK).await;
+
     let spec = client.get(server.url("openapi.json")).send().await.unwrap();
     assert_eq!(spec.status(), StatusCode::OK);
     let etag = spec.headers()[reqwest::header::ETAG].clone();
@@ -349,9 +480,7 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
         );
     }
     let status = json(
-        client
-            .get(server.url("admin/status"))
-            .bearer_auth(&original),
+        pinned(client.get(server.url("admin/status")), &info).bearer_auth(&original),
         StatusCode::OK,
     )
     .await;
@@ -381,27 +510,60 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
     assert_eq!(mode(&snapshot), 0o600);
     server.stop("TERM");
 
-    let restore = dir.path("restore");
-    fs::DirBuilder::new().mode(0o700).create(&restore).unwrap();
-    fs::copy(&snapshot, restore.join("hub.sqlite3")).unwrap();
-    fs::copy(&key, restore.join("hub.master.key")).unwrap();
-    let server = Server::start(&restore, "1", None);
-    let restored_info = json(client.get(server.url("info")), StatusCode::OK).await;
-    assert_eq!(restored_info["hub_id"], info["hub_id"]);
-    json(
-        client.get(server.url("me")).bearer_auth(&original),
-        StatusCode::OK,
-    )
-    .await;
+    let server = Server::start(&state, "16", None);
+    let restarted = server.info().await;
+    assert_eq!(restarted.hub_id, info.hub_id);
+    assert_eq!(restarted.history_id, info.history_id);
+    let sdk = server.sdk(&restarted, &original);
+    assert_eq!(sdk.admin_status().await.unwrap().mode, HubMode::Live);
+    check_closed_routes(&server, &restarted, &original).await;
+    let old = advance(&sdk, 7).await;
+    assert_eq!(old.latest_seq, 7);
     server.stop("INT");
 
+    let bytes = fs::read(&snapshot).unwrap();
+    let mut histories = vec![info.history_id];
+    for name in ["first", "second"] {
+        let restore = dir.path(name);
+        let fresh = token(success(
+            hub()
+                .arg("restore")
+                .arg("--state-dir")
+                .arg(&restore)
+                .arg("--snapshot")
+                .arg(&snapshot)
+                .arg("--master-key")
+                .arg(&key)
+                .output()
+                .unwrap(),
+        ));
+        let server = Server::start(&restore, "16", None);
+        let current = server.info().await;
+        assert_eq!(current.hub_id, info.hub_id);
+        assert!(!histories.contains(&current.history_id));
+        histories.push(current.history_id);
+        check_recovery(&server, &current, &info, &fresh, &original).await;
+        server.stop("TERM");
+        let server = Server::start(&restore, "16", None);
+        let after = server.info().await;
+        assert_eq!(after.history_id, current.history_id);
+        assert_eq!(after.hub_id, current.hub_id);
+        let sdk = server.sdk(&after, &fresh);
+        assert_eq!(sdk.admin_status().await.unwrap().mode, HubMode::Recovery);
+        if name == "first" {
+            check_cursors(&sdk, &old.next_cursor).await;
+        }
+        server.stop("TERM");
+        assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+    }
+    let restore = dir.path("second");
     let mint = |quota: &str| {
         hub()
             .args(["admin", "create-token", "--state-dir"])
             .arg(&restore)
             .args([
                 "--principal",
-                "admin",
+                "recovery-admin",
                 "--out",
                 "-",
                 "--max-active-tokens-per-principal",
@@ -415,50 +577,38 @@ async fn bootstrap_snapshot_restore_and_offline_recovery() {
     assert!(denied.stdout.is_empty());
     let recovery = token(success(mint("2")));
     let server = Server::start(&restore, "1", None);
+    let info = server.info().await;
     let tokens = json(
-        client.get(server.url("tokens")).bearer_auth(&recovery),
+        pinned(client.get(server.url("tokens")), &info).bearer_auth(&recovery),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(tokens["items"].as_array().unwrap().len(), 2);
-    let status = || {
-        client
-            .get(server.url("admin/status"))
-            .bearer_auth(&recovery)
-    };
-    let before = json(status(), StatusCode::OK).await;
-    let unexpected_byte = stream::iter([Ok::<_, std::io::Error>("x")]);
-    let unfinished = unexpected_byte.chain(stream::pending());
+    assert_eq!(tokens["items"].as_array().unwrap().len(), 3);
+    let sdk = server.sdk(&info, &recovery);
+    let token_id = sdk.me().await.unwrap().token_scope.token_id;
+    let before = sdk.admin_status().await.unwrap();
+    let unfinished = stream::iter([Ok::<_, std::io::Error>("x")]).chain(stream::pending());
     let invalid = json(
-        client
-            .post(server.url(&format!("tokens/{token_id}/revoke")))
-            .bearer_auth(&recovery)
-            .body(reqwest::Body::wrap_stream(unfinished)),
+        pinned(
+            client.post(server.url(&format!("tokens/{token_id}/revoke"))),
+            &info,
+        )
+        .bearer_auth(&recovery)
+        .body(reqwest::Body::wrap_stream(unfinished)),
         StatusCode::BAD_REQUEST,
     )
     .await;
     assert_eq!(invalid["code"], "invalid_input");
-    let after = json(status(), StatusCode::OK).await;
-    assert_eq!(after["events_head_seq"], before["events_head_seq"]);
-    json(
-        client.get(server.url("me")).bearer_auth(&original),
-        StatusCode::OK,
-    )
-    .await;
-
-    let response = client
-        .post(server.url(&format!("tokens/{token_id}/revoke")))
-        .bearer_auth(&recovery)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let problem = json(
-        client.get(server.url("me")).bearer_auth(&original),
-        StatusCode::UNAUTHORIZED,
-    )
-    .await;
-    assert_eq!(problem["code"], "unauthenticated");
+    let after = sdk.admin_status().await.unwrap();
+    assert_eq!(
+        after.storage.events_head_seq,
+        before.storage.events_head_seq
+    );
+    sdk.revoke_token(token_id).await.unwrap();
+    assert_eq!(
+        sdk.me().await.unwrap_err().status(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
     server.stop("TERM");
 }
 
@@ -475,34 +625,42 @@ async fn enrollment_and_revocation_preserve_node_identity() {
             .unwrap(),
     ));
     let server = Server::start(&state, "64", None);
+    let info = server.info().await;
     let ticket = json(
-        client
-            .post(server.url("enrollment/tokens"))
+        pinned(client.post(server.url("enrollment/tokens")), &info)
             .bearer_auth(&admin)
             .json(&json!({"target_node_name":"runner", "tags":["test"]})),
         StatusCode::CREATED,
     )
     .await;
     let enrollment = ticket["enrollment_token"].as_str().unwrap();
-    let exchange = || {
-        client
-            .post(server.url("enrollment/exchange"))
-            .json(&json!({}))
-    };
+    let exchange =
+        |intent| pinned(client.post(server.url("enrollment/exchange")), &info).json(&intent);
     let denied = json(
-        client.get(server.url("me")).bearer_auth(enrollment),
+        pinned(client.get(server.url("me")), &info).bearer_auth(enrollment),
         StatusCode::UNAUTHORIZED,
     )
     .await;
     assert_eq!(denied["code"], "unauthenticated");
-    json(exchange().bearer_auth(&admin), StatusCode::UNAUTHORIZED).await;
-    let original = json(exchange().bearer_auth(enrollment), StatusCode::OK).await;
+    json(
+        exchange(json!({"kind":"new"})).bearer_auth(&admin),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let original = json(
+        exchange(json!({"kind":"new"})).bearer_auth(enrollment),
+        StatusCode::OK,
+    )
+    .await;
     let node_id = original["node_id"].as_str().unwrap();
     let old_node_token = original["node_token"].as_str().unwrap();
-    json(exchange().bearer_auth(enrollment), StatusCode::UNAUTHORIZED).await;
+    json(
+        exchange(json!({"kind":"new"})).bearer_auth(enrollment),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
     let handshake = |credential: &str, version: &'static str| {
-        client
-            .get(server.url("bridge/connect"))
+        pinned(client.get(server.url("bridge/connect")), &info)
             .bearer_auth(credential)
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
@@ -518,28 +676,34 @@ async fn enrollment_and_revocation_preserve_node_identity() {
     drop(upgraded);
 
     let reenroll = || {
-        client
-            .post(server.url(&format!("nodes/{node_id}/reenroll-tokens")))
-            .bearer_auth(&admin)
-            .json(&json!({}))
+        pinned(
+            client.post(server.url(&format!("nodes/{node_id}/reenroll-tokens"))),
+            &info,
+        )
+        .bearer_auth(&admin)
+        .json(&json!({}))
     };
     let pre_revoke = json(reenroll(), StatusCode::CREATED).await;
-    let status = client
-        .post(server.url(&format!("nodes/{node_id}/revoke")))
-        .bearer_auth(&admin)
-        .send()
-        .await
-        .unwrap()
-        .status();
+    let status = pinned(
+        client.post(server.url(&format!("nodes/{node_id}/revoke"))),
+        &info,
+    )
+    .bearer_auth(&admin)
+    .send()
+    .await
+    .unwrap()
+    .status();
     assert_eq!(status, StatusCode::NO_CONTENT);
     json(
-        exchange().bearer_auth(pre_revoke["enrollment_token"].as_str().unwrap()),
+        exchange(json!({"kind":"rotate","expected_node_id":node_id}))
+            .bearer_auth(pre_revoke["enrollment_token"].as_str().unwrap()),
         StatusCode::UNAUTHORIZED,
     )
     .await;
     let fresh = json(reenroll(), StatusCode::CREATED).await;
     let restored = json(
-        exchange().bearer_auth(fresh["enrollment_token"].as_str().unwrap()),
+        exchange(json!({"kind":"rotate","expected_node_id":node_id}))
+            .bearer_auth(fresh["enrollment_token"].as_str().unwrap()),
         StatusCode::OK,
     )
     .await;
@@ -547,9 +711,7 @@ async fn enrollment_and_revocation_preserve_node_identity() {
     assert_eq!(restored["node_id"], node_id);
     assert!(restored["node_token"].as_str().unwrap() != old_node_token);
     let node = json(
-        client
-            .get(server.url(&format!("nodes/{node_id}")))
-            .bearer_auth(&admin),
+        pinned(client.get(server.url(&format!("nodes/{node_id}"))), &info).bearer_auth(&admin),
         StatusCode::OK,
     )
     .await;
@@ -708,46 +870,7 @@ async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
         "--allowed-origins",
         "https://console.example:443,http://app.example:80",
     ]);
-    let mut child = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (send, recv) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
-            if send.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut diagnostics = Vec::new();
-    let addr = loop {
-        match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) => {
-                if let Some(addr) = line.strip_prefix("Hub listening on ") {
-                    break addr.parse::<SocketAddr>().unwrap();
-                }
-                diagnostics.push(line);
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                reader.join().unwrap();
-                panic!("serve failed to start ({error}): {diagnostics:?}");
-            }
-        }
-    };
-    let server = Server {
-        child,
-        addr,
-        diagnostics: recv,
-        reader: Some(reader),
-    };
-
+    let server = Server::spawn(command);
     json(
         client
             .get(server.url("info"))
@@ -785,7 +908,6 @@ async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
 #[tokio::test]
 #[ignore = "writes a SQLite fixture over 4 GiB for the offline recovery acceptance check"]
 async fn offline_recovery_respects_page_budget_over_four_gib() {
-    use efferian_protocol::{ExecutionId, ToolId, UpstreamId};
     use rusqlite::{Connection, params};
 
     let dir = RunDir::new();
@@ -807,25 +929,14 @@ async fn offline_recovery_respects_page_budget_over_four_gib() {
     let mut db = Connection::open(state.join("hub.sqlite3")).unwrap();
     db.pragma_update(None, "journal_mode", "DELETE").unwrap();
     db.pragma_update(None, "max_page_count", 1_100_000).unwrap();
-    let tool = ToolId::new().to_string();
-    let upstream = UpstreamId::new().to_string();
     let tx = db.transaction().unwrap();
     for index in 0..1_368 {
         tx.execute(
-            "INSERT INTO executions(execution_id,invoke_kind,request_id,request_digest,
-              caller_principal_id,caller_token_id,tool_id,tool_version,public_name,executor_kind,
-              upstream_id,state,deadline_at_ms,finished_at_ms,created_at_ms,result_expires_at_ms,
-              expires_at_ms,result_bytes,sealed_result_blob)
-             SELECT ?1,'tool_test',?2,'fixture',principal_id,token_id,?3,1,'fixture','upstream',
-               ?4,'succeeded',0,0,0,1,1,?5,zeroblob(?5)
+            "INSERT INTO accounts(account_id,slug,owner_principal_id,visibility,kind,
+                        sealed_secret_blob,created_at_ms,updated_at_ms)
+             SELECT ?1,?1,principal_id,'private','secret_kv',zeroblob(?2),0,0
              FROM auth_tokens WHERE label = 'bootstrap'",
-            params![
-                ExecutionId::new().to_string(),
-                format!("fixture-{index}"),
-                tool,
-                upstream,
-                3 * 1024 * 1024
-            ],
+            params![format!("fixture-{index}"), 3 * 1024 * 1024],
         )
         .unwrap();
     }
@@ -858,8 +969,9 @@ async fn offline_recovery_respects_page_budget_over_four_gib() {
     ));
     let server = Server::start(&state, "1", Some(&config));
     let client = client();
+    let info = server.info().await;
     let tokens = json(
-        client.get(server.url("tokens")).bearer_auth(&recovery),
+        pinned(client.get(server.url("tokens")), &info).bearer_auth(&recovery),
         StatusCode::OK,
     )
     .await;
@@ -870,15 +982,17 @@ async fn offline_recovery_respects_page_budget_over_four_gib() {
         .find(|item| item["label"] == "bootstrap")
         .unwrap();
     let token_id = bootstrap["token_id"].as_str().unwrap();
-    let revoked = client
-        .post(server.url(&format!("tokens/{token_id}/revoke")))
-        .bearer_auth(&recovery)
-        .send()
-        .await
-        .unwrap();
+    let revoked = pinned(
+        client.post(server.url(&format!("tokens/{token_id}/revoke"))),
+        &info,
+    )
+    .bearer_auth(&recovery)
+    .send()
+    .await
+    .unwrap();
     assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
     json(
-        client.get(server.url("me")).bearer_auth(&original),
+        pinned(client.get(server.url("me")), &info).bearer_auth(&original),
         StatusCode::UNAUTHORIZED,
     )
     .await;

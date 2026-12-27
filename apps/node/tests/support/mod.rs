@@ -4,29 +4,33 @@
     reason = "fail at the test fixture boundary"
 )]
 
+mod peer;
+mod proxy;
+
+pub use peer::{Peer, Session};
+pub use proxy::{Mode, TlsProxy};
+
 use std::{
     fs, io,
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
     time::Duration,
 };
 
-use efferian_protocol::{HubId, NodeId};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, ExecutionId, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID,
+    HistoryId, HubId, NodeId,
+};
 use reqwest::{Client, Method, StatusCode};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::watch,
-    task::JoinHandle,
     time::Instant,
 };
-use tokio_rustls::TlsAcceptor;
 
 pub struct Fixture(PathBuf);
 
@@ -67,9 +71,15 @@ fn binary(name: &str) -> Command {
     command
 }
 
+#[derive(Clone, Copy)]
+pub struct Pins {
+    pub hub: HubId,
+    pub history: HistoryId,
+}
+
 pub struct Hub {
     pub address: SocketAddr,
-    pub id: HubId,
+    pub pins: Pins,
     client: Client,
     admin: String,
     _child: Child,
@@ -105,9 +115,13 @@ impl Hub {
             .json()
             .await
             .unwrap();
+        assert_eq!(info["contract_version"], API_CONTRACT_VERSION);
         Self {
             address,
-            id: serde_json::from_value(info["hub_id"].clone()).unwrap(),
+            pins: Pins {
+                hub: serde_json::from_value(info["hub_id"].clone()).unwrap(),
+                history: serde_json::from_value(info["history_id"].clone()).unwrap(),
+            },
             client,
             admin,
             _child: child,
@@ -138,19 +152,16 @@ impl Hub {
             .client
             .request(method, format!("http://{}/v1/{path}", self.address))
             .bearer_auth(&self.admin)
-            .header("X-Efferian-Hub", self.id.to_string());
+            .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION.to_string())
+            .header(HEADER_HUB_ID, self.pins.hub.to_string())
+            .header(HEADER_HISTORY_ID, self.pins.history.to_string());
         if let Some(body) = body {
             req = req.json(&body);
         }
         let response = req.send().await.unwrap();
         let actual = response.status();
         let bytes = response.bytes().await.unwrap();
-        assert_eq!(
-            actual,
-            status,
-            "{path}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
+        assert_eq!(actual, status, "unexpected response for {path}");
         if bytes.is_empty() {
             Value::Null
         } else {
@@ -166,40 +177,12 @@ impl Hub {
                 json!({"target_node_name":"runner","tags":["fixture"]}),
             ),
         };
-        self.request(Method::POST, &path, Some(body), StatusCode::CREATED)
-            .await["enrollment_token"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    pub async fn tool(&self, name: &str, target: NodeId, mut spec: Value) -> Value {
-        spec["target_selector"] = json!({"kind":"fixed","node_ids":[target]});
-        if spec.get("runtime_ms").is_none() {
-            spec["runtime_ms"] = json!(60_000);
-        }
-        if spec.get("max_output_bytes").is_none() {
-            spec["max_output_bytes"] = json!(1024);
-        }
-        let reply = self.request(Method::PUT, &format!("tools/{name}"), Some(json!({"description":"Managed integration fixture","input_schema":{"type":"object"},"spec":spec})), StatusCode::CREATED).await;
-        json!({"public_name":name,"tool_id":reply["tool"]["tool_id"],"tool_version":1,"execution_mode":"async"})
-    }
-
-    pub async fn publish(&self, bindings: Vec<Value>) {
-        self.request(
-            Method::PUT,
-            "profiles/demo",
-            Some(json!({"discovery_mode":"full","bindings":bindings})),
-            StatusCode::CREATED,
-        )
-        .await;
-        self.request(
-            Method::POST,
-            "profiles/demo/publish",
-            None,
-            StatusCode::CREATED,
-        )
-        .await;
+        let ticket = self
+            .request(Method::POST, &path, Some(body), StatusCode::CREATED)
+            .await;
+        assert_eq!(ticket["hub_id"], self.pins.hub.to_string());
+        assert_eq!(ticket["history_id"], self.pins.history.to_string());
+        ticket["enrollment_token"].as_str().unwrap().to_owned()
     }
 
     pub async fn live(&self, id: NodeId, expected: &str) {
@@ -215,36 +198,6 @@ impl Hub {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-
-    pub async fn invoke(&self, body: Value, status: StatusCode) -> Value {
-        self.request(Method::POST, "profiles/demo/invoke", Some(body), status)
-            .await
-    }
-
-    pub async fn mcp_call(&self, name: &str, arguments: Value) -> Value {
-        let response = self.client.post(format!("http://{}/mcp/demo/v/1", self.address))
-            .bearer_auth(&self.admin)
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2025-11-25")
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
-            .send().await.unwrap().error_for_status().unwrap();
-        let reply: Value = response.json().await.unwrap();
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        reply["result"].clone()
-    }
-
-    pub async fn result(&self, id: &Value) -> Value {
-        self.request(
-            Method::GET,
-            &format!(
-                "executions/{}?wait_ms=8000&sensitive=true",
-                id.as_str().unwrap()
-            ),
-            None,
-            StatusCode::OK,
-        )
-        .await
-    }
 }
 
 async fn start_hub_listener(state: &Path, listen: &str) -> (SocketAddr, Child) {
@@ -252,7 +205,6 @@ async fn start_hub_listener(state: &Path, listen: &str) -> (SocketAddr, Child) {
         .args(["serve", "--state-dir"])
         .arg(state)
         .args(["--listen", listen])
-        .env("EFFERIAN_HUB_ALLOWED_EGRESS_CIDRS", "127.0.0.0/8")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -280,7 +232,7 @@ pub async fn enroll(
     state: &Path,
     ticket: &str,
     url: &str,
-    hub_id: HubId,
+    pins: Pins,
     ca: Option<&Path>,
     extra: &[&str],
 ) -> std::process::Output {
@@ -289,7 +241,9 @@ pub async fn enroll(
         "--hub",
         url,
         "--hub-id",
-        &hub_id.to_string(),
+        &pins.hub.to_string(),
+        "--history-id",
+        &pins.history.to_string(),
         "--token-stdin",
     ]);
     if let Some(ca) = ca {
@@ -305,24 +259,43 @@ pub async fn enroll(
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(ticket.as_bytes()).await.unwrap();
+    if let Err(error) = stdin.write_all(ticket.as_bytes()).await {
+        // A rejected local configuration can close stdin before reading the ticket.
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
     drop(stdin);
-    child.wait_with_output().await.unwrap()
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(ticket));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(ticket));
+    output
 }
 
-pub fn enrolled(output: std::process::Output) -> NodeId {
+pub fn enrolled(output: std::process::Output, pins: Pins) -> NodeId {
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    stdout
+    let node: NodeId = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("node_id="))
+        .next()
+        .unwrap()
+        .strip_prefix("node_id=")
         .unwrap()
         .parse()
-        .unwrap()
+        .unwrap();
+    assert!(
+        stdout
+            == format!(
+                "node_id={node}\nhub_id={}\nhistory_id={}\n",
+                pins.hub, pins.history
+            )
+    );
+    node
 }
 
 pub fn start_node(fixture: &Fixture, work: &Path, ssh: &Path, ca: Option<&Path>) -> Child {
@@ -368,7 +341,7 @@ pub async fn stop(child: &mut Child, signal: &str) -> std::process::ExitStatus {
         .unwrap()
 }
 
-pub fn check_ack(node_state: &Path, id: &Value) -> Option<(String, bool)> {
+pub fn check_ack(node_state: &Path, id: ExecutionId) -> Option<(String, bool)> {
     let file = node_state.join("node.sqlite3");
     let conn =
         rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -376,7 +349,7 @@ pub fn check_ack(node_state: &Path, id: &Value) -> Option<(String, bool)> {
     use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT state,acked_by_hub FROM execution_receipts WHERE execution_id=?1",
-        [id.as_str().unwrap()],
+        [id.to_string()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -402,227 +375,6 @@ pub async fn run(program: &str, args: &[&str]) {
 
 pub fn utf8(path: &Path) -> &str {
     path.to_str().unwrap()
-}
-
-pub struct TlsProxy {
-    pub ca: PathBuf,
-    pub url: String,
-    mode: watch::Sender<Mode>,
-    pause_reply: watch::Sender<bool>,
-    task: JoinHandle<()>,
-}
-
-#[derive(Clone, Copy)]
-pub enum Mode {
-    Pass,
-    Offline,
-    Forbidden,
-    PinMismatch,
-}
-
-impl TlsProxy {
-    pub async fn start(fixture: &Fixture, upstream: SocketAddr) -> Self {
-        let ca = fixture.path("ca.pem");
-        let ca_key = fixture.path("ca-key.pem");
-        let leaf = fixture.path("leaf.pem");
-        let leaf_key = fixture.path("leaf-key.pem");
-        let request = fixture.path("request.pem");
-        let extensions = fixture.path("tls-ext.cnf");
-        fs::write(
-            &extensions,
-            "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n",
-        )
-        .unwrap();
-        run(
-            "openssl",
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "ed25519",
-                "-nodes",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=Efferian test CA",
-                "-keyout",
-                utf8(&ca_key),
-                "-out",
-                utf8(&ca),
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-            ],
-        )
-        .await;
-        run(
-            "openssl",
-            &[
-                "req",
-                "-new",
-                "-newkey",
-                "ed25519",
-                "-nodes",
-                "-subj",
-                "/CN=localhost",
-                "-keyout",
-                utf8(&leaf_key),
-                "-out",
-                utf8(&request),
-            ],
-        )
-        .await;
-        run(
-            "openssl",
-            &[
-                "x509",
-                "-req",
-                "-in",
-                utf8(&request),
-                "-CA",
-                utf8(&ca),
-                "-CAkey",
-                utf8(&ca_key),
-                "-set_serial",
-                "2",
-                "-days",
-                "2",
-                "-extfile",
-                utf8(&extensions),
-                "-out",
-                utf8(&leaf),
-            ],
-        )
-        .await;
-        let cert = CertificateDer::from_pem_file(&leaf).unwrap();
-        let key = PrivateKeyDer::from_pem_file(&leaf_key).unwrap();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
-        let tls = TlsAcceptor::from(Arc::new(config));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "https://localhost:{}/efferian",
-            listener.local_addr().unwrap().port()
-        );
-        let (mode, modes) = watch::channel(Mode::Pass);
-        let (pause_reply, replies) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    stream = listener.accept() => {
-                        let (stream, _) = stream.unwrap();
-                        connections.spawn(proxy(stream, tls.clone(), upstream, modes.clone(), replies.clone()));
-                    }
-                    _ = connections.join_next(), if !connections.is_empty() => {}
-                }
-            }
-        });
-        Self {
-            ca,
-            url,
-            mode,
-            pause_reply,
-            task,
-        }
-    }
-
-    pub fn set(&self, mode: Mode) {
-        self.mode.send_replace(mode);
-    }
-
-    pub fn pause_replies(&self, pause: bool) {
-        self.pause_reply.send_replace(pause);
-    }
-}
-
-impl Drop for TlsProxy {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn proxy(
-    stream: TcpStream,
-    tls: TlsAcceptor,
-    upstream: SocketAddr,
-    mut modes: watch::Receiver<Mode>,
-    replies: watch::Receiver<bool>,
-) -> io::Result<()> {
-    let mut tls = tls.accept(stream).await?;
-    let mut request = read_headers(&mut tls).await?;
-    let mode = *modes.borrow_and_update();
-    let prefixed = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
-        .is_some_and(|path| path.starts_with("/efferian/v1/"));
-    let pinned = request.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("x-efferian-hub"))
-    });
-    let status = match mode {
-        _ if !prefixed => Some("404 Not Found"),
-        _ if !pinned => Some("400 Bad Request"),
-        Mode::Pass | Mode::PinMismatch => None,
-        Mode::Offline => Some("503 Service Unavailable"),
-        Mode::Forbidden => Some("403 Forbidden"),
-    };
-    if let Some(status) = status {
-        return tls
-            .write_all(
-                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await;
-    }
-    request = request.replacen(" /efferian/v1/", " /v1/", 1);
-    let mut clear = TcpStream::connect(upstream).await?;
-    for line in request.split_inclusive("\r\n") {
-        let name = line
-            .split_once(':')
-            .map(|(name, _)| name)
-            .unwrap_or_default();
-        if name.eq_ignore_ascii_case("host") {
-            clear
-                .write_all(format!("Host: {upstream}\r\n").as_bytes())
-                .await?;
-        } else if matches!(mode, Mode::PinMismatch) && name.eq_ignore_ascii_case("x-efferian-hub") {
-            clear
-                .write_all(format!("X-Efferian-Hub: {}\r\n", HubId::new()).as_bytes())
-                .await?;
-        } else {
-            clear.write_all(line.as_bytes()).await?;
-        }
-    }
-    let (mut incoming, outgoing) = tokio::io::split(tls);
-    let (clear_read, mut clear_write) = clear.into_split();
-    tokio::select! {
-        _ = modes.changed() => {}
-        result = tokio::io::copy(&mut incoming, &mut clear_write) => { result?; }
-        result = relay_replies(clear_read, outgoing, replies) => { result?; }
-    }
-    Ok(())
-}
-
-async fn relay_replies(
-    mut input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
-    mut replies: watch::Receiver<bool>,
-) -> io::Result<()> {
-    let mut buf = [0; 8192];
-    loop {
-        let read = input.read(&mut buf).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        if replies.wait_for(|pause| !*pause).await.is_err() {
-            return Ok(());
-        }
-        output.write_all(&buf[..read]).await?;
-        output.flush().await?;
-    }
 }
 
 pub async fn read_headers(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {

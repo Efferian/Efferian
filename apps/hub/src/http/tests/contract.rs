@@ -1,0 +1,572 @@
+use efferian_protocol::{HistoryId, PageCursor, ProfileId};
+use http::header::{CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
+use serde_json::{Value, json};
+
+use super::*;
+
+async fn json_response(response: Response, expected: StatusCode) -> Value {
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, expected, "{body}");
+    body
+}
+
+async fn get_admin(fixture: &Fixture, router: &Router, path: &str) -> Value {
+    let req = fixture.request(Method::GET, path, Some(&fixture.api), Body::empty());
+    json_response(send(router.clone(), req).await, StatusCode::OK).await
+}
+
+fn json_request(fixture: &Fixture, method: Method, path: &str, body: &Value) -> Request {
+    let mut req = fixture.request(
+        method,
+        path,
+        Some(&fixture.api),
+        Body::from(body.to_string()),
+    );
+    req.headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    req
+}
+
+async fn incompatible(response: Response) {
+    assert_eq!(response.headers()[UPGRADE], "efferian-v2");
+    assert!(!response.headers().contains_key(SEC_WEBSOCKET_VERSION));
+    let error = problem(
+        response,
+        StatusCode::UPGRADE_REQUIRED,
+        code::INCOMPATIBLE_CONTRACT,
+    )
+    .await;
+    assert!(!error.retryable);
+    assert_eq!(error.extensions["expected_contract_version"], 2);
+}
+
+#[tokio::test]
+async fn contract_header_enforcement() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    for path in ["/v1/health", "/v1/info", "/v1/openapi.json"] {
+        let req = Request::builder()
+            .uri(path)
+            .header(HOST, "localhost:8101")
+            .body(Body::empty())
+            .unwrap();
+        let body = json_response(send(hub.clone(), req).await, StatusCode::OK).await;
+        if path == "/v1/info" {
+            assert_eq!(
+                body,
+                json!({
+                    "hub_id": fixture.state.storage.hub_id(),
+                    "history_id": fixture.state.storage.history_id(),
+                    "contract_version": 2,
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+            );
+        }
+        let mut req = fixture.request(Method::GET, path, None, Body::empty());
+        req.headers_mut().insert(CONTRACT, value("1"));
+        incompatible(send(hub.clone(), req).await).await;
+    }
+    for (method, path) in [
+        (Method::GET, "/v1/me"),
+        (Method::POST, "/v1/tokens"),
+        (Method::PUT, "/v1/principals/new"),
+        (Method::GET, "/v1/bridge/connect"),
+        (Method::POST, "/v1/health"),
+        (Method::GET, "/v1/info/"),
+    ] {
+        for version in [None, Some("0"), Some("1"), Some("4294967295")] {
+            let (polls, body) = counted_body();
+            let mut req = fixture.request(method.clone(), path, None, body);
+            req.headers_mut().remove(CONTRACT);
+            req.headers_mut().remove(HUB);
+            req.headers_mut().remove(HISTORY);
+            if let Some(version) = version {
+                req.headers_mut().insert(CONTRACT, value(version));
+            }
+            incompatible(send(hub.clone(), req).await).await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+    }
+    for invalid in ["", "abc", "+2", "02", "-1", "4294967296", "2,2", " 2", "2 "] {
+        let mut req = fixture.request(Method::GET, "/v1/me", None, Body::empty());
+        req.headers_mut().insert(CONTRACT, value(invalid));
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+    }
+    for name in [CONTRACT, HUB, HISTORY] {
+        let mut req = fixture.request(Method::GET, "/v1/info", None, Body::empty());
+        let duplicate = req.headers()[&name].clone();
+        req.headers_mut().append(name, duplicate);
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+    }
+    // Host and Origin checks take precedence over even a missing contract.
+    for (name, invalid) in [(HOST, "other.example"), (ORIGIN, "null")] {
+        let mut req = fixture.request(Method::POST, "/v1/tokens", None, Body::empty());
+        req.headers_mut().remove(CONTRACT);
+        req.headers_mut().insert(name, value(invalid));
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::FORBIDDEN,
+            code::FORBIDDEN,
+        )
+        .await;
+    }
+    let mut head = fixture.request(Method::HEAD, "/v1/health", None, Body::empty());
+    head.headers_mut().remove(CONTRACT);
+    let res = send(hub.clone(), head).await;
+    assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(res.headers()[UPGRADE], "efferian-v2");
+    let mut req = fixture.request(Method::GET, "/v1/me", Some(&fixture.api), Body::empty());
+    req.headers_mut().remove(HUB);
+    req.headers_mut().remove(HISTORY);
+    assert_eq!(send(hub, req).await.status(), StatusCode::OK);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_upgrade_error_is_distinct_from_the_contract_error() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    // Router calls have no transport upgrade state, even with valid WS headers.
+    let mut req = fixture.request(
+        Method::GET,
+        "/v1/bridge/connect",
+        Some(&fixture.node),
+        Body::empty(),
+    );
+    req.headers_mut().insert(CONNECTION, value("upgrade"));
+    req.headers_mut().insert(UPGRADE, value("websocket"));
+    req.headers_mut().insert(SEC_WEBSOCKET_VERSION, value("13"));
+    req.headers_mut()
+        .insert(SEC_WEBSOCKET_KEY, value("AAAAAAAAAAAAAAAAAAAAAA=="));
+    let res = send(hub, req).await;
+    assert_eq!(res.headers()[UPGRADE], "websocket");
+    assert_eq!(res.headers()[SEC_WEBSOCKET_VERSION], "13");
+    problem(res, StatusCode::UPGRADE_REQUIRED, code::INVALID_INPUT).await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn history_header_enforcement_on_mutations() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    for (method, path, body, list) in [
+        (
+            Method::PUT,
+            "/v1/principals/p1",
+            json!({"kind":"member"}),
+            "/v1/principals",
+        ),
+        (
+            Method::POST,
+            "/v1/tokens",
+            json!({"principal_id":fixture.admin_id,"label":"second"}),
+            "/v1/tokens",
+        ),
+    ] {
+        let before = get_admin(&fixture, &hub, list).await;
+        for (name, pin, status, code) in [
+            (HUB, None, StatusCode::BAD_REQUEST, code::INVALID_INPUT),
+            (HISTORY, None, StatusCode::BAD_REQUEST, code::INVALID_INPUT),
+            (
+                HUB,
+                Some("bad".to_owned()),
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            ),
+            (
+                HISTORY,
+                Some("bad".to_owned()),
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            ),
+            (
+                HUB,
+                Some(HubId::new().to_string()),
+                StatusCode::CONFLICT,
+                code::HUB_IDENTITY_MISMATCH,
+            ),
+            (
+                HISTORY,
+                Some(HistoryId::new().to_string()),
+                StatusCode::CONFLICT,
+                code::HISTORY_CHANGED,
+            ),
+        ] {
+            let mut req = json_request(&fixture, method.clone(), path, &body);
+            req.headers_mut().remove(&name);
+            if let Some(pin) = pin {
+                req.headers_mut().insert(name, value(&pin));
+            }
+            assert!(
+                !problem(send(hub.clone(), req).await, status, code)
+                    .await
+                    .retryable
+            );
+        }
+        assert_eq!(before, get_admin(&fixture, &hub, list).await);
+        let req = json_request(&fixture, method, path, &body);
+        json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+        assert_eq!(
+            get_admin(&fixture, &hub, list).await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    for (method, path) in [
+        (Method::GET, "/v1/bridge/connect"),
+        (Method::POST, "/v1/enrollment/exchange"),
+        (Method::DELETE, "/v1/nodes/id"),
+        (Method::PATCH, "/v1/nodes/id"),
+    ] {
+        for name in [HUB, HISTORY] {
+            let mut req = fixture.request(method.clone(), path, None, Body::empty());
+            req.headers_mut().remove(name);
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            )
+            .await;
+        }
+    }
+    for path in ["/v1/info", "/v1/events", "/v1/events/stream"] {
+        let mut req = fixture.request(Method::GET, path, None, Body::empty());
+        req.headers_mut()
+            .insert(HISTORY, value(&HistoryId::new().to_string()));
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::CONFLICT,
+            code::HISTORY_CHANGED,
+        )
+        .await;
+    }
+    let mut req = fixture.request(Method::POST, "/v1/tokens", None, Body::empty());
+    req.headers_mut()
+        .insert(HUB, value(&HubId::new().to_string()));
+    req.headers_mut().insert(HISTORY, value("invalid"));
+    problem(
+        send(hub, req).await,
+        StatusCode::CONFLICT,
+        code::HUB_IDENTITY_MISMATCH,
+    )
+    .await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn unfinished_routes_and_mcp_closed() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    let scoped = format!(
+        "/mcp/{}/{}/{}",
+        fixture.state.storage.hub_id(),
+        fixture.state.storage.history_id(),
+        ProfileId::new()
+    );
+    for (method, path) in [
+        (Method::POST, "/mcp/ci"),
+        (Method::GET, "/mcp/ci"),
+        (Method::POST, "/mcp/ci/v/1"),
+        (Method::POST, scoped.as_str()),
+        (Method::PUT, "/v1/profiles/ci"),
+        (Method::POST, "/v1/profiles/ci/enable"),
+        (Method::POST, "/v1/profiles/ci/versions/1/disable"),
+        (Method::POST, "/v1/profiles/ci/publish"),
+        (Method::POST, "/v1/profiles/ci/invoke"),
+        (Method::GET, "/v1/tools"),
+        (Method::GET, "/v1/upstreams"),
+        (Method::GET, "/v1/accounts"),
+        (Method::GET, "/v1/account-bindings"),
+        (Method::GET, "/v1/grants"),
+        (Method::GET, "/v1/executions"),
+    ] {
+        let (polls, body) = counted_body();
+        let req = fixture.request(method, path, None, body);
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::NOT_FOUND,
+            code::NOT_FOUND,
+        )
+        .await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
+    for version in [true, false] {
+        let mut req = fixture.request(Method::POST, "/mcp/ci", None, Body::empty());
+        req.headers_mut().remove(HUB);
+        req.headers_mut().remove(HISTORY);
+        if version {
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            )
+            .await;
+        } else {
+            req.headers_mut().remove(CONTRACT);
+            incompatible(send(hub.clone(), req).await).await;
+        }
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_admits_only_inspection_and_token_management() {
+    let fixture = Fixture::with_mode(HubMode::Recovery);
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    // In recovery there are no usable enrollment or Node credentials.
+    for (method, path) in [
+        (Method::POST, "/v1/enrollment/exchange"),
+        (Method::GET, "/v1/bridge/connect"),
+    ] {
+        let mut stale = fixture.request(method.clone(), path, None, Body::empty());
+        stale
+            .headers_mut()
+            .insert(HISTORY, value(&HistoryId::new().to_string()));
+        problem(
+            send(hub.clone(), stale).await,
+            StatusCode::CONFLICT,
+            code::HISTORY_CHANGED,
+        )
+        .await;
+        let (polls, body) = counted_body();
+        let req = fixture.request(method, path, None, body);
+        let res = send(hub.clone(), req).await;
+        assert!(
+            !problem(res, StatusCode::SERVICE_UNAVAILABLE, code::ADMISSION_CLOSED)
+                .await
+                .retryable
+        );
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
+    // Keep the sole application permit occupied through the response body.
+    let held = send(
+        hub.clone(),
+        fixture.request(Method::GET, "/v1/me", Some(&fixture.api), Body::empty()),
+    )
+    .await;
+    assert_eq!(held.status(), StatusCode::OK);
+    let req = fixture.request(Method::GET, "/v1/me", Some(&fixture.api), Body::empty());
+    problem(
+        send(hub.clone(), req).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+    for (method, path) in [
+        (Method::PUT, "/v1/principals/new"),
+        (Method::POST, "/v1/principals/id/enable"),
+        (Method::POST, "/v1/principals/id/disable"),
+        (Method::DELETE, "/v1/principals/id"),
+        (Method::POST, "/v1/enrollment/tokens"),
+        (Method::POST, "/v1/nodes/id/reenroll-tokens"),
+        (Method::POST, "/v1/nodes/id/revoke"),
+        (Method::DELETE, "/v1/nodes/id"),
+    ] {
+        for (bearer, status, code) in [
+            (None, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED),
+            (
+                Some(&fixture.api),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::ADMISSION_CLOSED,
+            ),
+        ] {
+            let (polls, body) = counted_body();
+            let req = fixture.request(method.clone(), path, bearer, body);
+            assert!(
+                !problem(send(hub.clone(), req).await, status, code)
+                    .await
+                    .retryable
+            );
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+    }
+    drop(held);
+    for path in [
+        "/v1/me",
+        "/v1/tokens",
+        "/v1/principals",
+        "/v1/nodes",
+        "/v1/events",
+    ] {
+        get_admin(&fixture, &hub, path).await;
+    }
+    let status = get_admin(&fixture, &hub, "/v1/admin/status").await;
+    assert_eq!(status["mode"], "recovery");
+    assert_eq!(status["access_revision"], 0);
+    assert_eq!(status["history_floor_seq"], 0);
+    assert_eq!(status["hub_id"], json!(fixture.state.storage.hub_id()));
+    assert_eq!(
+        status["history_id"],
+        json!(fixture.state.storage.history_id())
+    );
+    let req = json_request(
+        &fixture,
+        Method::POST,
+        "/v1/tokens",
+        &json!({
+            "principal_id":fixture.admin_id,"label":"recovery"
+        }),
+    );
+    let token = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+    let path = format!("/v1/tokens/{}/revoke", token["token_id"].as_str().unwrap());
+    let req = fixture.request(Method::POST, &path, Some(&fixture.api), Body::empty());
+    assert_eq!(
+        send(hub.clone(), req).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let req = fixture.request(
+        Method::GET,
+        "/v1/events/stream",
+        Some(&fixture.api),
+        Body::empty(),
+    );
+    let stream = send(hub, req).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert_eq!(stream.headers()["x-accel-buffering"], "no");
+    let mut body = stream.into_body();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let frame: Value = serde_json::from_slice(&chunk).unwrap();
+    assert_eq!(frame["event"]["kind"], "auth.revoked");
+    assert_eq!(frame["event"]["history_id"], status["history_id"]);
+    assert!(frame["next_cursor"].as_str().unwrap().starts_with("cur2_"));
+    let doc = serde_json::to_value(openapi_doc()).unwrap();
+    let validator = jsonschema::validator_for(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/components/schemas/EventStreamFrame",
+        "components": doc["components"],
+    }))
+    .unwrap();
+    assert!(validator.is_valid(&frame), "{frame}");
+    drop(body);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pagination_real_continuations() {
+    let fixture = Fixture::new();
+    let hub = router(fixture.state.clone(), 8101).unwrap();
+    let req = json_request(
+        &fixture,
+        Method::PUT,
+        "/v1/principals/operator",
+        &json!({"kind":"member"}),
+    );
+    let created = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+    let req = json_request(
+        &fixture,
+        Method::POST,
+        "/v1/tokens",
+        &json!({
+            "principal_id": created["principal"]["principal_id"], "label":"member"
+        }),
+    );
+    let issued = json_response(send(hub.clone(), req).await, StatusCode::CREATED).await;
+    let mut member = value(&format!("Bearer {}", issued["token"].as_str().unwrap()));
+    member.set_sensitive(true);
+    let mut exchange = json_request(
+        &fixture,
+        Method::POST,
+        "/v1/enrollment/exchange",
+        &json!({"kind":"new"}),
+    );
+    exchange
+        .headers_mut()
+        .insert(AUTHORIZATION, fixture.enrollment.clone());
+    json_response(send(hub.clone(), exchange).await, StatusCode::OK).await;
+
+    for (resource, field, other) in [
+        ("principals", "principal_id", "nodes"),
+        ("tokens", "token_id", "principals"),
+        ("nodes", "node_id", "tokens"),
+    ] {
+        let path = format!("/v1/{resource}");
+        let first = get_admin(&fixture, &hub, &format!("{path}?limit=1")).await;
+        assert_eq!(first["items"].as_array().unwrap().len(), 1);
+        let token = first["next_cursor"].as_str().unwrap();
+        let cursor = PageCursor::parse(token).unwrap();
+        assert_eq!(cursor.after_id, first["items"][0][field]);
+        let continuation = format!("{path}?limit=2&cursor={token}");
+        let second = get_admin(&fixture, &hub, &continuation).await;
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_ne!(first["items"][0][field], second["items"][0][field]);
+        assert_eq!(second.get("next_cursor"), Some(&Value::Null));
+
+        if resource == "principals" {
+            let req = fixture.request(Method::GET, &continuation, Some(&member), Body::empty());
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::GONE,
+                code::RESYNC_REQUIRED,
+            )
+            .await;
+        }
+        let mut stale = vec![format!("/v1/{other}?cursor={token}")];
+        for changed in [
+            PageCursor {
+                history_id: HistoryId::new(),
+                ..cursor.clone()
+            },
+            PageCursor {
+                hub_id: HubId::new(),
+                ..cursor.clone()
+            },
+            PageCursor {
+                subject: PrincipalId::new_user(),
+                ..cursor.clone()
+            },
+        ] {
+            stale.push(format!("{path}?cursor={}", changed.encode().unwrap()));
+        }
+        if resource == "tokens" {
+            stale.push(format!("{continuation}&principal_id={}", fixture.admin_id));
+        }
+        for uri in stale {
+            let req = fixture.request(Method::GET, &uri, Some(&fixture.api), Body::empty());
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::GONE,
+                code::RESYNC_REQUIRED,
+            )
+            .await;
+        }
+        let wrong_type = PageCursor {
+            after_id: GrantId::new().to_string(),
+            ..cursor.clone()
+        };
+        for bad in [cursor.after_id, wrong_type.encode().unwrap()] {
+            let req = fixture.request(
+                Method::GET,
+                &format!("{path}?cursor={bad}"),
+                Some(&fixture.api),
+                Body::empty(),
+            );
+            problem(
+                send(hub.clone(), req).await,
+                StatusCode::BAD_REQUEST,
+                code::INVALID_INPUT,
+            )
+            .await;
+        }
+    }
+    fixture.finish().await;
+}

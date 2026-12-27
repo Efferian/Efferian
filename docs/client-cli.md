@@ -2,140 +2,105 @@
 
 ## Connect to a Hub
 
-After starting a Hub, sign in with its API token. Use stdin or a private token file to keep the token out of the command line.
+Start a [local installation](../README.md#start-a-local-installation). In a second terminal use the same private working directory and put the built binaries on `PATH`. The examples below use `jq` for JSON extraction.
 
 ```sh
+umask 077
+export EFFERIAN_CONFIG_DIR="$PWD/cli"
 efferian auth login --context local --hub http://127.0.0.1:8080 \
   --token-file ./hub-admin.token
-efferian status
+efferian status -o json
 efferian context list
 ```
 
-The configuration directory comes from `--config-dir`, `EFFERIAN_CONFIG_DIR`, an absolute `$XDG_CONFIG_HOME/efferian`, or `$HOME/.config/efferian`, in that order. The CLI stores `config.toml` and each managed token with mode `0600` in a mode `0700` directory. The input file must be owned by the current user, have a single link and mode `0400` or `0600`. The CLI copies the token and leaves the input file in place. Commands that use a saved context can read a read-only configuration mount.
+Login checks the anonymous `GET /v1/info` response for contract 2 before sending your API bearer token. It verifies the credential against `/v1/me` with both IDs, pins `hub_id` and `history_id` and makes the context active. A concurrent change to the trusted endpoint or identity aborts the login. A normal restart keeps both IDs.
 
-A successful login makes its context active and pins the Hub ID. Use `context use NAME` to change the active context, `--context NAME` to select one for a single command, and `context rm NAME` to remove a saved context. A context's name can be reassigned to another Hub after removing the old context.
+The CLI chooses its directory from `--config-dir`, `EFFERIAN_CONFIG_DIR`, an absolute `$XDG_CONFIG_HOME/efferian` or `$HOME/.config/efferian` in that order. It writes `config.toml` version 2 and separate token files with mode `0600` inside a `0700` directory. The input file must have one link, belong to the current user and have mode `0400` or `0600`. Login leaves it in place. Use `--token-stdin` to read a credential from stdin. Saved contexts also work on read-only mounts. Older or incomplete configurations are rejected. Use a fresh directory for a new installation.
 
-For HTTPS with a private CA, pass `--ca-cert PATH` to login. The context stores a copy of the PEM bundle alongside its Hub ID and continues to trust the public WebPKI roots. Provide an updated bundle on the next login to rotate the CA, or use `--clear-ca-cert` to return to public roots only. The CLI, SDK and Node accept the same reverse-proxy path prefixes, such as `/efferian`, with a single slash between segments. Use `--allow-insecure-http` for intentional plaintext beyond loopback or when moving an existing context from HTTPS to HTTP.
+Select a default with `context use NAME`, override it once with `--context NAME` or remove a context and its managed credential with `context rm NAME`. A saved name cannot switch to a different Hub. Use another context for that Hub. `context set-profile SLUG` saves a local preference only.
 
-Use `-o json` for scripts. Node enrollment, reenrollment, and `token create` write one credential and one newline to stdout, with instructions or IDs on stderr. Save their stdout to a private file. If writing a newly issued API token fails, stderr includes the token ID and its revocation command.
+For HTTPS with a private CA, pass `--ca-cert PATH` to login. The context saves a copy of the PEM bundle alongside the public WebPKI trust roots. Supply a new bundle to rotate it or use `--clear-ca-cert` to return to public roots alone. The CLI, SDK and Node accept reverse proxy prefixes such as `/efferian` with one slash between segments. Use `--allow-insecure-http` only for deliberate plaintext beyond loopback or a change from HTTPS to HTTP.
 
-```sh
-(umask 077; efferian node enroll lab-node --tag lab --ttl 15m > ./node.ticket)
-```
+## Manage identities and Nodes
 
-On the Node host, feed the ticket to the command printed on stderr using `--token-stdin`. `node reenroll NAME_OR_ID` issues a replacement ticket and requires a human administrator's unrestricted token.
-
-## Apply a catalog
-
-Save this manifest as `efferian.yaml`. The command runs on a Node tagged `lab` when the published tool is invoked.
-
-```yaml
-accounts:
-  - slug: build-env
-    visibility: shared
-    secret:
-      kind: secret_kv
-      entries:
-        CI_KEY: "env:CI_KEY"
-tools:
-  - slug: echo
-    description: Print a message from the build Node.
-    input_schema: {type: object}
-    spec:
-      kind: command
-      program: /bin/echo
-      args:
-        - {kind: literal, value: hello}
-      cwd: /tmp
-      env:
-        CI_KEY: {kind: secret, key: CI_KEY}
-      account: build-env
-      target_selector: {kind: tag, tag: lab}
-      runtime_ms: 1000
-      max_output_bytes: 4096
-profiles:
-  - slug: ci
-    discovery_mode: full
-    bindings:
-      - public_name: echo
-        tool: echo
-```
+Use `-o json` for scripts. With administrator access, create a member, issue a short-lived token and inspect its metadata.
 
 ```sh
-# Supply CI_KEY through the environment.
-efferian apply -f efferian.yaml --dry-run
-efferian apply -f efferian.yaml --publish -o json
-efferian context set-profile ci
-efferian tools get echo
-efferian call echo --json '{}' --wait-ms 15000
+efferian principal put build-user --kind member
+member=$(efferian principal get build-user -o json | jq -er .principal_id)
+efferian token create "$member" --label smoke --ttl 15m > ./member.token
+efferian token list --principal "$member" -o json
 ```
 
-The manifest accepts one UTF-8 YAML document up to 256 KiB. Each top-level section is an optional list. Unknown fields and duplicate keys are errors. Fields follow the [Hub request schemas](../contracts/openapi-hub.json), with the following names and references.
+`token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID`. For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
 
-| Section | Fields and references |
-| --- | --- |
-| `principals` | `name` and the principal PUT fields. Use `owner` and `managed_by` with principal names in place of IDs. Omission uses the caller's defaults. For administrators, both defaults are empty. A Member defaults both fields to itself when creating an agent. An orchestrator defaults the manager to itself and leaves the owner empty. Explicit `null` requests no parent where permitted. Repeat the original kind and parent assignments for an existing agent, whose assignments are immutable. |
-| `upstreams` | `slug`, `url`, optional `headers` and optional `discover_account`. The latter accepts an account reference. The Hub supplies MCP transport headers such as `Accept` and `MCP-Protocol-Version`. Apply rejects those names in upstream headers and in custom authentication headers on upstream-specific accounts during preflight. |
-| `accounts` | `slug`, `secret`, optional `visibility` (defaults to `private`), optional private `owner` by principal name (defaults to the caller), and optional `upstream` by slug for upstream HTTP credentials. |
-| `account_bindings` | `principal` (`me`, a name, or `{name: me}` for a principal literally named `me`), `upstream` by slug, and an `account` reference. |
-| `tools` | `slug` plus fields of a tool definition. Use `spec.upstream` by slug for an upstream tool, and `spec.account` or `spec.shared_account` by slug for static shared credentials. Managed tools need a description and an object input schema. Upstream tool schemas come from discovery. |
-| `profiles` | `slug`, `discovery_mode`, and `bindings` in their intended order. In each binding use the `tool` slug in place of its ID. Omit `tool_version` to use that tool's current version, or set it to pin a version. |
-| `grants` | `principal` by name, `capability`, and `scope`. Use `{scope_kind: global}` or `{scope_kind: profile, profile: ci}`. The `admin` capability requires global scope. |
-
-An account reference can be a slug for a private account owned by the caller, or a map such as `{slug: build-env, visibility: shared}`. A private reference may include an `owner` by name. Reference existing resources and resources declared in the file by name or slug. Fixed target selectors and `fixed_node_id` take Node IDs. A fixed Node must exist and have an active credential record. It may be offline. A tag selector can match zero Nodes at apply time.
-
-Resolve secret values with `env:NAME` or `file:PATH`. The CLI reads files relative to the manifest using the same private-file checks as login, and preserves bytes including final newlines. Write bearer files with `printf '%s'` when using a file reference for a bearer value. When reading the manifest with `-f -`, use absolute paths for any file references.
-
-`--dry-run` validates local input, resolves references and checks fixed nodes using read-only requests. A restricted token can preview resources it can read. The Hub authorizes each write and checks deployment-specific limits and the selected revisions when applying the manifest. A normal apply upserts principals, upstreams, accounts and bindings, refreshes missing upstream discovery caches, then upserts tools and profiles. `--discover` forces discovery refresh. `--publish` publishes the profile drafts before grants are applied. An explicit binding list replaces that profile's draft bindings. Top-level resources omitted from the manifest are kept.
-
-Apply reports Hub outcomes of `created`, `updated`, or `unchanged`. If a request fails, it reports the operations completed before the failure. Retry the same input after resolving the error. Reapplying an identical definition, edition, or secret preserves its current version. A Member can apply personal accounts and bindings for upstreams visible in `status`, and can declare agents they own as allowed by the Hub.
-
-In the apply report, account resources are named `private/OWNER/SLUG` or `shared/SLUG`. Grant resources are named `PRINCIPAL/CAPABILITY/global` or `PRINCIPAL/CAPABILITY/profile/SLUG`. Failed operations use the same names. Only administrators and members can apply accounts and account bindings. A service orchestrator can apply the agents it manages.
-
-## Work with tools, executions and events
-
-Use `efferian --help` and `efferian <command> --help` for command-specific flags. The `node`, `upstream`, `account`, `tool`, `profile`, `principal`, `token`, and `grant` groups manage Hub resources. For a Member, `account bind UPSTREAM --bearer-stdin` saves and binds a personal HTTP bearer for a visible upstream. `account unbind UPSTREAM` removes the binding.
-
-`tools` lists visible published tools. It accepts `--profile`, `--search`, and page flags. Most lists return one page by default. Pass the cursor as `--cursor` for the next page, or use `--all` to collect all remaining pages.
-
-`call` and administrator `tool test` take either one `--json` object or repeated string-valued `--arg key=value` flags. They accept `--async` or `--wait-ms` with a value from 0 to 25000. If both are omitted, the Hub chooses the default wait. A pending invocation prints its execution ID and exits successfully. A terminal invocation exits successfully for `succeeded`, with result availability and upstream error flags reported in the output. A `503 node_offline` response confirms that the Hub did not admit the invocation. If a response is lost, the CLI reports the request ID. If the Hub confirms the invocation and the CLI cannot write the response to stdout, stderr includes both the execution ID and the request ID. Reuse `--request-id UUIDv7` with the same inputs to reconcile the invocation.
+Use `principal disable ID`, `principal enable ID` and `principal rm ID` to manage the lifecycle of a principal. List commands for principals, tokens and Nodes support `--limit`, `--cursor` and `--all`. Pass the returned `next_cursor` unchanged with the same principal, route and filters. A null cursor marks the end. On `410 resync_required` restart the list without a cursor.
 
 ```sh
-efferian execution list --state running
-efferian execution get "$execution_id" --wait-ms 20000
-efferian execution get "$execution_id" --raw
-efferian execution cancel "$execution_id"
-efferian events --follow=false --after 0 --limit 50
-efferian events --after "$next_seq" --kinds execution.finished,profile.published
+efferian node enroll lab-node --tag lab --ttl 15m > ./node.ticket
+efferian node list -o json
 ```
 
-`execution get --raw` prints the stored result as JSON and returns an error when the result is denied, expired, or unavailable. A one-shot event query returns a JSON page. Carry forward its `next_seq` even when `items` is empty. Follow mode writes one JSON event envelope per line. If the retained history no longer covers the requested cursor, the CLI prints the available bounds and exits. Refresh your view of the REST resources or explicitly choose a new cursor.
+A ticket alone does not register a Node. The command on stderr includes `--hub-id`, `--history-id` and `--token-stdin`. Verify both IDs and supply the ticket on the target host. `node reenroll NAME_OR_ID` produces a replacement ticket for `efferian-node enroll --replace`. Use `node get ID` to check readiness, `node revoke ID` to revoke a credential and `node rm ID` to remove a revoked Node. See [Node enrollment](hub-operations.md#enroll-and-run-a-node) for the full exchange and rotation procedure.
 
-For `token create --ttl`, the CLI calculates the absolute expiration using local wall-clock time. When working close to a server-enforced maximum TTL, allow for clock skew. An explicit `--expires-at-ms` supplies the absolute time directly.
+## Resume events
 
-## Embed the Rust SDK
+Fetch one JSON page and resume at the last scanned position.
 
-`packages/efferian-client` is an async crate for the entire Hub API. It uses an HTTP client with its own ring-backed TLS configuration. A host application can keep its existing process-wide TLS provider. The crate re-exports the shared protocol types.
+```sh
+efferian events --follow=false --limit 50 > ./page.json
+cursor=$(jq -er .next_cursor ./page.json)
+efferian events --after "$cursor" --follow=false
+```
+
+- A page scans up to `--limit` rows (1 to 500, default 50). Even an empty page can advance. Process the items, save `next_cursor` and continue while `has_more` is true. `head_cursor` is the position at the end of that read snapshot. Use it only to skip the remaining backlog intentionally.
+- `efferian events --after "$cursor"` follows the NDJSON stream. It prints event frames with a nested `event` and `next_cursor`. It skips pings. After a transport error the CLI can reconnect once from the last successfully flushed position. Process each frame before recording its cursor in your own consumer.
+- Both feeds accept the same comma-separated `--kinds` filter. A `cur2_` position belongs to a Hub, history, principal and filter. Use it unchanged. It conveys no authority. A bare sequence number or malformed cursor yields `400 invalid_input`.
+- The valid interval is inclusive from the greater of `history_floor_seq` and `events_pruned_through_seq` to `events_head_seq`. For a different scope or a position outside this interval, the Hub returns `410 resync_required` with `oldest_available_seq` and `latest_seq`. A running stream can send a final `resync_required` frame. Rebuild local state from the current resources and select a fresh position explicitly. An old cursor remains invalid even when the new history reaches the same sequence.
+
+## Accept a restored history
+
+After [restoring a snapshot](hub-operations.md#back-up-and-restore), keep the installation isolated on loopback. A login under the existing context name reports the change without replacing the saved binding. Check the original Hub ID and confirm the new history against the local installation. Use the newly issued recovery token and explicitly accept the verified change.
+
+```sh
+efferian auth login --context local --hub http://127.0.0.1:8080 \
+  --token-file ./recovery-admin.token --accept-history-change
+efferian status -o json
+```
+
+Expect `mode` to be `recovery`. Accepting the change updates this context only. Work, enrollment and the bridge stay closed. A different Hub ID is always rejected for that context.
+
+## Use the Rust SDK
+
+`efferian-client` provides typed access to all 24 operations in the [OpenAPI document](../contracts/openapi-hub.json). Use the public `info()` call to inspect an endpoint. Verify the pair through a trusted channel, then use those IDs for the lifetime of a client. The following functions run inside a Tokio runtime.
 
 ```rust
-use efferian_client::{ApiToken, ClientError, HubClient, ProfileToolQuery};
-use efferian_client::protocol::HubId;
+use efferian_client::{
+    ApiToken, ClientError, EnrollmentExchanged, EnrollmentToken, HubClient,
+    protocol::{ExchangeEnrollment, HistoryId, HubId},
+};
 
-async fn list_tools(
+pub async fn connect(
     url: &str,
-    hub_id: HubId,
-    api_token: ApiToken,
-) -> Result<(), ClientError> {
-    let client = HubClient::builder(url).hub_id(hub_id).build()?;
-    let client = client.with_api_token(api_token);
-    let page = client
-        .list_profile_tools("ci", &ProfileToolQuery::default())
-        .await?;
-    for tool in page.items {
-        println!("{}", tool.public_name);
-    }
-    Ok(())
+    hub: HubId,
+    history: HistoryId,
+    token: ApiToken,
+) -> Result<HubClient, ClientError> {
+    let client = HubClient::builder(url).hub_id(hub).history_id(history).build()?;
+    client.info().await?;
+    let client = client.with_api_token(token);
+    client.me().await?;
+    Ok(client)
+}
+
+pub async fn register(
+    client: &HubClient,
+    ticket: &EnrollmentToken,
+) -> Result<EnrollmentExchanged, ClientError> {
+    client.exchange_enrollment(ticket, &ExchangeEnrollment::New {}).await
 }
 ```
 
-Use `ca_cert_pem` to add private trust roots. `with_api_token` derives a client with its own credential while sharing the connection pool. `ClientError::problem()` exposes a typed Hub problem with its code, HTTP status, trace ID, retryability, and extensions. Use `events` for paged reads and `stream_events` to consume event, ping, and resync frames. Node enrollment exchange accepts an `EnrollmentToken`; `bridge_connect` takes a `NodeToken` and opens a verified WebSocket for the caller to drive.
+Clones share a connection pool, TLS settings and immutable pins. The SDK checks both pins against anonymous info before the first mutation and again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
+
+Use `events(Some(&cursor), None, &[])` for a page and `stream_events(Some(&cursor), &[])` followed by `next_frame()` for a stream. Event requests omit the history header to allow a precise `410` response. `ClientError::status()` and `problem()` expose server errors. Missing pins, local identity mismatches and incompatible info responses have distinct errors. A `409`, `410` or `426` never changes the pins. After verification of a new history, construct a new client and discard old cursors.

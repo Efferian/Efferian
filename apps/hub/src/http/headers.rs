@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::{str::FromStr, sync::Arc};
 
 use axum::{
     extract::{Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use efferian_protocol::{HubId, error_codes as code};
+use efferian_protocol::{
+    API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
+    HubId, error_codes as code,
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{CACHE_CONTROL, HOST, ORIGIN},
@@ -15,11 +18,12 @@ use crate::config::{Authority, Origin};
 
 use super::{ApiError, ApiResult};
 
-const HUB_HEADER: HeaderName = HeaderName::from_static("x-efferian-hub");
+pub(super) const BRIDGE_PATH: &str = "/v1/bridge/connect";
 const NO_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
 pub(super) struct HeaderPolicy {
     pub hub_id: HubId,
+    pub history_id: HistoryId,
     pub allowed_hosts: Vec<Authority>,
     pub allowed_origins: Vec<Origin>,
 }
@@ -29,8 +33,7 @@ pub(super) async fn guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    let no_buffering = path == "/v1/events/stream" || path.starts_with("/mcp/");
+    let no_buffering = request.uri().path() == "/v1/events/stream";
     let mut response = match policy.verify(&request) {
         Ok(()) => next.run(request).await,
         Err(error) => error.into_response(),
@@ -77,16 +80,74 @@ impl HeaderPolicy {
             }
         }
 
-        if let Some(raw) = single_header(headers, HUB_HEADER)? {
-            let hub_id = HubId::parse(raw).map_err(|_| ApiError::bad_input())?;
-            if hub_id != self.hub_id {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    code::HUB_IDENTITY_MISMATCH,
-                ));
-            }
+        let method = request.method();
+        let path = request.uri().path();
+        verify_contract(headers, requires_contract(method, path))?;
+        let required = requires_pins(method, path);
+        verify_pin(
+            headers,
+            HEADER_HUB_ID,
+            self.hub_id,
+            required,
+            code::HUB_IDENTITY_MISMATCH,
+        )?;
+        verify_pin(
+            headers,
+            HEADER_HISTORY_ID,
+            self.history_id,
+            required,
+            code::HISTORY_CHANGED,
+        )
+    }
+}
+
+pub(super) fn requires_contract(method: &Method, path: &str) -> bool {
+    *method != Method::GET || !matches!(path, "/v1/health" | "/v1/info" | "/v1/openapi.json")
+}
+
+pub(super) fn is_mutation(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+pub(super) fn requires_pins(method: &Method, path: &str) -> bool {
+    is_mutation(method) || (*method == Method::GET && path == BRIDGE_PATH)
+}
+
+fn verify_contract(headers: &HeaderMap, required: bool) -> ApiResult<()> {
+    let raw = single_header(headers, HeaderName::from_static(HEADER_CONTRACT_VERSION))?;
+    if let Some(raw) = raw {
+        if raw.starts_with('+') || (raw.len() > 1 && raw.starts_with('0')) {
+            return Err(ApiError::bad_input());
         }
-        Ok(())
+        let version = raw.parse::<u32>().map_err(|_| ApiError::bad_input())?;
+        if version == API_CONTRACT_VERSION {
+            return Ok(());
+        }
+    } else if !required {
+        return Ok(());
+    }
+    Err(
+        ApiError::new(StatusCode::UPGRADE_REQUIRED, code::INCOMPATIBLE_CONTRACT)
+            .with_extension("expected_contract_version", API_CONTRACT_VERSION.into()),
+    )
+}
+
+fn verify_pin<T: FromStr + Eq>(
+    headers: &HeaderMap,
+    name: &'static str,
+    expected: T,
+    required: bool,
+    mismatch: &'static str,
+) -> ApiResult<()> {
+    match single_header(headers, HeaderName::from_static(name))? {
+        None if required => Err(ApiError::bad_input()),
+        Some(raw) if raw.parse::<T>().map_err(|_| ApiError::bad_input())? != expected => {
+            Err(ApiError::conflict(mismatch))
+        }
+        _ => Ok(()),
     }
 }
 

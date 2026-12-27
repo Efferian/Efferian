@@ -8,8 +8,8 @@ use efferian_platform::{
     EphemeralDir, EphemeralSecretFile, PlatformError, PrivateFs, ProcessHandle, safe_path,
 };
 use efferian_protocol::{
-    ExecuteReqPayload, ExecutionId, ResolvedAction, TerminalExecutionState,
-    build_ssh_remote_command, error_codes, validate_ssh_path,
+    ExecuteReqPayload, ResolvedAction, TerminalExecutionState, build_ssh_remote_command,
+    error_codes, validate_ssh_path,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -18,7 +18,9 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Capture, Completed, Executor, MonotonicClock, Stop, deadline, stopped};
+use super::{
+    Capture, Completed, ExecutionIdentity, Executor, MonotonicClock, Stop, deadline, stopped,
+};
 
 const GRACE: Duration = Duration::from_secs(5);
 const POST_REAP_FLUSH: Duration = Duration::from_millis(300);
@@ -224,24 +226,24 @@ fn ssh_literal(path: &Path) -> Result<&str, &'static str> {
 
 pub(super) async fn run(
     mut prepared: PreparedProcess,
-    id: ExecutionId,
+    execution: ExecutionIdentity,
     runtime: Duration,
     output_limit: usize,
     mut stop: watch::Receiver<Stop>,
     mut control: watch::Receiver<Stop>,
 ) -> Completed {
     if *control.borrow() != Stop::Running {
-        return Completed::stopped(id, *control.borrow());
+        return Completed::stopped(execution, *control.borrow());
     }
     if *stop.borrow() != Stop::Running {
-        return Completed::stopped(id, *stop.borrow());
+        return Completed::stopped(execution, *stop.borrow());
     }
     let Ok(start) = MonotonicClock::now() else {
-        return Completed::failure(id, error_codes::NODE_SPAWN_FAILED, false);
+        return Completed::failure(execution, error_codes::NODE_SPAWN_FAILED, false);
     };
     let mut handle = match ProcessHandle::spawn_isolated_group(&mut prepared.command) {
         Ok(handle) => handle,
-        Err(error) => return spawn_failure(id, &error),
+        Err(error) => return spawn_failure(execution, &error),
     };
     drop(prepared.command);
     let stdout = handle.take_stdout();
@@ -254,18 +256,18 @@ pub(super) async fn run(
                 signal = stopped(&mut stop, &mut control) => {
                     let grace = if signal == Stop::Revoked { Duration::ZERO } else { GRACE };
                     terminate(&mut handle, grace, &mut control).await;
-                    Completed::stopped(id, signal)
+                    Completed::stopped(execution, signal)
                 }
                 () = deadline(start, runtime) => {
                     terminate(&mut handle, GRACE, &mut control).await;
-                    Completed::timed_out(id)
+                    Completed::timed_out(execution)
                 }
                 status = handle.wait_and_cleanup() => {
                     match status {
-                        Ok(status) => exit_result(id, status.code()),
+                        Ok(status) => exit_result(execution, status.code()),
                         Err(_) => {
                             terminate(&mut handle, Duration::ZERO, &mut control).await;
-                            Completed::new(id, TerminalExecutionState::Unknown, true, Some(error_codes::NODE_SPAWN_FAILED))
+                            Completed::new(execution, TerminalExecutionState::Unknown, true, Some(error_codes::NODE_SPAWN_FAILED))
                         }
                     }
                 }
@@ -298,26 +300,26 @@ async fn revoked(stop: &mut watch::Receiver<Stop>) {
     let _ = stop.wait_for(|signal| *signal == Stop::Revoked).await;
 }
 
-fn spawn_failure(id: ExecutionId, error: &PlatformError) -> Completed {
+fn spawn_failure(execution: ExecutionIdentity, error: &PlatformError) -> Completed {
     let code = error_codes::NODE_SPAWN_FAILED;
     match error {
         PlatformError::Io {
             operation: "subscribe_child_exit" | "check_child_signal" | "spawn_process_group",
             ..
-        } => Completed::failure(id, code, false),
+        } => Completed::failure(execution, code, false),
         PlatformError::Io {
             operation: "register_process_pipes_after_spawn",
             ..
-        } => Completed::failure(id, code, true),
-        _ => Completed::new(id, TerminalExecutionState::Unknown, true, Some(code)),
+        } => Completed::failure(execution, code, true),
+        _ => Completed::new(execution, TerminalExecutionState::Unknown, true, Some(code)),
     }
 }
 
-fn exit_result(id: ExecutionId, exit_code: Option<i32>) -> Completed {
+fn exit_result(execution: ExecutionIdentity, exit_code: Option<i32>) -> Completed {
     let mut result = match exit_code {
-        Some(0) => Completed::new(id, TerminalExecutionState::Succeeded, true, None),
-        Some(_) => Completed::new(id, TerminalExecutionState::Failed, true, None),
-        None => Completed::failure(id, error_codes::NODE_PROCESS_SIGNALED, true),
+        Some(0) => Completed::new(execution, TerminalExecutionState::Succeeded, true, None),
+        Some(_) => Completed::new(execution, TerminalExecutionState::Failed, true, None),
+        None => Completed::failure(execution, error_codes::NODE_PROCESS_SIGNALED, true),
     };
     result.metadata.exit_code = exit_code;
     result
@@ -373,7 +375,9 @@ async fn read(
 mod tests {
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-    use efferian_protocol::{EgressPolicy, NodeId, PlatformOs, RosterSyncPayload};
+    use efferian_protocol::{
+        EgressPolicy, ExecutionId, HistoryId, NodeId, PlatformOs, RosterSyncPayload,
+    };
 
     use super::*;
     use crate::config::Settings;
@@ -437,6 +441,7 @@ mod tests {
         let executor = Executor::new(settings(&state, &state.join("ephemeral"), &ssh), &state)?;
         let req = ExecuteReqPayload {
             execution_id: ExecutionId::new(),
+            request_key: crate::executor::fixture_key(HistoryId::new()),
             action: ResolvedAction::Ssh {
                 host: "localhost".into(),
                 port: 2222,

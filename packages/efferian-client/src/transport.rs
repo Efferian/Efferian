@@ -1,8 +1,9 @@
 use std::{io, sync::Arc, time::Duration};
 
 use efferian_protocol::{
+    API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
     HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip,
-    hub_url_is_loopback, parse_hub_base_url,
+    deserialize_object, hub_url_is_loopback, parse_hub_base_url,
 };
 use reqwest::{
     Method, RequestBuilder, Response, StatusCode,
@@ -15,6 +16,7 @@ use rustls_pki_types::{
     pem::{PemObject, SectionKind},
 };
 use serde::de::DeserializeOwned;
+use tokio::sync::OnceCell;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -24,7 +26,6 @@ pub(crate) const MAX_PEM_BYTES: usize = 1024 * 1024;
 const JSON_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const PROBLEM_RESPONSE_LIMIT: usize = 256 * 1024;
 const PROBLEM_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const HUB_HEADER: &str = "x-efferian-hub";
 const MAX_TOKEN_BYTES: usize = 512;
 
 macro_rules! bearer_credential {
@@ -63,7 +64,6 @@ bearer_credential!(/// Enrolled node credential for opening the Hub WebSocket br
     NodeToken);
 
 pub(crate) enum Auth<'a> {
-    Public,
     Api,
     Enrollment(&'a EnrollmentToken),
     Node(&'a NodeToken),
@@ -72,16 +72,16 @@ pub(crate) enum Auth<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum RequestTimeout {
     Json,
-    Discover,
     Handshake,
 }
 
 struct HubTransport {
+    verified: OnceCell<()>,
     client: reqwest::Client,
     base_url: Url,
     hub_id: Option<HubId>,
+    history_id: Option<HistoryId>,
     json_timeout: Duration,
-    discover_timeout: Duration,
     handshake_timeout: Duration,
     event_idle_timeout: Duration,
 }
@@ -98,11 +98,11 @@ pub struct HubClient {
 pub struct HubClientBuilder {
     base_url: String,
     hub_id: Option<HubId>,
+    history_id: Option<HistoryId>,
     ca_cert_pem: Option<Vec<u8>>,
     allow_insecure_http: bool,
     connect_timeout: Duration,
     json_timeout: Duration,
-    discover_timeout: Duration,
     handshake_timeout: Duration,
     event_idle_timeout: Duration,
 }
@@ -111,6 +111,12 @@ impl HubClientBuilder {
     /// Pin the identity sent to the Hub, in addition to checking its TLS certificate.
     pub fn hub_id(mut self, hub_id: HubId) -> Self {
         self.hub_id = Some(hub_id);
+        self
+    }
+
+    /// Pin the history to which mutations, exchanges and bridge connections belong.
+    pub fn history_id(mut self, history_id: HistoryId) -> Self {
+        self.history_id = Some(history_id);
         self
     }
 
@@ -136,15 +142,9 @@ impl HubClientBuilder {
         self
     }
 
-    /// Set the total timeout for ordinary REST requests, including long polls.
+    /// Set the total timeout for each REST request, including the identity check.
     pub fn json_timeout(mut self, timeout: Duration) -> Self {
         self.json_timeout = timeout;
-        self
-    }
-
-    /// Set the total timeout for upstream discovery.
-    pub fn discover_timeout(mut self, timeout: Duration) -> Self {
-        self.discover_timeout = timeout;
         self
     }
 
@@ -199,8 +199,9 @@ impl HubClientBuilder {
                 client,
                 base_url,
                 hub_id: self.hub_id,
+                history_id: self.history_id,
+                verified: OnceCell::new(),
                 json_timeout: self.json_timeout,
-                discover_timeout: self.discover_timeout,
                 handshake_timeout: self.handshake_timeout,
                 event_idle_timeout: self.event_idle_timeout,
             }),
@@ -214,17 +215,17 @@ impl HubClient {
         HubClientBuilder {
             base_url: url.as_ref().to_owned(),
             hub_id: None,
+            history_id: None,
             ca_cert_pem: None,
             allow_insecure_http: false,
             connect_timeout: Duration::from_secs(10),
             json_timeout: Duration::from_secs(40),
-            discover_timeout: Duration::from_secs(310),
             handshake_timeout: Duration::from_secs(15),
             event_idle_timeout: Duration::from_secs(45),
         }
     }
 
-    /// Attach an API token while retaining the existing connection pool and Hub pin.
+    /// Attach an API token while retaining the existing connection pool and pins.
     #[must_use]
     pub fn with_api_token(&self, token: ApiToken) -> Self {
         Self {
@@ -233,12 +234,29 @@ impl HubClient {
         }
     }
 
-    pub(crate) fn request(
+    pub(crate) fn check_identity(
         &self,
-        method: Method,
-        path: &[&str],
-        auth: Auth<'_>,
-    ) -> Result<RequestBuilder, ClientError> {
+        hub_id: HubId,
+        history_id: HistoryId,
+    ) -> Result<(), ClientError> {
+        if self.transport.hub_id.is_some_and(|pinned| pinned != hub_id) {
+            return Err(ClientError::HubIdentityMismatch);
+        }
+        if self
+            .transport
+            .history_id
+            .is_some_and(|pinned| pinned != history_id)
+        {
+            return Err(ClientError::HistoryChanged);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn public_get(&self, endpoint: &str) -> Result<RequestBuilder, ClientError> {
+        Ok(self.transport.client.get(self.url(&[endpoint])?))
+    }
+
+    fn url(&self, path: &[&str]) -> Result<Url, ClientError> {
         let mut url = self.transport.base_url.clone();
         {
             let mut segments = url
@@ -249,33 +267,66 @@ impl HubClient {
                 segments.push(validate_segment(segment)?);
             }
         }
-        let mut request = self.transport.client.request(method, url);
+        Ok(url)
+    }
 
-        if let Some(id) = self.transport.hub_id {
-            request = request.header(HUB_HEADER, id.to_string());
+    /// An incompatible Hub can ignore new headers. Verify its public contract
+    /// before sending any mutation or presenting an enrollment or node credential.
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        path: &[&str],
+        auth: Auth<'_>,
+    ) -> Result<RequestBuilder, ClientError> {
+        let url = self.url(path)?;
+        let mutating = method != Method::GET || !matches!(auth, Auth::Api);
+        if mutating && (self.transport.hub_id.is_none() || self.transport.history_id.is_none()) {
+            return Err(ClientError::MissingHistoryPin);
         }
         let secret = match auth {
-            Auth::Public => None,
-            Auth::Api => Some(
-                &self
-                    .api_token
-                    .as_ref()
-                    .ok_or(ClientError::MissingApiToken)?
-                    .0,
-            ),
-            Auth::Enrollment(token) => Some(&token.0),
-            Auth::Node(token) => Some(&token.0),
+            Auth::Api => self
+                .api_token
+                .as_ref()
+                .ok_or(ClientError::MissingApiToken)?
+                .expose_secret(),
+            Auth::Enrollment(token) => token.expose_secret(),
+            Auth::Node(token) => token.expose_secret(),
         };
-        if let Some(secret) = secret {
-            let mut bearer = Zeroizing::new(String::with_capacity("Bearer ".len() + secret.len()));
-            bearer.push_str("Bearer ");
-            bearer.push_str(secret.expose_secret());
-            let mut header =
-                HeaderValue::from_str(&bearer).map_err(|_| ClientError::InvalidCredential)?;
-            header.set_sensitive(true);
-            request = request.header(AUTHORIZATION, header);
+        if mutating {
+            match auth {
+                Auth::Api => {
+                    self.transport
+                        .verified
+                        .get_or_try_init(|| async { self.info().await.map(|_| ()) })
+                        .await?;
+                }
+                Auth::Enrollment(_) | Auth::Node(_) => {
+                    self.info().await?;
+                }
+            }
         }
-        Ok(request)
+
+        let mut request = self
+            .transport
+            .client
+            .request(method, url)
+            .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
+        if let Some(id) = self.transport.hub_id {
+            request = request.header(HEADER_HUB_ID, id.to_string());
+        }
+        // On both feeds the cursor identifies the history. Leave a stale
+        // position to the Hub so it can return 410 with the current bounds.
+        let event_feed = !mutating && matches!(path, ["events"] | ["events", "stream"]);
+        if !event_feed && let Some(id) = self.transport.history_id {
+            request = request.header(HEADER_HISTORY_ID, id.to_string());
+        }
+        let mut bearer = Zeroizing::new(String::with_capacity("Bearer ".len() + secret.len()));
+        bearer.push_str("Bearer ");
+        bearer.push_str(secret);
+        let mut header =
+            HeaderValue::from_str(&bearer).map_err(|_| ClientError::InvalidCredential)?;
+        header.set_sensitive(true);
+        Ok(request.header(AUTHORIZATION, header))
     }
 
     pub(crate) async fn send(
@@ -285,12 +336,6 @@ impl HubClient {
     ) -> Result<Response, ClientError> {
         let result = match timeout {
             RequestTimeout::Json => request.timeout(self.transport.json_timeout).send().await,
-            RequestTimeout::Discover => {
-                request
-                    .timeout(self.transport.discover_timeout)
-                    .send()
-                    .await
-            }
             RequestTimeout::Handshake => {
                 tokio::time::timeout(self.handshake_timeout(), request.send())
                     .await
@@ -305,18 +350,8 @@ impl HubClient {
         request: RequestBuilder,
         expected: &[StatusCode],
     ) -> Result<T, ClientError> {
-        self.json_bounded(request, expected, JSON_RESPONSE_LIMIT)
-            .await
-    }
-
-    pub(crate) async fn json_bounded<T: DeserializeOwned>(
-        &self,
-        request: RequestBuilder,
-        expected: &[StatusCode],
-        limit: usize,
-    ) -> Result<T, ClientError> {
         let response = self.send(request, RequestTimeout::Json).await?;
-        decode_json_bounded(expect_status(response, expected).await?, limit).await
+        decode_json(expect_status(response, expected).await?).await
     }
 
     pub(crate) async fn empty(
@@ -455,18 +490,20 @@ pub(crate) async fn expect_status(
 }
 
 pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T, ClientError> {
-    decode_json_bounded(response, JSON_RESPONSE_LIMIT).await
+    let body = bounded_body(response, JSON_RESPONSE_LIMIT).await?;
+    decode_object(&body)
 }
 
-async fn decode_json_bounded<T: DeserializeOwned>(
-    response: Response,
-    limit: usize,
-) -> Result<T, ClientError> {
-    let body = bounded_body(response, limit).await?;
-    serde_json::from_slice(&body).map_err(ClientError::invalid_json)
+// Serde's default struct decoder also accepts positional arrays. Every JSON
+// success response on the Hub API is a named object, including credentials.
+pub(crate) fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
+    decoder.end().map_err(ClientError::invalid_json)?;
+    Ok(value)
 }
 
-async fn bounded_body(
+pub(crate) async fn bounded_body(
     mut response: Response,
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>, ClientError> {

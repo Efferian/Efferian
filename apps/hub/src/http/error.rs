@@ -4,10 +4,12 @@ use std::error::Error;
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use efferian_authz::AuthzError;
-use efferian_protocol::{PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, TraceId, error_codes as code};
+use efferian_protocol::{
+    CONTRACT_UPGRADE_TOKEN, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, TraceId, error_codes as code,
+};
 use http::{
     HeaderValue, StatusCode,
-    header::{CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE},
+    header::{CONNECTION, CONTENT_TYPE, UPGRADE, WWW_AUTHENTICATE},
 };
 use http_body_util::LengthLimitError;
 
@@ -28,21 +30,6 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    pub(crate) const fn status(&self) -> StatusCode {
-        self.status
-    }
-
-    pub(crate) const fn code(&self) -> &'static str {
-        self.code
-    }
-
-    pub(crate) fn into_tool_fields(self) -> BTreeMap<String, serde_json::Value> {
-        let mut fields = self.extensions;
-        fields.insert("code".into(), self.code.into());
-        fields.insert("retryable".into(), self.retryable.into());
-        fields
-    }
-
     pub const fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
             status,
@@ -76,6 +63,10 @@ impl ApiError {
 
     pub const fn conflict(code: &'static str) -> Self {
         Self::new(StatusCode::CONFLICT, code)
+    }
+
+    pub(crate) const fn admission_closed() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code::ADMISSION_CLOSED)
     }
 
     pub const fn internal() -> Self {
@@ -123,6 +114,9 @@ impl IntoResponse for ApiError {
             CONTENT_TYPE,
             HeaderValue::from_static(PROBLEM_JSON_MEDIA_TYPE),
         );
+        if self.code == code::INCOMPATIBLE_CONTRACT {
+            headers.insert(UPGRADE, HeaderValue::from_static(CONTRACT_UPGRADE_TOKEN));
+        }
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
@@ -137,13 +131,7 @@ impl From<AuthzError> for ApiError {
     fn from(error: AuthzError) -> Self {
         let status =
             StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut api = Self::new(status, error.code());
-        if let AuthzError::AccountNotBound { reason } = error
-            && let Ok(value) = serde_json::to_value(reason)
-        {
-            api = api.with_extension("reason", value);
-        }
-        api
+        Self::new(status, error.code())
     }
 }
 
@@ -153,6 +141,7 @@ impl From<CredentialError> for ApiError {
             CredentialError::Unauthenticated => {
                 Self::new(StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED)
             }
+            CredentialError::HistoryChanged => Self::conflict(code::HISTORY_CHANGED),
             CredentialError::Authz(error) => error.into(),
             CredentialError::Storage(error) => error.into(),
             CredentialError::Vault(error) => error.into(),

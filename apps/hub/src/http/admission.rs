@@ -11,7 +11,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use efferian_protocol::{EnrollmentId, PrincipalId, PrincipalKind, error_codes};
+use efferian_protocol::{EnrollmentId, HubMode, PrincipalId, PrincipalKind, error_codes};
 use http::{Method, StatusCode};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -20,7 +20,7 @@ use crate::vault::auth::{
     ParsedBearer, authenticate_api, authenticate_enrollment, authenticate_node,
 };
 
-use super::extract::buffer_mcp;
+use super::headers::requires_pins;
 use super::{ApiCaller, ApiError, ApiResult, AppState, EnrollmentCaller, NodeCaller};
 
 const MAX_CONCURRENT_EXCHANGES_PER_ENROLLMENT: usize = 4;
@@ -72,7 +72,17 @@ pub(super) enum ApiLane {
     Application,
     Control,
     EventStream,
-    Mcp,
+}
+
+pub(super) fn requires_live(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        let revoke_token = path
+            .strip_prefix("/v1/tokens/")
+            .and_then(|tail| tail.strip_suffix("/revoke"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        return path != "/v1/tokens" && !revoke_token;
+    }
+    requires_pins(method, path)
 }
 
 pub(super) async fn api(
@@ -108,6 +118,11 @@ pub(super) async fn api(
             })
             .await?
     };
+    if admission.state.storage.hub_mode() != HubMode::Live
+        && requires_live(request.method(), request.uri().path())
+    {
+        return Err(ApiError::admission_closed());
+    }
     let principal_id = authenticated.principal_id;
     let principal_kind = authenticated.principal_kind;
     request.extensions_mut().insert(ApiCaller(authenticated));
@@ -141,9 +156,6 @@ pub(super) async fn api(
     }
     let application = Admission::acquire(&admission.application)?;
     let principal = admission.per_principal.reserve(principal_id)?;
-    if matches!(lane, ApiLane::Mcp) && request.method() == Method::POST {
-        request = buffer_mcp(request).await?;
-    }
     Ok(attach_permit(
         next.run(request).await,
         (application, principal),
@@ -155,6 +167,9 @@ pub(super) async fn enrollment(
     mut request: Request,
     next: Next,
 ) -> ApiResult<Response> {
+    if admission.state.storage.hub_mode() != HubMode::Live {
+        return Err(ApiError::admission_closed());
+    }
     let pre_auth = Admission::acquire(&admission.pre_auth)?;
     let bearer = ParsedBearer::from_headers(request.headers())?;
     let clock = Arc::clone(&admission.state.clock);
@@ -185,6 +200,9 @@ pub(super) async fn node(
     mut request: Request,
     next: Next,
 ) -> ApiResult<Response> {
+    if admission.state.storage.hub_mode() != HubMode::Live {
+        return Err(ApiError::admission_closed());
+    }
     let pre_auth = Admission::acquire(&admission.pre_auth)?;
     let bearer = ParsedBearer::from_headers(request.headers())?;
     let vault = Arc::clone(&admission.state.vault);

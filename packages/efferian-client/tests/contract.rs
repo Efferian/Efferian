@@ -1,14 +1,10 @@
 use std::error::Error;
 
 use efferian_client::{
-    AccountBindingQuery, AccountListQuery, AccountScope, Cancellation, DiscoverSelection,
-    EnrollmentToken, ExecutionQuery, ExecutionReadQuery, GrantOutcome, HubClient, Invocation,
-    MintEnrollment, MintReenrollment, NodeToken, OpenApiResponse, Outcome, PageQuery, ParentField,
-    PrincipalPut, PrincipalRef, ProfileToolQuery, SubjectPageQuery, ToolTestRequest,
+    EnrollmentToken, HubClient, MintEnrollment, MintReenrollment, NodeToken, OpenApiResponse,
+    Outcome, PageQuery, ParentField, PrincipalPut, SubjectPageQuery,
 };
-use efferian_protocol::{
-    AccountVisibility, EventKind, EventStreamFrame, ExecutionState, PrincipalKind, StoredResult,
-};
+use efferian_protocol::{EventStreamFrame, ExchangeEnrollment, HubMode, PrincipalKind};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -22,18 +18,11 @@ use harness::{Contract, Expected};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const PAGE_QUERY: &[(&str, &str)] = &[("limit", "7"), ("cursor", CURSOR)];
-const ACCOUNT_QUERY: &[(&str, &str)] = &[("visibility", "private"), ("owner", USER)];
-
-fn page() -> PageQuery {
+fn page(cursor: &str) -> PageQuery {
     PageQuery {
         limit: Some(7),
-        cursor: Some(CURSOR.into()),
+        cursor: Some(cursor.to_owned()),
     }
-}
-
-fn expected_slug() -> Expected<'static> {
-    Expected::default().path("slug", SLUG)
 }
 
 fn dto<T: DeserializeOwned>(body: &Value) -> TestResult<T> {
@@ -48,19 +37,14 @@ macro_rules! check {
 }
 
 #[tokio::test]
-async fn sdk_exchanges_all_62_openapi_operations() -> TestResult {
+async fn sdk_exchanges_all_openapi_operations() -> TestResult {
     let (mut contract, client) = Contract::start().await?;
     system(&mut contract, &client).await?;
     nodes(&mut contract, &client).await?;
-    accounts(&mut contract, &client).await?;
     principals(&mut contract, &client).await?;
-    grants_and_tokens(&mut contract, &client).await?;
-    profiles(&mut contract, &client).await?;
-    tools(&mut contract, &client).await?;
-    upstreams(&mut contract, &client).await?;
-    executions(&mut contract, &client).await?;
+    tokens(&mut contract, &client).await?;
     events(&mut contract, &client).await?;
-    contract.assert_complete();
+    contract.assert_complete()?;
     Ok(())
 }
 
@@ -81,15 +65,23 @@ async fn system(contract: &mut Contract, client: &HubClient) -> TestResult {
         client.info()
     );
     assert_eq!(info.hub_id.to_string(), HUB);
+    assert_eq!(info.history_id.to_string(), HISTORY);
+    assert_eq!(info.contract_version, 2);
     let identity = check!(contract, "get_v1_me", 200, Expected::default(), client.me());
     assert_eq!(identity.principal.principal_id.to_string(), AGENT);
-    check!(
+    assert_eq!(identity.token_scope.limits, Some(vec![]));
+    let status = check!(
         contract,
         "get_v1_admin_status",
         200,
         Expected::default(),
         client.admin_status()
     );
+    assert_eq!(status.hub_id, info.hub_id);
+    assert_eq!(status.history_id, info.history_id);
+    assert_eq!(status.mode, HubMode::Live);
+    assert_eq!(status.access_revision, 5);
+    assert_eq!(status.history_floor_seq, 0);
     let response = check!(
         contract,
         "get_v1_openapi_json",
@@ -106,16 +98,17 @@ async fn system(contract: &mut Contract, client: &HubClient) -> TestResult {
 }
 
 async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
+    let cursor = page_cursor("nodes")?;
     let node_id = NODE.parse()?;
     let expected_node = || Expected::default().path("id", NODE);
     let page = check!(
         contract,
         "get_v1_nodes",
         200,
-        Expected::default().query(PAGE_QUERY),
-        client.list_nodes(&page())
+        Expected::default().query(&[("limit", "7"), ("cursor", &cursor)]),
+        client.list_nodes(&page(&cursor))
     );
-    assert_eq!(page.next_cursor.as_deref(), Some(CURSOR));
+    assert_eq!(page.next_cursor.as_deref(), Some(cursor.as_str()));
     let node = check!(
         contract,
         "get_v1_nodes_by_id",
@@ -128,7 +121,7 @@ async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
         contract,
         "post_v1_nodes_by_id_revoke",
         204,
-        expected_node(),
+        expected_node().preflight(),
         client.revoke_node(node_id)
     );
     check!(
@@ -172,8 +165,8 @@ async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
         contract,
         "post_v1_enrollment_exchange",
         200,
-        Expected::default().body(json!({})),
-        client.exchange_enrollment(&enrollment_token)
+        Expected::default().preflight().body(json!({"kind": "new"})),
+        client.exchange_enrollment(&enrollment_token, &ExchangeEnrollment::New {})
     );
     assert_eq!(exchanged.node_id, node_id);
     assert_eq!(exchanged.node_token.expose_secret(), NODE_TOKEN);
@@ -182,102 +175,20 @@ async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
         contract,
         "get_v1_bridge_connect",
         101,
-        Expected::default(),
+        Expected::default().preflight(),
         client.bridge_connect(&node_token)
     );
     Ok(())
 }
 
-async fn accounts(contract: &mut Contract, client: &HubClient) -> TestResult {
-    let account_scope = AccountScope {
-        visibility: Some(AccountVisibility::Private),
-        owner: Some(USER.parse()?),
-    };
-    let list_query = AccountListQuery {
-        scope: account_scope,
-        page: page(),
-    };
-    let filters = [PAGE_QUERY, ACCOUNT_QUERY].concat();
-    check!(
-        contract,
-        "get_v1_accounts",
-        200,
-        Expected::default().query(&filters),
-        client.list_accounts(&list_query)
-    );
-    let expected_account = || expected_slug().query(ACCOUNT_QUERY);
-    check!(
-        contract,
-        "get_v1_accounts_by_slug",
-        200,
-        expected_account(),
-        client.get_account(SLUG, &account_scope)
-    );
-    let body = account_put();
-    let result = check!(
-        contract,
-        "put_v1_accounts_by_slug",
-        201,
-        expected_account().body(body.clone()),
-        client.put_account(SLUG, &account_scope, &dto(&body)?)
-    );
-    assert_eq!(result.account.account_id.to_string(), ACCOUNT);
-    assert_eq!(result.outcome, Outcome::Created);
-    check!(
-        contract,
-        "delete_v1_accounts_by_slug",
-        204,
-        expected_account(),
-        client.delete_account(SLUG, &account_scope)
-    );
-
-    let binding_filter = AccountBindingQuery {
-        principal_id: Some(USER.parse()?),
-        upstream_id: Some(UPSTREAM.parse()?),
-        page: page(),
-    };
-    let filters = [
-        PAGE_QUERY,
-        &[("principal_id", USER), ("upstream_id", UPSTREAM)],
-    ]
-    .concat();
-    check!(
-        contract,
-        "get_v1_account_bindings",
-        200,
-        Expected::default().query(&filters),
-        client.list_account_bindings(&binding_filter)
-    );
-    let expected_binding = |principal| {
-        Expected::default()
-            .path("principal_id_or_me", principal)
-            .path("upstream_slug", SLUG)
-    };
-    let body = binding_put();
-    check!(
-        contract,
-        "put_v1_account_bindings_by_principal_id_or_me_by_upstream_slug",
-        201,
-        expected_binding("me").body(body.clone()),
-        client.put_account_binding(PrincipalRef::Me, SLUG, &dto(&body)?)
-    );
-    check!(
-        contract,
-        "delete_v1_account_bindings_by_principal_id_or_me_by_upstream_slug",
-        204,
-        expected_binding(USER),
-        client.delete_account_binding(PrincipalRef::Id(USER.parse()?), SLUG)
-    );
-    Ok(())
-}
-
 async fn principals(contract: &mut Contract, client: &HubClient) -> TestResult {
+    let cursor = page_cursor("principals")?;
     check!(
         contract,
         "get_v1_principals",
         200,
-        Expected::default().query(PAGE_QUERY),
-        client.list_principals(&page())
+        Expected::default().query(&[("limit", "7"), ("cursor", &cursor)]),
+        client.list_principals(&page(&cursor))
     );
     let name = || Expected::default().path("principal_ref", NAME);
     let id = || Expected::default().path("id", AGENT);
@@ -320,43 +231,25 @@ async fn principals(contract: &mut Contract, client: &HubClient) -> TestResult {
     Ok(())
 }
 
-async fn grants_and_tokens(contract: &mut Contract, client: &HubClient) -> TestResult {
+async fn tokens(contract: &mut Contract, client: &HubClient) -> TestResult {
+    let cursor = page_cursor("tokens")?;
     let subjects = SubjectPageQuery {
         principal_id: Some(AGENT.parse()?),
-        page: page(),
+        page: page(&cursor),
     };
-    let filters = [PAGE_QUERY, &[("principal_id", AGENT)]].concat();
-    check!(
-        contract,
-        "get_v1_grants",
-        200,
-        Expected::default().query(&filters),
-        client.list_grants(&subjects)
-    );
-    let body = grant_put();
-    let grant = check!(
-        contract,
-        "put_v1_grants",
-        201,
-        Expected::default().body(body.clone()),
-        client.put_grant(&dto(&body)?)
-    );
-    assert_eq!(grant.outcome, GrantOutcome::Created);
-    check!(
-        contract,
-        "delete_v1_grants_by_id",
-        204,
-        Expected::default().path("id", GRANT),
-        client.delete_grant(GRANT.parse()?)
-    );
-
-    check!(
+    let filters = [
+        ("limit", "7"),
+        ("cursor", cursor.as_str()),
+        ("principal_id", AGENT),
+    ];
+    let listed = check!(
         contract,
         "get_v1_tokens",
         200,
         Expected::default().query(&filters),
         client.list_tokens(&subjects)
     );
+    assert_eq!(listed.items[0].limits, Some(vec![]));
     let body = mint_token();
     let minted = check!(
         contract,
@@ -377,311 +270,34 @@ async fn grants_and_tokens(contract: &mut Contract, client: &HubClient) -> TestR
     Ok(())
 }
 
-async fn profiles(contract: &mut Contract, client: &HubClient) -> TestResult {
-    check!(
-        contract,
-        "get_v1_profiles",
-        200,
-        Expected::default().query(PAGE_QUERY),
-        client.list_profiles(&page())
-    );
-    check!(
-        contract,
-        "get_v1_profiles_by_slug",
-        200,
-        expected_slug(),
-        client.get_profile(SLUG)
-    );
-    let body = profile_put();
-    check!(
-        contract,
-        "put_v1_profiles_by_slug",
-        201,
-        expected_slug().body(body.clone()),
-        client.put_profile(SLUG, &dto(&body)?)
-    );
-    check!(
-        contract,
-        "delete_v1_profiles_by_slug",
-        204,
-        expected_slug(),
-        client.delete_profile(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_profiles_by_slug_disable",
-        204,
-        expected_slug(),
-        client.disable_profile(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_profiles_by_slug_enable",
-        204,
-        expected_slug(),
-        client.enable_profile(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_profiles_by_slug_publish",
-        201,
-        expected_slug(),
-        client.publish_profile(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_profiles_by_slug_versions_by_version_disable",
-        204,
-        expected_slug().path("version", "2"),
-        client.disable_profile_version(SLUG, 2)
-    );
-
-    let query = ProfileToolQuery {
-        q: Some("text+space /".into()),
-        page: page(),
-    };
-    let filters = [PAGE_QUERY, &[("q", "text+space /")]].concat();
-    check!(
-        contract,
-        "get_v1_profiles_by_slug_tools",
-        200,
-        expected_slug().query(&filters),
-        client.list_profile_tools(SLUG, &query)
-    );
-    let published = check!(
-        contract,
-        "get_v1_profiles_by_slug_tools_by_public_name",
-        200,
-        expected_slug().path("public_name", PUBLIC_NAME),
-        client.get_profile_tool(SLUG, PUBLIC_NAME)
-    );
-    assert_eq!(published.fixed_node_id, Some(NODE.parse()?));
-    assert_eq!(published.input_schema["type"], "object");
-
-    let body = json!({"public_name": PUBLIC_NAME, "target": SLUG, "request_id": REQUEST});
-    let terminal = check!(
-        contract,
-        "post_v1_profiles_by_slug_invoke",
-        200,
-        expected_slug().body(body.clone()),
-        client.invoke_profile(SLUG, &dto(&body)?)
-    );
-    let Invocation::Finished(detail) = terminal else {
-        return Err("status 200 should decode a finished invocation".into());
-    };
-    assert_detail(&detail.summary.error_message, detail.result);
-    Ok(())
-}
-
-async fn tools(contract: &mut Contract, client: &HubClient) -> TestResult {
-    check!(
-        contract,
-        "get_v1_tools",
-        200,
-        Expected::default().query(PAGE_QUERY),
-        client.list_tools(&page())
-    );
-    check!(
-        contract,
-        "get_v1_tools_by_slug",
-        200,
-        expected_slug(),
-        client.get_tool(SLUG)
-    );
-    let body = tool_definition();
-    check!(
-        contract,
-        "put_v1_tools_by_slug",
-        201,
-        expected_slug().body(body.clone()),
-        client.put_tool(SLUG, &dto(&body)?)
-    );
-    check!(
-        contract,
-        "delete_v1_tools_by_slug",
-        204,
-        expected_slug(),
-        client.delete_tool(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_tools_by_slug_disable",
-        204,
-        expected_slug(),
-        client.disable_tool(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_tools_by_slug_enable",
-        204,
-        expected_slug(),
-        client.enable_tool(SLUG)
-    );
-    let active = check!(
-        contract,
-        "post_v1_tools_by_slug_test",
-        202,
-        expected_slug().query(&[("version", "2")]).body(json!({})),
-        client.test_tool(SLUG, Some(2), &ToolTestRequest::default())
-    );
-    assert!(
-        matches!(active, Invocation::Accepted(metadata) if metadata.fields.state == ExecutionState::Accepted)
-    );
-    Ok(())
-}
-
-async fn upstreams(contract: &mut Contract, client: &HubClient) -> TestResult {
-    check!(
-        contract,
-        "get_v1_upstreams",
-        200,
-        Expected::default().query(PAGE_QUERY),
-        client.list_upstreams(&page())
-    );
-    check!(
-        contract,
-        "get_v1_upstreams_by_slug",
-        200,
-        expected_slug(),
-        client.get_upstream(SLUG)
-    );
-    let body = upstream_put();
-    check!(
-        contract,
-        "put_v1_upstreams_by_slug",
-        201,
-        expected_slug().body(body.clone()),
-        client.put_upstream(SLUG, &dto(&body)?)
-    );
-    check!(
-        contract,
-        "delete_v1_upstreams_by_slug",
-        204,
-        expected_slug(),
-        client.delete_upstream(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_upstreams_by_slug_disable",
-        204,
-        expected_slug(),
-        client.disable_upstream(SLUG)
-    );
-    check!(
-        contract,
-        "post_v1_upstreams_by_slug_enable",
-        204,
-        expected_slug(),
-        client.enable_upstream(SLUG)
-    );
-    let discovered = check!(
-        contract,
-        "post_v1_upstreams_by_slug_discover",
-        200,
-        expected_slug().body(json!({})),
-        client.discover_upstream(SLUG, &dto(&json!({}))?)
-    );
-    assert_eq!(discovered.discovered_tool_count, 1);
-    Ok(())
-}
-
-async fn executions(contract: &mut Contract, client: &HubClient) -> TestResult {
-    let query = ExecutionQuery {
-        state: Some(ExecutionState::Succeeded),
-        principal_id: Some(USER.parse()?),
-        profile_id: Some(PROFILE.parse()?),
-        node_id: Some(NODE.parse()?),
-        tool_id: Some(TOOL.parse()?),
-        page: page(),
-    };
-    let filters = [
-        PAGE_QUERY,
-        &[
-            ("state", "succeeded"),
-            ("principal_id", USER),
-            ("profile_id", PROFILE),
-            ("node_id", NODE),
-            ("tool_id", TOOL),
-        ],
-    ]
-    .concat();
-    let listed = check!(
-        contract,
-        "get_v1_executions",
-        200,
-        Expected::default().query(&filters),
-        client.list_executions(&query)
-    );
-    let metadata = listed.items.first().ok_or("missing execution fixture")?;
-    assert!(
-        serde_json::to_value(&metadata.summary)?
-            .get("error_message")
-            .is_none()
-    );
-    assert_eq!(metadata.summary.http_status, Some(207));
-
-    let expected_execution = || Expected::default().path("id", EXECUTION);
-    let query = ExecutionReadQuery {
-        wait_ms: Some(20_000),
-        sensitive: Some(true),
-    };
-    let execution_id = EXECUTION.parse()?;
-    let detail = check!(
-        contract,
-        "get_v1_executions_by_id",
-        200,
-        expected_execution().query(&[("wait_ms", "20000"), ("sensitive", "true")]),
-        client.get_execution(execution_id, &query)
-    );
-    assert_detail(&detail.summary.error_message, detail.result);
-    let cancellation = check!(
-        contract,
-        "post_v1_executions_by_id_cancel",
-        202,
-        expected_execution(),
-        client.cancel_execution(execution_id)
-    );
-    assert!(matches!(cancellation, Cancellation::Accepted(_)));
-    Ok(())
-}
-
-fn assert_detail(message: &Option<String>, result: Option<StoredResult>) {
-    assert_eq!(message.as_deref(), Some("retained operator detail"));
-    assert!(matches!(
-        result,
-        Some(StoredResult::Managed {
-            http_status: Some(207),
-            ..
-        })
-    ));
-}
-
 async fn events(contract: &mut Contract, client: &HubClient) -> TestResult {
-    let kinds = [EventKind::ProfilePublished, EventKind::NodeConnected];
+    let cursor = event_cursor(2)?;
     let filters = [
-        ("after", "2"),
+        ("after", cursor.as_str()),
         ("limit", "50"),
-        ("kinds", "profile.published,node.connected"),
+        ("kinds", "auth.revoked,node.connected"),
     ];
     let events = check!(
         contract,
         "get_v1_events",
         200,
         Expected::default().query(&filters),
-        client.events(Some(2), Some(50), &kinds)
+        client.events(Some(&cursor), Some(50), &KINDS)
     );
-    assert_eq!(events.next_seq, 9);
+    assert_eq!(events.next_cursor, event_cursor(7)?);
+    assert_eq!(events.head_cursor, event_cursor(9)?);
+    assert_eq!(events.access_revision, 5);
     assert_eq!(serde_json::to_value(events.items)?, json!([event()]));
     let filters = [
-        ("after", "2"),
-        ("kinds", "profile.published,node.connected"),
+        ("after", cursor.as_str()),
+        ("kinds", "auth.revoked,node.connected"),
     ];
     let mut stream = check!(
         contract,
         "get_v1_events_stream",
         200,
         Expected::default().query(&filters),
-        client.stream_events(Some(2), &kinds)
+        client.stream_events(Some(&cursor), &KINDS)
     );
     assert!(matches!(
         stream.next_frame().await?,
@@ -693,7 +309,7 @@ async fn events(contract: &mut Contract, client: &HubClient) -> TestResult {
         .ok_or("stream fixture omitted the event frame")?;
     assert_eq!(
         serde_json::to_value(frame)?,
-        json!({"type": "event", "event": event()})
+        json!({"type": "event", "event": event(), "next_cursor": event_cursor(7)?})
     );
     Ok(())
 }
@@ -727,58 +343,34 @@ async fn alternate_statuses_and_optional_wire_fields() -> TestResult {
         200,
         Expected::default()
             .path("principal_ref", NAME)
+            .preflight()
             .body(patch_body),
         client.put_principal(NAME, &patch)
     );
     assert_eq!(patched.outcome, Outcome::Unchanged);
 
-    let body = json!({"account_slug": SLUG, "visibility": "shared"});
-    assert!(
-        serde_json::from_value::<DiscoverSelection>(json!({"account_slug": SLUG, "owner": USER}))
-            .is_err()
-    );
-    check!(
+    let intent = ExchangeEnrollment::Rotate {
+        expected_node_id: NODE.parse()?,
+    };
+    let exchanged = check!(
         contract,
-        "post_v1_upstreams_by_slug_discover",
+        "post_v1_enrollment_exchange",
         200,
-        expected_slug().body(body.clone()),
-        client.discover_upstream(SLUG, &dto(&body)?)
+        Expected::default()
+            .preflight()
+            .body(json!({"kind": "rotate", "expected_node_id": NODE})),
+        client.exchange_enrollment(&EnrollmentToken::new(ENROLLMENT_TOKEN)?, &intent)
     );
-    let body = grant_put();
-    let grant = check!(
+    assert_eq!(exchanged.node_id.to_string(), NODE);
+    let body = json!({"principal_id": AGENT, "label": "automation"});
+    let minted = check!(
         contract,
-        "put_v1_grants",
-        200,
+        "post_v1_tokens",
+        201,
         Expected::default().body(body.clone()),
-        client.put_grant(&dto(&body)?)
+        client.mint_token(&dto(&body)?)
     );
-    assert_eq!(grant.outcome, GrantOutcome::Unchanged);
-    assert!(serde_json::from_value::<GrantOutcome>(json!("updated")).is_err());
-
-    let body = json!({"public_name": PUBLIC_NAME, "arguments": {"label": "fixture"}, "wait_ms": 0});
-    let invocation = check!(
-        contract,
-        "post_v1_profiles_by_slug_invoke",
-        202,
-        expected_slug().body(body.clone()),
-        client.invoke_profile(SLUG, &dto(&body)?)
-    );
-    assert!(matches!(invocation, Invocation::Accepted(_)));
-    let cancellation = check!(
-        contract,
-        "post_v1_executions_by_id_cancel",
-        200,
-        Expected::default().path("id", EXECUTION),
-        client.cancel_execution(EXECUTION.parse()?)
-    );
-    assert!(matches!(cancellation, Cancellation::Finished(_)));
-    check!(
-        contract,
-        "get_v1_events",
-        200,
-        Expected::default().query(&[("after", "0")]),
-        client.events(Some(0), None, &[])
-    );
+    assert_eq!(minted.token_id.to_string(), TOKEN);
 
     let result = contract
         .exchange("get_v1_me", 409, Expected::default(), client.me())
@@ -794,5 +386,35 @@ async fn alternate_statuses_and_optional_wire_fields() -> TestResult {
         .ok_or("problem fixture must be an object")?
         .remove("future_extension");
     assert_eq!(serde_json::to_value(details)?, expected);
+    Ok(())
+}
+
+#[test]
+fn token_scope_preserves_an_empty_filter_and_rejects_obsolete_selectors() -> TestResult {
+    use efferian_client::{CurrentTokenScope, MintToken, TokenMetadata};
+
+    let mut scope = response("OwnIdentity", 200)?["token_scope"].clone();
+    let mut metadata = response("TokenMetadata", 200)?;
+    let mut request = mint_token();
+    for limits in [json!([]), Value::Null] {
+        let expected = limits.is_array().then(Vec::new);
+        scope["limits"] = limits.clone();
+        metadata["limits"] = limits.clone();
+        request["limits"] = limits;
+        assert_eq!(dto::<CurrentTokenScope>(&scope)?.limits, expected);
+        assert_eq!(dto::<TokenMetadata>(&metadata)?.limits, expected);
+        assert_eq!(dto::<MintToken>(&request)?.limits, expected);
+    }
+    for field in ["allowed_nodes", "allowed_profiles"] {
+        let mut old = scope.clone();
+        old[field] = json!([]);
+        assert!(dto::<CurrentTokenScope>(&old).is_err());
+        let mut old = metadata.clone();
+        old[field] = json!([]);
+        assert!(dto::<TokenMetadata>(&old).is_err());
+        let mut old = request.clone();
+        old[field] = json!([]);
+        assert!(dto::<MintToken>(&old).is_err());
+    }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use efferian_protocol::HubId;
+use efferian_protocol::{HistoryId, HubId, HubMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -10,11 +10,27 @@ pub struct HubHealth {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HubInfo {
     pub hub_id: HubId,
+    pub history_id: HistoryId,
+    pub contract_version: u32,
+    #[serde(deserialize_with = "hub_version")]
     pub version: String,
+}
+
+fn hub_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let version = String::deserialize(deserializer)?;
+    if version.is_empty() {
+        return Err(serde::de::Error::custom("empty Hub version"));
+    }
+    Ok(version)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AdminStatus {
+    pub hub_id: HubId,
+    pub history_id: HistoryId,
+    pub mode: HubMode,
+    pub access_revision: u64,
+    pub history_floor_seq: i64,
     #[serde(flatten)]
     pub storage: StorageStatus,
     pub gc_error_count: u64,

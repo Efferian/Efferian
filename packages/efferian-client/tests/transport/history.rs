@@ -1,0 +1,528 @@
+use std::{collections::BTreeSet, future::Future};
+
+use efferian_client::{EnrollmentToken, MintEnrollment, PageQuery};
+use efferian_protocol::{EnrollmentId, ExchangeEnrollment};
+use tokio::time::timeout;
+
+use super::*;
+
+async fn setup(pins: Pins) -> TestResult<(TcpListener, HubClient)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = HubClient::builder(format!("http://{}", listener.local_addr()?))
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .build()?
+        .with_api_token(ApiToken::new("principal-token")?);
+    Ok((listener, client))
+}
+
+async fn exchange<T>(
+    serve: impl Future<Output = TestResult>,
+    call: impl Future<Output = Result<T, ClientError>>,
+) -> TestResult<Result<T, ClientError>> {
+    let (_, result) = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(serve, async { Ok(call.await) })
+    })
+    .await??;
+    Ok(result)
+}
+
+async fn preflight(listener: &TcpListener, info: &Value) -> TestResult {
+    let (mut stream, _) = listener.accept().await?;
+    answer_info(&mut stream, "", info).await
+}
+
+async fn consume(client: &HubClient, token: &EnrollmentToken) -> Result<(), ClientError> {
+    client
+        .exchange_enrollment(token, &ExchangeEnrollment::New {})
+        .await
+        .map(drop)
+}
+
+#[tokio::test]
+async fn each_missing_pin_fails_before_network_io() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let node = NodeToken::new("node-token")?;
+    let ticket = EnrollmentToken::new("ticket")?;
+    for builder in [
+        HubClient::builder(&url),
+        HubClient::builder(&url).hub_id(HubId::new()),
+        HubClient::builder(&url).history_id(HistoryId::new()),
+    ] {
+        let client = builder
+            .json_timeout(Duration::from_millis(100))
+            .build()?
+            .with_api_token(ApiToken::new("api-token")?);
+        for result in [
+            client.delete_node(NodeId::new()).await,
+            client.revoke_node(NodeId::new()).await,
+            consume(&client, &ticket).await,
+            client.bridge_connect(&node).await.map(drop),
+        ] {
+            assert!(matches!(result, Err(ClientError::MissingHistoryPin)));
+        }
+    }
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_checks_remain_anonymous_and_never_admit_a_write() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let node = NodeToken::new("node-token")?;
+    let ticket = EnrollmentToken::new("ticket")?;
+    let mut previous = pins.info();
+    previous["contract_version"] = json!(1);
+    let mut malformed = pins.info();
+    malformed["contract_version"] = json!("2");
+    let wrong_history = Pins {
+        history: HistoryId::new(),
+        ..pins
+    };
+    let wrong_hub = Pins {
+        hub: HubId::new(),
+        ..pins
+    };
+    for info in [
+        json!({"hub_id":pins.hub,"version":"0.1.0"}),
+        previous,
+        malformed,
+        json!({"hub_id":pins.hub,"contract_version":2,"version":"0.1.0"}),
+        json!({"hub_id":pins.hub,"contract_version":2,"history_id":pins.history}),
+        json!({"hub_id":pins.hub,"contract_version":2,"history_id":pins.history,"version":""}),
+        json!([]),
+        wrong_hub.info(),
+        wrong_history.info(),
+    ] {
+        for result in [
+            exchange(
+                preflight(&listener, &info),
+                client.revoke_node(NodeId::new()),
+            )
+            .await?,
+            exchange(preflight(&listener, &info), consume(&client, &ticket)).await?,
+            exchange(preflight(&listener, &info), client.bridge_connect(&node))
+                .await?
+                .map(drop),
+        ] {
+            let error = result.err().ok_or("identity change accepted")?;
+            if info.is_object() && info.get("contract_version").is_none() {
+                assert!(matches!(
+                    error,
+                    ClientError::IncompatibleContract {
+                        expected: 2,
+                        found: None
+                    }
+                ));
+            } else if info["contract_version"] == 1 {
+                assert!(matches!(
+                    error,
+                    ClientError::IncompatibleContract {
+                        expected: 2,
+                        found: Some(1)
+                    }
+                ));
+            } else if info == wrong_hub.info() {
+                assert!(matches!(error, ClientError::HubIdentityMismatch));
+            } else if info == wrong_history.info() {
+                assert!(matches!(error, ClientError::HistoryChanged));
+            } else {
+                assert!(matches!(error, ClientError::InvalidJson { .. }));
+            }
+        }
+    }
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let request = read_request(&mut stream).await?;
+        assert!(request.starts_with("POST /v1/nodes/"));
+        pins.assert_pinned(&request)?;
+        reply(&mut stream, "204 No Content", "", b"").await?;
+        Ok(())
+    };
+    exchange(serve, client.revoke_node(NodeId::new())).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_writes_share_only_their_own_transport_check() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let second = client.with_api_token(ApiToken::new("another-token")?);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        let mut tokens = BTreeSet::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await?;
+            let request = read_request(&mut stream).await?;
+            assert!(request.starts_with("POST /v1/nodes/"));
+            pins.assert_pinned(&request)?;
+            tokens.insert(request_header(&request, "Authorization")?.to_owned());
+            reply(&mut stream, "204 No Content", "", b"").await?;
+        }
+        assert_eq!(
+            tokens,
+            BTreeSet::from([
+                "Bearer principal-token".into(),
+                "Bearer another-token".into()
+            ])
+        );
+        Ok(())
+    };
+    exchange(serve, async {
+        tokio::try_join!(
+            client.revoke_node(NodeId::new()),
+            second.revoke_node(NodeId::new()),
+        )
+    })
+    .await??;
+
+    // A different endpoint configured for the same pair must check it independently.
+    let (different, other) = setup(pins).await?;
+    let stale = Pins {
+        history: HistoryId::new(),
+        ..pins
+    };
+    let result = exchange(
+        preflight(&different, &stale.info()),
+        other.revoke_node(NodeId::new()),
+    )
+    .await?;
+    assert!(matches!(result, Err(ClientError::HistoryChanged)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_rejections_after_info_keep_the_status_problem_and_pins() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let ticket = EnrollmentToken::new("one-use")?;
+    let node = NodeToken::new("node-token")?;
+    for (bridge, status, code, extra) in [
+        (false, 409, "history_changed", ""),
+        (false, 409, "hub_identity_mismatch", ""),
+        (false, 409, "enrollment_target_mismatch", ""),
+        (
+            false,
+            426,
+            "incompatible_contract",
+            "Upgrade: efferian-v2\r\n",
+        ),
+        (
+            true,
+            426,
+            "invalid_input",
+            "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+        ),
+        (
+            true,
+            426,
+            "incompatible_contract",
+            "Upgrade: efferian-v2\r\n",
+        ),
+        (true, 503, "admission_closed", ""),
+    ] {
+        let problem = ProblemDetails::new(status, code, "Rejected", false, TraceId::new())
+            .with_extension("expected_contract_version", 2)
+            .with_detail("sensitive diagnostic");
+        let serve = async {
+            preflight(&listener, &pins.info()).await?;
+            let (mut stream, _) = listener.accept().await?;
+            let request = read_request(&mut stream).await?;
+            pins.assert_pinned(&request)?;
+            if bridge {
+                assert!(request.starts_with("GET /v1/bridge/connect "));
+                assert_eq!(
+                    request_header(&request, "Authorization")?,
+                    "Bearer node-token"
+                );
+            } else {
+                assert!(request.starts_with("POST /v1/enrollment/exchange "));
+                assert_eq!(request_header(&request, "Authorization")?, "Bearer one-use");
+            }
+            reply(
+                &mut stream,
+                &format!("{status} Rejected"),
+                &format!("Content-Type: application/problem+json\r\n{extra}"),
+                &serde_json::to_vec(&problem)?,
+            )
+            .await?;
+            Ok(())
+        };
+        let result = exchange(serve, async {
+            if bridge {
+                client.bridge_connect(&node).await.map(drop)
+            } else {
+                consume(&client, &ticket).await
+            }
+        })
+        .await?;
+        let error = result.err().ok_or("rejected credential accepted")?;
+        assert_eq!(error.status().map(|s| s.as_u16()), Some(status));
+        assert_eq!(error.problem(), Some(&problem));
+        assert_eq!(
+            error.is_incompatible_contract(),
+            code == "incompatible_contract"
+        );
+        assert!(!format!("{error} {error:?}").contains("sensitive diagnostic"));
+        assert!(!error.is_transport());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_feeds_leave_a_stale_history_to_the_cursor_without_preflight() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let cursor = EventCursor {
+        hub_id: pins.hub,
+        history_id: pins.history,
+        subject: PrincipalId::new_user(),
+        scope_digest: event_scope_digest(None)?,
+        seq: 7,
+    }
+    .encode()?;
+    for stream in [false, true] {
+        let problem = ProblemDetails::new(410, "resync_required", "Resync", false, TraceId::new())
+            .with_extension("oldest_available_seq", 5)
+            .with_extension("latest_seq", 9);
+        let serve = async {
+            let (mut peer, _) = listener.accept().await?;
+            let request = read_request(&mut peer).await?;
+            let path = if stream {
+                "/v1/events/stream"
+            } else {
+                "/v1/events"
+            };
+            assert!(request.starts_with(&format!("GET {path}?after={cursor} HTTP/1.1")));
+            assert_eq!(request_header(&request, "X-Efferian-Contract")?, "2");
+            assert_eq!(
+                request_header(&request, "X-Efferian-Hub")?,
+                pins.hub.to_string()
+            );
+            assert!(request_header(&request, "X-Efferian-History").is_err());
+            reply(
+                &mut peer,
+                "410 Gone",
+                "Content-Type: application/problem+json\r\n",
+                &serde_json::to_vec(&problem)?,
+            )
+            .await?;
+            Ok(())
+        };
+        let result = exchange(serve, async {
+            if stream {
+                client.stream_events(Some(&cursor), &[]).await.map(drop)
+            } else {
+                client.events(Some(&cursor), None, &[]).await.map(drop)
+            }
+        })
+        .await?;
+        let error = result.err().ok_or("stale cursor accepted")?;
+        assert_eq!(error.problem(), Some(&problem));
+        assert_eq!(error.status().map(|s| s.as_u16()), Some(410));
+    }
+    Ok(())
+}
+
+async fn respond(listener: &TcpListener, status: &str, path: &str, body: Value) -> TestResult {
+    let (mut stream, _) = listener.accept().await?;
+    let request = read_request(&mut stream).await?;
+    assert!(request.starts_with(path));
+    reply(
+        &mut stream,
+        status,
+        "Content-Type: application/json\r\n",
+        &serde_json::to_vec(&body)?,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrollment_checks_the_returned_pair_and_rotation_target_before_exposing_tokens()
+-> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let mint = MintEnrollment {
+        target_node_name: "test".into(),
+        tags: None,
+        ttl_ms: None,
+    };
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "201 Created", "POST /v1/enrollment/tokens ", json!({
+            "enrollment_id": EnrollmentId::new(), "hub_id": HubId::new(), "history_id": pins.history,
+            "enrollment_token": "secret", "expires_at_ms": 100
+        })).await
+    };
+    assert!(matches!(
+        exchange(serve, client.mint_enrollment(&mint)).await?,
+        Err(ClientError::HubIdentityMismatch)
+    ));
+
+    let ticket = EnrollmentToken::new("one-use")?;
+    let expected_node_id = NodeId::new();
+    let intent = ExchangeEnrollment::Rotate { expected_node_id };
+    for (node_id, history_id) in [
+        (NodeId::new(), pins.history),
+        (expected_node_id, HistoryId::new()),
+    ] {
+        let serve = async {
+            preflight(&listener, &pins.info()).await?;
+            respond(&listener, "200 OK", "POST /v1/enrollment/exchange ", json!({
+                "node_id": node_id, "hub_id": pins.hub, "history_id": history_id, "node_token": "secret"
+            })).await
+        };
+        let result = exchange(serve, client.exchange_enrollment(&ticket, &intent)).await?;
+        let error = result.err().ok_or("unexpected credential exposed")?;
+        assert!(!format!("{error} {error:?}").contains("secret"));
+        if node_id != expected_node_id {
+            assert!(matches!(error, ClientError::EnrollmentTargetMismatch));
+        } else {
+            assert!(matches!(error, ClientError::HistoryChanged));
+        }
+    }
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(
+            &listener,
+            "200 OK",
+            "POST /v1/enrollment/exchange ",
+            json!([pins.hub, pins.history, expected_node_id, "secret"]),
+        )
+        .await
+    };
+    assert!(matches!(
+        exchange(serve, client.exchange_enrollment(&ticket, &intent)).await?,
+        Err(ClientError::InvalidJson { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_exchange_outcome_never_replays_a_ticket() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let ticket = EnrollmentToken::new("one-use")?;
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let request = read_request(&mut stream).await?;
+        assert!(request.starts_with("POST /v1/enrollment/exchange "));
+        pins.assert_pinned(&request)?;
+        Ok(())
+    };
+    assert!(
+        exchange(serve, consume(&client, &ticket))
+            .await?
+            .is_err_and(|e| e.is_transport())
+    );
+    assert!(
+        matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_pages_never_return_bare_positions() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let cursor = EventCursor {
+        hub_id: pins.hub,
+        history_id: pins.history,
+        subject: PrincipalId::new_user(),
+        scope_digest: event_scope_digest(None)?,
+        seq: 7,
+    }
+    .encode()?;
+    for (next, head) in [("7", &*cursor), (&*cursor, "7")] {
+        let serve = respond(
+            &listener,
+            "200 OK",
+            "GET /v1/events",
+            json!({
+                "items": [], "has_more": false, "access_revision": 1, "oldest_available_seq": 1,
+                "latest_seq": 7, "next_cursor": next, "head_cursor": head,
+            }),
+        );
+        let result = exchange(serve, client.events(None, None, &[])).await?;
+        assert!(matches!(result, Err(ClientError::InvalidCursor)));
+    }
+    let serve = respond(
+        &listener,
+        "200 OK",
+        "GET /v1/nodes",
+        json!({
+            "items": [], "next_cursor": NodeId::new(),
+        }),
+    );
+    let result = exchange(serve, client.list_nodes(&PageQuery::default())).await?;
+    assert!(matches!(result, Err(ClientError::InvalidJson { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_cursor_must_describe_the_received_event() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let cursor = EventCursor {
+        hub_id: pins.hub,
+        history_id: pins.history,
+        subject: PrincipalId::new_user(),
+        scope_digest: event_scope_digest(None)?,
+        seq: 7,
+    };
+    let event = EventEnvelope {
+        seq: 7,
+        event_id: EventId::new(),
+        source_id: pins.hub,
+        history_id: pins.history,
+        actor_id: ActorId::Principal(cursor.subject),
+        created_at_ms: 100,
+        revision: None,
+        event: Event::NodeConnected(NodeId::new()),
+    };
+    for next_cursor in [
+        "7".to_owned(),
+        EventCursor {
+            seq: 8,
+            ..cursor.clone()
+        }
+        .encode()?,
+        EventCursor {
+            hub_id: HubId::new(),
+            ..cursor.clone()
+        }
+        .encode()?,
+        EventCursor {
+            history_id: HistoryId::new(),
+            ..cursor
+        }
+        .encode()?,
+    ] {
+        let serve = async {
+            let (mut peer, _) = listener.accept().await?;
+            read_request(&mut peer).await?;
+            let frame = json!({"type": "event", "event": event, "next_cursor": next_cursor});
+            reply(
+                &mut peer,
+                "200 OK",
+                "Content-Type: application/x-ndjson\r\n",
+                format!("{frame}\n").as_bytes(),
+            )
+            .await?;
+            Ok(())
+        };
+        let mut stream = exchange(serve, client.stream_events(None, &[])).await??;
+        assert!(matches!(
+            stream.next_frame().await,
+            Err(ClientError::InvalidCursor)
+        ));
+        assert_eq!(stream.next_frame().await?, None);
+    }
+    Ok(())
+}

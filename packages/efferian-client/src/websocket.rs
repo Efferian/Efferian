@@ -29,7 +29,8 @@ impl HubClient {
     pub async fn bridge_connect(&self, token: &NodeToken) -> Result<BridgeConnection, ClientError> {
         let nonce = generate_key();
         let request = self
-            .request(Method::GET, &["bridge", "connect"], Auth::Node(token))?
+            .request(Method::GET, &["bridge", "connect"], Auth::Node(token))
+            .await?
             .header(CONNECTION, "Upgrade")
             .header(UPGRADE, "websocket")
             .header(SEC_WEBSOCKET_VERSION, "13")

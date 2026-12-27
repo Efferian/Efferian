@@ -6,7 +6,7 @@ use efferian_hub::storage::{
     ExpectedHubIdentity, NewHubIdentity, OpenMode, OpenedDb, StorageClock, StorageConfig,
     SystemStorageClock, acquire_state_lock, create_staged, open_existing,
 };
-use efferian_protocol::HubId;
+use efferian_protocol::{HistoryId, HubId, HubMode};
 use rusqlite::Transaction;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -14,6 +14,7 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>
 pub struct TestDb {
     pub dir: PathBuf,
     pub id: HubId,
+    pub history_id: HistoryId,
     pub config: StorageConfig,
     pub clock: Arc<dyn StorageClock>,
 }
@@ -23,6 +24,7 @@ impl TestDb {
         let id = HubId::new();
         Ok(Self {
             id,
+            history_id: HistoryId::new(),
             dir: std::env::temp_dir().join(format!("efferian-{id}")),
             config,
             clock: Arc::new(SystemStorageClock::new()?),
@@ -37,6 +39,7 @@ impl TestDb {
             &self.config,
             self.clock.as_ref(),
             seed,
+            || Ok(()),
         )
         .map_err(seed_error)
     }
@@ -44,6 +47,8 @@ impl TestDb {
     pub fn identity(&self) -> NewHubIdentity {
         NewHubIdentity {
             hub_id: self.id,
+            history_id: self.history_id,
+            mode: HubMode::Live,
             active_key_id: 1,
             master_key_fingerprint: "test-fingerprint".to_owned(),
         }
