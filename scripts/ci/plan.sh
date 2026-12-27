@@ -16,13 +16,14 @@ read_rules() {
         /^MFLAGS = -[[:alpha:]]*[inqt]/ { s/.*/# Skipped commands or errors/p; d; }
         /^devkit_(loader|task) /p
         /^# Pattern-specific Variable Values$/,/^# Directories$/ {
-            /^# (devkit_loader|devkit_task|DEVKIT_TARGET_COMPONENT) /s/.*/# Pattern overrides DevKit/p
+            / :$/p
+            s/^# (devkit_loader|devkit_task|DEVKIT_TARGET_COMPONENT|SHELL|[.]SHELLFLAGS) .*/# Override \1/p
         }
         /^# Files$/,/^# Finished Make data base/ {
             /^# Files$/p
             /^# Finished Make data base/p
             /^\t/ { p; d; }
-            /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task) / { p; d; }
+            /^[.[:alnum:]_\/-]+: (DEVKIT_TARGET_COMPONENT|devkit_loader|devkit_task|SHELL|[.]SHELLFLAGS) / { p; d; }
             /=/d
             /^[.[:alnum:]_\/-]*:/p
         }'
@@ -34,7 +35,10 @@ for goals in check test build 'check test build' ci-plan ci-checks ci-applicatio
 done
 
 # Exercise Make's own representation of options, special targets and bindings.
-for option in -i -n -t '--eval=.IGNORE: test_ssh_e2e' '--eval=test/packages/%: private devkit_task := true'; do
+for option in -i -n -t '--eval=.IGNORE: test_ssh_e2e' \
+    '--eval=test/packages/%: private devkit_task := true' \
+    '--eval=e2e_cli_hub: private .SHELLFLAGS := -n -c' \
+    '--eval=test-%: private SHELL := /bin/true'; do
     invalid=$(read_rules "$option")
     if validate <<<"$invalid" >/dev/null 2>&1; then
         echo "CI plan accepted an invalid Make option: $option" >&2

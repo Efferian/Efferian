@@ -3,11 +3,19 @@ function fail(reason) {
     print "CI plan: " reason > "/dev/stderr"
     exit 1
 }
-function recipe(target, body, loader,     key) {
+function recipe(target, body, loader,     key,p,parts) {
     key = " " target " "
     if (!index(" " rules[".PHONY"] " ", key)) fail(target " must be phony")
     if (index(" " rules[".IGNORE"] " ", key)) fail(target " must propagate errors")
-    if (overrides[target] || bindings[target,"devkit_loader"] != loader)
+    if (overrides[target]) fail(target " overrides " overrides[target])
+    # Make requires a nonempty stem between the literal prefix and suffix.
+    for (p in patterns) {
+        if (split(p, parts, "%") != 2 || length(p) > length(target)) continue
+        if (substr(target, 1, length(parts[1])) == parts[1] &&
+            substr(target, length(target) - length(parts[2]) + 1) == parts[2])
+            fail(p " overrides " patterns[p] " for " target)
+    }
+    if (bindings[target,"devkit_loader"] != loader)
         fail("unexpected task binding for " target)
     if (recipes[target] != body) fail("unexpected recipe for " target " (check scripts/ci/plan.awk)")
 }
@@ -30,10 +38,11 @@ function visit(group, target,     i,n,children) {
     n = split(rules[target], children)
     for (i = 1; i <= n; i++) visit(group, children[i])
 }
-# Make can keep a recipe intact while changing the loader or its component.
+# An intact recipe can still use a different component, loader or shell.
 NR == FNR { if (/^devkit_(loader|task) /) native[$0] = 1; next }
 /^devkit_(loader|task) / && ($0 in native) { matched++ }
-/^# Pattern overrides DevKit$/ { pattern_override = 1 }
+!files && / :$/ { pattern = $1 }
+/^# Override / { patterns[pattern] = $3 }
 /^# Skipped commands or errors$/ { suppressed = 1 }
 /^# Files$/ { files = 1 }
 /^# Finished Make data base/ { complete = 1 }
@@ -49,7 +58,7 @@ files && /^[.[:alnum:]_\/-]+:/ && /=/ {
     target = substr($1, 1, length($1)-1)
     if ($2 == "DEVKIT_TARGET_COMPONENT" || $2 == "devkit_loader")
         bindings[target,$2] = substr($0, length($1)+2)
-    else overrides[target] = 1
+    else overrides[target] = $2
     next
 }
 files && /^[.[:alnum:]_\/-]+:/ {
@@ -60,7 +69,7 @@ files && /^[.[:alnum:]_\/-]+:/ {
 }
 END {
     if (!files || !complete || !apps || !packages) fail("incomplete or empty Make database")
-    if (matched != 2 || pattern_override) fail("expected native DevKit task bindings")
+    if (matched != 2) fail("expected native DevKit task bindings")
     if (suppressed || ".ONESHELL" in rules || (".IGNORE" in rules && !rules[".IGNORE"]))
         fail("each required command must run and propagate its own exit status")
     n = split(apps, names)
