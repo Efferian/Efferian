@@ -1,4 +1,4 @@
-name: Failure and rerun comparison
+name: Missing results on this branch
 
 on:
   push:
@@ -9,47 +9,28 @@ permissions:
 
 jobs:
   checks:
+    if: github.run_attempt != '1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 1
     steps:
-      - &checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          persist-credentials: false
-      - &compose
-        uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
-        with:
-          version: v5.6.0
-      - run: make setup
-      - run: make doctor
-      - name: Exercise the first repository gate on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          cat >> scripts/test_no_internal_leaks.sh <<'END'
-          echo 'Induced failure in gate_no_internal_leaks' >&2
-          exit 19
-          END
-      - run: make ci-checks
+      - run: echo "Checks ran on retry"
 
   applications:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 1
     steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Exercise the first repository gate on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          cat >> scripts/test_no_internal_leaks.sh <<'END'
-          echo 'Induced failure in gate_no_internal_leaks' >&2
-          exit 19
-          END
-      - run: make ci-applications
+      - run: echo "Applications passed"
 
-  verify:
-    name: failure-verdict
+  expired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Exceed the job timeout on the first attempt
+        if: github.run_attempt == '1'
+        run: sleep 120
+      - run: echo "Completed within the timeout"
+
+  skipped-verdict:
     needs: [checks, applications]
     if: always()
     runs-on: ubuntu-24.04
@@ -63,101 +44,16 @@ jobs:
           echo "checks=$CHECKS applications=$APPLICATIONS"
           test "$CHECKS" = success && test "$APPLICATIONS" = success
 
-  baseline:
+  timeout-verdict:
+    needs: [applications, expired]
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 2
     steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Exercise the first repository gate on the first attempt
-        if: github.run_attempt == '1'
+      - name: Require both groups to pass
+        env:
+          CHECKS: ${{ needs.applications.result }}
+          APPLICATIONS: ${{ needs.expired.result }}
         run: |
-          cat >> scripts/test_no_internal_leaks.sh <<'END'
-          echo 'Induced failure in gate_no_internal_leaks' >&2
-          exit 19
-          END
-      - run: make check
-      - run: make test
-      - run: make build
-
-  combined:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Exercise the first repository gate on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          cat >> scripts/test_no_internal_leaks.sh <<'END'
-          echo 'Induced failure in gate_no_internal_leaks' >&2
-          exit 19
-          END
-      - run: make check test build
-
-  recovery:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - run: make test-recovery
-
-  missing-cli:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Simulate an absent CLI on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          file=apps/hub/src/execution/invoke/tests/sdk/apply.rs
-          sed -i 's/\.join("efferian")/.join("missing-cli")/' "$file"
-          grep -q 'join("missing-cli")' "$file"
-      - run: make ci-applications
-
-  unowned-ignore:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Introduce an unassigned ignored test on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          cat >> packages/efferian-platform/tests/platform_core.rs <<'RUST'
-          #[test]
-          #[ignore]
-          fn unassigned_case() {}
-          RUST
-      - run: make test package=efferian-platform
-
-  unowned-process:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - *compose
-      - run: make setup
-      - run: make doctor
-      - name: Introduce an process-only ignored test on the first attempt
-        if: github.run_attempt == '1'
-        run: |
-          cat >> packages/efferian-platform/tests/platform_core.rs <<'RUST'
-          #[cfg(feature = "process")]
-          #[test]
-          #[ignore]
-          fn unassigned_case() {}
-          RUST
-      - run: make test package=efferian-platform
+          echo "checks=$CHECKS applications=$APPLICATIONS"
+          test "$CHECKS" = success && test "$APPLICATIONS" = success
