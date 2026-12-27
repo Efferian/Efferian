@@ -11,9 +11,18 @@ mod support;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
+fn request_key() -> RequestKey {
+    RequestKey {
+        origin_history_id: HistoryId::new(),
+        caller_principal_id: PrincipalId::new_user(),
+        request_id: RequestId::new(),
+    }
+}
+
 fn request() -> ExecuteReqPayload {
     ExecuteReqPayload {
         execution_id: ExecutionId::new(),
+        request_key: request_key(),
         action: ResolvedAction::Http {
             method: HttpMethod::Post,
             url: "https://example.org/api".into(),
@@ -42,6 +51,7 @@ fn roster() -> RosterSyncPayload {
 fn receipt() -> ExecuteResPayload {
     ExecuteResPayload {
         execution_id: ExecutionId::new(),
+        request_key: request_key(),
         state: TerminalExecutionState::Succeeded,
         effect_may_have_occurred: true,
         exit_code: Some(0),
@@ -51,7 +61,7 @@ fn receipt() -> ExecuteResPayload {
         stdout_b64: Some(STANDARD.encode("output-marker")),
         stderr_b64: None,
         truncated: false,
-        output_discarded_reason: None,
+        loss_reason: None,
         finished_at_ms: 100,
     }
 }
@@ -64,6 +74,7 @@ fn bridge_round_trips_all_frames_through_the_typed_codec() -> Result {
             BridgeReceiver::Node,
             BridgeMessage::HelloAck(HelloAckPayload {
                 hub_id: HubId::new(),
+                history_id: HistoryId::new(),
                 node_id: NodeId::new(),
                 session_epoch: 7,
             }),
@@ -119,7 +130,7 @@ fn bridge_round_trips_all_frames_through_the_typed_codec() -> Result {
         assert_eq!(
             json,
             json!({
-                "v":1, "epoch":7, "kind":kind, "payload":match &envelope.message {
+                "v":2, "epoch":7, "kind":kind, "payload":match &envelope.message {
                     BridgeMessage::HelloAck(payload) => json!(payload),
                     BridgeMessage::ExecuteReq(payload) => json!(payload),
                     BridgeMessage::CancelReq(payload) => json!(payload),
@@ -147,7 +158,7 @@ fn bridge_round_trips_all_frames_through_the_typed_codec() -> Result {
 #[test]
 fn bridge_rejects_wrong_direction_before_decoding_payload_and_hides_input() -> Result {
     let malformed =
-        br#"{"payload":{"token":"secret-marker"},"kind":"execute_req","epoch":7,"v":1}"#;
+        br#"{"payload":{"token":"secret-marker"},"kind":"execute_req","epoch":7,"v":2}"#;
     assert_eq!(
         decode_bridge_frame(malformed, BridgeReceiver::Hub),
         Err(BridgeCodecError::WrongDirection(
@@ -182,20 +193,20 @@ fn bridge_rejects_wrong_direction_before_decoding_payload_and_hides_input() -> R
 
 #[test]
 fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
-    let mut good = br#"{"payload":{},"kind":"sync_complete","epoch":7,"v":1}"#.to_vec();
+    let mut good = br#"{"payload":{},"kind":"sync_complete","epoch":7,"v":2}"#.to_vec();
     assert_eq!(
         decode_bridge_frame(&good, BridgeReceiver::Hub)?.kind(),
         BridgeKind::SyncComplete
     );
     for bytes in [
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":{"extra":false}}"#.as_slice(),
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":[]}"#,
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":null}"#,
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":{},"extra":0}"#,
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":{},"v":1}"#,
-        br#"{"v":1,"epoch":7,"kind":"sync_complete","payload":{},"payload":{}}"#,
-        br#"{"v":1,"epoch":7,"kind":"future_kind","payload":{}}"#,
-        br#"[1,7,"sync_complete",{}]"#,
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{"extra":false}}"#.as_slice(),
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":[]}"#,
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":null}"#,
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{},"extra":0}"#,
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{},"v":2}"#,
+        br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{},"payload":{}}"#,
+        br#"{"v":2,"epoch":7,"kind":"future_kind","payload":{}}"#,
+        br#"[2,7,"sync_complete",{}]"#,
     ] {
         assert_eq!(
             decode_bridge_frame(bytes, BridgeReceiver::Hub),
@@ -204,13 +215,21 @@ fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
     }
     assert_eq!(
         decode_bridge_frame(
-            br#"{"v":2,"epoch":7,"kind":"sync_complete","payload":{}}"#,
+            br#"{"v":3,"epoch":7,"kind":"sync_complete","payload":{}}"#,
             BridgeReceiver::Hub
         ),
-        Err(BridgeCodecError::UnsupportedVersion(2))
+        Err(BridgeCodecError::UnsupportedVersion(3))
     );
-    let no_match = json!({"v":1,"epoch":7,"kind":"hello_ack","payload":{
-        "hub_id":HubId::new(), "node_id":NodeId::new(), "session_epoch":8
+    // A newer peer can use a message kind unknown to this receiver.
+    assert_eq!(
+        decode_bridge_frame(
+            br#"{"v":3,"epoch":7,"kind":"future_kind","payload":{}}"#,
+            BridgeReceiver::Node
+        ),
+        Err(BridgeCodecError::UnsupportedVersion(3))
+    );
+    let no_match = json!({"v":2,"epoch":7,"kind":"hello_ack","payload":{
+        "hub_id":HubId::new(), "history_id":HistoryId::new(), "node_id":NodeId::new(), "session_epoch":8
     }});
     assert_eq!(
         decode_bridge_frame(no_match.to_string().as_bytes(), BridgeReceiver::Node),
@@ -256,7 +275,7 @@ fn bridge_enforces_frame_shape_version_epoch_and_bounds() -> Result {
 #[test]
 fn bridge_checks_roster_limits_on_encode_and_decode() -> Result {
     fn check(roster: RosterSyncPayload, allowed: bool) -> Result {
-        let fixture = json!({ "v":1, "epoch":7, "kind":"roster_sync", "payload":roster });
+        let fixture = json!({ "v":2, "epoch":7, "kind":"roster_sync", "payload":roster });
         let frame = BridgeEnvelope {
             epoch: 7,
             message: BridgeMessage::RosterSync(roster),
@@ -296,7 +315,7 @@ fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
     let mut receipt = receipt();
     receipt.stdout_b64 = None;
     assert!(receipt.decode_and_validate_output(0)?.stdout.is_empty());
-    assert_eq!(receipt.summary(None)?.output_discarded_reason, None);
+    assert_eq!(receipt.summary(None)?.loss_reason, None);
     receipt.state = TerminalExecutionState::Unknown;
     receipt.effect_may_have_occurred = false;
     assert_eq!(
@@ -307,11 +326,23 @@ fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
     assert_eq!(receipt.summary(None)?.effect_may_have_occurred, Some(true));
     receipt.state = TerminalExecutionState::Failed;
     receipt.effect_may_have_occurred = false;
-    receipt.error_code = Some(error_codes::NODE_BUSY.into());
-    assert_eq!(receipt.summary(None)?.effect_may_have_occurred, Some(false));
+    for code in [
+        error_codes::NODE_BUSY,
+        error_codes::NODE_STORAGE_PRESSURE,
+        error_codes::NODE_STORAGE_ERROR,
+    ] {
+        receipt.error_code = Some(code.into());
+        assert_eq!(receipt.summary(None)?.effect_may_have_occurred, Some(false));
+        receipt.effect_may_have_occurred = true;
+        assert_eq!(receipt.summary(None), Err(ValidationError::InvalidReceipt));
+        receipt.effect_may_have_occurred = false;
+        receipt.state = TerminalExecutionState::Succeeded;
+        assert_eq!(receipt.summary(None), Err(ValidationError::InvalidReceipt));
+        receipt.state = TerminalExecutionState::Failed;
+    }
     receipt.error_code = Some("process_failed".into());
     receipt.exit_code = Some(97);
-    receipt.output_discarded_reason = Some(OutputDiscardedReason::RamCap);
+    receipt.loss_reason = Some(OutputLossReason::RamCap);
     assert_eq!(
         receipt.decode_and_validate_output(0).unwrap_err(),
         ValidationError::InvalidReceipt
@@ -326,13 +357,10 @@ fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
         valid
     );
     let summary = receipt.summary(Some(10))?;
-    assert_eq!(
-        summary.output_discarded_reason,
-        Some(OutputDiscardedReason::RamCap)
-    );
+    assert_eq!(summary.loss_reason, Some(ResultLossReason::RamCap));
     assert_eq!(summary.exit_code, Some(97));
     assert_eq!(summary.error_code.as_deref(), Some("process_failed"));
-    let mut malformed = json!({"v":1,"epoch":7,"kind":"execute_res","payload":receipt});
+    let mut malformed = json!({"v":2,"epoch":7,"kind":"execute_res","payload":receipt});
     for (key, value) in [
         ("stdout_b64", json!("")),
         ("truncated", json!(false)),
@@ -374,8 +402,8 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
     );
     for invalid in ["💣", "xxx", "xxx&", "8B==", "====", "____"] {
         let bytes = serde_json::to_vec(&json!({
-            "v":1, "epoch":7, "kind":"execute_res", "payload":{
-                "execution_id":receipt.execution_id, "state":"succeeded", "finished_at_ms":7,
+            "v":2, "epoch":7, "kind":"execute_res", "payload":{
+                "execution_id":receipt.execution_id, "request_key":receipt.request_key, "state":"succeeded", "finished_at_ms":7,
                 "effect_may_have_occurred":true, "truncated":false, "stdout_b64":invalid
             }
         }))?;
@@ -407,11 +435,13 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
     let make_event_json = |code: &str| {
         json!({
             "type": "event",
+            "next_cursor": "cur2_A",
             "event": {
                 "seq": 1,
                 "event_id": EventId::new(),
                 "source_kind": "hub",
                 "source_id": HubId::new(),
+                "history_id": receipt.request_key.origin_history_id,
                 "kind": "execution.finished",
                 "aggregate_type": "execution",
                 "aggregate_id": receipt.execution_id,
@@ -419,6 +449,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
                 "created_at_ms": 1,
                 "payload": {
                     "execution_id": receipt.execution_id,
+                    "origin_history_id": receipt.request_key.origin_history_id,
                     "state": "failed",
                     "profile_id": null,
                     "tool_id": ToolId::new(),
@@ -449,7 +480,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
             ValidationError::InvalidField("execution error code")
         );
         let wire = json!({
-            "v": 1, "epoch": 7, "kind": "execute_res", "payload": bad_receipt
+            "v": 2, "epoch": 7, "kind": "execute_res", "payload": bad_receipt
         });
         assert!(decode_bridge_frame(&serde_json::to_vec(&wire)?, BridgeReceiver::Hub).is_err());
         let bad_summary = ExecutionSummary {
@@ -483,7 +514,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
             TerminalExecutionState::Succeeded,
             &ExecutionSummary {
                 effect_may_have_occurred: Some(true),
-                output_discarded_reason: Some(OutputDiscardedReason::RamCap),
+                loss_reason: Some(ResultLossReason::RamCap),
                 ..ExecutionSummary::default()
             },
             true,
@@ -572,32 +603,6 @@ fn upstream_results_round_trip_sdk_wire_values() -> Result {
 }
 
 #[test]
-fn grant_scope_rejects_extra_members_even_if_null() -> Result {
-    let profile_id = ProfileId::new();
-    for (scope, expected) in [
-        (GrantScope::Global, json!({"scope_kind":"global"})),
-        (
-            GrantScope::Profile(profile_id),
-            json!({"scope_kind":"profile","scope_id":profile_id}),
-        ),
-    ] {
-        assert_eq!(json!(scope), expected);
-        assert_eq!(serde_json::from_value::<GrantScope>(expected)?, scope);
-    }
-    for bad in [
-        r#"["scope_kind","global"]"#,
-        r#"{"scope_kind":"global","scope_id":null}"#,
-        r#"{"scope_kind":"global","scope_kind":"global"}"#,
-        r#"{"scope_kind":"global","extra":true}"#,
-        r#"{"scope_kind":"profile"}"#,
-        r#"{"scope_kind":"profile","scope_id":null}"#,
-    ] {
-        assert!(serde_json::from_str::<GrantScope>(bad).is_err(), "{bad}");
-    }
-    Ok(())
-}
-
-#[test]
 fn wire_discriminators_require_json_strings() -> Result {
     let sync = BridgeEnvelope {
         epoch: 7,
@@ -625,13 +630,13 @@ fn wire_discriminators_require_json_strings() -> Result {
 #[test]
 fn tagged_wire_objects_reject_positional_arrays() -> Result {
     assert!(serde_json::from_str::<EventStreamFrame>(r#"["ping"]"#).is_err());
-    assert!(serde_json::from_str::<GrantScope>(r#"["global"]"#).is_err());
+    assert!(serde_json::from_str::<GrantEntry>(r#"["admin"]"#).is_err());
     assert!(serde_json::from_str::<StoredResult>(r#"["managed","a","b",null,null]"#).is_err());
     assert!(serde_json::from_str::<ArgBinding>(r#"["literal","value"]"#).is_err());
     let mut payload = json!(request());
     payload["action"] = json!(["command", "/bin/true", [], "/work", {}]);
     let bytes =
-        serde_json::to_vec(&json!({"v":1, "epoch":7, "kind":"execute_req", "payload":payload}))?;
+        serde_json::to_vec(&json!({"v":2, "epoch":7, "kind":"execute_req", "payload":payload}))?;
     assert_eq!(
         decode_bridge_frame(&bytes, BridgeReceiver::Node),
         Err(BridgeCodecError::InvalidFrame)
@@ -641,7 +646,11 @@ fn tagged_wire_objects_reject_positional_arrays() -> Result {
 
 #[test]
 fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
+    let origin_history_id = HistoryId::new();
     let payload = ExecutionEventPayload {
+        origin_history_id,
+        edition_id: None,
+        upstream_id: None,
         execution_id: ExecutionId::new(),
         state: ExecutionState::Succeeded,
         profile_id: None,
@@ -660,7 +669,13 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
             "arguments",
         ),
         (
-            Event::ExecutionFinished(payload.clone()),
+            Event::ExecutionFinished(ExecutionEventPayload {
+                profile_id: Some(ProfileId::new()),
+                edition_id: Some(EditionId::new()),
+                node_id: None,
+                upstream_id: Some(UpstreamId::new()),
+                ..payload.clone()
+            }),
             "execution.finished",
             "execution",
             "error_message",
@@ -718,11 +733,21 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
     let schema = support::schema_validator::<EventStreamFrame>()?;
     for (event, kind, aggregate_type, forbidden) in fixtures {
         let aggregate_id = event.aggregate_id();
+        let cursor = EventCursor {
+            hub_id: HubId::new(),
+            history_id: origin_history_id,
+            subject: PrincipalId::new_user(),
+            scope_digest: event_scope_digest(None)?,
+            seq: 5,
+        };
         let frame = EventStreamFrame::Event {
+            next_cursor: cursor.encode()?,
             event: EventEnvelope {
                 seq: 5,
                 event_id: EventId::new(),
-                source_id: HubId::new(),
+                source_id: cursor.hub_id,
+                history_id: cursor.history_id,
+                revision: (aggregate_type == "execution").then_some(2),
                 actor_id: ActorId::Node(NodeId::new()),
                 created_at_ms: 6,
                 event,
@@ -732,6 +757,23 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
         assert_eq!(serde_json::from_str::<EventStreamFrame>(&ndjson)?, frame);
         let valid: Value = serde_json::from_str(&ndjson)?;
         assert_eq!(valid["event"]["kind"], kind);
+        assert_eq!(valid["event"]["history_id"], json!(cursor.history_id));
+        assert_eq!(
+            valid["event"].get("revision").is_some(),
+            aggregate_type == "execution"
+        );
+        assert_eq!(valid["next_cursor"], cursor.encode()?);
+        for (parent, field) in [("", "next_cursor"), ("/event", "history_id")] {
+            let mut missing = valid.clone();
+            missing
+                .pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .ok_or("frame object")?
+                .remove(field);
+            assert!(serde_json::from_value::<EventStreamFrame>(missing.clone()).is_err());
+            #[cfg(feature = "openapi")]
+            assert!(!schema.is_valid(&missing));
+        }
         assert_eq!(valid["event"]["source_kind"], "hub");
         assert_eq!(valid["event"]["aggregate_type"], aggregate_type);
         assert_eq!(valid["event"]["aggregate_id"], json!(aggregate_id));
@@ -742,6 +784,19 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
             schema.validate(&valid)
         );
 
+        #[cfg(feature = "openapi")]
+        {
+            let mut bad = valid.clone();
+            for cursor in [
+                "7",
+                "cur1_AAAA",
+                "cur2_A=",
+                &format!("cur2_{}", "a".repeat(508)),
+            ] {
+                bad["next_cursor"] = json!(cursor);
+                assert!(!schema.is_valid(&bad));
+            }
+        }
         let mut bad = valid.clone();
         bad["event"]["payload"][forbidden] = json!(true);
         assert!(serde_json::from_value::<EventStreamFrame>(bad.clone()).is_err());
@@ -753,6 +808,16 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
         #[cfg(feature = "openapi")]
         assert!(!schema.is_valid(&wrong));
         if aggregate_type == "execution" {
+            for required in ["origin_history_id", "profile_id"] {
+                let mut missing = valid.clone();
+                missing["event"]["payload"]
+                    .as_object_mut()
+                    .ok_or("event payload")?
+                    .remove(required);
+                assert!(serde_json::from_value::<EventStreamFrame>(missing.clone()).is_err());
+                #[cfg(feature = "openapi")]
+                assert!(!schema.is_valid(&missing));
+            }
             let mut wrong = valid.clone();
             wrong["event"]["payload"]["execution_id"] = json!(ExecutionId::new());
             assert!(serde_json::from_value::<EventStreamFrame>(wrong).is_err());
@@ -859,4 +924,116 @@ fn roster_limits_bound_architecture_roots_and_concurrency() {
     ] {
         assert!(roster.validate_wire().is_err());
     }
+}
+
+#[test]
+fn bridge_v2_rejects_v1_and_validates_identities() -> Result {
+    assert_eq!(API_CONTRACT_VERSION, 2);
+    assert_eq!(BRIDGE_PROTOCOL_VERSION, 2);
+    let req = request();
+    let mut res = receipt();
+    res.execution_id = req.execution_id;
+    res.request_key = req.request_key;
+    let first = res.clone();
+    res.request_key.request_id = RequestId::new();
+    assert_eq!(first.execution_id, res.execution_id);
+    assert_ne!(first.request_key, res.request_key);
+    for (message, field) in [
+        (
+            BridgeMessage::HelloAck(HelloAckPayload {
+                hub_id: HubId::new(),
+                history_id: req.request_key.origin_history_id,
+                node_id: NodeId::new(),
+                session_epoch: 7,
+            }),
+            "history_id",
+        ),
+        (BridgeMessage::ExecuteReq(req), "request_key"),
+        (BridgeMessage::ExecuteRes(first), "request_key"),
+        (BridgeMessage::ExecuteRes(res), "request_key"),
+    ] {
+        let frame = BridgeEnvelope { epoch: 7, message };
+        let receiver = frame.kind().receiver();
+        let encoded = encode_bridge_frame(&frame)?;
+        assert_eq!(decode_bridge_frame(&encoded, receiver)?, frame);
+        let mut wire: Value = serde_json::from_slice(&encoded)?;
+        wire["payload"]
+            .as_object_mut()
+            .ok_or("payload")?
+            .remove(field);
+        assert_eq!(
+            decode_bridge_frame(&serde_json::to_vec(&wire)?, receiver),
+            Err(BridgeCodecError::InvalidFrame)
+        );
+        wire["v"] = json!(1);
+        assert_eq!(
+            decode_bridge_frame(&serde_json::to_vec(&wire)?, receiver),
+            Err(BridgeCodecError::UnsupportedVersion(1))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bridge_limits_output_loss_reasons_and_omits_raw_errors_from_summary() -> Result {
+    let mut res = receipt();
+    res.stdout_b64 = None;
+    res.exit_code = None;
+    res.state = TerminalExecutionState::Unknown;
+    res.error_code = Some(error_codes::NODE_RESTARTED.into());
+    res.error_message = Some("private diagnostic".to_owned());
+    res.loss_reason = Some(OutputLossReason::NodeRestarted);
+    res.truncated = true;
+    let frame = BridgeEnvelope {
+        epoch: 7,
+        message: BridgeMessage::ExecuteRes(res.clone()),
+    };
+    let encoded = encode_bridge_frame(&frame)?;
+    assert_eq!(decode_bridge_frame(&encoded, BridgeReceiver::Hub)?, frame);
+    let summary = res.summary(None)?;
+    assert_eq!(summary.loss_reason, Some(ResultLossReason::NodeRestarted));
+    assert_eq!(summary.effect_may_have_occurred, Some(true));
+    assert_eq!(
+        json!(summary),
+        json!({
+            "error_code":"node_restarted",
+            "effect_may_have_occurred":true,
+            "loss_reason":"node_restarted"
+        })
+    );
+    assert!(
+        serde_json::from_value::<ExecutionSummary>(json!({"error_message":"private"})).is_err()
+    );
+
+    let wire: Value = serde_json::from_slice(&encoded)?;
+    for (field, invalid) in [
+        ("loss_reason", json!("storage_pressure")),
+        ("loss_reason", json!("ram_cap")),
+        ("loss_reason", Value::Null),
+        ("effect_may_have_occurred", json!(false)),
+        ("state", json!("failed")),
+        ("error_code", json!("different")),
+        ("truncated", json!(false)),
+        ("stderr_b64", json!("")),
+    ] {
+        let mut bad = wire.clone();
+        bad["payload"][field] = invalid;
+        assert!(
+            decode_bridge_frame(&serde_json::to_vec(&bad)?, BridgeReceiver::Hub).is_err(),
+            "{field}"
+        );
+    }
+    let pressure: ExecutionSummary = serde_json::from_value(json!({
+        "effect_may_have_occurred":true,
+        "loss_reason":"storage_pressure"
+    }))?;
+    assert_eq!(
+        pressure.loss_reason,
+        Some(ResultLossReason::StoragePressure)
+    );
+    assert!(
+        validate_terminal_summary(TerminalExecutionState::Succeeded, &pressure, false, false)
+            .is_ok()
+    );
+    Ok(())
 }

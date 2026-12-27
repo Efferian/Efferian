@@ -1,16 +1,16 @@
-use std::{collections::BTreeMap, fmt, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zeroize::Zeroizing;
 
 use crate::{
-    ExecutionId, ExecutionSummary, HubId, MAX_OUTPUT_BYTES, NodeId, OutputDiscardedReason,
-    PlatformOs, ResolvedAction, SecretString, TerminalExecutionState, ValidationError,
+    ExecutionId, ExecutionSummary, HistoryId, HubId, MAX_OUTPUT_BYTES, NodeId, OutputLossReason,
+    PlatformOs, RequestKey, ResolvedAction, SecretString, TerminalExecutionState, ValidationError,
     result::{DecodedOutput, decode_output},
     wire::{deserialize_object, strict_struct},
 };
 
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_BRIDGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ROSTER_CWD_ROOTS: usize = 64;
 pub const MAX_ROSTER_CWD_ROOT_BYTES: usize = 8 * 1024;
@@ -19,6 +19,8 @@ pub const MAX_NODE_CONCURRENT_EXECUTIONS: u32 = 1024;
 pub const BRIDGE_CLOSE_SUPERSEDED: u16 = 4001;
 pub const BRIDGE_CLOSE_EPOCH_MISMATCH: u16 = 4002;
 pub const BRIDGE_CLOSE_NODE_REVOKED: u16 = 4003;
+pub const BRIDGE_CLOSE_HISTORY_CHANGED: u16 = 4004;
+pub const BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL: u16 = 4005;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeReceiver {
@@ -46,6 +48,7 @@ strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct HelloAckPayload {
         pub hub_id: HubId,
+        pub history_id: HistoryId,
         pub node_id: NodeId,
         pub session_epoch: u64,
     }
@@ -55,6 +58,7 @@ strict_struct! {
     #[derive(Clone, PartialEq, Eq)]
     pub struct ExecuteReqPayload {
         pub execution_id: ExecutionId,
+        pub request_key: RequestKey,
         pub action: ResolvedAction,
         #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
         pub env_secrets: BTreeMap<String, SecretString>,
@@ -164,6 +168,7 @@ strict_struct! {
     #[derive(Clone, PartialEq, Eq)]
     pub struct ExecuteResPayload {
         pub execution_id: ExecutionId,
+        pub request_key: RequestKey,
         pub state: TerminalExecutionState,
         pub effect_may_have_occurred: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,19 +185,19 @@ strict_struct! {
         pub stderr_b64: Option<String>,
         pub truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub output_discarded_reason: Option<OutputDiscardedReason>,
+        pub loss_reason: Option<OutputLossReason>,
         pub finished_at_ms: i64,
     }
 }
 
 impl ExecuteResPayload {
     fn validate_receipt(&self) -> Result<(), ValidationError> {
+        crate::result::validate_error_message(self.error_message.as_deref())?;
         crate::result::validate_terminal_fields(
             self.state,
             self.effect_may_have_occurred,
             self.error_code.as_deref(),
-            self.error_message.as_deref(),
-            self.output_discarded_reason,
+            self.loss_reason.map(Into::into),
             self.stdout_b64.is_some() || self.stderr_b64.is_some(),
             self.truncated,
         )
@@ -218,9 +223,8 @@ impl ExecuteResPayload {
             http_status: self.http_status,
             duration_ms,
             error_code: self.error_code.clone(),
-            error_message: self.error_message.clone(),
             effect_may_have_occurred: Some(self.effect_may_have_occurred),
-            output_discarded_reason: self.output_discarded_reason,
+            loss_reason: self.loss_reason.map(Into::into),
         })
     }
 }
@@ -231,7 +235,7 @@ impl fmt::Debug for ExecuteResPayload {
             .field("execution_id", &self.execution_id)
             .field("state", &self.state)
             .field("effect_may_have_occurred", &self.effect_may_have_occurred)
-            .field("output_discarded_reason", &self.output_discarded_reason)
+            .field("loss_reason", &self.loss_reason)
             .finish_non_exhaustive()
     }
 }
@@ -393,14 +397,17 @@ pub fn encode_bridge_frame(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadFrame<T> {
+struct ReadFrame<'a, T> {
     v: u32,
     epoch: u64,
-    kind: BridgeKind,
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
     payload: T,
 }
 
-fn read_frame<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<ReadFrame<T>, BridgeCodecError> {
+fn read_frame<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<ReadFrame<'a, T>, BridgeCodecError> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let frame = deserialize_object(&mut decoder).map_err(|_| BridgeCodecError::InvalidFrame)?;
     decoder.end().map_err(|_| BridgeCodecError::InvalidFrame)?;
@@ -419,11 +426,15 @@ pub fn decode_bridge_frame(
     if header.v != BRIDGE_PROTOCOL_VERSION {
         return Err(BridgeCodecError::UnsupportedVersion(header.v));
     }
-    if header.kind.receiver() != receiver {
-        return Err(BridgeCodecError::WrongDirection(header.kind, receiver));
+    // Resolve the message kind only after the version check. Otherwise a new
+    // kind can turn a fatal version mismatch into a reconnectable frame error.
+    let kind: BridgeKind =
+        crate::wire::parse_tag(&header.kind).map_err(|_| BridgeCodecError::InvalidFrame)?;
+    if kind.receiver() != receiver {
+        return Err(BridgeCodecError::WrongDirection(kind, receiver));
     }
 
-    let message = match header.kind {
+    let message = match kind {
         BridgeKind::HelloAck => BridgeMessage::HelloAck(read_frame(bytes)?.payload),
         BridgeKind::ExecuteReq => BridgeMessage::ExecuteReq(read_frame(bytes)?.payload),
         BridgeKind::CancelReq => BridgeMessage::CancelReq(read_frame(bytes)?.payload),

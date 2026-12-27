@@ -134,36 +134,37 @@ fn bindings_reject_secrets_in_argv_and_http_and_args_in_environment() -> Result 
 
 #[test]
 fn profile_bindings_validate_names_versions_and_waits() -> Result {
-    let binding: ProfileToolBinding = serde_json::from_value(json!({
-        "public_name":"run-test", "tool_id":ToolId::new(), "tool_version":1
+    let binding: PublicationBinding = serde_json::from_value(json!({
+        "public_name":"run-test", "tool_id":ToolId::new(), "tool_version":1,
+        "execution_mode":"auto", "definition_digest":"0a".repeat(32)
     }))?;
     assert_eq!(binding.execution_mode, ExecutionMode::Auto);
     assert!(!binding.curated_featured);
-    assert!(validate_profile_bindings(std::slice::from_ref(&binding)).is_ok());
-    assert!(validate_profile_bindings(&[binding.clone(), binding.clone()]).is_err());
+    assert!(validate_publication_bindings(std::slice::from_ref(&binding)).is_ok());
+    assert!(validate_publication_bindings(&[binding.clone(), binding.clone()]).is_err());
     let mut invalid = binding.clone();
     for name in RESERVED_CONTROL_TOOL_NAMES {
         invalid.public_name = name.to_owned();
         assert!(
-            validate_profile_bindings(std::slice::from_ref(&invalid)).is_err(),
+            validate_publication_bindings(std::slice::from_ref(&invalid)).is_err(),
             "{name}"
         );
     }
     invalid = binding.clone();
-    invalid.tool_version = 0;
-    assert!(validate_profile_bindings(std::slice::from_ref(&invalid)).is_err());
-    invalid.tool_version = 1;
+    invalid.definition_digest = "F".repeat(64);
+    assert!(validate_publication_bindings(std::slice::from_ref(&invalid)).is_err());
+    invalid = binding.clone();
     invalid.inline_wait_ms = Some(MAX_WAIT_MS + 1);
-    assert!(validate_profile_bindings(std::slice::from_ref(&invalid)).is_err());
+    assert!(validate_publication_bindings(std::slice::from_ref(&invalid)).is_err());
     invalid.inline_wait_ms = Some(MAX_WAIT_MS);
-    assert!(validate_profile_bindings(std::slice::from_ref(&invalid)).is_ok());
+    assert!(validate_publication_bindings(std::slice::from_ref(&invalid)).is_ok());
     invalid.execution_mode = ExecutionMode::Async;
-    assert!(validate_profile_bindings(std::slice::from_ref(&invalid)).is_err());
+    assert!(validate_publication_bindings(std::slice::from_ref(&invalid)).is_err());
     invalid.inline_wait_ms = None;
-    assert!(validate_profile_bindings(&[invalid]).is_ok());
+    assert!(validate_publication_bindings(&[invalid]).is_ok());
     let mut unknown = json!(binding);
     unknown["legacy"] = json!(1);
-    assert!(serde_json::from_value::<ProfileToolBinding>(unknown).is_err());
+    assert!(serde_json::from_value::<PublicationBinding>(unknown).is_err());
     Ok(())
 }
 
@@ -346,8 +347,13 @@ fn http_resolution_and_node_validation_share_the_credential_boundary() -> Result
     let args = json!({"path":"a b","query":"v&k=1","header":"trace","body":{"x":1}});
     let args = args.as_object().ok_or("arguments")?;
     let id = ExecutionId::new();
+    let request_key = RequestKey {
+        origin_history_id: HistoryId::new(),
+        caller_principal_id: PrincipalId::new_agent(),
+        request_id: RequestId::new(),
+    };
     tool.validate(100, 1, &default)?;
-    let request = tool.resolve_managed(id, args, account, 100, &default)?;
+    let request = tool.resolve_managed(id, request_key, args, account, 100, &default)?;
     let ResolvedAction::Http {
         url, headers, body, ..
     } = &request.action
@@ -373,6 +379,7 @@ fn http_resolution_and_node_validation_share_the_credential_boundary() -> Result
     };
     node_request.validate_resolved(100, &default)?;
     assert!(node_request.validate_resolved(99, &default).is_err());
+    assert_eq!(node_request.request_key, request_key);
     for (key, value) in [
         ("path", json!("..")),
         ("path", json!("a%2Fb")),
@@ -381,7 +388,7 @@ fn http_resolution_and_node_validation_share_the_credential_boundary() -> Result
         let mut bad = args.clone();
         bad.insert(key.into(), value);
         assert!(
-            tool.resolve_managed(id, &bad, account, 100, &default)
+            tool.resolve_managed(id, request_key, &bad, account, 100, &default)
                 .is_err()
         );
     }
@@ -392,7 +399,7 @@ fn http_resolution_and_node_validation_share_the_credential_boundary() -> Result
     };
     headers.insert("x-sECRET".into(), arg("header"));
     assert_eq!(
-        collision.resolve_managed(id, args, account, 100, &default),
+        collision.resolve_managed(id, request_key, args, account, 100, &default),
         Err(ValidationError::HeaderCollision)
     );
     let duplicate = serde_json::to_string(&tool)?.replace(
@@ -413,7 +420,7 @@ fn http_resolution_and_node_validation_share_the_credential_boundary() -> Result
     let account_id = account.ok_or("account fixture")?.account_id;
     let local = http("http://[::ffff:127.0.0.1]/", account_id);
     let hub_policy = EgressPolicy::from_cidrs(&["127.0.0.0/8"], false)?;
-    let local_request = local.resolve_managed(id, args, account, 100, &hub_policy)?;
+    let local_request = local.resolve_managed(id, request_key, args, account, 100, &hub_policy)?;
     assert!(matches!(
         local_request.validate_resolved(100, &default),
         Err(ValidationError::Egress(SsrfError::DisallowedIp(_)))
@@ -435,8 +442,13 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
     });
     let command = command(Some(account_id));
     let id = ExecutionId::new();
+    let request_key = RequestKey {
+        origin_history_id: HistoryId::new(),
+        caller_principal_id: PrincipalId::new_agent(),
+        request_id: RequestId::new(),
+    };
     let good = Map::from_iter([("value".into(), json!("a b"))]);
-    let request = command.resolve_managed(id, &good, account, 100, &policy)?;
+    let request = command.resolve_managed(id, request_key, &good, account, 100, &policy)?;
     assert_eq!(
         request.env_secrets.get("API_KEY"),
         Some(&SecretString::new("sentinel"))
@@ -447,7 +459,7 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
     assert_eq!(args, ["a b"]);
     assert!(env.is_empty());
     assert_eq!(
-        command.resolve_managed(id, &good, None, 100, &policy),
+        command.resolve_managed(id, request_key, &good, None, 100, &policy),
         Err(ValidationError::InvalidAccount)
     );
 
@@ -475,21 +487,24 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
         runtime_ms: 100,
         max_output_bytes: 100,
     });
-    script.resolve_managed(id, &good, None, 100, &policy)?;
-    ssh.resolve_managed(id, &good, None, 100, &policy)?;
+    script.resolve_managed(id, request_key, &good, None, 100, &policy)?;
+    ssh.resolve_managed(id, request_key, &good, None, 100, &policy)?;
     for value in ["a\0b", "x\r\ny"] {
         let args = Map::from_iter([("value".into(), json!(value))]);
-        assert!(ssh.resolve_managed(id, &args, None, 100, &policy).is_err());
+        assert!(
+            ssh.resolve_managed(id, request_key, &args, None, 100, &policy)
+                .is_err()
+        );
     }
     let invalid = Map::from_iter([("value".into(), json!("a\0b"))]);
     assert!(
         script
-            .resolve_managed(id, &invalid, None, 100, &policy)
+            .resolve_managed(id, request_key, &invalid, None, 100, &policy)
             .is_err()
     );
     assert!(
         command
-            .resolve_managed(id, &invalid, account, 100, &policy)
+            .resolve_managed(id, request_key, &invalid, account, 100, &policy)
             .is_err()
     );
 
@@ -503,7 +518,7 @@ fn managed_process_and_ssh_validate_after_argument_substitution() -> Result {
         json!("x".repeat(MAX_RESOLVED_ACTION_BYTES / 2)),
     )]);
     assert_eq!(
-        repeated.resolve_managed(id, &oversized, None, 100, &policy),
+        repeated.resolve_managed(id, request_key, &oversized, None, 100, &policy),
         Err(ValidationError::ActionLimit)
     );
     Ok(())

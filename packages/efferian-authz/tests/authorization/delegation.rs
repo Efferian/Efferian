@@ -8,29 +8,12 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
         PrincipalKind::Agent,
         PrincipalKind::Service,
     ] {
-        let caller = context(principal(kind), vec![global(Capability::Admin)]);
+        let caller = context(principal(kind), vec![GrantEntry::Admin {}]);
         denied(
             authorize_admin(&caller),
             AuthzError::AdminHumanRequired,
             403,
             "admin_human_required",
-        );
-        denied(
-            authorize_grant_mutation(
-                &caller,
-                &administrator.caller,
-                global(Capability::Admin),
-                GrantMutation::Put,
-            ),
-            AuthzError::AdminHumanRequired,
-            403,
-            "admin_human_required",
-        );
-        denied(
-            authorize_profile_discover(&caller, Some(ProfileId::new())),
-            AuthzError::ResourceNotFound,
-            404,
-            "not_found",
         );
     }
     let mut caller = administrator.clone();
@@ -52,22 +35,19 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
         managed_by_principal_id: None,
         ttl_ms: 1,
     };
-    let nodes = BTreeSet::new();
     for token in narrowed_tokens(&administrator.token) {
         let caller = AuthContext {
             token,
             ..administrator.clone()
         };
+        assert_eq!(
+            authorize_token_metadata_read(&caller, &newcomer),
+            Err(AuthzError::Forbidden)
+        );
         for decision in [
             authorize_admin(&caller),
-            authorize_token_mint(&caller, &newcomer, &req, &limits, &nodes),
+            authorize_token_mint(&caller, &newcomer, &req, &limits),
             authorize_token_revoke(&caller, &newcomer),
-            authorize_grant_mutation(
-                &caller,
-                &newcomer,
-                global(Capability::Discover),
-                GrantMutation::Put,
-            ),
             authorize_node_enrollment(&caller, &enrollment, &limits),
             authorize_node_enrollment(
                 &caller,
@@ -87,28 +67,6 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
         }
     }
     denied(
-        authorize_grant_mutation(
-            &administrator,
-            &newcomer,
-            global(Capability::Admin),
-            GrantMutation::Put,
-        ),
-        AuthzError::AdminHumanRequired,
-        403,
-        "admin_human_required",
-    );
-    denied(
-        authorize_grant_mutation(
-            &administrator,
-            &administrator.caller,
-            grant(ProfileId::new(), Capability::Admin),
-            GrantMutation::Put,
-        ),
-        AuthzError::InvalidGrantScope,
-        400,
-        "invalid_input",
-    );
-    denied(
         authorize_token_mint(
             &administrator,
             &newcomer,
@@ -117,7 +75,6 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
                 ..req
             },
             &limits,
-            &nodes,
         ),
         AuthzError::AdminHumanRequired,
         403,
@@ -126,12 +83,9 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
 }
 
 #[test]
-fn owned_and_managed_relations_bound_grants_and_mutations() {
-    let profile = ProfileId::new();
-    let invoke = grant(profile, Capability::Invoke);
-    let discover = grant(profile, Capability::Discover);
+fn owned_and_managed_relations_bound_principal_mutations() {
     for principal in [principal(PrincipalKind::Member), orchestrator()] {
-        let mut parent = context(principal, vec![invoke]);
+        let parent = context(principal, vec![]);
         let owner = (parent.caller.kind == PrincipalKind::Member).then_some(&parent);
         let child = child(owner.map(|ctx| &ctx.caller), Some(&parent.caller));
         let unrelated = super::child(None, None);
@@ -144,27 +98,6 @@ fn owned_and_managed_relations_bound_grants_and_mutations() {
                 Some(&parent.caller)
             ),
             Ok(())
-        );
-        assert_eq!(
-            authorize_grant_mutation(&parent, &child, invoke, GrantMutation::Put),
-            Ok(())
-        );
-        denied(
-            authorize_grant_mutation(
-                &parent,
-                &child,
-                global(Capability::Discover),
-                GrantMutation::Put,
-            ),
-            AuthzError::Forbidden,
-            403,
-            "forbidden",
-        );
-        denied(
-            authorize_grant_mutation(&parent, &unrelated, invoke, GrantMutation::Put),
-            AuthzError::Forbidden,
-            403,
-            "forbidden",
         );
         let mut narrow = parent.clone();
         narrow.token.max_capability = Some(Capability::Invoke);
@@ -184,43 +117,6 @@ fn owned_and_managed_relations_bound_grants_and_mutations() {
             403,
             "forbidden",
         );
-
-        parent.caller_grants = vec![discover];
-        denied(
-            authorize_grant_mutation(&parent, &child, invoke, GrantMutation::Put),
-            AuthzError::GrantEscalation,
-            403,
-            "forbidden",
-        );
-        assert_eq!(
-            authorize_grant_mutation(&parent, &child, invoke, GrantMutation::Remove),
-            Ok(())
-        );
-        let owner = (parent.caller.kind == PrincipalKind::Member).then_some(&parent);
-        let mut child = child_context(owner, Some(&parent), vec![invoke]);
-        let destination = node(Some(parent.caller.principal_id));
-        assert_eq!(
-            authorize_discovery_target(&child, profile, managed(&destination)),
-            Ok(())
-        );
-        denied(
-            authorize_profile_invoke(&child, Some(profile), Some(managed(&destination)), &[]),
-            AuthzError::InsufficientCapability,
-            403,
-            "forbidden",
-        );
-
-        child.caller_grants.clear(); // Model the applied removal.
-        child.managed_by_grants = vec![invoke];
-        if owner.is_some() {
-            child.owner_grants = vec![invoke];
-        }
-        denied(
-            authorize_profile_discover(&child, Some(profile)),
-            AuthzError::ResourceNotFound,
-            404,
-            "not_found",
-        );
     }
 }
 
@@ -230,44 +126,21 @@ fn principal_relationships_are_immutable_and_metadata_roles_stay_distinct() {
     let manager = context(orchestrator(), vec![]);
     let owned = child(Some(&member.caller), None);
     let managed = child(None, Some(&manager.caller));
-    for metadata in [
-        SubjectMetadata::Grants,
-        SubjectMetadata::Tokens,
-        SubjectMetadata::AccountBindings,
+    for target in [&member.caller, &owned] {
+        assert_eq!(authorize_token_metadata_read(&member, target), Ok(()));
+    }
+    assert_eq!(authorize_token_metadata_read(&manager, &managed), Ok(()));
+    for (ctx, target) in [
+        (&member, &managed),
+        (&manager, &manager.caller),
+        (&manager, &owned),
     ] {
-        assert_eq!(
-            authorize_subject_metadata_read(&member, &member.caller, metadata),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_subject_metadata_read(&member, &owned, metadata),
-            Ok(())
-        );
         denied(
-            authorize_subject_metadata_read(&member, &managed, metadata),
+            authorize_token_metadata_read(ctx, target),
             AuthzError::Forbidden,
             403,
             "forbidden",
         );
-        denied(
-            authorize_subject_metadata_read(&manager, &manager.caller, metadata),
-            AuthzError::Forbidden,
-            403,
-            "forbidden",
-        );
-        if metadata == SubjectMetadata::AccountBindings {
-            denied(
-                authorize_subject_metadata_read(&manager, &managed, metadata),
-                AuthzError::Forbidden,
-                403,
-                "forbidden",
-            );
-        } else {
-            assert_eq!(
-                authorize_subject_metadata_read(&manager, &managed, metadata),
-                Ok(())
-            );
-        }
     }
     assert_eq!(
         authorize_principal_manage(&member, &owned, PrincipalAccess::Read),
@@ -326,27 +199,18 @@ fn principal_relationships_are_immutable_and_metadata_roles_stay_distinct() {
 fn orchestrator_mint_is_monotonic_in_each_dimension() {
     let mut ctx = context(orchestrator(), vec![]);
     let target = child(None, Some(&ctx.caller));
-    let node = NodeId::new();
-    let foreign = NodeId::new();
-    let managed = BTreeSet::from([node]);
-    let p1 = ProfileId::new();
-    let p2 = ProfileId::new();
     ctx.token.expires_at_ms = Some(ctx.now_ms + 50);
-    ctx.token.allowed_profiles = Some(BTreeSet::from([p1]));
-    ctx.token.allowed_nodes = Some(BTreeSet::from([node]));
+    ctx.token.limits = Some(Vec::new());
     ctx.token.max_capability = Some(Capability::Invoke);
     ctx.token.withhold_sensitive = true;
     let valid = TokenMintRequest {
-        allowed_nodes: ctx.token.allowed_nodes.clone(),
-        allowed_profiles: ctx.token.allowed_profiles.clone(),
+        limits: ctx.token.limits.clone(),
         max_capability: Some(Capability::Discover),
         expires_at_ms: ctx.token.expires_at_ms,
         withhold_sensitive: true,
     };
     let policy = OrchestratorLimits::default();
-    let check = |request: &TokenMintRequest| {
-        authorize_token_mint(&ctx, &target, request, &policy, &managed)
-    };
+    let check = |request: &TokenMintRequest| authorize_token_mint(&ctx, &target, request, &policy);
     assert_eq!(check(&valid), Ok(()));
     let mut narrower_parent = ctx.clone();
     narrower_parent.token.max_capability = Some(Capability::Discover);
@@ -355,7 +219,7 @@ fn orchestrator_mint_is_monotonic_in_each_dimension() {
         ..valid.clone()
     };
     assert_eq!(
-        authorize_token_mint(&narrower_parent, &target, &wider_child, &policy, &managed),
+        authorize_token_mint(&narrower_parent, &target, &wider_child, &policy),
         Err(AuthzError::TokenAmplification("max_capability"))
     );
     for (request, field) in [
@@ -368,31 +232,10 @@ fn orchestrator_mint_is_monotonic_in_each_dimension() {
         ),
         (
             TokenMintRequest {
-                allowed_profiles: None,
+                limits: None,
                 ..valid.clone()
             },
-            "allowed_profiles",
-        ),
-        (
-            TokenMintRequest {
-                allowed_profiles: Some(BTreeSet::from([p1, p2])),
-                ..valid.clone()
-            },
-            "allowed_profiles",
-        ),
-        (
-            TokenMintRequest {
-                allowed_nodes: None,
-                ..valid.clone()
-            },
-            "allowed_nodes",
-        ),
-        (
-            TokenMintRequest {
-                allowed_nodes: Some(BTreeSet::from([foreign])),
-                ..valid.clone()
-            },
-            "allowed_nodes",
+            "limits",
         ),
         (
             TokenMintRequest {
@@ -423,51 +266,34 @@ fn orchestrator_mint_is_monotonic_in_each_dimension() {
             "token_amplification",
         );
     }
-    let mut empty_parent = ctx.clone();
-    empty_parent.token.allowed_nodes = Some(BTreeSet::new());
-    for allowed_nodes in [None, Some(BTreeSet::from([node]))] {
-        let request = TokenMintRequest {
-            allowed_nodes,
-            ..valid.clone()
-        };
-        denied(
-            authorize_token_mint(&empty_parent, &target, &request, &policy, &managed),
-            AuthzError::TokenAmplification("allowed_nodes"),
-            403,
-            "token_amplification",
-        );
-    }
-    let request = TokenMintRequest {
-        allowed_nodes: Some(BTreeSet::new()),
-        ..valid.clone()
-    };
-    assert_eq!(
-        authorize_token_mint(&empty_parent, &target, &request, &policy, &managed),
-        Ok(())
-    );
     let mut open = ctx.clone();
-    open.token.allowed_nodes = None;
-    let foreign_request = TokenMintRequest {
-        allowed_nodes: Some(BTreeSet::from([foreign])),
+    open.token.limits = None;
+    let none = TokenMintRequest {
+        limits: None,
         ..valid.clone()
     };
-    denied(
-        authorize_token_mint(&open, &target, &foreign_request, &policy, &managed),
-        AuthzError::TokenAmplification("unmanaged_node"),
-        403,
-        "token_amplification",
-    );
-    let none = TokenMintRequest {
-        allowed_nodes: None,
-        ..valid
-    };
+    assert_eq!(authorize_token_mint(&open, &target, &none, &policy), Ok(()));
     assert_eq!(
-        authorize_token_mint(&open, &target, &none, &policy, &managed),
+        authorize_token_mint(&open, &target, &valid, &policy),
         Ok(())
     );
+    for parent in [&open, &ctx, &admin()] {
+        for count in [1, MAX_TOKEN_LIMITS + 1] {
+            let request = TokenMintRequest {
+                limits: Some(vec![limit(); count]),
+                ..valid.clone()
+            };
+            denied(
+                authorize_token_mint(parent, &target, &request, &policy),
+                AuthzError::InvalidTokenLimits,
+                400,
+                "invalid_input",
+            );
+        }
+    }
     let own = &open.caller;
     denied(
-        authorize_token_mint(&open, own, &none, &policy, &managed),
+        authorize_token_mint(&open, own, &none, &policy),
         AuthzError::Forbidden,
         403,
         "forbidden",
@@ -494,7 +320,6 @@ fn min_of_configured_and_hard_ttl_caps_is_inclusive_and_overflow_safe() {
     let ctx = context(orchestrator(), vec![]);
     let child = child(None, Some(&ctx.caller));
     let max = MAX_ORCHESTRATOR_AGENT_TOKEN_TTL_MS;
-    let managed = BTreeSet::new();
     for (config, accepted) in [(max + 99, max), (99, 99)] {
         let policy = OrchestratorLimits {
             agent_token_ttl_ms: config,
@@ -505,7 +330,7 @@ fn min_of_configured_and_hard_ttl_caps_is_inclusive_and_overflow_safe() {
                 expires_at_ms: Some(ctx.now_ms + ttl),
                 ..Default::default()
             };
-            authorize_token_mint(&ctx, &child, &req, &policy, &managed)
+            authorize_token_mint(&ctx, &child, &req, &policy)
         };
         assert_eq!(mint(accepted), Ok(()));
         for invalid in [accepted + 1, 0, -1] {
@@ -526,8 +351,7 @@ fn min_of_configured_and_hard_ttl_caps_is_inclusive_and_overflow_safe() {
             expires_at_ms: Some(expires),
             ..Default::default()
         };
-        let result =
-            authorize_token_mint(&ctx, &child, &req, &OrchestratorLimits::default(), &managed);
+        let result = authorize_token_mint(&ctx, &child, &req, &OrchestratorLimits::default());
         if accepted {
             assert_eq!(result, Ok(()));
         } else {
@@ -635,21 +459,33 @@ fn enrollment_checks_manager_tags_reenroll_and_ttl() {
 fn managed_nodes_have_distinct_read_and_mutation_scope() {
     let mut ctx = context(orchestrator(), vec![]);
     let first = node(Some(ctx.caller.principal_id));
-    let other = node(Some(ctx.caller.principal_id));
     let foreign = node(Some(PrincipalId::new_service()));
+    assert_eq!(
+        authorize_node_list(&ctx),
+        Ok(NodeReadScope::ManagedBy(ctx.caller.principal_id))
+    );
     assert_eq!(authorize_node_read(&ctx, &first), Ok(()));
     assert_eq!(authorize_node_revoke_or_delete(&ctx, &first), Ok(()));
-    ctx.token.allowed_nodes = Some(BTreeSet::from([first.node_id, foreign.node_id]));
-    assert_eq!(authorize_node_read(&ctx, &first), Ok(()));
-    denied(
-        authorize_node_read(&ctx, &other),
-        AuthzError::ScopeNarrowedOut,
-        403,
-        "forbidden",
-    );
     denied(
         authorize_node_read(&ctx, &foreign),
         AuthzError::Forbidden,
+        403,
+        "forbidden",
+    );
+    ctx.token.max_capability = Some(Capability::Discover);
+    ctx.token.withhold_sensitive = true;
+    assert_eq!(authorize_node_read(&ctx, &first), Ok(()));
+    assert_eq!(
+        authorize_node_revoke_or_delete(&ctx, &first),
+        Err(AuthzError::UnrestrictedTokenRequired)
+    );
+    ctx.token.max_capability = None;
+    ctx.token.withhold_sensitive = false;
+    ctx.token.limits = Some(Vec::new());
+    assert_eq!(authorize_node_list(&ctx), Ok(NodeReadScope::None));
+    denied(
+        authorize_node_read(&ctx, &first),
+        AuthzError::ScopeNarrowedOut,
         403,
         "forbidden",
     );
@@ -680,7 +516,6 @@ fn member_token_operations_require_ownership_and_an_unrestricted_token() {
             subject,
             &TokenMintRequest::default(),
             &OrchestratorLimits::default(),
-            &BTreeSet::new(),
         )
     };
     for subject in [&member.caller, &owned] {

@@ -54,16 +54,44 @@ pub fn authorize_node_enrollment(
     Ok(())
 }
 
+/// Apply this scope before ordering and paginating the node list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeReadScope {
+    All,
+    ManagedBy(PrincipalId),
+    None,
+}
+
+impl NodeReadScope {
+    pub(crate) fn for_caller(active: ActiveContext<'_>) -> Result<Self, AuthzError> {
+        let ctx = active.context();
+        if active.unrestricted_admin() {
+            Ok(Self::All)
+        } else if !ctx.caller.orchestrator() {
+            Err(AuthzError::Forbidden)
+        } else if ctx.token.limits.is_none() {
+            Ok(Self::ManagedBy(ctx.caller.principal_id))
+        } else {
+            Ok(Self::None)
+        }
+    }
+
+    pub(crate) fn check_manager(self, manager: Option<PrincipalId>) -> Result<(), AuthzError> {
+        match self {
+            Self::All => Ok(()),
+            Self::ManagedBy(expected) if manager == Some(expected) => Ok(()),
+            Self::ManagedBy(_) => Err(AuthzError::Forbidden),
+            Self::None => Err(AuthzError::ScopeNarrowedOut),
+        }
+    }
+}
+
+pub fn authorize_node_list(ctx: &AuthContext) -> Result<NodeReadScope, AuthzError> {
+    NodeReadScope::for_caller(guard(ctx)?)
+}
+
 pub fn authorize_node_read(ctx: &AuthContext, node: &NodeAuthTarget) -> Result<(), AuthzError> {
-    let active = guard(ctx)?;
-    if active.unrestricted_admin() {
-        return Ok(());
-    }
-    check_orchestrator_node(active, node)?;
-    if !ctx.token.permits_node(Some(node.node_id)) {
-        return Err(AuthzError::ScopeNarrowedOut);
-    }
-    Ok(())
+    authorize_node_list(ctx)?.check_manager(node.managed_by_principal_id)
 }
 
 pub fn authorize_node_revoke_or_delete(

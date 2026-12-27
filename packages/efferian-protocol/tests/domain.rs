@@ -1,0 +1,352 @@
+use std::num::NonZeroU64;
+
+use efferian_protocol::*;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+#[cfg(feature = "openapi")]
+mod support;
+
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn enrollment_exchange_requires_an_explicit_unambiguous_intent() -> Result {
+    let node_id = NodeId::new();
+    #[cfg(feature = "openapi")]
+    let validator = support::schema_validator::<ExchangeEnrollment>()?;
+    for (exchange, wire) in [
+        (ExchangeEnrollment::New {}, json!({"kind":"new"})),
+        (
+            ExchangeEnrollment::Rotate {
+                expected_node_id: node_id,
+            },
+            json!({"kind":"rotate","expected_node_id":node_id}),
+        ),
+    ] {
+        assert_eq!(json!(exchange), wire);
+        assert_eq!(
+            serde_json::from_value::<ExchangeEnrollment>(wire.clone())?,
+            exchange
+        );
+        #[cfg(feature = "openapi")]
+        assert!(validator.is_valid(&wire));
+    }
+    for invalid in [
+        json!({}),
+        json!([]),
+        json!(["new"]),
+        json!({"kind":"new","expected_node_id":null}),
+        json!({"kind":"new","expected_node_id":node_id}),
+        json!({"kind":"new","extra":3}),
+        json!({"kind":"rotate"}),
+        json!({"kind":"rotate","expected_node_id":null}),
+        json!({"kind":"rotate","expected_node_id":HubId::new()}),
+        json!({"kind":"other"}),
+    ] {
+        assert!(
+            serde_json::from_value::<ExchangeEnrollment>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+        #[cfg(feature = "openapi")]
+        assert!(!validator.is_valid(&invalid), "{invalid}");
+    }
+    for raw in [
+        r#"{"kind":"new","kind":"new"}"#,
+        &format!(
+            r#"{{"kind":"rotate","expected_node_id":"{node_id}","expected_node_id":"{node_id}"}}"#
+        ),
+    ] {
+        assert!(serde_json::from_str::<ExchangeEnrollment>(raw).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn grants_bind_whole_limits_and_tokens_bound_their_count() -> Result {
+    let principal_id = PrincipalId::new_user();
+    let limit = Limit {
+        profile_id: ProfileId::new(),
+        edition: EditionSelector::Edition {
+            edition_id: EditionId::new(),
+        },
+        target: Target::Node {
+            node_id: NodeId::new(),
+        },
+        capability: AccessCapability::Invoke,
+    };
+    for entry in [
+        GrantEntry::Admin {},
+        GrantEntry::Limit { limit },
+        GrantEntry::Limit {
+            limit: Limit {
+                edition: EditionSelector::Follow {},
+                target: Target::Upstream {
+                    upstream_id: UpstreamId::new(),
+                },
+                capability: AccessCapability::Discover,
+                ..limit
+            },
+        },
+    ] {
+        let grant = Grant {
+            principal_id,
+            entry,
+        };
+        let wire = json!(grant);
+        assert_eq!(serde_json::from_value::<Grant>(wire.clone())?, grant);
+        #[cfg(feature = "openapi")]
+        assert!(support::schema_validator::<Grant>()?.is_valid(&wire));
+    }
+    for invalid in [
+        json!({"kind":"admin","limit":null}),
+        json!({"kind":"limit"}),
+        json!({"kind":"limit","limit":{"profile_id":limit.profile_id,"capability":"invoke"}}),
+        json!({"kind":"limit","limit":{ "target":limit.target,"edition":limit.edition,"profile_id":limit.profile_id,"capability":"admin"}}),
+    ] {
+        assert!(serde_json::from_value::<GrantEntry>(invalid).is_err());
+    }
+    assert!(serde_json::from_str::<GrantEntry>(r#"{"kind":"admin","kind":"admin"}"#).is_err());
+
+    #[derive(Serialize, Deserialize)]
+    struct Token {
+        #[serde(default, with = "efferian_protocol::token_limits")]
+        limits: Option<Vec<Limit>>,
+    }
+
+    assert_eq!(serde_json::from_str::<Token>("{}")?.limits, None);
+    assert_eq!(
+        serde_json::from_str::<Token>(r#"{"limits":null}"#)?.limits,
+        None
+    );
+    for count in [0, 1, MAX_TOKEN_LIMITS] {
+        let token = Token {
+            limits: Some(vec![limit; count]),
+        };
+        let value = serde_json::to_value(&token)?;
+        assert_eq!(serde_json::from_value::<Token>(value)?.limits, token.limits);
+    }
+    let too_many = Token {
+        limits: Some(vec![limit; MAX_TOKEN_LIMITS + 1]),
+    };
+    assert!(serde_json::to_value(&too_many).is_err());
+    assert!(serde_json::from_value::<Token>(json!({"limits":too_many.limits})).is_err());
+    Ok(())
+}
+
+fn binding() -> PublicationBinding {
+    PublicationBinding {
+        public_name: "tool".into(),
+        description_override: None,
+        curated_featured: false,
+        execution_mode: ExecutionMode::Auto,
+        inline_wait_ms: None,
+        tool_id: ToolId::new(),
+        tool_version: NonZeroU64::MIN,
+        definition_digest: "0a".repeat(32),
+    }
+}
+
+#[test]
+fn publication_shape_validation() -> Result {
+    let mut plan = Publication {
+        hub_id: HubId::new(),
+        history_id: HistoryId::new(),
+        slug: "demo".into(),
+        profile: ProfileTarget::CreateIfAbsent {},
+        base: EditionBase::Absent {},
+        access_revision: 0,
+        discovery_mode: DiscoveryMode::Full,
+        ordered_bindings: vec![],
+        dependencies: PublicationDependencies::default(),
+    };
+    plan.validate_shape()?;
+    plan.base = EditionBase::Edition {
+        edition_id: EditionId::new(),
+    };
+    assert!(plan.validate_shape().is_err());
+    plan.profile = ProfileTarget::Existing {
+        profile_id: ProfileId::new(),
+    };
+    plan.validate_shape()?;
+    plan.base = EditionBase::Absent {};
+    assert!(plan.validate_shape().is_err());
+    plan.profile = ProfileTarget::CreateIfAbsent {};
+    plan.slug = "Invalid".into();
+    assert!(plan.validate_shape().is_err());
+    plan.slug = "demo".into();
+    let binding = binding();
+    plan.ordered_bindings = vec![binding.clone(), binding.clone()];
+    assert!(plan.validate_shape().is_err());
+    plan.ordered_bindings.pop();
+    plan.ordered_bindings[0].public_name = "efferian_invoke".into();
+    assert!(plan.validate_shape().is_err());
+
+    plan.ordered_bindings[0] = binding.clone();
+    plan.dependencies
+        .selected_upstreams
+        .push(UpstreamContractDependency {
+            upstream_id: UpstreamId::new(),
+            contract_digest: "b0".repeat(32),
+        });
+    let wire = json!(plan);
+    assert_eq!(serde_json::from_value::<Publication>(wire.clone())?, plan);
+    #[cfg(feature = "openapi")]
+    assert!(support::schema_validator::<Publication>()?.is_valid(&wire));
+    plan.validate_shape()?;
+    for invalid in [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "z".repeat(64),
+    ] {
+        let mut bad = plan.clone();
+        bad.dependencies.selected_upstreams[0].contract_digest = invalid.clone();
+        assert!(bad.validate_shape().is_err());
+        let mut bad = plan.clone();
+        bad.ordered_bindings[0].definition_digest = invalid;
+        assert!(bad.validate_shape().is_err());
+    }
+    plan.ordered_bindings = (0..MAX_PROFILE_BINDINGS)
+        .map(|i| PublicationBinding {
+            public_name: format!("tool-{i}"),
+            ..binding.clone()
+        })
+        .collect();
+    plan.validate_shape()?;
+    plan.ordered_bindings.push(binding);
+    assert!(plan.validate_shape().is_err());
+    Ok(())
+}
+
+fn fact() -> ExecutionFact {
+    ExecutionFact {
+        execution_id: ExecutionId::new(),
+        request_key: RequestKey {
+            origin_history_id: HistoryId::new(),
+            caller_principal_id: PrincipalId::new_user(),
+            request_id: RequestId::new(),
+        },
+        owner_at_accept: None,
+        invoke_kind: InvokeKind::ToolTest,
+        profile_id: None,
+        edition_id: None,
+        public_name: "run".to_owned(),
+        tool_id: ToolId::new(),
+        tool_version: NonZeroU64::MIN,
+        target: Target::Node {
+            node_id: NodeId::new(),
+        },
+        account_id: Some(AccountId::new()),
+        credential_version: Some(NonZeroU64::MIN),
+    }
+}
+
+#[test]
+fn positive_version_fields() -> Result {
+    fn check<T: DeserializeOwned + Serialize>(data: T, field: &str, optional: bool) -> Result {
+        let mut wire = json!(data);
+        assert_eq!(wire[field], 1);
+        assert!(serde_json::from_value::<T>(wire.clone()).is_ok());
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1")] {
+            wire[field] = invalid;
+            assert!(serde_json::from_value::<T>(wire.clone()).is_err());
+        }
+        wire[field] = Value::Null;
+        assert_eq!(serde_json::from_value::<T>(wire.clone()).is_ok(), optional);
+        wire.as_object_mut().ok_or("object")?.remove(field);
+        assert_eq!(serde_json::from_value::<T>(wire).is_ok(), optional);
+        Ok(())
+    }
+    check(
+        StaticAccountDependency {
+            account_id: AccountId::new(),
+            secret_version: NonZeroU64::MIN,
+        },
+        "secret_version",
+        false,
+    )?;
+    check(binding(), "tool_version", false)?;
+    check(fact(), "tool_version", false)?;
+    check(fact(), "credential_version", true)?;
+    Ok(())
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn positive_version_fields_match_openapi() -> Result {
+    fn check<T: utoipa::PartialSchema>(field: &str, optional: bool) -> Result {
+        let schema = serde_json::to_value(T::schema())?;
+        let required = schema["required"].as_array().ok_or("required fields")?;
+        assert_eq!(!required.contains(&json!(field)), optional);
+        let property = &schema["properties"][field];
+        assert_eq!(property["minimum"], 1, "{property}");
+        let validate = jsonschema::validator_for(property)?;
+        assert!(validate.is_valid(&json!(1)));
+        assert!(!validate.is_valid(&json!(0)));
+        assert!(!validate.is_valid(&json!(-1)));
+        assert_eq!(validate.is_valid(&Value::Null), optional, "{property}");
+        Ok(())
+    }
+    check::<StaticAccountDependency>("secret_version", false)?;
+    check::<PublicationBinding>("tool_version", false)?;
+    check::<ExecutionFact>("tool_version", false)?;
+    check::<ExecutionFact>("credential_version", true)?;
+    Ok(())
+}
+
+#[test]
+fn invocation_origin_is_independent_of_wait_and_rejects_missing_coordinates() -> Result {
+    let fact = fact();
+    let mut wire = json!({
+        "hub_id": HubId::new(),
+        "history_id": fact.request_key.origin_history_id,
+        "caller_principal_id": fact.request_key.caller_principal_id,
+        "request_id": fact.request_key.request_id,
+        "profile_id": ProfileId::new(),
+        "edition_id": EditionId::new(),
+        "public_name": fact.public_name,
+        "target": fact.target,
+    });
+    let mut request: InvokeRequest = serde_json::from_value(wire.clone())?;
+    #[cfg(feature = "openapi")]
+    {
+        let validator = support::schema_validator::<InvokeRequest>()?;
+        assert!(validator.is_valid(&wire));
+        assert!(validator.is_valid(&json!(request)));
+        assert!(support::schema_validator::<ExecutionFact>()?.is_valid(&json!(fact)));
+    }
+    assert_eq!(request.request_key(), fact.request_key);
+    request.wait_ms = Some(10_000);
+    assert_eq!(request.request_key(), fact.request_key);
+    request.history_id = HistoryId::new();
+    assert_ne!(request.request_key(), fact.request_key);
+    for field in [
+        "hub_id",
+        "history_id",
+        "caller_principal_id",
+        "request_id",
+        "edition_id",
+        "profile_id",
+        "target",
+    ] {
+        let mut missing = wire.clone();
+        missing.as_object_mut().ok_or("request")?.remove(field);
+        assert!(serde_json::from_value::<InvokeRequest>(missing).is_err());
+    }
+    wire["target"]["upstream_id"] = json!(UpstreamId::new());
+    assert!(serde_json::from_value::<InvokeRequest>(wire).is_err());
+    Ok(())
+}
+
+#[test]
+fn hub_modes_agree_on_disk_and_on_the_wire() -> Result {
+    for mode in [HubMode::Live, HubMode::Recovery, HubMode::Snapshot] {
+        assert_eq!(json!(mode), mode.as_str());
+        assert_eq!(mode.as_str().parse::<HubMode>()?, mode);
+    }
+    for text in ["", "Live", "live ", "unknown"] {
+        assert!(text.parse::<HubMode>().is_err());
+    }
+    Ok(())
+}

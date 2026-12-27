@@ -8,7 +8,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    OutputDiscardedReason, TerminalExecutionState, ValidationError, error_codes,
+    ResultLossReason, TerminalExecutionState, ValidationError, error_codes,
     wire::{deserialize_object, strict_struct},
 };
 
@@ -29,12 +29,10 @@ strict_struct! {
         pub duration_ms: Option<u64>,
         #[serde(default, deserialize_with = "deserialize_error_code", skip_serializing_if = "Option::is_none")]
         pub error_code: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_error_message", skip_serializing_if = "Option::is_none")]
-        pub error_message: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub effect_may_have_occurred: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub output_discarded_reason: Option<OutputDiscardedReason>,
+        pub loss_reason: Option<ResultLossReason>,
     }
 }
 
@@ -44,12 +42,6 @@ pub(crate) fn deserialize_error_code<'de, D: Deserializer<'de>>(
     let code = Option::deserialize(d)?;
     validate_error_code(code.as_deref()).map_err(de::Error::custom)?;
     Ok(code)
-}
-
-fn deserialize_error_message<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    let message = Option::deserialize(d)?;
-    validate_error_message(message.as_deref()).map_err(de::Error::custom)?;
-    Ok(message)
 }
 
 pub fn validate_error_code(code: Option<&str>) -> Result<(), ValidationError> {
@@ -77,23 +69,34 @@ pub(crate) fn validate_terminal_fields(
     state: TerminalExecutionState,
     effect_may_have_occurred: bool,
     error_code: Option<&str>,
-    error_message: Option<&str>,
-    output_discarded_reason: Option<OutputDiscardedReason>,
+    loss_reason: Option<ResultLossReason>,
     has_result: bool,
     truncated: bool,
 ) -> Result<(), ValidationError> {
-    use TerminalExecutionState::{Cancelled, TimedOut, Unknown};
+    use TerminalExecutionState::{Cancelled, Failed, TimedOut, Unknown};
+    use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
 
+    let rejected = matches!(
+        error_code,
+        Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
+    );
     if (matches!(state, Unknown | Cancelled | TimedOut) && !effect_may_have_occurred)
-        || (error_code == Some(error_codes::NODE_BUSY) && effect_may_have_occurred)
+        || (rejected && (state != Failed || effect_may_have_occurred))
     {
         return Err(ValidationError::InvalidReceipt);
     }
-    if output_discarded_reason.is_some() && (!truncated || has_result) {
+    if loss_reason.is_some()
+        && (has_result || (loss_reason != Some(ResultLossReason::StoragePressure) && !truncated))
+    {
         return Err(ValidationError::InvalidReceipt);
     }
-    validate_error_code(error_code)?;
-    validate_error_message(error_message)
+    let restarted = loss_reason == Some(ResultLossReason::NodeRestarted);
+    if restarted != (error_code == Some(error_codes::NODE_RESTARTED))
+        || (restarted && state != Unknown)
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    validate_error_code(error_code)
 }
 
 pub fn validate_terminal_summary(
@@ -109,8 +112,7 @@ pub fn validate_terminal_summary(
         state,
         effect,
         summary.error_code.as_deref(),
-        summary.error_message.as_deref(),
-        summary.output_discarded_reason,
+        summary.loss_reason,
         has_result,
         truncated,
     )
