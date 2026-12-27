@@ -30,9 +30,10 @@ ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(dev
 
 ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
-# Make normalizes the caller's short options only after reading all makefiles.
+# Make finishes normalizing MFLAGS after parsing. Check only the leading
+# compact switches. The "t" in -Otarget belongs to the option's argument.
 # Force expansion even in touch mode and fail before .IGNORE can mask it.
-ci_flags = $(filter-out --%,$(firstword $(MFLAGS)))
+ci_flags = $(filter-out --% -I% -j% -l% -O%,$(firstword $(MFLAGS)))
 ci_skip = $(strip $(foreach mode,i n q t,$(findstring $(mode),$(ci_flags))))
 ci-plan:
 	+@$(if $(or $(EFFERIAN_CI_INSPECT),$(ci_skip)),$(error CI must run all commands and propagate errors))
