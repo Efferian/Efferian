@@ -20,24 +20,6 @@ use tokio::{
 
 use support::{Fixture, Hub, Mode, Ssh, TlsProxy};
 
-#[test]
-fn record_ssh_e2e_binary_path() {
-    let executable = std::env::current_exe().unwrap();
-    let debug = executable.parent().unwrap().parent().unwrap();
-    let marker = debug.join(".ssh_e2e_bin");
-    let temp = marker.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(
-        &temp,
-        executable
-            .strip_prefix(debug)
-            .unwrap()
-            .as_os_str()
-            .as_encoded_bytes(),
-    )
-    .unwrap();
-    fs::rename(temp, marker).unwrap();
-}
-
 fn literal(value: &str) -> Value {
     json!({"kind":"literal","value":value})
 }

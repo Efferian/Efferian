@@ -17,7 +17,7 @@ fn openapi_is_opt_in_for_consumers() -> Result<(), Box<dyn Error>> {
 #[cfg(not(feature = "openapi"))]
 #[test]
 fn openapi_contracts_pass_with_the_feature_enabled() -> Result<(), Box<dyn Error>> {
-    let status = std::process::Command::new(env!("CARGO"))
+    let output = std::process::Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "test",
@@ -30,7 +30,14 @@ fn openapi_contracts_pass_with_the_feature_enabled() -> Result<(), Box<dyn Error
             "openapi",
             "--tests",
         ])
-        .status()?;
-    assert!(status.success(), "OpenAPI contract tests failed: {status}");
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        output.status.success()
+            && stdout.contains("test openapi_identifier_schemas_agree_with_parsers ... ok")
+            && !stdout.contains(" ... ignored"),
+        "Protocol openapi tests failed or skipped:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

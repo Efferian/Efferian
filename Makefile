@@ -1,18 +1,31 @@
 include .devkit/runtime/devkit.mk
 
-.PHONY: gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_no_internal_leaks gate_sqlite_hygiene gate_openapi_drift report_loc_stats
-.PHONY: e2e_cli_hub
+gates := gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift
+end_to_end := e2e_cli_hub test_ssh_e2e
+.PHONY: $(gates) report_loc_stats $(end_to_end) ci-plan ci-checks ci-applications test-recovery rerun
+
+ifneq ($(filter ci-% test-recovery test_ssh_e2e e2e_cli_hub rerun,$(MAKECMDGOALS)),)
+ifneq ($(strip $(value app)$(value package)$(value component)),)
+$(error CI and isolated targets do not accept component selectors)
+endif
+endif
+
+# Each group runs in one Make process so shared prerequisites run only once.
+ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(devkit_packages))
+ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
+
+ci-plan:
+	@bash scripts/ci/plan.sh "$(devkit_apps)" "$(devkit_packages)"
 
 ifeq ($(strip $(value app)$(value package)),)
-check: gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift report_loc_stats
-test: e2e_cli_hub
+check: $(gates) report_loc_stats
+test: $(end_to_end)
 
 SSH_TEST_RECIPE := tests/ssh-image/Dockerfile
 SSH_TEST_IMAGE := efferian-ssh-test:$(shell sha256sum $(SSH_TEST_RECIPE) | cut -d ' ' -f 1)
-.PHONY: setup_ssh_e2e doctor_ssh_e2e test_ssh_e2e
+.PHONY: setup_ssh_e2e doctor_ssh_e2e
 setup: setup_ssh_e2e
 doctor: doctor_ssh_e2e
-test: test_ssh_e2e
 
 setup_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || docker build --tag $(SSH_TEST_IMAGE) -f $(SSH_TEST_RECIPE) tests/ssh-image
@@ -21,18 +34,27 @@ doctor_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo 'OpenSSH test image is missing. Run make setup with network access.' >&2; exit 1; }
 
 test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
-	@binary=$$(cat target/debug/.ssh_e2e_bin) && test -x "target/debug/$$binary" && \
-	docker run --rm --network none --mount "type=bind,source=$(CURDIR),target=/workspace,readonly" \
-		-e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub \
-		-e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node \
-		$(SSH_TEST_IMAGE) "/workspace/target/debug/$$binary" --ignored
+	@bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)
+
+test-recovery: test-hub doctor_ssh_e2e
+	@bash scripts/ci/isolated.sh hub_cli $(SSH_TEST_IMAGE)
 endif
+
+# Keep DevKit's admission, manifest check and native test command intact.
+# Bind the Cargo executables reported by that command to this invocation.
+$(call devkit_targets,test): private devkit_loader := scripts/ci/test-component.sh
+test_run := $(shell cat /proc/sys/kernel/random/uuid)
+test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN := $(test_run)
 
 # The Hub's CLI integration test launches the separately built executable.
 test-hub: build-cli
 
 e2e_cli_hub: build-hub build-cli
 	+@$(MAKE) exec toolchain=rust command='sh scripts/e2e_cli_hub.sh'
+
+rerun: private export TEST_CASE := $(value case)
+rerun:
+	@bash scripts/ci/rerun.sh
 
 # Workspace gates run in the same offline Cargo container and reuse its target.
 gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift: test/packages/efferian-authz

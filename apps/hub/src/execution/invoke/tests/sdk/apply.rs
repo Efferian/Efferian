@@ -141,8 +141,7 @@ async fn cli_apply_converges_on_two_hubs_with_discovery_and_member_bindings() ->
         .ok_or("cannot find the Cargo build directory")?
         .join("efferian");
     if !executable.is_file() {
-        eprintln!("skipping portable CLI apply; build the CLI with make build app=cli");
-        return Ok(());
+        return Err("portable CLI apply requires the CLI. Run make build app=cli".into());
     }
 
     let source = TestDir::new("cli-apply-source")?;

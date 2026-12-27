@@ -4,7 +4,7 @@ Efferian is a distributed agent tools platform. The Hub, Node and CLI share a Ru
 
 ## Build from a clean checkout
 
-Use Linux on x86-64 or ARM64 with Git, GNU Make, GNU coreutils, curl, a local Docker Engine and Docker Compose 5 or newer. The repository pins DevKit 0.6.0 and its Rust toolchain. From the repository root, run:
+Use Linux on x86-64 or ARM64 with Git, GNU Make, Bash, GNU coreutils, awk, sed, diff, curl, a local Docker Engine and Docker Compose 5 or newer. The repository pins DevKit 0.6.0 and its Rust toolchain. From the repository root, run:
 
 ```sh
 make setup
@@ -17,6 +17,8 @@ make build
 The first setup needs network access to fetch the engine, prepare the Rust and OpenSSH test images, and cache locked Cargo dependencies. After setup, checks, tests and builds run with networking disabled. A disconnected runner needs the engine, both images and the Cargo cache staged in advance. The checkout owns one root `Cargo.lock` and a shared `target/` directory.
 
 DevKit builds each application separately so Cargo resolves its production features in isolation. The binaries are named `efferian-hub`, `efferian-node` and `efferian`. To work on one component, use commands such as `make test app=hub` or `make check package=efferian-client`.
+
+Run `make check test build` together to reuse prerequisites. To reproduce one side of PR verification, run `make ci-checks` for checks and library tests or `make ci-applications` for application tests, end-to-end checks and builds. Both must pass for `verify`. See [Verification](docs/verification.md) for focused reruns, test ownership and the separate recovery test over 4 GiB.
 
 ## Workspace boundaries
 

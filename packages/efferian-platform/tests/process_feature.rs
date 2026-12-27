@@ -45,8 +45,9 @@ fn default_test_target_runs_the_process_group_suite() -> Result<(), Box<dyn Erro
     ])?;
     let stdout = String::from_utf8(output.stdout)?;
     assert!(
-        stdout.contains("normal_leader_exit_cleans_up_a_live_worker_before_reap"),
-        "{stdout}"
+        stdout.contains("test normal_leader_exit_cleans_up_a_live_worker_before_reap ... ok")
+            && !stdout.contains(" ... ignored"),
+        "Platform process tests missing or skipped:\n{stdout}"
     );
     Ok(())
 }
