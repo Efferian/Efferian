@@ -40,6 +40,28 @@ Add ordinary tests to the component that owns the behavior. DevKit discovers the
 
 The [Extended verification workflow](../.github/workflows/verification.yml) runs the full command and SQLite recovery in independent jobs on Mondays at 04:17 UTC on the default branch. Run it manually on the selected ref to check a release candidate. Confirm the recovery result for that revision. Locally, allow space for compilation plus at least 5 GiB free under `.artifacts/ci` after building. The database uses a fresh disk-backed directory mounted as `TMPDIR` in the offline image. The test binary runs against a read-only target. The runner removes the container and temporary directory on exit, including failure.
 
+## Cold runs on GitHub Actions
+
+[Seven attempts](https://github.com/Efferian/Efferian/actions/runs/52117815709) ran all three paths concurrently on revision `15ddc6a`, with fresh `ubuntu-24.04` runners and no shared Cargo target or dependency cache. This comparison used a branch push and full reruns. Each worker included checkout, setup and doctor. The split included a final job with the same decision as `verify`.
+
+Times are seconds, shown as median (range). The first attempt starts at workflow creation and subsequent attempts at their own `run_started_at`. Initial queue ends when the first job starts. Result includes all queueing. Runner time sums the job durations for each path.
+
+| Path | Initial queue | From first job | Result | Runner time |
+| --- | ---: | ---: | ---: | ---: |
+| Separate commands | 5 (2–5) | 513 (402–550) | 517 (404–555) | 513 (402–550) |
+| Combined command | 4 (2–5) | 501 (407–538) | 506 (412–543) | 501 (407–538) |
+| Two groups and verdict | 4 (2–5) | 336 (299–413) | 340 (303–415) | 627 (547–705) |
+
+The split finished sooner than separate commands in six attempts and sooner than the combined command in all seven. Median latency fell by 34% and 33% respectively. The split used 22% more runner time than separate commands because each group prepares its environment and compiles shared dependencies.
+
+Checks took 331 seconds at the median, including 247 seconds before the first library test. The slowest library suite was Authz's Cargo gates (19 seconds). Applications took 294 seconds. Compiling and discovering Hub tests took 72 seconds. The longest suites were Node (30 seconds), Hub (27 seconds) and isolated SSH (22 seconds).
+
+All three paths matched on 437 passing default cases, four ignored cases, six empty doctest suites, three isolated SSH executions and the CLI shell scenario. A separate local comparison covered 44 OpenAPI and 35 process-feature cases. The recovery case has its own job.
+
+In [the gate probe](https://github.com/Efferian/Efferian/actions/runs/52117815524/attempts/1), separate, combined and split runs first reported the error after 355, 249 and 31 seconds. In [a missing CLI probe](https://github.com/Efferian/Efferian/actions/runs/52114583789/attempts/1) on an earlier revision, the same paths named the failing Hub test after 477, 371 and 131 seconds. Both verdicts failed after the other group finished. On retry GitHub retained that group's success for the same commit. The retried group and verdict used 354 and 308 runner-seconds respectively.
+
+[Follow-up checks](https://github.com/Efferian/Efferian/actions/runs/52124351812) confirmed parity after tightening the gate checks, exercised focused reruns and ran recovery. [Skipped and timed-out jobs](https://github.com/Efferian/Efferian/actions/runs/52124351854/attempts/1) both produced failing verdicts.
+
 ## Compare or rebalance
 
 Use identical sources and runner classes with fresh targets. Compare separate `make check`, `make test`, `make build` steps, one `make check test build` step, and the two independent jobs with their final result. Include checkout, setup and doctor each time. Collect at least three cold runs of each variant. Record the median and range from creation to completion, initial queue, slowest suites and the sum of job durations. Use matching failing revisions to compare time to the first actionable error. Keep failed attempts separate. Never add nested Cargo durations to the enclosing job.
