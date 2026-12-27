@@ -17,15 +17,29 @@ echo "Testing $component (default features)"
     echo "Failed component: $component (default features)" >&2
     awk -v package="${component#packages/}" '
         BEGIN { sub(/^apps\//, "efferian-", package) }
+        function hint(pkg, target, features, name) {
+            if (target) print "Rerun: make rerun case=" pkg "/" target "/" features "/" name
+        }
         /^error: test failed, to rerun pass / {
             sub(/`$/, "")
+            target = ""
             if ($NF == "--lib") target = "lib"
             if ($(NF-1) == "--bin") target = "bin"
             if ($(NF-1) == "--test") target = $NF
+            if (FILENAME == ARGV[1]) { outer = target; next }
+            # Nested Cargo failures appear in the captured test output.
+            if ($7 == "`-p" && $8 ~ /^efferian-[a-z-]+$/) {
+                mode = "default"
+                if ($8 == "efferian-platform") mode = "process"
+                if ($8 == "efferian-protocol") mode = "openapi"
+                for (i = 1; i <= count; i++) hint($8, target, mode, inner[i])
+            }
+            count = 0
         }
-        /^failures:/ { exit }
-        /^test [[:alnum:]_:]+ \.\.\. FAILED$/ && target {
-            print "Rerun: make rerun case=" package "/" target "/default/" $2
+        /^failures:/ { details = 1 }
+        /^test [[:alnum:]_:]+ \.\.\. FAILED$/ {
+            if (details) inner[++count] = $2
+            else hint(package, outer, "default", $2)
         }
     ' "$log/cargo" "$log/results" >&2
     exit "$status"
@@ -49,7 +63,14 @@ awk -v component="$component" -v expected="$expected" '
         rows++; discovered = $6; ignored = $8
     }
     /^test result: ok\. .* 0 filtered out;/ { passed += $4; skipped += $8 }
+    /^test [[:alnum:]_:]+ \.\.\. ok$/ { ran[$2]++ }
     END {
+        n = split(ENVIRON["EFFERIAN_REQUIRED_TESTS"], required)
+        for (i = 1; i <= n; i++)
+            if (ran[required[i]] != 1) {
+                print component ": expected one successful run of " required[i]
+                exit 1
+            }
         if (rows != 1 || passed != discovered || ignored != expected || skipped != expected) {
             printf "%s: discovered %d plus %d ignored, passed %d plus %d ignored (assigned %d)\n", component, discovered, ignored, passed, skipped, expected
             exit 1

@@ -1,6 +1,7 @@
 include .devkit/runtime/devkit.mk
 
-gates := gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift
+cargo_gates := gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift
+gates := gate_no_internal_leaks $(cargo_gates) gate_unsafe_and_clippy
 end_to_end := e2e_cli_hub test_ssh_e2e
 .PHONY: $(gates) report_loc_stats $(end_to_end) ci-plan ci-checks ci-applications test-recovery rerun
 
@@ -45,6 +46,15 @@ endif
 # Keep DevKit's admission, manifest check and native test command intact.
 # Bind the Cargo executables reported by that command to this invocation.
 $(call devkit_targets,test): private devkit_loader := scripts/ci/test-component.sh
+# These tests drive required checks. Discovery alone cannot detect a missing driver.
+test/packages/efferian-authz: private export EFFERIAN_REQUIRED_TESTS := $(cargo_gates)
+test/packages/efferian-platform: private export EFFERIAN_REQUIRED_TESTS := \
+	all_members_enforce_the_production_lints platform_has_at_most_ten_unsafe_blocks_across_all_sources \
+	clippy_checks_the_opt_in_library_features production_platform_builds_with_and_without_process_support \
+	default_test_target_runs_the_process_group_suite
+test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := openapi_contracts_pass_with_the_feature_enabled
+test-hub: private export EFFERIAN_REQUIRED_TESTS := execution::invoke::tests::sdk::apply::cli_apply_converges_on_two_hubs_with_discovery_and_member_bindings
+
 test_run := $(shell cat /proc/sys/kernel/random/uuid)
 test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN := $(test_run)
 
@@ -59,7 +69,7 @@ rerun:
 	@bash scripts/ci/rerun.sh
 
 # Workspace gates run in the same offline Cargo container and reuse its target.
-gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift: test/packages/efferian-authz
+$(cargo_gates): test/packages/efferian-authz
 
 gate_unsafe_and_clippy: $(call devkit_targets,check) test/packages/efferian-platform
 

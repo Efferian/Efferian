@@ -7,6 +7,7 @@ rules=$(LC_ALL=C make --no-print-directory -nrRp help |
     sed -n '/^# Files$/,/^# Finished Make data base/ {
         /^# Files$/p
         /^# Finished Make data base/p
+        /^\t/ { s/.*/# recipe/; p; d; }
         /=/d
         /^[[:alnum:]_\/-]*:/p
     }')
@@ -31,3 +32,4 @@ reject '/^ci-applications:/s/$/ unknown/'
 reject '/^check:/s/ gate_crate_dag//'
 reject '/^gate_crate_dag:/s/:.*/:/'
 reject '/^test-cli:/s/$/ test\/packages\/efferian-client/'
+reject '/^test_ssh_e2e:/,/^[^#]/{/^# recipe/d;}'

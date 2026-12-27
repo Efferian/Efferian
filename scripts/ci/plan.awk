@@ -23,6 +23,7 @@ function visit(group, target,     i,n,children) {
 }
 /^# Files$/ { files = 1 }
 /^# Finished Make data base/ { complete = 1 }
+/^# recipe$/ { recipes[target] = 1 }
 files && /^[[:alnum:]_\/-]+:/ && !/=/ {
     target = $1
     sub(/:$/, "", target)
@@ -59,6 +60,10 @@ END {
     expect("e2e_cli_hub", "build-hub build-cli")
     expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e")
     expect("test-recovery", "test-hub doctor_ssh_e2e")
+    # A phony rule with all its prerequisites but no recipe succeeds silently.
+    n = split(checks builds app_tests lib_tests e2e " check test build ci-checks ci-plan test-recovery doctor_ssh_e2e gate_no_internal_leaks", names)
+    for (i = 1; i <= n; i++)
+        if (!(names[i] in recipes)) fail("missing recipe for " names[i])
     n = split(checks builds app_tests lib_tests gates e2e " doctor_ssh_e2e", names)
     for (i = 1; i <= n; i++) known[names[i]] = 1
     visit("full", "check")

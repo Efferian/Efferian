@@ -17,7 +17,7 @@ Every pull request and push to `main` launches two independent jobs with their o
 
 ## Reproduce a failure
 
-The native logs give the component, Cargo target, test name and failure. Start with the narrowest relevant command. For a single ordinary Rust test, use `make rerun case=PACKAGE/TARGET/FEATURES/EXACT_NAME`. Use the Cargo package name, `lib`, `bin` or the integration target name without `.rs`, and the full test name including module paths.
+The native logs give the component, Cargo target, test name and failure. For a single ordinary Rust test, copy the printed `make rerun case=PACKAGE/TARGET/FEATURES/EXACT_NAME` command. For a nested failure, start with the inner case and then rerun the enclosing check. Use the Cargo package name, `lib`, `bin` or the integration target name without `.rs`, and the full test name including module paths.
 
 ```sh
 make rerun case=efferian-authz/cargo_gates/default/gate_crate_dag
@@ -34,6 +34,7 @@ Add ordinary tests to the component that owns the behavior. DevKit discovers the
 - Checks cover formatting and Clippy, dependency direction and actual per-application features, forbidden crates, unsafe code, tracked file hygiene, SQLite and OpenAPI. The line-count report is informational.
 - Authz and Platform already run as prerequisites of `check`. Make visits each library test target once per invocation. Authz also runs the SQLite and OpenAPI integration targets as standalone gates. Those targets run again in their owning applications' complete suites.
 - Protocol and Platform run their unit and integration targets with `openapi` and `process` respectively. New feature-specific tests belong alongside ordinary tests in the same component. Platform's default suite runs the workspace policy checks once, including Clippy for both optional features.
+- The root Makefile names the tests that drive mandatory gates, optional suites and portable CLI apply in `EFFERIAN_REQUIRED_TESTS`. Update the corresponding entry when renaming one of these tests. Ordinary tests need no registration.
 - The applications group and the full graph use the same end-to-end targets. DevKit checks the workspace snapshot after `check`, after the remaining library tests and at the end of `build` in the applications group. Recheck that contract and Cargo output when changing the pinned environment.
 - Do not silently ignore tests. The default discovery count must match the named cases in [ssh_e2e.tests](../scripts/ci/ssh_e2e.tests) or [hub_cli.tests](../scripts/ci/hub_cli.tests). The corresponding current executable must list those exact ignored cases. The isolated run must pass each assigned case. Other components and nested optional suites allow no unassigned ignored tests. Add an execution path and verify it before adding a new exception.
 
