@@ -219,6 +219,7 @@ first_history=$history
 contains "$config" "$first_history"
 contains "$work/status" '"events_head_seq": 0'
 
+: >"$work/second.log"
 "$hub" serve --state-dir "$work/second" --listen 127.0.0.1:0 >"$work/second.log" 2>&1 &
 second_pid=$!
 second_addr=$(listener "$second_pid" "$work/second.log")
