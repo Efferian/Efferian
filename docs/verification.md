@@ -21,6 +21,7 @@ The native logs give the component, Cargo target, test name and failure. For a s
 
 ```sh
 make rerun case=efferian-authz/test:cargo_gates/default/gate_crate_dag
+make rerun case=efferian-cli/bin:efferian/default/events::tests::flush_failure_preserves_the_previous_position_and_retry_budget
 make rerun case=efferian-platform/test:process_group/process/spawn_failure_is_returned_without_a_handle
 make rerun case=efferian-protocol/test:identity/openapi/openapi_identifier_schemas_agree_with_parsers
 ```
@@ -41,6 +42,30 @@ Add ordinary tests to the component that owns the behavior. DevKit discovers the
 - Do not silently ignore tests. The default discovery count must match the named cases in [ssh_e2e.tests](../scripts/ci/ssh_e2e.tests) or [hub_cli.tests](../scripts/ci/hub_cli.tests). The corresponding current executable must list those exact ignored cases. The isolated run must pass each assigned case. Other components and nested optional suites allow no unassigned ignored tests. Add an execution path and verify it before adding a new exception.
 
 The [Extended verification workflow](../.github/workflows/verification.yml) runs the full command and SQLite recovery in independent jobs on Mondays at 04:17 UTC on the default branch. Run it manually on the selected ref to check a release candidate. Confirm the recovery result for that revision. Locally, allow space for compilation plus at least 5 GiB free under `.artifacts/ci` after building. The database uses a fresh disk-backed directory mounted as `TMPDIR` in the offline image. The test binary runs against a read-only target. The runner removes the container and temporary directory on exit, including failure.
+
+## Cold runs on GitHub Actions
+
+[Fourteen attempts](https://github.com/Efferian/Efferian/actions/runs/52172231202) compared three paths concurrently on `f7c598d` using fresh `ubuntu-24.04` runners. A branch push and full reruns included checkout, setup and doctor. Each worker had its own target and dependency cache. The split used the same decision rule as `verify`. Recovery ran separately.
+
+Times are seconds, shown as median (range). The first attempt starts at workflow creation and later attempts at their own `run_started_at`. Initial queue ends when the first job for a path starts. Result includes all queueing. Runner time sums the jobs on that path.
+
+| Path | Initial queue | From first job | Result | Runner time |
+| --- | ---: | ---: | ---: | ---: |
+| Separate commands | 4 (3–5) | 434.5 (357–495) | 438.5 (362–499) | 434.5 (357–495) |
+| Combined command | 4 (3–5) | 416 (345–513) | 419.5 (349–517) | 416 (345–513) |
+| Two groups and verdict | 4 (3–5) | 355.5 (277–394) | 359 (281–399) | 590 (492–668) |
+
+The split finished sooner than separate commands in 12 of 14 attempts and sooner than the combined command in 10. Median latency fell 18.1% and 14.4% respectively. For attempts 1–7 the medians were 440, 426 and 377 seconds in table order. The gain against separate commands fell short of the 20% goal, so we repeated the comparison. For attempts 8–14 the medians were 399, 413 and 291 seconds.
+
+Checks finished last in 13 attempts and tied once. The checks job took 348.5 seconds at the median. From the start of `make ci-checks` to the first library tests the median was 256 seconds. The same 25 Cargo invocations dominated that phase on all three paths. Its duration varied from 193 to 301 seconds across runners, enough to offset the parallel work in some attempts.
+
+Applications took 245 seconds at the median, including 58.5 seconds to compile and discover the Hub tests. The slowest suites by median duration were Node (32 seconds), the Authz Cargo gates (19), the OpenAPI feature suite (13) and isolated SSH (13). Each worker prepares its own environment and both compile 255 common crate versions. The split used 35.8% more runner time than separate commands and 41.8% more than the combined command.
+
+All three paths matched on 476 passing default tests, 12 assigned ignored tests, six empty doctest suites, 11 isolated Node cases and the CLI shell scenario. Separate Make invocations repeated 44 default cases in Authz and Platform. A local comparison also verified 56 OpenAPI and 36 process-feature cases.
+
+A [separate five-run comparison](https://github.com/Efferian/Efferian/actions/runs/52176939684) measured the whole change against the original workflow at `91b1cbc`. The split at `4a49dcc` finished before the original workflow in all five pairs. Median time fell 20.3% from 472 (460–616) to 376 (289–385) seconds. Median runner time rose 25.4% from 469 to 588 seconds. The candidate's separate commands took 475 (377–503) seconds. Clearing inherited package metadata in nested Cargo calls reduced `ring` compilations per sequential run from four to two.
+
+The [gate failure](https://github.com/Efferian/Efferian/actions/runs/52172231284/attempts/1) surfaced after 311, 240 and 49 seconds for separate, combined and split runs respectively. The [missing CLI](https://github.com/Efferian/Efferian/actions/runs/52172231297/attempts/1) surfaced after 382, 412 and 204 seconds. Both probes used `f7c598d`. The split returned failure after 277 and 369 seconds, once the other job finished. On retry GitHub retained that job's success. Repeating checks plus the verdict used 376 runner-seconds. Repeating applications plus the verdict used 223. [Skipped and timed-out jobs](https://github.com/Efferian/Efferian/actions/runs/52124351854/attempts/1) also produced failing verdicts.
 
 ## Compare or rebalance
 
