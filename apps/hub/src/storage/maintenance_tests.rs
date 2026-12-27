@@ -1,4 +1,7 @@
-use efferian_protocol::{ExecutionId, GrantId, PrincipalId, TokenId, ToolId};
+use efferian_protocol::{
+    AccountId, EditionId, ExecutionId, ExecutionSummary, GrantId, PrincipalId, ProfileId,
+    RequestId, ResultLossReason, TokenId, ToolId, UpstreamId,
+};
 
 use super::super::tests::{Fixture, TestResult, seed_token};
 use super::*;
@@ -17,21 +20,39 @@ fn seed_execution(
 ) -> rusqlite::Result<ExecutionId> {
     let execution_id = ExecutionId::new();
     conn.execute(
-        "INSERT INTO executions(execution_id, invoke_kind, request_id, request_digest, caller_principal_id,
-            caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id, state,
-            deadline_at_ms, created_at_ms, result_expires_at_ms, expires_at_ms, sealed_result_blob, result_bytes)
-         VALUES (?1, 'tool_test', ?1, 'digest', ?2, ?3, ?4, 1, 'tool', 'node', ?5, ?6,
-            0, 0, ?7, ?8, CASE WHEN ?9 = 0 THEN NULL ELSE zeroblob(?9) END, ?9)",
-        params![execution_id.to_string(), caller.to_string(), fixture.token.to_string(), fixture.tool.to_string(),
+        "INSERT INTO executions(execution_id, invoke_kind, origin_history_id, request_id, request_digest,
+            caller_principal_id, caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id,
+            node_session_epoch, state, deadline_at_ms, created_at_ms, finished_at_ms, result_expires_at_ms,
+            expires_at_ms, sealed_result_blob, result_bytes, result_status, summary_json)
+         VALUES (?1, 'tool_test', ?2, ?3, 'digest', ?4, ?5, ?6, 1, 'tool', 'node', ?7, 1, ?8,
+            0, 0, CASE WHEN ?8 NOT IN ('accepted','running') THEN 0 END, ?9, ?10,
+            CASE WHEN ?11 > 0 THEN zeroblob(?11) END, ?11,
+            CASE WHEN ?11 = 0 THEN 'none' ELSE 'available' END,
+            CASE WHEN ?8 IN ('accepted','running') THEN '{}' ELSE '{\"effect_may_have_occurred\":true}' END)",
+        params![execution_id.to_string(), fixture.history_id.to_string(), RequestId::new().to_string(),
+            caller.to_string(), fixture.token.to_string(), fixture.tool.to_string(),
             fixture.node.to_string(), state, result_expiry, metadata_expiry, bytes],
     )?;
     Ok(execution_id)
 }
 
+/// Set the baseline independently of how many pages the schema and fixtures need.
+fn fill_pages(conn: &Connection, fixture: &Fixture, target: u32) -> rusqlite::Result<()> {
+    let pages = Pages::read(conn)?;
+    let bytes = (target - (pages.count - pages.free)) * PAGE_SIZE;
+    conn.execute(
+        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob,
+                               created_at_ms, updated_at_ms)
+         VALUES (?1, 'pressure', ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
+        params![AccountId::new().to_string(), fixture.principal.to_string(), bytes],
+    )?;
+    Ok(())
+}
+
 #[test]
 fn ttl_work_is_row_and_byte_bounded_and_vacuum_drains_multiple_pages() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     for _ in 0..33 {
         seed_execution(conn, &f, f.principal, "succeeded", 1, 9, 1)?;
@@ -55,14 +76,6 @@ fn ttl_work_is_row_and_byte_bounded_and_vacuum_drains_multiple_pages() -> TestRe
             assert_eq!(remaining, first.max(second).to_string());
         }
     }
-    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {SELECT_RESULT_BYTES}"))?;
-    let plan = stmt
-        .query_map(params![i64::MAX, 32], |row| row.get::<_, String>(3))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .join(" ");
-    assert!(plan.contains("idx_executions_result_expires"), "{plan}");
-    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-
     let active = seed_execution(conn, &f, f.principal, "running", 100, 5, 0)?;
     let active2 = seed_execution(conn, &f, f.principal, "accepted", 100, 5, 0)?;
     for _ in 0..2 {
@@ -91,15 +104,106 @@ fn ttl_work_is_row_and_byte_bounded_and_vacuum_drains_multiple_pages() -> TestRe
 }
 
 #[test]
+fn pressure_classifies_each_result_against_real_time_and_preserves_outcomes() -> TestResult {
+    for (pages, grace_ms, level) in [
+        (240, 10, StoragePressure::Soft),
+        (240, 0, StoragePressure::Soft),
+        (265, 60_000, StoragePressure::Hard),
+    ] {
+        let f = Fixture::create(StorageConfig {
+            max_page_count: 300,
+            soft_pressure_grace_ms: grace_ms,
+            ..StorageConfig::default()
+        })?;
+        f.set_wall_ms(100);
+        let db = f.open(OpenMode::Offline)?;
+        let conn = &db.conn;
+        fill_pages(conn, &f, pages)?;
+        let expired = seed_execution(conn, &f, f.principal, "failed", 100, 200, 8)?;
+        let lost = seed_execution(conn, &f, f.principal, "failed", 101, 200, 8)?;
+        conn.execute(
+            "UPDATE executions SET summary_json = json_set(summary_json, '$.exit_code', 42, '$.error_code', 'test_failure')",
+            [],
+        )?;
+        let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+        assert_eq!(maintenance.level(), level);
+        let before = conn.total_changes();
+        maintenance.run_lane(&db, GcLane::Soft)?;
+        assert_eq!(conn.total_changes() - before, 2);
+        for (execution, status, reason) in [
+            (expired, "expired", None),
+            (lost, "lost", Some(ResultLossReason::StoragePressure)),
+        ] {
+            let raw: String = conn.query_row(
+                "SELECT summary_json FROM executions
+                 WHERE execution_id = ?1 AND state = 'failed' AND revision = 2 AND result_status = ?2
+                   AND sealed_result_blob IS NULL AND result_bytes = 0 AND finished_at_ms = 0",
+                params![execution.to_string(), status],
+                |r| r.get(0),
+            )?;
+            let summary: ExecutionSummary = serde_json::from_str(&raw)?;
+            assert_eq!(summary.effect_may_have_occurred, Some(true));
+            assert_eq!(summary.exit_code, Some(42));
+            assert_eq!(summary.error_code.as_deref(), Some("test_failure"));
+            assert_eq!(summary.loss_reason, reason);
+        }
+        assert_eq!(gc_transaction(conn, |tx| expire_results(tx, 200))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_revision_overflow_leaves_the_entire_batch_unchanged() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 8)?;
+    let last = seed_execution(conn, &f, f.principal, "succeeded", 101, 200, 8)?;
+    conn.execute(
+        "UPDATE executions SET revision = ?1 WHERE execution_id = ?2",
+        params![i64::MAX, last.to_string()],
+    )?;
+    assert!(gc_transaction(conn, |tx| expire_results(tx, 101)).is_err());
+    assert!(gc_transaction(conn, |tx| expire_results_with_grace(tx, 100, i64::MAX)).is_err());
+    let unchanged: i64 = conn.query_row(
+        "SELECT count(*) FROM executions WHERE typeof(revision) = 'integer'
+         AND revision = CASE WHEN execution_id = ?1 THEN ?2 ELSE 1 END
+         AND result_status = 'available' AND result_bytes = 8 AND sealed_result_blob IS NOT NULL",
+        params![last.to_string(), i64::MAX],
+        |r| r.get(0),
+    )?;
+    assert_eq!(unchanged, 2);
+
+    let agent = PrincipalId::new_agent().to_string();
+    conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'agent', 'cleanup', ?2, -1, 0, 0)",
+        params![agent, f.principal.to_string()],
+    )?;
+    conn.execute("UPDATE hub_meta SET access_revision = ?1", [i64::MAX])?;
+    assert!(gc_transaction(conn, |tx| claim_agent(tx, 1, 0)).is_err());
+    assert!(purging_principal(conn)?.is_none());
+    let (name, revision): (String, i64) = conn.query_row(
+        "SELECT p.name, h.access_revision FROM principals p JOIN hub_meta h ON h.id = 1
+         WHERE p.principal_id = ?1",
+        [agent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(name, "cleanup");
+    assert_eq!(revision, i64::MAX);
+    Ok(())
+}
+
+#[test]
 fn event_pruning_is_contiguous_bounded_and_atomic() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     for seq in 1..=39 {
         conn.execute(
-            "INSERT INTO events(seq, event_id, kind, aggregate_type, aggregate_id, actor_id, created_at_ms, expires_at_ms)
-             VALUES (?1, ?1, 'auth.revoked', 'principal', ?1, ?1, 0, ?2)",
-            params![seq, if seq == 2 { 11 } else { 10 }],
+            "INSERT INTO events(seq, event_id, kind, aggregate_type, aggregate_id, actor_id, created_at_ms, expires_at_ms, history_id)
+             VALUES (?1, ?1, 'auth.revoked', 'principal', ?1, ?1, 0, ?2, ?3)",
+            params![seq, if seq == 2 { 11 } else { 10 }, f.history_id.to_string()],
         )?;
     }
     conn.execute("UPDATE hub_meta SET events_head_seq = 39", [])?;
@@ -137,23 +241,20 @@ fn event_pruning_is_contiguous_bounded_and_atomic() -> TestResult {
 fn soft_pressure_uses_result_order_hysteresis_and_preserves_events() -> TestResult {
     let f = Fixture::create(StorageConfig {
         max_page_count: 5_600,
+        soft_pressure_grace_ms: 0,
         ..StorageConfig::default()
     })?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
-    conn.execute(
-        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
-         VALUES ('base', 'base', ?1, 'private', 'secret_kv', zeroblob(13400000), 0, 0)",
-        [f.principal.to_string()],
-    )?;
+    fill_pages(conn, &f, 3_360)?;
     // Each blob exceeds MAX_WORK_BYTES / 2 so one soft pass evicts only the
     // oldest result, proving both ordering and 75%->65% hysteresis.
     let old = seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 2_500_000)?;
     let recent = seed_execution(conn, &f, f.principal, "succeeded", 200, 300, 2_500_000)?;
     conn.execute(
-        "INSERT INTO events(event_id, kind, aggregate_type, aggregate_id, actor_id, created_at_ms, expires_at_ms)
-         VALUES ('one', 'auth.revoked', 'principal', 'a', 'a', 0, 0)",
-        [],
+        "INSERT INTO events(event_id, kind, aggregate_type, aggregate_id, actor_id, created_at_ms, expires_at_ms, history_id)
+         VALUES ('one', 'auth.revoked', 'principal', 'a', 'a', 0, 0, ?1)",
+        [f.history_id.to_string()],
     )?;
     let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
     assert!(matches!(maintenance.soft, SoftState::Active { .. }));
@@ -198,7 +299,7 @@ fn soft_pressure_uses_result_order_hysteresis_and_preserves_events() -> TestResu
 #[tokio::test]
 async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     let admin = f.principal.to_string();
     let steps = conn
@@ -223,12 +324,13 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         "idx_principals_managed_by",
         "idx_profile_editions_published_by",
         "idx_tools_created_by",
-        "idx_executions_caller",
+        "idx_executions_caller_created",
+        "idx_executions_owner_created",
     ] {
         assert!(joined.contains(idx), "missing {idx} in {joined}");
     }
 
-    let agents: [PrincipalId; 12] = std::array::from_fn(|_| PrincipalId::new_agent());
+    let agents: [PrincipalId; 13] = std::array::from_fn(|_| PrincipalId::new_agent());
     let [
         account,
         token,
@@ -241,6 +343,7 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         publisher,
         tool_creator,
         caller,
+        owner_at_accept,
         eligible,
     ] = agents.map(|id| id.to_string());
     for id in &agents {
@@ -263,14 +366,15 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         PrincipalId::parse(&token)?,
     )?;
     conn.execute(
-        "INSERT INTO grants(grant_id, principal_id, scope_kind, capability, created_by, created_at_ms)
-         VALUES ('global', ?1, 'global', 'admin', ?2, 0)",
+        "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+         VALUES ('global', ?1, 'admin', ?2, 0)",
         params![admin, grant],
     )?;
     conn.execute(
-        "INSERT INTO node_enrollments(enrollment_id, verifier_hmac, target_node_name, managed_by_principal_id, created_by, expires_at_ms, created_at_ms)
-         VALUES ('enrollment', 'hmac', 'node', ?1, ?2, 300, 0)",
-        params![enrollment_manager, enrollment_creator],
+        "INSERT INTO node_enrollments(enrollment_id, verifier_hmac, target_node_name, managed_by_principal_id,
+                                      created_by, expires_at_ms, created_at_ms, history_id)
+         VALUES ('enrollment', 'hmac', 'node', ?1, ?2, 300, 0, ?3)",
+        params![enrollment_manager, enrollment_creator, f.history_id.to_string()],
     )?;
     conn.execute(
         "UPDATE nodes SET managed_by_principal_id = ?1",
@@ -281,22 +385,25 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
          VALUES (?1, 'agent', 'dependent', ?2, ?3, 0, 0)",
         params![PrincipalId::new_agent().to_string(), owner, manager],
     )?;
+    let profile = ProfileId::new().to_string();
+    let edition = EditionId::new().to_string();
     conn.execute(
-        "INSERT INTO profiles(profile_id, slug, discovery_mode, created_at_ms, updated_at_ms)
-         VALUES ('profile', 'profile', 'full', 0, 0)",
-        [],
+        "INSERT INTO profiles(profile_id, slug, last_edition_id, last_version, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'archived', ?2, 1, 0, 0, 0)",
+        params![profile, edition],
     )?;
     conn.execute(
-        "INSERT INTO profile_editions(profile_id, version, discovery_mode, bindings_json, published_by, published_at_ms)
-         VALUES ('profile', 1, 'full', '[]', ?1, 0)",
-        [&publisher],
+        "INSERT INTO profile_editions(profile_id, edition_id, history_id, version, discovery_mode,
+                                      bindings_json, dependencies_json, published_by, published_at_ms)
+         VALUES (?1, ?2, ?3, 1, 'full', '[]', '{}', ?4, 0)",
+        params![profile, edition, f.history_id.to_string(), publisher],
     )?;
     conn.execute(
-        "INSERT INTO tools(tool_id, slug, kind, created_by, created_at_ms, updated_at_ms)
-         VALUES (?1, 'tool', 'http', ?2, 0, 0)",
+        "INSERT INTO tools(tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+         VALUES (?1, 'archived-tool', 'http', ?2, 1, 0, 0)",
         params![ToolId::new().to_string(), tool_creator],
     )?;
-    seed_execution(
+    let execution = seed_execution(
         conn,
         &f,
         PrincipalId::parse(&caller)?,
@@ -305,40 +412,27 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         100,
         0,
     )?;
+    conn.execute(
+        "UPDATE executions SET owner_at_accept = ?1 WHERE execution_id = ?2",
+        params![owner_at_accept, execution.to_string()],
+    )?;
 
     let renamed = PrincipalId::parse(&eligible)?;
-    for n in 0..41 {
+    for _ in 0..41 {
         seed_token(conn, TokenId::new_user_or_agent(), renamed, renamed)?;
-        let scope = format!("scope-{n}");
-        conn.execute(
-            "INSERT INTO grants(grant_id, principal_id, scope_kind, scope_id, capability, created_by, created_at_ms)
-             VALUES (?1, ?2, 'profile', ?3, 'invoke', ?2, 0)",
-            params![GrantId::new().to_string(), eligible, scope],
-        )?;
-        let upstream = format!("upstream-{n}");
-        conn.execute(
-            "INSERT INTO upstreams(upstream_id, slug, url, created_at_ms, updated_at_ms)
-             VALUES (?1, ?1, 'https://example.test', 0, 0)",
-            [&upstream],
-        )?;
-        conn.execute(
-            "INSERT INTO account_bindings(principal_id, upstream_id, account_id, created_at_ms)
-             VALUES (?1, ?2, 'shared', 0)",
-            params![eligible, upstream],
-        )?;
     }
     conn.execute(
         "UPDATE principals SET disabled_at_ms = NULL WHERE principal_id = ?1",
         [&eligible],
     )?;
-    assert!(!gc_transaction(conn, |tx| claim_agent(tx, 0))?);
+    assert!(!gc_transaction(conn, |tx| claim_agent(tx, 10, 0))?);
     conn.execute(
         "UPDATE principals SET disabled_at_ms = -1 WHERE principal_id = ?1",
         [&eligible],
     )?;
     let before = conn.total_changes();
-    assert!(gc_transaction(conn, |tx| claim_agent(tx, 0))?);
-    assert_eq!(conn.total_changes() - before, 2);
+    assert!(gc_transaction(conn, |tx| claim_agent(tx, 10, 0))?);
+    assert_eq!(conn.total_changes() - before, 3);
     assert_eq!(purging_principal(conn)?.as_deref(), Some(eligible.as_str()));
     assert_eq!(
         principal_liveness(conn, renamed)?,
@@ -350,7 +444,7 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         params![PrincipalId::new_user().to_string(), eligible],
     )?;
     let before = conn.total_changes();
-    assert!(gc_transaction(conn, purge_agent_children)?);
+    assert!(gc_transaction(conn, |tx| purge_agent_children(tx, 20))?);
     assert_eq!(conn.total_changes() - before, 32);
     drop(db);
 
@@ -376,9 +470,11 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
     })
     .await??;
     assert_eq!(count, 0);
+    // Claim and final removal change visibility. Token-only batches do not.
+    assert_eq!(handle.status_snapshot().await?.access_revision, 2);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
-    let db = f.open(OpenMode::OfflineExactVersion)?;
-    for &id in &agents[..11] {
+    let db = f.open(OpenMode::Offline)?;
+    for &id in &agents[..12] {
         assert_eq!(
             principal_liveness(&db.conn, id)?,
             PrincipalLiveness::Disabled
@@ -388,9 +484,104 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
 }
 
 #[test]
+fn agent_gc_counts_revisions_within_each_batch_and_rolls_back_together() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    let agent = PrincipalId::new_agent();
+    let principal = agent.to_string();
+    let profile = ProfileId::new().to_string();
+    let manager = f.principal.to_string();
+    conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'agent', 'cleanup', ?2, -1, 0, 0)",
+        params![principal, manager],
+    )?;
+    conn.execute(
+        "INSERT INTO profiles(profile_id, slug, last_edition_id, last_version, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'archived', ?2, 1, 0, 0, 0)",
+        params![profile, EditionId::new().to_string()],
+    )?;
+    for _ in 0..41 {
+        let upstream = UpstreamId::new().to_string();
+        let account = AccountId::new().to_string();
+        seed_token(conn, TokenId::new_user_or_agent(), agent, agent)?;
+        conn.execute(
+            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+             VALUES (?1, ?1, 'https://example.test', 'streamable_http', 0, 0)",
+            [&upstream],
+        )?;
+        conn.execute(
+            "INSERT INTO grants(grant_id, principal_id, profile_id, follow, upstream_id, capability, created_by, created_at_ms)
+             VALUES (?1, ?2, ?3, 1, ?4, 'invoke', ?2, 0)",
+            params![GrantId::new().to_string(), principal, profile, upstream],
+        )?;
+        conn.execute(
+            "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, upstream_id,
+                                  sealed_secret_blob, created_at_ms, updated_at_ms)
+             VALUES (?1, ?1, ?2, 'private', 'http_auth', ?3, X'01', 0, 0)",
+            params![account, manager, upstream],
+        )?;
+        conn.execute(
+            "INSERT INTO account_bindings(principal_id, upstream_id, account_id, created_at_ms)
+             VALUES (?1, ?2, ?3, 0)",
+            params![principal, upstream, account],
+        )?;
+    }
+    let snapshot = || {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM auth_tokens WHERE principal_id = ?1),
+                    (SELECT count(*) FROM grants WHERE principal_id = ?1),
+                    (SELECT count(*) FROM account_bindings WHERE principal_id = ?1),
+                    (SELECT count(*) FROM principals WHERE principal_id = ?1),
+                    access_revision FROM hub_meta",
+            [&principal],
+            |r| {
+                Ok([
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ])
+            },
+        )
+    };
+    assert!(gc_transaction(conn, |tx| claim_agent(tx, 1, 0))?);
+    assert_eq!(snapshot()?, [41, 41, 41, 1, 1]);
+    // Final deletion also clears the claim marker via ON DELETE SET NULL.
+    for (changes, expected) in [
+        (32, [9, 41, 41, 1, 1]),
+        (9, [0, 41, 41, 1, 1]),
+        (32, [0, 10, 41, 1, 2]),
+        (11, [0, 0, 41, 1, 3]),
+        (32, [0, 0, 10, 1, 4]),
+        (11, [0, 0, 0, 1, 5]),
+        (3, [0, 0, 0, 0, 6]),
+        (0, [0, 0, 0, 0, 6]),
+    ] {
+        let initial = snapshot()?;
+        let failed = gc_transaction(conn, |tx| {
+            purge_agent_children(tx, 2)?;
+            assert_eq!(snapshot()?, expected);
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(failed.is_err());
+        assert_eq!(snapshot()?, initial);
+        let before = conn.total_changes();
+        let pending = gc_transaction(conn, |tx| purge_agent_children(tx, 2))?;
+        assert_eq!(conn.total_changes() - before, changes);
+        assert_eq!(pending, expected[3] == 1);
+        assert_eq!(snapshot()?, expected);
+    }
+    assert!(purging_principal(conn)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn later_ttl_passes_vacuum_an_existing_freelist_without_new_deletions() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     seed_execution(conn, &f, f.principal, "succeeded", 0, 9, 2_500_000)?;
     assert_eq!(gc_transaction(conn, |tx| expire_results(tx, 0))?, 1);
@@ -399,7 +590,7 @@ fn later_ttl_passes_vacuum_an_existing_freelist_without_new_deletions() -> TestR
     assert!(before.free > 128);
     drop(db);
 
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
     for turn in 1..=2 {
         let now = turn * db.config.gc_interval;
@@ -423,15 +614,12 @@ fn later_ttl_passes_vacuum_an_existing_freelist_without_new_deletions() -> TestR
 fn periodic_token_gc_makes_progress_while_soft_pressure_remains_active() -> TestResult {
     let f = Fixture::create(StorageConfig {
         max_page_count: 256,
+        soft_pressure_grace_ms: 0,
         ..StorageConfig::default()
     })?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
-    conn.execute(
-        "INSERT INTO upstreams(upstream_id, slug, url, discovered_tools_json, created_at_ms, updated_at_ms)
-         VALUES ('large', 'large', 'https://example.test', zeroblob(680000), 0, 0)",
-        [],
-    )?;
+    fill_pages(conn, &f, 205)?;
     conn.execute(
         "UPDATE auth_tokens SET revoked_at_ms = ?1",
         [-db.config.token_gc_grace_ms],
@@ -460,7 +648,7 @@ fn periodic_token_gc_makes_progress_while_soft_pressure_remains_active() -> Test
 #[test]
 fn failing_purge_lane_does_not_starve_other_gc_lanes() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     let stuck = PrincipalId::new_agent();
     conn.execute(
@@ -511,15 +699,12 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
     // Part 1: Normal-band latch clearing (65..74% permanent data must not wipe later results).
     let f = Fixture::create(StorageConfig {
         max_page_count: 300,
+        soft_pressure_grace_ms: 0,
         ..StorageConfig::default()
     })?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
-    conn.execute(
-        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
-         VALUES ('perm', 'perm', ?1, 'private', 'secret_kv', zeroblob(560000), 0, 0)",
-        [f.principal.to_string()],
-    )?;
+    fill_pages(conn, &f, 210)?;
     let old = seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 140_000)?;
     let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
     assert!(
@@ -565,13 +750,9 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
         ..StorageConfig::default()
     })?;
     f2.set_wall_ms(100_000);
-    let db2 = f2.open(OpenMode::OfflineExactVersion)?;
+    let db2 = f2.open(OpenMode::Offline)?;
     let conn2 = &db2.conn;
-    conn2.execute(
-        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
-         VALUES ('perm', 'perm', ?1, 'private', 'secret_kv', zeroblob(550000), 0, 0)",
-        [f2.principal.to_string()],
-    )?;
+    fill_pages(conn2, &f2, 210)?;
     let aged = seed_execution(
         conn2,
         &f2,
@@ -671,7 +852,7 @@ fn reactive_vacuum_batches_small_freelists_and_wal_truncate_clears_cooldown() ->
         journal_size_limit_bytes: 4096,
         ..StorageConfig::default()
     })?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
     // Free ~10 pages (< 64): reactive vacuum skips, periodic vacuum drains.
     seed_execution(conn, &f, f.principal, "succeeded", 0, 9, 40_960)?;
@@ -714,13 +895,14 @@ fn reactive_vacuum_batches_small_freelists_and_wal_truncate_clears_cooldown() ->
 #[test]
 fn all_gc_and_waiter_queries_use_indexes_without_temp_btree() -> TestResult {
     let f = Fixture::create(StorageConfig::default())?;
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
 
     let explain = |sql: &str, expected_index: &str| -> TestResult {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let args = rusqlite::params_from_iter(std::iter::repeat_n(0, stmt.parameter_count()));
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(3))?
+            .query_map(args, |row| row.get::<_, String>(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .join(" | ");
         assert!(rows.contains(expected_index), "{sql} -> {rows}");
@@ -729,21 +911,12 @@ fn all_gc_and_waiter_queries_use_indexes_without_temp_btree() -> TestResult {
     };
 
     explain(
-        "SELECT execution_id, state, finished_at_ms FROM executions WHERE state IN ('accepted', 'running')",
+        super::super::actor::RESTORE_WAITERS,
         "idx_executions_active_deadline",
     )?;
-    explain(
-        "SELECT result_bytes FROM executions WHERE sealed_result_blob IS NOT NULL AND result_expires_at_ms <= 0 ORDER BY result_expires_at_ms, execution_id LIMIT 32",
-        "idx_executions_result_expires",
-    )?;
-    explain(
-        "SELECT result_bytes FROM executions WHERE sealed_result_blob IS NOT NULL AND (result_expires_at_ms <= 0 OR finished_at_ms IS NULL OR finished_at_ms <= 0) ORDER BY result_expires_at_ms, execution_id LIMIT 32",
-        "idx_executions_result_expires",
-    )?;
-    explain(
-        "SELECT result_bytes FROM executions WHERE expires_at_ms <= 0 AND state NOT IN ('accepted', 'running') ORDER BY expires_at_ms, rowid LIMIT 32",
-        "idx_executions_expires",
-    )?;
+    explain(SELECT_RESULT_BYTES, "idx_executions_result_expires")?;
+    explain(SELECT_RESULT_BYTES_GRACE, "idx_executions_result_expires")?;
+    explain(SELECT_EXECUTION_BYTES, "idx_executions_expires")?;
     explain(
         "SELECT token_id FROM auth_tokens WHERE expires_at_ms <= 0 ORDER BY expires_at_ms LIMIT 32",
         "idx_auth_tokens_expires",
@@ -770,7 +943,9 @@ fn all_gc_and_waiter_queries_use_indexes_without_temp_btree() -> TestResult {
         "idx_auth_tokens_principal",
     )?;
     explain(
-        "SELECT grant_id FROM grants WHERE principal_id = 'usr_1' AND grant_id > '' ORDER BY grant_id LIMIT 51",
+        "SELECT g.capability, g.profile_id, g.edition_id, g.follow, g.node_id, g.upstream_id
+         FROM grants g JOIN hub_meta h ON h.id = 1
+         WHERE g.principal_id = 'usr_1' AND g.principal_id IS NOT h.gc_purging_principal_id",
         "idx_grants_principal",
     )?;
     explain(
@@ -791,13 +966,9 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
         ..StorageConfig::default()
     })?;
     f.set_wall_ms(100_000);
-    let db = f.open(OpenMode::OfflineExactVersion)?;
+    let db = f.open(OpenMode::Offline)?;
     let conn = &db.conn;
-    conn.execute(
-        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
-         VALUES ('perm', 'perm', ?1, 'private', 'secret_kv', zeroblob(680000), 0, 0)",
-        [f.principal.to_string()],
-    )?;
+    fill_pages(conn, &f, 237)?;
     let fresh = seed_execution(
         conn,
         &f,
@@ -842,13 +1013,9 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
         ..StorageConfig::default()
     })?;
     f2.set_wall_ms(100_000);
-    let db2 = f2.open(OpenMode::OfflineExactVersion)?;
+    let db2 = f2.open(OpenMode::Offline)?;
     let conn2 = &db2.conn;
-    conn2.execute(
-        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
-         VALUES ('base', 'base', ?1, 'private', 'secret_kv', zeroblob(550000), 0, 0)",
-        [f2.principal.to_string()],
-    )?;
+    fill_pages(conn2, &f2, 210)?;
     conn2.execute(
         "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind, sealed_secret_blob, created_at_ms, updated_at_ms)
          VALUES ('temp', 'temp', ?1, 'private', 'secret_kv', zeroblob(140000), 0, 0)",

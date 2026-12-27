@@ -6,6 +6,7 @@ use reqwest::{
         SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
     },
 };
+use tokio::time::Instant;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -16,7 +17,7 @@ use tokio_tungstenite::{
 
 use crate::{
     ClientError, HubClient, NodeToken,
-    transport::{Auth, RequestTimeout, expect_status},
+    transport::{Auth, RequestTimeout, expect_status_before},
 };
 
 /// A verified Hub bridge connection. Use its `Stream` and `Sink` implementations
@@ -28,21 +29,35 @@ impl HubClient {
     /// Open an authenticated bridge connection with the node's credential.
     pub async fn bridge_connect(&self, token: &NodeToken) -> Result<BridgeConnection, ClientError> {
         let nonce = generate_key();
-        let request = self
-            .request(Method::GET, &["bridge", "connect"], Auth::Node(token))?
+        let (request, deadline) = self
+            .request_with_deadline(Method::GET, &["bridge", "connect"], Auth::Node(token))
+            .await?;
+        let deadline = deadline.ok_or(ClientError::Timeout("opening the connection"))?;
+        let request = request
             .header(CONNECTION, "Upgrade")
             .header(UPGRADE, "websocket")
             .header(SEC_WEBSOCKET_VERSION, "13")
             .header(SEC_WEBSOCKET_KEY, &nonce);
 
-        let response = self.send(request, RequestTimeout::Handshake).await?;
-        let response = expect_status(response, &[StatusCode::SWITCHING_PROTOCOLS]).await?;
+        let send_budget = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(ClientError::Timeout("opening the connection"))?;
+        let response = self
+            .send(request, RequestTimeout::Opening(send_budget))
+            .await?;
+        let response =
+            expect_status_before(response, &[StatusCode::SWITCHING_PROTOCOLS], deadline).await?;
         if response.version() != Version::HTTP_11
             || !valid_upgrade(response.headers(), &derive_accept_key(nonce.as_bytes()))
         {
             return Err(ClientError::InvalidWebSocketUpgrade);
         }
-        let socket = tokio::time::timeout(self.handshake_timeout(), response.upgrade())
+        let upgrade_budget = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(ClientError::Timeout("upgrading the WebSocket bridge"))?;
+        let socket = tokio::time::timeout(upgrade_budget, response.upgrade())
             .await
             .map_err(|_| ClientError::Timeout("upgrading the WebSocket bridge"))?
             .map_err(ClientError::http)?;

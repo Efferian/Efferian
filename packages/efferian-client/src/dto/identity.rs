@@ -1,8 +1,8 @@
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::collections::BTreeSet;
 
 use efferian_protocol::{
-    Capability, EnrollmentId, GrantId, GrantScope, HubId, IdError, NodeId, PlatformOs, PrincipalId,
-    PrincipalKind, ProfileId, SecretString, TokenId, UpstreamId,
+    Capability, EnrollmentId, HistoryId, HubId, Limit, NodeId, PlatformOs, PrincipalId,
+    PrincipalKind, SecretString, TokenId, UpstreamId,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -18,12 +18,13 @@ pub struct OwnIdentity {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CurrentTokenScope {
     pub token_id: TokenId,
     pub label: String,
     pub max_capability: Option<Capability>,
-    pub allowed_profiles: Option<BTreeSet<ProfileId>>,
-    pub allowed_nodes: Option<BTreeSet<NodeId>>,
+    #[serde(default, with = "efferian_protocol::token_limits")]
+    pub limits: Option<Vec<Limit>>,
     pub withhold_sensitive: bool,
     pub expires_at_ms: Option<i64>,
 }
@@ -55,34 +56,6 @@ pub struct Principal {
     pub disabled_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-/// Selects the authenticated principal or an explicit principal in binding routes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PrincipalRef {
-    Me,
-    Id(PrincipalId),
-}
-
-impl fmt::Display for PrincipalRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Me => formatter.write_str("me"),
-            Self::Id(id) => id.fmt(formatter),
-        }
-    }
-}
-
-impl FromStr for PrincipalRef {
-    type Err = IdError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "me" {
-            Ok(Self::Me)
-        } else {
-            value.parse().map(Self::Id)
-        }
-    }
 }
 
 /// A principal parent field that distinguishes server defaults from an explicit
@@ -217,6 +190,8 @@ pub struct MintReenrollment {
 #[derive(Debug, Deserialize)]
 pub struct EnrollmentIssued {
     pub enrollment_id: EnrollmentId,
+    pub hub_id: HubId,
+    pub history_id: HistoryId,
     #[serde(deserialize_with = "enrollment_token")]
     pub enrollment_token: EnrollmentToken,
     pub expires_at_ms: i64,
@@ -226,6 +201,7 @@ pub struct EnrollmentIssued {
 #[derive(Debug, Deserialize)]
 pub struct EnrollmentExchanged {
     pub hub_id: HubId,
+    pub history_id: HistoryId,
     pub node_id: NodeId,
     #[serde(deserialize_with = "node_token")]
     pub node_token: NodeToken,
@@ -240,13 +216,14 @@ pub struct SubjectPageQuery {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenMetadata {
     pub token_id: TokenId,
     pub principal_id: PrincipalId,
     pub label: String,
     pub max_capability: Option<Capability>,
-    pub allowed_profiles: Option<BTreeSet<ProfileId>>,
-    pub allowed_nodes: Option<BTreeSet<NodeId>>,
+    #[serde(default, with = "efferian_protocol::token_limits")]
+    pub limits: Option<Vec<Limit>>,
     pub withhold_sensitive: bool,
     pub created_at_ms: i64,
     pub expires_at_ms: Option<i64>,
@@ -260,10 +237,14 @@ pub struct MintToken {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_capability: Option<Capability>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_profiles: Option<Vec<ProfileId>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_nodes: Option<Vec<NodeId>>,
+    /// Omit for no additional filter, or send an empty list to exclude all targets.
+    /// The Hub rejects nonempty limits until target assignments are available.
+    #[serde(
+        default,
+        with = "efferian_protocol::token_limits",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limits: Option<Vec<Limit>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -280,35 +261,6 @@ pub struct MintedToken {
     pub token_id: TokenId,
     #[serde(deserialize_with = "api_token")]
     pub token: ApiToken,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct GrantMetadata {
-    pub grant_id: GrantId,
-    pub principal_id: PrincipalId,
-    pub scope: GrantScope,
-    pub capability: Capability,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PutGrant {
-    pub principal_id: PrincipalId,
-    pub scope: GrantScope,
-    pub capability: Capability,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GrantOutcome {
-    Created,
-    Unchanged,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PutGrantResult {
-    pub outcome: GrantOutcome,
-    pub grant: GrantMetadata,
 }
 
 fn enrollment_token<'de, D: Deserializer<'de>>(

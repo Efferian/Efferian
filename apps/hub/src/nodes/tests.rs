@@ -1,16 +1,19 @@
+mod deletion;
+mod exchange;
+
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use efferian_protocol::{
-    NodeId, PrincipalId, PrincipalKind, ProfileId, TokenId, ToolId, error_codes,
-};
+use efferian_protocol::{NodeId, PrincipalId, PrincipalKind, TokenId, error_codes};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::node_bridge::{BridgeCloseReason, NodeDispatcher};
-use crate::test_support::{ClosedSession, TestHub, TestResult};
+use crate::test_support::{ClosedSession, TestHub, TestResult, pause_writer, wait_for_queue};
 use crate::vault::auth::{CredentialError, authenticate_node};
+
+const EXCHANGE: &str = "/v1/enrollment/exchange";
 
 struct Fixture {
     hub: TestHub,
@@ -43,6 +46,7 @@ impl Fixture {
             )
             .await?;
         assert_eq!(status, StatusCode::CREATED);
+        self.assert_installation(&body);
         json_string(&body, "enrollment_token")
     }
 
@@ -56,18 +60,65 @@ impl Fixture {
             )
             .await?;
         assert_eq!(status, StatusCode::CREATED);
+        self.assert_installation(&body);
         let expires = body["expires_at_ms"].as_i64().ok_or("missing expiration")?;
         Ok((json_string(&body, "enrollment_token")?, expires))
     }
 
+    fn assert_installation(&self, body: &Value) {
+        assert_eq!(body["hub_id"], self.hub.state.storage.hub_id().to_string());
+        assert_eq!(
+            body["history_id"],
+            self.hub.state.storage.history_id().to_string()
+        );
+    }
+
     async fn exchange(&self, token: &str) -> TestResult<(StatusCode, Value)> {
-        self.request(
-            Method::POST,
-            "/v1/enrollment/exchange",
+        self.exchange_with(token, json!({"kind": "new"})).await
+    }
+
+    async fn exchange_rotation(
+        &self,
+        token: &str,
+        expected: NodeId,
+    ) -> TestResult<(StatusCode, Value)> {
+        self.exchange_with(
             token,
-            Some(json!({})),
+            json!({"kind": "rotate", "expected_node_id": expected}),
         )
         .await
+    }
+
+    async fn exchange_with(&self, token: &str, body: Value) -> TestResult<(StatusCode, Value)> {
+        let reply = self
+            .request(Method::POST, EXCHANGE, token, Some(body))
+            .await?;
+        if reply.0 == StatusCode::OK {
+            self.assert_installation(&reply.1);
+        }
+        Ok(reply)
+    }
+
+    async fn revision(&self) -> TestResult<u64> {
+        Ok(self
+            .hub
+            .state
+            .storage
+            .status_snapshot()
+            .await?
+            .access_revision)
+    }
+
+    async fn empty_events_page(&self, after: &str) -> TestResult<Value> {
+        let (status, page) = self
+            .hub
+            .request_admin(Method::GET, &format!("/v1/events?after={after}"), None)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(page["next_cursor"], after);
+        assert_eq!(page["head_cursor"], after);
+        Ok(page)
     }
 
     async fn read(&self, node: NodeId, token: &str) -> TestResult<(StatusCode, Value)> {
@@ -122,6 +173,28 @@ impl Fixture {
         self.hub.write(f).await
     }
 
+    // Queue a change ahead of this request while its read snapshot still sees
+    // the old data. Only the writer recheck can catch the new state.
+    async fn change_after_read(
+        &self,
+        request: impl Future<Output = TestResult<(StatusCode, Value)>>,
+        change: impl FnOnce(&Connection) -> rusqlite::Result<()> + Send + 'static,
+    ) -> TestResult<(StatusCode, Value)> {
+        let storage = &self.hub.state.storage;
+        let (release, paused) = pause_writer(storage).await?;
+        let mut write = std::pin::pin!(self.write(change));
+        assert!(futures_util::poll!(write.as_mut()).is_pending());
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => return Err("request completed before its writer recheck".into()),
+            ready = wait_for_queue(storage, 2) => ready?,
+        }
+        release.send(()).map_err(|()| "writer dropped the pause")?;
+        paused.await?;
+        write.await?;
+        request.await
+    }
+
     async fn orchestrator(&self) -> TestResult<(PrincipalId, String)> {
         self.orchestrator_with("orchestrator", false).await
     }
@@ -174,6 +247,15 @@ fn response_node(value: &Value) -> TestResult<NodeId> {
 #[tokio::test]
 async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() -> TestResult {
     let hub = Fixture::new(Config::default()).await?;
+    let initial_revision = hub.revision().await?;
+    let (status, mut page) = hub
+        .hub
+        .request_admin(Method::GET, "/v1/events", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["access_revision"], initial_revision);
+    assert_eq!(page["latest_seq"], 0);
+    let start = json_string(&page, "next_cursor")?;
     let first_ticket = hub.mint(&hub.hub.admin_token, "release-node").await?;
     let (status, body) = hub
         .request(
@@ -186,9 +268,14 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], error_codes::INVALID_INPUT);
 
+    assert_eq!(hub.revision().await?, initial_revision);
     let (status, first) = hub.exchange(&first_ticket).await?;
     assert_eq!(status, StatusCode::OK);
     let node = response_node(&first)?;
+    assert_eq!(hub.revision().await?, initial_revision + 1);
+    // Admission changes visibility even when the event position does not move.
+    page["access_revision"] = json!(initial_revision + 1);
+    assert_eq!(hub.empty_events_page(&start).await?, page);
     let old_token = json_string(&first, "node_token")?;
     assert!(hub.token_active(&old_token).await?);
     hub.hub.bridge.sessions().insert(node, 0);
@@ -199,9 +286,10 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        hub.exchange(&before_revoke).await?.0,
+        hub.exchange_rotation(&before_revoke, node).await?.0,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(hub.revision().await?, initial_revision + 2);
     assert!(!hub.token_active(&old_token).await?);
     let (status, summary) = hub.read(node, &hub.hub.admin_token).await?;
     assert_eq!(status, StatusCode::OK);
@@ -212,13 +300,21 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        hub.exchange(&between_revokes).await?.0,
+        hub.exchange_rotation(&between_revokes, node).await?.0,
         StatusCode::UNAUTHORIZED
     );
 
+    assert_eq!(hub.revision().await?, initial_revision + 2);
     let (ticket, expires) = hub.rotate(node, 1).await?;
     assert_eq!(expires, 10_001);
-    let (status, second) = hub.exchange(&ticket).await?;
+    let (_, revoked) = hub
+        .hub
+        .request_admin(Method::GET, "/v1/events", None)
+        .await?;
+    let head = json_string(&revoked, "head_cursor")?;
+    let mut page = hub.empty_events_page(&head).await?;
+    assert_eq!(page["access_revision"], initial_revision + 2);
+    let (status, second) = hub.exchange_rotation(&ticket, node).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response_node(&second)?, node);
     assert_eq!(
@@ -230,7 +326,13 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
         hub.token_active(&json_string(&second, "node_token")?)
             .await?
     );
-    assert_eq!(hub.exchange(&ticket).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        hub.exchange_rotation(&ticket, node).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(hub.revision().await?, initial_revision + 3);
+    page["access_revision"] = json!(initial_revision + 3);
+    assert_eq!(hub.empty_events_page(&head).await?, page);
     let closes = hub.hub.bridge.closes().clone();
     assert_eq!(
         closes,
@@ -275,9 +377,12 @@ async fn revoke_and_reenroll_preserve_identity_with_a_commit_fenced_session() ->
     let (ticket, expires) = hub.rotate(node, 1).await?;
     assert_eq!(expires, 9001);
     hub.hub.clock.set(9001);
-    assert_eq!(hub.exchange(&ticket).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        hub.exchange_rotation(&ticket, node).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
     let (ticket, _) = hub.rotate(node, 1).await?;
-    let (status, body) = hub.exchange(&ticket).await?;
+    let (status, body) = hub.exchange_rotation(&ticket, node).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response_node(&body)?, node);
 
@@ -312,7 +417,7 @@ async fn simultaneous_exchanges_and_active_name_conflict_are_atomic() -> TestRes
     assert_eq!(status, StatusCode::OK);
     let replacement = response_node(&response)?;
     assert_ne!(replacement, node);
-    let (status, response) = hub.exchange(&reenroll).await?;
+    let (status, response) = hub.exchange_rotation(&reenroll, node).await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(response["code"], error_codes::NODE_NAME_IN_USE);
     let (status, response) = hub
@@ -329,7 +434,7 @@ async fn simultaneous_exchanges_and_active_name_conflict_are_atomic() -> TestRes
         hub.revoke(replacement, &hub.hub.admin_token).await?.0,
         StatusCode::NO_CONTENT
     );
-    let (status, response) = hub.exchange(&reenroll).await?;
+    let (status, response) = hub.exchange_rotation(&reenroll, node).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response_node(&response)?, node);
     hub.shutdown().await;
@@ -423,138 +528,6 @@ async fn node_visibility_and_quota_apply_before_returning_metadata() -> TestResu
 }
 
 #[tokio::test]
-async fn deleting_a_revoked_node_respects_reversible_catalog_references() -> TestResult {
-    let hub = Fixture::new(Config::default()).await?;
-    let ticket = hub.mint(&hub.hub.admin_token, "fixed-node").await?;
-    let (_, result) = hub.exchange(&ticket).await?;
-    let node = response_node(&result)?;
-    assert_eq!(hub.delete(node).await?.0, StatusCode::CONFLICT);
-    assert_eq!(
-        hub.revoke(node, &hub.hub.admin_token).await?.0,
-        StatusCode::NO_CONTENT
-    );
-
-    let tool = ToolId::new();
-    let profile = ProfileId::new();
-    let pinned_definition =
-        command_definition(json!({"kind": "fixed", "node_ids": [node]})).to_string();
-    let other_definition = command_definition(json!({"kind": "tag", "tag": "alpha"})).to_string();
-    // Both aliases pin the same revision. The second has a binding-level node reference.
-    let mut draft = binding(tool, 2, None);
-    let mut alias = binding(tool, 2, Some(node))[0].clone();
-    alias["public_name"] = json!("fixed-alias");
-    draft
-        .as_array_mut()
-        .ok_or("expected binding array")?
-        .push(alias);
-    let direct_draft = draft.to_string();
-    let pinned = binding(tool, 1, None).to_string();
-    let direct_published = direct_draft.clone();
-
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO tools (tool_id, slug, kind, created_by, current_version, disabled_at_ms,
-                                created_at_ms, updated_at_ms)
-             SELECT ?1, 'fixed-tool', 'command', principal_id, 1, 1, 1, 1
-             FROM principals WHERE name = 'admin'",
-            [tool.to_string()],
-        )?;
-        conn.execute(
-            "INSERT INTO tool_revisions (tool_id, version, input_schema_sha256, created_at_ms, definition_json)
-             VALUES (?1, 1, 'test', 1, ?2), (?1, 2, 'test', 1, ?3)",
-            params![tool.to_string(), pinned_definition, other_definition],
-        )?;
-        Ok(())
-    }).await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    hub.write(move |conn| {
-        conn.execute("UPDATE tools SET current_version = 2 WHERE tool_id = ?1", [tool.to_string()])?;
-        conn.execute(
-            "INSERT INTO profiles (profile_id, slug, discovery_mode, disabled_at_ms, created_at_ms, updated_at_ms, draft_bindings_json)
-             VALUES (?1, 'test-profile', 'full', 1, 1, 1, ?2)",
-            params![profile.to_string(), direct_draft],
-        )?;
-        Ok(())
-    }).await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    let pinned_draft = pinned.clone();
-    hub.write(move |conn| {
-        conn.execute(
-            "UPDATE profiles SET draft_bindings_json = ?1 WHERE profile_id = ?2",
-            params![pinned_draft, profile.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    hub.write(move |conn| {
-        conn.execute(
-            "UPDATE profiles SET draft_bindings_json = '[]', published_version = 1 WHERE profile_id = ?1",
-            [profile.to_string()],
-        )?;
-        conn.execute(
-            "INSERT INTO profile_editions (profile_id, version, discovery_mode, published_by, published_at_ms, bindings_json)
-             SELECT ?1, 1, 'full', principal_id, 1, ?2 FROM principals WHERE name = 'admin'
-             UNION ALL
-             SELECT ?1, 2, 'full', principal_id, 1, ?3 FROM principals WHERE name = 'admin'
-             UNION ALL
-             SELECT ?1, 3, 'full', principal_id, 1, '[]' FROM principals WHERE name = 'admin'",
-            params![profile.to_string(), pinned, direct_published],
-        )?;
-        Ok(())
-    }).await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    hub.write(move |conn| {
-        conn.execute(
-            "UPDATE profiles SET published_version = 2 WHERE profile_id = ?1",
-            [profile.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    hub.write(move |conn| {
-        conn.execute(
-            "UPDATE profiles SET published_version = 3 WHERE profile_id = ?1",
-            [profile.to_string()],
-        )?;
-        conn.execute(
-            "UPDATE tool_revisions SET definition_json = '{' WHERE tool_id = ?1 AND version = 2",
-            [tool.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_eq!(hub.delete(node).await?.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        hub.read(node, &hub.hub.admin_token).await?.0,
-        StatusCode::OK
-    );
-
-    let other_definition = command_definition(json!({"kind": "tag", "tag": "alpha"})).to_string();
-    hub.write(move |conn| {
-        conn.execute(
-            "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2 AND version = 2",
-            params![other_definition, tool.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_eq!(hub.delete(node).await?.0, StatusCode::NO_CONTENT);
-    assert_eq!(
-        hub.read(node, &hub.hub.admin_token).await?.0,
-        StatusCode::NOT_FOUND
-    );
-    hub.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn narrowed_anti_oracle_live_rotation_at_quota_and_tags_cap() -> TestResult {
     let mut config = Config::default();
     config.max_active_nodes_per_orchestrator = 1;
@@ -609,7 +582,7 @@ async fn narrowed_anti_oracle_live_rotation_at_quota_and_tags_cap() -> TestResul
     hub.hub.bridge.sessions().insert(node, 0);
 
     let (rotate_ticket, _) = hub.rotate(node, 15_000).await?;
-    let (status, rotated) = hub.exchange(&rotate_ticket).await?;
+    let (status, rotated) = hub.exchange_rotation(&rotate_ticket, node).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response_node(&rotated)?, node);
     let (_, summary) = hub.read(node, &hub.hub.admin_token).await?;
@@ -692,107 +665,63 @@ async fn narrowed_anti_oracle_live_rotation_at_quota_and_tags_cap() -> TestResul
 }
 
 #[tokio::test]
-async fn delete_node_handles_active_execution_disabled_edition_and_corrupt_profile() -> TestResult {
+async fn orchestrator_limits_apply_before_pagination_and_on_resume() -> TestResult {
     let hub = Fixture::new(Config::default()).await?;
-    let ticket = hub.mint(&hub.hub.admin_token, "ref-node").await?;
-    let (_, enrolled) = hub.exchange(&ticket).await?;
-    let node = response_node(&enrolled)?;
-    assert_eq!(
-        hub.revoke(node, &hub.hub.admin_token).await?.0,
-        StatusCode::NO_CONTENT
-    );
+    let (manager, full) = hub.orchestrator().await?;
+    let (status, token) = hub
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"principal_id": manager, "label": "no targets", "limits": []})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let narrow = json_string(&token, "token")?;
+    let foreign = hub.mint(&hub.hub.admin_token, "unmanaged").await?;
+    assert_eq!(hub.exchange(&foreign).await?.0, StatusCode::OK);
+    let mut owned = Vec::new();
+    for name in ["managed-one", "managed-two"] {
+        let ticket = hub.mint(&full, name).await?;
+        let (status, reply) = hub.exchange(&ticket).await?;
+        assert_eq!(status, StatusCode::OK);
+        owned.push(response_node(&reply)?);
+    }
+    owned.sort_unstable();
+    let first = "/v1/nodes?limit=1";
+    let (status, page) = hub.request(Method::GET, first, &full, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_node(&page["items"][0])?, owned[0]);
+    let cursor = json_string(&page, "next_cursor")?;
+    assert!(cursor.starts_with("cur2_"));
+    let next = format!("{first}&cursor={cursor}");
+    let (status, page) = hub.request(Method::GET, &next, &full, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_node(&page["items"][0])?, owned[1]);
+    assert!(page["next_cursor"].is_null());
 
-    // 1. Active execution blocks DELETE with 409 resource_in_use.
-    let admin = hub.hub.admin_id;
-    let tool = ToolId::new();
-    let profile = ProfileId::new();
-    let binding_json = binding(tool, 1, Some(node)).to_string();
-    let other_def = command_definition(json!({"kind": "tag", "tag": "alpha"})).to_string();
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO executions (execution_id, invoke_kind, request_id, request_digest,
-                caller_principal_id, caller_token_id, tool_id, tool_version, public_name,
-                executor_kind, node_id, state, deadline_at_ms, created_at_ms,
-                result_expires_at_ms, expires_at_ms)
-             SELECT 'exec_active', 'tool_test', 'req_1', 'd', principal_id, token_id, ?1, 1, 't',
-                    'node', ?2, 'running', 1000, 1000, 2000, 2000
-             FROM auth_tokens WHERE label = 'bootstrap'",
-            params![tool.to_string(), node.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_resource_in_use(hub.delete(node).await?);
-
-    // 2. Finish execution; add a disabled current profile edition referencing the node -> DELETE allowed!
-    // First test fail-closed on missing edition (published_version = 99 with no matching edition row).
-    hub.write(move |conn| {
-        conn.execute("UPDATE executions SET state = 'succeeded'", [])?;
-        conn.execute(
-            "INSERT INTO tools (tool_id, slug, kind, created_by, current_version, created_at_ms, updated_at_ms)
-             VALUES (?1, 't', 'command', ?2, 1, 1, 1)",
-            params![tool.to_string(), admin.to_string()],
-        )?;
-        conn.execute(
-            "INSERT INTO tool_revisions (tool_id, version, input_schema_sha256, created_at_ms, definition_json)
-             VALUES (?1, 1, 'x', 1, ?2)",
-            params![tool.to_string(), other_def],
-        )?;
-        conn.execute(
-            "INSERT INTO profiles (profile_id, slug, discovery_mode, published_version, created_at_ms, updated_at_ms)
-             VALUES (?1, 'prof', 'full', 99, 1, 1)",
-            [profile.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_eq!(hub.delete(node).await?.0, StatusCode::INTERNAL_SERVER_ERROR);
-
-    // Now point published_version to a disabled edition referencing `node`: must allow deletion.
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO profile_editions (profile_id, version, discovery_mode, published_by,
-                                           published_at_ms, disabled_at_ms, bindings_json)
-             VALUES (?1, 1, 'full', ?2, 1, 1000, ?3)",
-            params![profile.to_string(), admin.to_string(), binding_json],
-        )?;
-        conn.execute(
-            "UPDATE profiles SET published_version = 1 WHERE profile_id = ?1",
-            [profile.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    assert_eq!(hub.delete(node).await?.0, StatusCode::NO_CONTENT);
+    // A continuation is bound to the manager, but never grants the former token's scope.
+    for path in [first, next.as_str()] {
+        let (status, page) = hub.request(Method::GET, path, &narrow, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_cursor"].is_null());
+    }
+    for node in owned {
+        assert_eq!(hub.read(node, &full).await?.0, StatusCode::OK);
+        assert_eq!(hub.read(node, &narrow).await?.0, StatusCode::FORBIDDEN);
+        assert_eq!(hub.revoke(node, &narrow).await?.0, StatusCode::FORBIDDEN);
+        assert_eq!(hub.revoke(node, &full).await?.0, StatusCode::NO_CONTENT);
+        let path = format!("/v1/nodes/{node}");
+        assert_eq!(
+            hub.request(Method::DELETE, &path, &narrow, None).await?.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            hub.request(Method::DELETE, &path, &full, None).await?.0,
+            StatusCode::NO_CONTENT
+        );
+    }
     hub.shutdown().await;
     Ok(())
-}
-
-fn command_definition(target_selector: Value) -> Value {
-    json!({
-        "spec": {
-            "kind": "command",
-            "program": "/bin/true",
-            "args": [],
-            "cwd": "/tmp",
-            "env": {},
-            "runtime_ms": 1_000,
-            "max_output_bytes": 1_024,
-            "target_selector": target_selector,
-        }
-    })
-}
-
-fn binding(tool_id: ToolId, tool_version: u64, fixed_node_id: Option<NodeId>) -> Value {
-    json!([{
-        "tool_id": tool_id,
-        "tool_version": tool_version,
-        "public_name": "fixed",
-        "fixed_node_id": fixed_node_id,
-    }])
-}
-
-fn assert_resource_in_use((status, problem): (StatusCode, Value)) {
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(problem["code"], error_codes::RESOURCE_IN_USE);
 }

@@ -5,7 +5,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::response::Response;
 use efferian_protocol::{
-    ActorId, Event, ExecutionEventPayload, ExecutionId, ExecutionState, GrantScope, NodeId,
+    API_CONTRACT_VERSION, ActorId, Event, EventCursor, EventStreamFrame, ExecutionEventPayload,
+    ExecutionId, ExecutionState, HEADER_CONTRACT_VERSION, HEADER_HUB_ID, HistoryId, HubId, NodeId,
     PrincipalId, ProfileId, RequestId, TokenId, ToolId,
 };
 use futures_util::FutureExt;
@@ -31,6 +32,8 @@ async fn open_stream(hub: &TestHub, path: &str, token: &str) -> TestResult<Respo
             Request::builder()
                 .uri(path)
                 .header("host", "localhost:8080")
+                .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION.to_string())
+                .header(HEADER_HUB_ID, hub.state.storage.hub_id().to_string())
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())?,
         )
@@ -58,6 +61,7 @@ fn decode_frame(
     };
     let bytes = frame.into_data().map_err(|_| "expected a data frame")?;
     assert!(bytes.ends_with(b"\n"));
+    let _: EventStreamFrame = serde_json::from_slice(&bytes)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
@@ -125,17 +129,49 @@ async fn prune_through(hub: &TestHub, cursor: i64) -> TestResult {
     .await
 }
 
+fn cursor(value: &Value) -> TestResult<EventCursor> {
+    Ok(EventCursor::parse(value.as_str().ok_or("missing cursor")?)?)
+}
+
+async fn assert_resync(
+    hub: &TestHub,
+    token: &str,
+    after: &EventCursor,
+    kinds: &str,
+    oldest: i64,
+    latest: i64,
+) -> TestResult {
+    for path in ["/v1/events", "/v1/events/stream"] {
+        let uri = format!("{path}?after={}{kinds}", after.encode()?);
+        let (status, problem) =
+            timeout(TEST_TIMEOUT, hub.request(Method::GET, &uri, token, None)).await??;
+        assert_eq!(status, StatusCode::GONE, "{path}: {problem}");
+        assert_eq!(problem["code"], "resync_required");
+        assert_eq!(
+            problem["extensions"],
+            json!({"oldest_available_seq": oldest, "latest_seq": latest})
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn json_and_ndjson_keep_a_raw_cursor_over_hidden_events() -> TestResult {
+async fn json_and_ndjson_advance_past_hidden_events() -> TestResult {
     let hub = TestHub::start("event-pages", Config::default(), 10_000).await?;
     let member = create_principal(&hub, "member", json!({"kind": "member"})).await?;
     let (_, token) = mint(&hub, member, None).await?;
     let (status, empty) = hub.request(Method::GET, "/v1/events", &token, None).await?;
     assert_eq!(status, StatusCode::OK);
+    let initial = cursor(&empty["next_cursor"])?;
+    assert_eq!(initial.seq, 0);
+    assert_eq!(initial.subject, member);
+    assert_eq!(initial.history_id, *hub.state.storage.history_id());
+    assert_eq!(initial.hub_id, *hub.state.storage.hub_id());
     assert_eq!(
         empty,
         json!({
-            "items": [], "next_seq": 0, "oldest_available_seq": 1, "latest_seq": 0, "has_more": false
+            "items": [], "next_cursor": initial.encode()?, "head_cursor": initial.encode()?,
+            "access_revision": 1, "oldest_available_seq": 1, "latest_seq": 0, "has_more": false
         })
     );
 
@@ -150,17 +186,26 @@ async fn json_and_ndjson_keep_a_raw_cursor_over_hidden_events() -> TestResult {
         items.iter().map(|event| &event["seq"]).collect::<Vec<_>>(),
         [&json!(1), &json!(3)]
     );
-    assert_eq!(all["next_seq"], 3);
-    let (status, page) = hub
-        .request(Method::GET, "/v1/events?after=1&limit=1", &token, None)
+    assert_eq!(cursor(&all["next_cursor"])?.seq, 3);
+    assert_eq!(all["head_cursor"], all["next_cursor"]);
+    let (_, first) = hub
+        .request(Method::GET, "/v1/events?limit=1", &token, None)
         .await?;
+    let uri = format!(
+        "/v1/events?after={}&limit=1",
+        cursor(&first["next_cursor"])?.encode()?
+    );
+    let (status, page) = hub.request(Method::GET, &uri, &token, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["items"], json!([]));
-    assert_eq!(page["next_seq"], 2);
+    assert_eq!(cursor(&page["next_cursor"])?.seq, 2);
+    assert_eq!(page["head_cursor"], all["head_cursor"]);
     assert_eq!(page["has_more"], true);
-    let (_, final_page) = hub
-        .request(Method::GET, "/v1/events?after=2&limit=1", &token, None)
-        .await?;
+    let uri = format!(
+        "/v1/events?after={}",
+        cursor(&page["next_cursor"])?.encode()?
+    );
+    let (_, final_page) = hub.request(Method::GET, &uri, &token, None).await?;
     assert_eq!(final_page["items"], json!([items[1]]));
     assert_eq!(final_page["has_more"], false);
 
@@ -171,22 +216,56 @@ async fn json_and_ndjson_keep_a_raw_cursor_over_hidden_events() -> TestResult {
     )
     .await?;
     append(&hub, [visible]).await?;
-    assert_eq!(
-        ndjson(&mut body).await?,
-        Some(json!({"type": "event", "event": items[0]}))
-    );
-    assert_eq!(
-        ndjson(&mut body).await?,
-        Some(json!({"type": "event", "event": items[1]}))
-    );
-    assert_eq!(
-        ndjson(&mut body).await?.ok_or("expected event")?["event"]["seq"],
-        4
-    );
+    for event in items {
+        let frame = ndjson(&mut body).await?.ok_or("expected event")?;
+        assert_eq!(&frame["event"], event);
+        let after = cursor(&frame["next_cursor"])?;
+        assert_eq!(after.seq, event["seq"].as_i64().ok_or("missing seq")?);
+        assert_eq!(after.subject, member);
+        assert_ne!(after.scope_digest, initial.scope_digest);
+        let uri = format!(
+            "/v1/events?after={}&kinds=auth.revoked,profile.published,auth.revoked",
+            after.encode()?
+        );
+        let (status, next) = hub.request(Method::GET, &uri, &token, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(next["latest_seq"], 4);
+    }
+    let live = ndjson(&mut body).await?.ok_or("expected event")?;
+    assert_eq!(live["event"]["seq"], 4);
+    assert_eq!(cursor(&live["next_cursor"])?.seq, 4);
     drop(body);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_cursor_scope_mismatch() -> TestResult {
+    let hub = TestHub::start("event-scope", Config::default(), 10_000).await?;
+    let member = create_principal(&hub, "member", json!({"kind": "member"})).await?;
+    let (_, token) = mint(&hub, member, None).await?;
+    let (_, page) = hub
+        .request_admin(Method::GET, "/v1/events?kinds=auth.revoked", None)
+        .await?;
+    let after = cursor(&page["next_cursor"])?;
+    let (_, sibling) = mint(&hub, hub.admin_id, None).await?;
+    let uri = format!("/v1/events?after={}&kinds=auth.revoked", after.encode()?);
+    let (status, same_subject) = hub.request(Method::GET, &uri, &sibling, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same_subject, page);
+    assert_resync(&hub, &hub.admin_token, &after, "", 1, 0).await?;
+    assert_resync(&hub, &token, &after, "&kinds=auth.revoked", 1, 0).await?;
+    let other = EventCursor {
+        hub_id: HubId::new(),
+        ..after
+    };
+    assert_resync(&hub, &hub.admin_token, &other, "&kinds=auth.revoked", 1, 0).await?;
 
     for suffix in [
         "after=-1",
+        "after=0",
+        "after=7",
+        "after=cur2_broken",
         "kinds=",
         "kinds=unknown",
         "kinds=auth.revoked,",
@@ -196,11 +275,7 @@ async fn json_and_ndjson_keep_a_raw_cursor_over_hidden_events() -> TestResult {
             let uri = format!("{path}?{suffix}");
             let (status, problem) =
                 timeout(TEST_TIMEOUT, hub.request(Method::GET, &uri, &token, None)).await??;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{path}?{suffix}: {problem}"
-            );
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {problem}");
             assert_eq!(problem["code"], "invalid_input");
         }
     }
@@ -210,37 +285,148 @@ async fn json_and_ndjson_keep_a_raw_cursor_over_hidden_events() -> TestResult {
             .await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+    hub.shutdown().await;
+    Ok(())
+}
 
-    prune_through(&hub, 2).await?;
-    for after in [1, 5] {
-        for path in ["/v1/events", "/v1/events/stream"] {
-            let uri = format!("{path}?after={after}");
-            let (status, problem) =
-                timeout(TEST_TIMEOUT, hub.request(Method::GET, &uri, &token, None)).await??;
-            assert_eq!(status, StatusCode::GONE);
-            assert_eq!(problem["code"], "resync_required");
-            assert_eq!(
-                problem["extensions"],
-                json!({"oldest_available_seq": 3, "latest_seq": 4})
-            );
-        }
+#[tokio::test]
+async fn history_only_control_and_floor() -> TestResult {
+    let hub = TestHub::start("event-history", Config::default(), 10_000).await?;
+    let token = &hub.admin_token;
+    append(
+        &hub,
+        std::iter::repeat_n(Event::PrincipalRevoked(hub.admin_id), 9),
+    )
+    .await?;
+    let (_, first) = hub
+        .request_admin(Method::GET, "/v1/events?limit=7", None)
+        .await?;
+    let position = cursor(&first["next_cursor"])?;
+    let history = position.history_id;
+    assert_eq!(position.seq, 7);
+    assert_eq!(cursor(&first["head_cursor"])?.seq, 9);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["access_revision"], 0);
+    // Keep Hub, caller, filter and sequence identical, changing only history.
+    let old_history = HistoryId::new();
+    let stale = EventCursor {
+        history_id: old_history,
+        ..position.clone()
+    };
+    assert_resync(&hub, token, &stale, "", 1, 9).await?;
+    let uri = format!("/v1/events?after={}", position.encode()?);
+    let (_, tail) = hub.request_admin(Method::GET, &uri, None).await?;
+    assert_eq!(tail["items"][0]["seq"], 8);
+    assert_eq!(tail["items"][1]["seq"], 9);
+    assert_eq!(tail["items"][1]["history_id"], history.to_string());
+    assert_eq!(tail["next_cursor"], first["head_cursor"]);
+    let uri = format!("/v1/events/stream?after={}", position.encode()?);
+    let mut body = stream(&hub, &uri, token).await?;
+    for seq in [8, 9] {
+        let frame = ndjson(&mut body).await?.ok_or("missing tail event")?;
+        assert_eq!(frame["event"]["seq"], seq);
+        assert_eq!(cursor(&frame["next_cursor"])?.seq, seq);
     }
-    for after in [0, 2, 4] {
-        let (status, page) = hub
-            .request(
-                Method::GET,
-                &format!("/v1/events?after={after}"),
-                &token,
-                None,
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(page["next_seq"], 4);
-        assert_eq!(
-            page["items"].as_array().ok_or("missing items")?.len(),
-            if after == 4 { 0 } else { 2 }
-        );
+    drop(body);
+
+    hub.write(move |conn| {
+        conn.execute("UPDATE hub_meta SET history_floor_seq = 4 WHERE id = 1", [])?;
+        // A foreign row in the selected range must not appear in either feed.
+        conn.execute(
+            "UPDATE events SET history_id = ?1 WHERE seq = 5",
+            [old_history.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    for seq in [0, 3, 10] {
+        let cursor = EventCursor {
+            seq,
+            ..position.clone()
+        };
+        assert_resync(&hub, token, &cursor, "", 5, 9).await?;
     }
+    let floor = EventCursor {
+        seq: 4,
+        ..position.clone()
+    };
+    let (_, from_start) = hub.request_admin(Method::GET, "/v1/events", None).await?;
+    let (_, at_floor) = hub
+        .request_admin(
+            Method::GET,
+            &format!("/v1/events?after={}", floor.encode()?),
+            None,
+        )
+        .await?;
+    assert_eq!(from_start, at_floor);
+    assert_eq!(from_start["items"][0]["seq"], 6);
+    let mut body = stream(&hub, "/v1/events/stream", token).await?;
+    assert_eq!(
+        ndjson(&mut body).await?.ok_or("missing first")?["event"]["seq"],
+        6
+    );
+    drop(body);
+    prune_through(&hub, 7).await?;
+    assert_resync(&hub, token, &floor, "", 8, 9).await?;
+    let (_, from_prune) = hub.request_admin(Method::GET, "/v1/events", None).await?;
+    assert_eq!(from_prune["items"], tail["items"]);
+    assert_eq!(from_prune["oldest_available_seq"], 8);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_broadcast_cannot_advance_a_stream_and_duplicates_are_skipped() -> TestResult {
+    use crate::vault::auth::{ParsedBearer, authenticate_api};
+
+    let hub = TestHub::start("event-foreign", Config::default(), 10_000).await?;
+    let request = Request::builder()
+        .header("authorization", format!("Bearer {}", hub.admin_token))
+        .body(())?;
+    let bearer = ParsedBearer::from_headers(request.headers())?;
+    let vault = Arc::clone(&hub.state.vault);
+    let auth = hub
+        .state
+        .storage
+        .read_auth_snapshot(move |conn| authenticate_api(&vault, conn, bearer, 10_000))
+        .await?;
+    let reader = super::EventReader::new(&hub.state, auth.credential, None, true)?;
+    let mut published = hub.state.storage.subscribe_events()?;
+    let (sender, events) = tokio::sync::broadcast::channel(8);
+    let initial = reader.first_page(None, 500).await?;
+    let mut body = super::stream::body(
+        reader,
+        hub.state.shutdown_receiver(),
+        hub.state.storage.subscribe_revocations()?,
+        events,
+        initial,
+    );
+    append(
+        &hub,
+        [
+            Event::PrincipalRevoked(hub.admin_id),
+            Event::ProfilePublished(ProfileId::new()),
+        ],
+    )
+    .await?;
+    let first = published.recv().await?;
+    let second = published.recv().await?;
+    let mut foreign = (*first).clone();
+    foreign.envelope.history_id = HistoryId::new();
+    foreign.envelope.seq = 20;
+    sender.send(Arc::new(foreign))?;
+    sender.send(Arc::clone(&first))?;
+    sender.send(first)?;
+    sender.send(second)?;
+    drop(sender);
+    for seq in [1, 2] {
+        let frame = ndjson(&mut body).await?.ok_or("missing event")?;
+        assert_eq!(frame["event"]["seq"], seq);
+        let cursor = cursor(&frame["next_cursor"])?;
+        assert_eq!(cursor.history_id, *hub.state.storage.history_id());
+        assert_eq!(cursor.seq, seq);
+    }
+    assert_eq!(ndjson(&mut body).await?, None);
     hub.shutdown().await;
     Ok(())
 }
@@ -282,74 +468,73 @@ async fn broadcast_lag_catches_up_or_resyncs_even_from_zero() -> TestResult {
 }
 
 #[tokio::test]
-async fn lag_recovery_intersects_opening_grants_and_current_durable_permissions() -> TestResult {
-    let hub = TestHub::start("event-lag-auth", Config::default(), 10_000).await?;
-    let member = create_principal(&hub, "member", json!({"kind": "member"})).await?;
-    let (_, token) = mint(&hub, member, None).await?;
-    let (revoked_id, revoked_token) = mint(&hub, member, None).await?;
-    let original = ProfileId::new();
-    let gained = ProfileId::new();
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO profiles (profile_id, slug, discovery_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'original', 'full', 10000, 10000), (?2, 'gained', 'full', 10000, 10000)",
-            params![original.to_string(), gained.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    let grant = |profile| {
-        hub.request_admin(
-            Method::PUT,
-            "/v1/grants",
-            Some(json!({
-                "principal_id": member,
-                "scope": GrantScope::Profile(profile),
-                "capability": "discover"
-            })),
+async fn revocation_before_broadcast_and_buffered_send() -> TestResult {
+    for mode in ["buffered", "live", "lagged"] {
+        let hub = TestHub::start("event-refresh", Config::default(), 10_000).await?;
+        let (first, reduced) = mint(&hub, hub.admin_id, None).await?;
+        let (second, expanded) = mint(&hub, hub.admin_id, None).await?;
+        let (third, revoked) = mint(&hub, hub.admin_id, None).await?;
+        hub.write(move |conn| {
+            conn.execute(
+                "UPDATE auth_tokens SET limits_json = '[]' WHERE token_id = ?1",
+                [second.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let hidden = Event::ProfilePublished(ProfileId::new());
+        if mode == "buffered" {
+            append(&hub, [hidden.clone()]).await?;
+        }
+        let mut restricted = stream(&hub, "/v1/events/stream", &reduced).await?;
+        let mut widened = stream(&hub, "/v1/events/stream", &expanded).await?;
+        let mut closed = stream(&hub, "/v1/events/stream", &revoked).await?;
+
+        // Model the interval between COMMIT and notification. No access_revision
+        // change, no signal, and no lag unless deliberately induced below.
+        hub.write(move |conn| {
+            conn.execute(
+                "UPDATE auth_tokens SET limits_json = '[]' WHERE token_id = ?1",
+                [first.to_string()],
+            )?;
+            conn.execute(
+                "UPDATE auth_tokens SET limits_json = NULL WHERE token_id = ?1",
+                [second.to_string()],
+            )?;
+            conn.execute(
+                "UPDATE auth_tokens SET revoked_at_ms = 10000 WHERE token_id = ?1",
+                [third.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let count = if mode == "lagged" { 1_025 } else { 1 };
+        append(
+            &hub,
+            std::iter::repeat_n(hidden, count).chain([Event::PrincipalRevoked(hub.admin_id)]),
         )
-    };
-    let (status, response) = grant(original).await?;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    let mut active = stream(&hub, "/v1/events/stream", &token).await?;
-    let mut revoked = stream(&hub, "/v1/events/stream", &revoked_token).await?;
+        .await?;
 
-    // Model the window after COMMIT and before RevocationWatch publishes.
-    hub.write(move |conn| {
-        conn.execute(
-            "DELETE FROM grants WHERE principal_id = ?1 AND scope_kind = 'profile' AND scope_id = ?2",
-            params![member.to_string(), original.to_string()],
-        )?;
-        conn.execute(
-            "UPDATE auth_tokens SET revoked_at_ms = 10000 WHERE token_id = ?1",
-            [revoked_id.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    let (status, response) = grant(gained).await?;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    let hidden = Event::PrincipalRevoked(hub.admin_id);
-    append(
-        &hub,
-        std::iter::repeat_n(hidden, 1_025).chain([
-            Event::ProfilePublished(original),
-            Event::ProfilePublished(gained),
-            Event::PrincipalRevoked(member),
-        ]),
-    )
-    .await?;
-
-    // The original grant was revoked and the newly granted profile is outside the opening scope.
-    let frame = ndjson(&mut active)
-        .await?
-        .ok_or("expected the caller's event")?;
-    assert_eq!(frame["event"]["kind"], "auth.revoked");
-    assert_eq!(frame["event"]["aggregate_id"], member.to_string());
-    assert_eq!(frame["event"]["seq"], 1_028);
-    assert_eq!(ndjson(&mut revoked).await?, None);
-    drop(active);
-    hub.shutdown().await;
+        // A newly gained right cannot widen an open stream. A lost right
+        // cannot survive in a buffered page, a live event or a lag catch-up.
+        for body in [&mut restricted, &mut widened] {
+            let frame = ndjson(body).await?.ok_or("missing permitted event")?;
+            assert_eq!(frame["event"]["kind"], "auth.revoked", "{mode}");
+            assert_eq!(
+                frame["event"]["seq"],
+                count + 1 + usize::from(mode == "buffered")
+            );
+        }
+        assert_eq!(ndjson(&mut closed).await?, None, "{mode}");
+        let (_, new_page) = hub
+            .request(Method::GET, "/v1/events", &expanded, None)
+            .await?;
+        assert_eq!(new_page["items"][0]["kind"], "profile.published");
+        assert_eq!(new_page["access_revision"], 0);
+        drop(restricted);
+        drop(widened);
+        hub.shutdown().await;
+    }
     Ok(())
 }
 
@@ -387,11 +572,103 @@ async fn a_prune_between_initial_catch_up_pages_emits_one_resync() -> TestResult
 }
 
 #[tokio::test]
-async fn live_frames_do_not_use_the_read_pool() -> TestResult {
-    let hub = TestHub::start("event-live-readers", Config::default(), 10_000).await?;
-    let mut body = stream(&hub, "/v1/events/stream", &hub.admin_token).await?;
+async fn live_frame_waits_for_refresh() -> TestResult {
+    for revoke in [false, true] {
+        let hub = TestHub::start("event-live-readers", Config::default(), 10_000).await?;
+        let (id, token) = mint(&hub, hub.admin_id, None).await?;
+        let (sibling, _) = mint(&hub, hub.admin_id, None).await?;
+        let mut body = stream(&hub, "/v1/events/stream", &token).await?;
 
-    // Occupy the six general reader slots while a live frame is emitted.
+        // All six general readers must remain available while the stream is idle.
+        let release = Arc::new(Semaphore::new(0));
+        let (ready, mut waiting) = tokio::sync::mpsc::channel(6);
+        let mut blockers = Vec::new();
+        for _ in 0..6 {
+            let storage = hub.state.storage.clone();
+            let release = Arc::clone(&release);
+            let ready = ready.clone();
+            let rt = tokio::runtime::Handle::current();
+            blockers.push(tokio::spawn(async move {
+                storage
+                    .read_snapshot::<_, StorageError>(move |_| {
+                        let _ = ready.blocking_send(());
+                        rt.block_on(release.acquire())
+                            .map_err(|_| StorageError::ShuttingDown)?
+                            .forget();
+                        Ok(())
+                    })
+                    .await
+            }));
+        }
+        let result: TestResult = async {
+            for _ in 0..6 {
+                timeout(TEST_TIMEOUT, waiting.recv())
+                    .await?
+                    .ok_or("missing reader barrier")?;
+            }
+            append(&hub, [Event::ProfilePublished(ProfileId::new())]).await?;
+            // Poll once, without waiting on a timeout or releasing a reader.
+            if body.frame().now_or_never().is_some() {
+                return Err("live frame bypassed a saturated refresh lane".into());
+            }
+            // The control lane is independent of the saturated general lane.
+            let to_revoke = if revoke { id } else { sibling };
+            let (status, _) = timeout(
+                TEST_TIMEOUT,
+                hub.request_admin(
+                    Method::POST,
+                    &format!("/v1/tokens/{to_revoke}/revoke"),
+                    None,
+                ),
+            )
+            .await??;
+            if status != StatusCode::NO_CONTENT {
+                return Err("control lane did not revoke the token".into());
+            }
+            if revoke {
+                if ndjson(&mut body).await?.is_some() {
+                    return Err("revocation did not stop the pending read".into());
+                }
+            } else {
+                if body.frame().now_or_never().is_some() {
+                    return Err("unrelated revocation interrupted the pending read".into());
+                }
+                pause();
+                advance(Duration::from_secs(16)).await;
+                tokio::time::resume();
+                if ndjson(&mut body).await? != Some(json!({"type": "ping"})) {
+                    return Err("expected only a ping while waiting for refresh".into());
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // Never fail the test before releasing all blocked worker threads.
+        release.add_permits(6);
+        for blocker in blockers {
+            blocker.await??;
+        }
+        result?;
+        if !revoke {
+            let frame = ndjson(&mut body).await?.ok_or("missing first event")?;
+            assert_eq!(frame["event"]["seq"], 1);
+            let frame = ndjson(&mut body).await?.ok_or("missing second event")?;
+            assert_eq!(frame["event"]["seq"], 2);
+            assert_eq!(frame["event"]["aggregate_id"], sibling.to_string());
+        }
+        drop(body);
+        hub.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ping_releases_stream_catchup_and_general_permits_during_backpressure() -> TestResult {
+    let hub = TestHub::start("event-ping-permits", Config::default(), 10_000).await?;
+    let (_, token) = mint(&hub, hub.admin_id, None).await?;
+    let mut first = stream(&hub, "/v1/events/stream", &token).await?;
+    let mut second = stream(&hub, "/v1/events/stream", &token).await?;
+
     let release = Arc::new(Semaphore::new(0));
     let (ready, mut waiting) = tokio::sync::mpsc::channel(6);
     let mut blockers = Vec::new();
@@ -412,22 +689,54 @@ async fn live_frames_do_not_use_the_read_pool() -> TestResult {
                 .await
         }));
     }
-    let live = async {
+    let result: TestResult = async {
         for _ in 0..6 {
             timeout(TEST_TIMEOUT, waiting.recv())
                 .await?
                 .ok_or("missing reader barrier")?;
         }
         append(&hub, [Event::ProfilePublished(ProfileId::new())]).await?;
-        ndjson(&mut body).await
+        // Both streams enter read_stream_snapshot and wait on the saturated RO lane.
+        if first.frame().now_or_never().is_some() || second.frame().now_or_never().is_some() {
+            return Err("stream bypassed saturated RO pool".into());
+        }
+        // Trigger Ping on both streams and then stop polling them (simulating
+        // two slow TCP clients stalled after receiving the Ping frame).
+        pause();
+        advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        if ndjson(&mut first).await? != Some(json!({"type": "ping"})) {
+            return Err("first stream did not emit ping".into());
+        }
+        if ndjson(&mut second).await? != Some(json!({"type": "ping"})) {
+            return Err("second stream did not emit ping".into());
+        }
+        Ok(())
     }
     .await;
     release.add_permits(6);
     for blocker in blockers {
         blocker.await??;
     }
-    assert_eq!(live?.ok_or("expected live frame")?["event"]["seq"], 1);
-    drop(body);
+    result?;
+
+    // Neither paused stream may hold a stream_catchup or general permit.
+    // A third stream must open and read immediately while first/second stay unpolled.
+    let mut third = timeout(TEST_TIMEOUT, stream(&hub, "/v1/events/stream", &token)).await??;
+    let frame = timeout(TEST_TIMEOUT, ndjson(&mut third))
+        .await??
+        .ok_or("third stream missed initial event")?;
+    assert_eq!(frame["event"]["seq"], 1);
+    drop(third);
+
+    // Once the slow clients resume reading, they still receive event 1 without loss or duplication.
+    for (name, body) in [("first", &mut first), ("second", &mut second)] {
+        let frame = timeout(TEST_TIMEOUT, ndjson(body))
+            .await??
+            .ok_or(format!("{name} stream missed pending event after ping"))?;
+        assert_eq!(frame["event"]["seq"], 1);
+    }
+    drop((first, second));
     hub.shutdown().await;
     Ok(())
 }
@@ -501,10 +810,7 @@ async fn scoped_revocation_targets_only_the_matching_token_and_lag_ends_a_stream
     );
 
     let profile_id = ProfileId::new();
-    let reason = RevocationReason::EditionDisabled {
-        profile_id,
-        version: 1,
-    };
+    let reason = RevocationReason::TokenRevoked(TokenId::new_user_or_agent());
     let send = |count: usize| {
         hub.state.storage.execute_work(0, move |tx| {
             for _ in 0..count {
@@ -522,7 +828,7 @@ async fn scoped_revocation_targets_only_the_matching_token_and_lag_ends_a_stream
     assert_eq!(
         ndjson(&mut active)
             .await?
-            .ok_or("edition signal closed the stream")?["event"]["seq"],
+            .ok_or("unrelated token signal closed the stream")?["event"]["seq"],
         3
     );
 
@@ -534,7 +840,7 @@ async fn scoped_revocation_targets_only_the_matching_token_and_lag_ends_a_stream
 }
 
 #[tokio::test]
-async fn observers_receive_execution_events_only_with_current_grants() -> TestResult {
+async fn execution_events_capture_current_revision_and_reject_mismatched_facts() -> TestResult {
     let hub = TestHub::start("event-observer", Config::default(), 10_000).await?;
     let observer = create_principal(
         &hub,
@@ -543,97 +849,95 @@ async fn observers_receive_execution_events_only_with_current_grants() -> TestRe
     )
     .await?;
     let (_, token) = mint(&hub, observer, None).await?;
-    let profile = ProfileId::new();
-    let execution = ExecutionId::new();
-    let node = NodeId::new();
-    let tool = ToolId::new();
+    let execution_id = ExecutionId::new();
+    let node_id = NodeId::new();
+    let tool_id = ToolId::new();
     let admin = hub.admin_id;
+    let history = *hub.state.storage.history_id();
     hub.write(move |conn| {
         conn.execute(
-            "INSERT INTO profiles (profile_id, slug, discovery_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'test-profile', 'full', 10000, 10000)",
-            [profile.to_string()],
+            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, created_at_ms, updated_at_ms)
+             VALUES (?1, 'probe', ?2, 'fixture', 10000, 10000)",
+            params![node_id.to_string(), history.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'probe', 'command', ?2, 1, 10000, 10000)",
+            params![tool_id.to_string(), admin.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tool_revisions (
+                tool_id, version, definition_digest, input_schema_sha256, created_at_ms,
+                stage_expires_at_ms, definition_json
+             ) VALUES (?1, 1, ?2, ?2, 10000, 1000000, '{}')",
+            params![tool_id.to_string(), "0".repeat(64)],
         )?;
         conn.execute(
             "INSERT INTO executions (
-                execution_id, invoke_kind, request_id, request_digest, caller_principal_id,
-                caller_token_id, profile_id, profile_version, tool_id, tool_version, public_name,
+                execution_id, invoke_kind, origin_history_id, request_id, request_digest,
+                caller_principal_id, caller_token_id, revision, tool_id, tool_version, public_name,
                 executor_kind, node_id, node_session_epoch, state, deadline_at_ms, created_at_ms,
                 result_expires_at_ms, expires_at_ms
-             ) VALUES (?1, 'profile', ?2, ?3, ?4, ?5, ?6, 1, ?7, 1, 'probe', 'node', ?8, 1,
+             ) VALUES (?1, 'tool_test', ?2, ?3, ?4, ?5, ?6, 2, ?7, 1, 'probe', 'node', ?8, 1,
                        'running', 1000000, 10000, 1000000, 1000000)",
             params![
-                execution.to_string(),
+                execution_id.to_string(),
+                history.to_string(),
                 RequestId::new().to_string(),
                 "0".repeat(64),
                 admin.to_string(),
                 TokenId::new_user_or_agent().to_string(),
-                profile.to_string(),
-                tool.to_string(),
-                node.to_string()
+                tool_id.to_string(),
+                node_id.to_string()
             ],
         )?;
         Ok(())
-    })
-    .await?;
-    let (status, response) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/grants",
-            Some(json!({
-                "principal_id": observer,
-                "scope": GrantScope::Profile(profile),
-                "capability": "discover"
-            })),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    let event = Event::ExecutionStarted(ExecutionEventPayload {
-        execution_id: execution,
+    }).await?;
+    let payload = ExecutionEventPayload {
+        execution_id,
+        origin_history_id: history,
         state: ExecutionState::Running,
-        profile_id: Some(profile),
-        tool_id: tool,
+        profile_id: None,
+        edition_id: None,
+        tool_id,
         public_name: "probe".to_owned(),
-        node_id: Some(node),
+        node_id: Some(node_id),
+        upstream_id: None,
         exit_code: None,
         error_code: None,
         duration_ms: None,
-    });
-    append(&hub, [event.clone()]).await?;
-    let (_, visible) = hub.request(Method::GET, "/v1/events", &token, None).await?;
-    assert_eq!(visible["items"][0]["aggregate_id"], execution.to_string());
-    assert!(visible["items"][0]["payload"].get("arguments").is_none());
-    assert!(
-        visible["items"][0]["payload"]
-            .get("error_message")
-            .is_none()
-    );
-    assert_eq!(
-        hub.request(
-            Method::GET,
-            &format!("/v1/executions/{execution}"),
-            &token,
-            None
-        )
-        .await?
-        .0,
-        StatusCode::NOT_FOUND
-    );
-    let mut body = stream(&hub, "/v1/events/stream", &token).await?;
-    let (status, response) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/principals/observer",
-            Some(json!({"kind": "service", "observe_executions": false})),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    append(&hub, [event]).await?;
-    assert_eq!(ndjson(&mut body).await?, None);
-    let (status, page) = hub.request(Method::GET, "/v1/events", &token, None).await?;
-    assert_eq!(status, StatusCode::OK);
+    };
+    for mismatch in [
+        ExecutionEventPayload {
+            origin_history_id: HistoryId::new(),
+            ..payload.clone()
+        },
+        ExecutionEventPayload {
+            node_id: Some(NodeId::new()),
+            ..payload.clone()
+        },
+        ExecutionEventPayload {
+            tool_id: ToolId::new(),
+            ..payload.clone()
+        },
+    ] {
+        assert!(
+            append(&hub, [Event::ExecutionStarted(mismatch)])
+                .await
+                .is_err()
+        );
+    }
+    append(&hub, [Event::ExecutionStarted(payload.clone())]).await?;
+    let (_, visible) = hub.request_admin(Method::GET, "/v1/events", None).await?;
+    assert_eq!(visible["latest_seq"], 1);
+    let first = &visible["items"][0];
+    assert_eq!(first["aggregate_id"], execution_id.to_string());
+    assert_eq!(first["revision"], 2);
+    assert_eq!(first["history_id"], history.to_string());
+    assert_eq!(first["payload"], json!(payload));
+    let (_, page) = hub.request(Method::GET, "/v1/events", &token, None).await?;
     assert_eq!(page["items"], json!([]));
-    assert_eq!(page["next_seq"], 2);
+    assert_eq!(cursor(&page["next_cursor"])?.seq, 1);
     hub.shutdown().await;
     Ok(())
 }
@@ -646,18 +950,32 @@ async fn node_events_use_the_manager_recorded_when_they_were_written() -> TestRe
     let new = create_principal(&hub, "new-manager", orchestrator_body).await?;
     let (_, old_token) = mint(&hub, old, None).await?;
     let (_, new_token) = mint(&hub, new, None).await?;
+    let (status, limited) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"principal_id": old, "label": "no-targets", "limits": []})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let limited_token = limited["token"].as_str().ok_or("missing token")?;
     let node = NodeId::new();
     hub.write(move |conn| {
         conn.execute(
             "INSERT INTO nodes (
-                node_id, name, credential_hmac, managed_by_principal_id, created_at_ms, updated_at_ms
-             ) VALUES (?1, 'probe', 'fixture', ?2, 10000, 10000)",
+                node_id, name, credential_hmac, history_id, managed_by_principal_id, created_at_ms, updated_at_ms
+             ) SELECT ?1, 'probe', 'fixture', history_id, ?2, 10000, 10000 FROM hub_meta",
             params![node.to_string(), old.to_string()],
         )?;
         Ok(())
-    })
+    }).await?;
+    let mut live = stream(&hub, "/v1/events/stream", &old_token).await?;
+    let mut denied = stream(&hub, "/v1/events/stream", limited_token).await?;
+    append(
+        &hub,
+        [Event::NodeConnected(node), Event::NodeDisconnected(node)],
+    )
     .await?;
-    append(&hub, [Event::NodeConnected(node)]).await?;
     hub.write(move |conn| {
         conn.execute(
             "UPDATE nodes SET managed_by_principal_id = ?2 WHERE node_id = ?1",
@@ -666,32 +984,38 @@ async fn node_events_use_the_manager_recorded_when_they_were_written() -> TestRe
         Ok(())
     })
     .await?;
+    append(&hub, [Event::PrincipalRevoked(old)]).await?;
+
     let (_, old_events) = hub
-        .request(
-            Method::GET,
-            "/v1/events?kinds=node.connected",
-            &old_token,
-            None,
-        )
-        .await?;
-    let (_, new_events) = hub
-        .request(
-            Method::GET,
-            "/v1/events?kinds=node.connected",
-            &new_token,
-            None,
-        )
+        .request(Method::GET, "/v1/events", &old_token, None)
         .await?;
     assert_eq!(old_events["items"][0]["aggregate_id"], node.to_string());
     assert_eq!(old_events["items"][0]["payload"], json!({}));
+    for kind in ["node.connected", "node.disconnected", "auth.revoked"] {
+        let frame = ndjson(&mut live).await?.ok_or("missing manager event")?;
+        assert_eq!(frame["event"]["kind"], kind);
+    }
+    let (_, new_events) = hub
+        .request(Method::GET, "/v1/events", &new_token, None)
+        .await?;
     assert_eq!(new_events["items"], json!([]));
-    assert_eq!(new_events["next_seq"], 1);
+    assert_eq!(cursor(&new_events["next_cursor"])?.seq, 3);
+
+    let (_, limited_events) = hub
+        .request(Method::GET, "/v1/events", limited_token, None)
+        .await?;
+    assert_eq!(limited_events["items"], json!([old_events["items"][2]]));
+    let frame = ndjson(&mut denied).await?.ok_or("missing revocation")?;
+    assert_eq!(frame["event"]["kind"], "auth.revoked");
+    assert_eq!(cursor(&frame["next_cursor"])?.seq, 3);
+    drop(live);
+    drop(denied);
     hub.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn revoked_profile_permissions_close_an_owned_agent_stream() -> TestResult {
+async fn disabling_owner_closes_an_owned_agent_stream() -> TestResult {
     let hub = TestHub::start("event-agent-cascade", Config::default(), 10_000).await?;
     let owner = create_principal(&hub, "owner", json!({"kind": "member"})).await?;
     let agent = create_principal(
@@ -701,44 +1025,13 @@ async fn revoked_profile_permissions_close_an_owned_agent_stream() -> TestResult
     )
     .await?;
     let (_, agent_token) = mint(&hub, agent, None).await?;
-    let profile = ProfileId::new();
-    hub.write(move |conn| {
-        conn.execute(
-            "INSERT INTO profiles (profile_id, slug, discovery_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'test-profile', 'full', 10000, 10000)",
-            [profile.to_string()],
-        )?;
-        Ok(())
-    })
-    .await?;
-    let grant = || {
-        hub.request_admin(
-            Method::PUT,
-            "/v1/grants",
-            Some(json!({
-                "principal_id": owner,
-                "scope": GrantScope::Profile(profile),
-                "capability": "discover"
-            })),
+    let mut body = stream(&hub, "/v1/events/stream", &agent_token).await?;
+    let (status, result) = hub
+        .request_admin(
+            Method::POST,
+            &format!("/v1/principals/{owner}/disable"),
+            None,
         )
-    };
-    let (status, result) = grant().await?;
-    assert_eq!(status, StatusCode::CREATED, "{result}");
-    let grant_id = result["grant"]["grant_id"]
-        .as_str()
-        .ok_or("missing grant ID")?;
-    let mut body = stream(&hub, "/v1/events/stream", &agent_token).await?;
-    let (status, result) = hub
-        .request_admin(Method::DELETE, &format!("/v1/grants/{grant_id}"), None)
-        .await?;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
-    assert_eq!(ndjson(&mut body).await?, None);
-
-    let (status, result) = grant().await?;
-    assert_eq!(status, StatusCode::CREATED, "{result}");
-    let mut body = stream(&hub, "/v1/events/stream", &agent_token).await?;
-    let (status, result) = hub
-        .request_admin(Method::DELETE, "/v1/profiles/test-profile", None)
         .await?;
     assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
     assert_eq!(ndjson(&mut body).await?, None);
@@ -751,7 +1044,7 @@ async fn shutdown_closes_before_buffered_frames_are_sent() -> TestResult {
     let hub = TestHub::start("event-shutdown", Config::default(), 10_000).await?;
     append(&hub, [Event::ProfilePublished(ProfileId::new())]).await?;
     let mut body = stream(&hub, "/v1/events/stream", &hub.admin_token).await?;
-    hub.state.execution.stop();
+    hub.state.stop();
     assert_eq!(ndjson(&mut body).await?, None);
     hub.shutdown().await;
     Ok(())

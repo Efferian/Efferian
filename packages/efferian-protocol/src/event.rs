@@ -3,8 +3,8 @@ use crate::wire::strict_enum;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
-    ActorId, AggregateId, AggregateType, EventId, ExecutionId, ExecutionState, HubId, NodeId,
-    PrincipalId, ProfileId, TokenId, ToolId,
+    ActorId, AggregateId, AggregateType, EditionId, EventId, ExecutionId, ExecutionState,
+    HistoryId, HubId, NodeId, PrincipalId, ProfileId, TokenId, ToolId, UpstreamId,
     wire::{deserialize_object, strict_struct},
 };
 
@@ -42,13 +42,18 @@ strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ExecutionEventPayload {
         pub execution_id: ExecutionId,
+        pub origin_history_id: HistoryId,
         pub state: ExecutionState,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         pub profile_id: Option<ProfileId> => (required = true),
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub edition_id: Option<EditionId>,
         pub tool_id: ToolId,
         pub public_name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub node_id: Option<NodeId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub upstream_id: Option<UpstreamId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub exit_code: Option<i32>,
         #[serde(default, deserialize_with = "crate::result::deserialize_error_code", skip_serializing_if = "Option::is_none")]
@@ -108,6 +113,8 @@ pub struct EventEnvelope {
     pub seq: i64,
     pub event_id: EventId,
     pub source_id: HubId,
+    pub history_id: HistoryId,
+    pub revision: Option<u64>,
     pub actor_id: ActorId,
     pub created_at_ms: i64,
     pub event: Event,
@@ -125,6 +132,9 @@ struct WireEvent<T> {
     event_id: EventId,
     source_kind: SourceKind,
     source_id: HubId,
+    history_id: HistoryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
     kind: EventKind,
     aggregate_type: AggregateType,
     aggregate_id: AggregateId,
@@ -153,6 +163,8 @@ impl EventEnvelope {
             event_id: self.event_id,
             source_kind: SourceKind::Hub,
             source_id: self.source_id,
+            history_id: self.history_id,
+            revision: self.revision,
             kind: self.kind(),
             aggregate_type: aggregate_id.aggregate_type(),
             aggregate_id,
@@ -224,6 +236,8 @@ impl<'de> Deserialize<'de> for EventEnvelope {
             seq: wire.seq,
             event_id: wire.event_id,
             source_id: wire.source_id,
+            history_id: wire.history_id,
+            revision: wire.revision,
             actor_id: wire.actor_id,
             created_at_ms: wire.created_at_ms,
             event,
@@ -240,6 +254,7 @@ strict_enum! {
     pub enum EventStreamFrame {
         Event {
             event: EventEnvelope,
+            next_cursor: String => (pattern = "^cur2_[A-Za-z0-9_-]{1,507}$", max_length = 512),
         },
         Ping {},
         ResyncRequired {
@@ -277,6 +292,9 @@ mod openapi {
             .required("source_kind")
             .property("source_id", HubId::schema())
             .required("source_id")
+            .property("history_id", HistoryId::schema())
+            .required("history_id")
+            .property("revision", Option::<u64>::schema())
             .property("kind", string_tag(kind.as_str()))
             .required("kind")
             .property("aggregate_type", string_tag(aggregate_type))

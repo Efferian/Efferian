@@ -115,6 +115,7 @@ impl StreamableHttpClient for RecordingClient {
 async fn sdk_forwards_all_post_limits_and_decodes_reqwest_sse() -> AdapterResult<()> {
     let client = RecordingClient::default();
     let config = StreamableHttpClientTransportConfig::with_uri("https://example.invalid/mcp")
+        .reinit_on_expired_session(false)
         .max_sse_event_size(1024)
         .max_json_response_size(2048)
         .max_error_response_size(128);

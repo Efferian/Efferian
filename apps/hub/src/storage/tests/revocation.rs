@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use efferian_protocol::{EnrollmentId, GrantId, error_codes, validate_terminal_summary};
+use efferian_protocol::{
+    EnrollmentId, ExecuteAckPayload, GrantId, error_codes, validate_terminal_summary,
+};
 
 use super::super::{actor::PriorityKind, lifecycle::open_reader};
 use super::*;
@@ -11,9 +13,8 @@ pub(super) fn seed_admin_grant(
 ) -> rusqlite::Result<GrantId> {
     let grant = GrantId::new();
     conn.execute(
-        "INSERT INTO grants(grant_id, principal_id, scope_kind, scope_id, capability,
-                            created_by, created_at_ms)
-         VALUES (?1, ?2, 'global', '', 'admin', ?2, 0)",
+        "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+         VALUES (?1, ?2, 'admin', ?2, 0)",
         params![grant.to_string(), principal.to_string()],
     )?;
     Ok(grant)
@@ -39,8 +40,8 @@ fn seed_invite(
     conn.execute(
         "INSERT INTO node_enrollments(enrollment_id, verifier_hmac, target_node_name, target_node_id,
                                      created_by, managed_by_principal_id, expires_at_ms, consumed_at_ms,
-                                     created_at_ms)
-         VALUES (?1, ?1, ?2, ?3, ?4, ?5, 99999, ?6, 0)",
+                                     created_at_ms, history_id)
+         VALUES (?1, ?1, ?2, ?3, ?4, ?5, 99999, ?6, 0, (SELECT history_id FROM hub_meta))",
         params![
             enrollment.to_string(),
             name,
@@ -70,12 +71,26 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
     let actor = ActorId::Principal(admin);
 
     f.set_wall_ms(10);
-    let accepted = handle.invoke(f.request(RequestId::new())).await?;
+    let request_id = RequestId::new();
+    let accepted = handle.invoke(f.request(request_id)).await?;
     let running = handle.invoke(f.request(RequestId::new())).await?;
     let accepted_id = accepted.execution_id;
     let running_id = running.execution_id;
     let mut accepted_waiter = accepted.waiter.ok_or("missing accepted waiter")?;
     let running_waiter = running.waiter.ok_or("missing running waiter")?;
+    f.set_wall_ms(111);
+    assert!(
+        handle
+            .apply_execute_ack(
+                node,
+                1,
+                ExecuteAckPayload {
+                    execution_id: running_id,
+                    started_at_ms: 111,
+                }
+            )
+            .await?
+    );
     let (invite, consumed) = handle
         .execute_work(0, move |tx| {
             let invite = seed_invite(tx.conn(), admin, None, InviteTarget::Node(node), None)?;
@@ -84,18 +99,6 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
                 "UPDATE nodes SET session_epoch = 7 WHERE node_id = ?1",
                 [node.to_string()],
             )?;
-            tx.conn().execute(
-                "UPDATE executions SET state = 'running', started_at_ms = 111
-                 WHERE execution_id = ?1",
-                [running_id.to_string()],
-            )?;
-            tx.stage_waiter_update(
-                running_id,
-                ExecutionSnapshot {
-                    state: ExecutionState::Running,
-                    finished_at_ms: None,
-                },
-            );
             Ok::<_, WriteTxError<Infallible>>((invite, consumed))
         })
         .await?;
@@ -125,6 +128,7 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
     assert!(!accepted_waiter.has_changed()?);
+    assert_eq!(handle.status_snapshot().await?.access_revision, 0);
     assert_eq!(
         handle
             .read_snapshot(move |conn| { Ok::<_, StorageError>(invite_revoked_at(conn, invite)?) })
@@ -152,6 +156,7 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
         .await?;
     assert_eq!(revoked, Some((node, 7)));
     assert_eq!(committed_observed.await??, Some(100));
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
 
     tokio::time::timeout(TIMEOUT, accepted_waiter.changed()).await??;
     for waiter in [&accepted_waiter, &running_waiter] {
@@ -173,6 +178,17 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
             return Err("expected execution.finished".into());
         };
         assert_eq!(payload.state, ExecutionState::Unknown);
+        assert_eq!(event.envelope.history_id, f.history_id);
+        assert_eq!(payload.origin_history_id, f.history_id);
+        assert_eq!(payload.edition_id, None);
+        assert_eq!(
+            event.envelope.revision,
+            Some(if payload.execution_id == accepted_id {
+                2
+            } else {
+                3
+            })
+        );
         assert_eq!(
             payload.error_code.as_deref(),
             Some(error_codes::NODE_REVOKED)
@@ -193,49 +209,27 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
         .read_snapshot(move |conn| {
             assert_eq!(invite_revoked_at(conn, invite)?, Some(100));
             assert_eq!(invite_revoked_at(conn, consumed)?, None);
-            for (execution, duration) in [(accepted_id, 90), (running_id, 0)] {
-                let (state, finished_at, late_at, summary, bytes, truncated): (
-                    String,
-                    i64,
-                    Option<i64>,
-                    String,
-                    usize,
-                    bool,
-                ) = conn.query_row(
-                    "SELECT state, finished_at_ms, late_receipt_at_ms, summary_json,
-                            result_bytes, result_truncated FROM executions WHERE execution_id = ?1",
-                    [execution.to_string()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    },
+            for (execution, duration, revision) in [(accepted_id, 90, 2), (running_id, 0, 3)] {
+                let summary: String = conn.query_row(
+                    "SELECT summary_json FROM executions
+                     WHERE execution_id = ?1 AND revision = ?2 AND state = 'unknown'
+                       AND finished_at_ms = 100 AND late_receipt_at_ms IS NULL
+                       AND result_bytes = 0 AND result_status = 'none'",
+                    params![execution.to_string(), revision],
+                    |row| row.get(0),
                 )?;
                 let summary: ExecutionSummary = serde_json::from_str(&summary)
                     .map_err(|_| StorageError::InvalidDatabase("invalid test execution summary"))?;
                 assert!(
-                    validate_terminal_summary(
-                        TerminalExecutionState::Unknown,
-                        &summary,
-                        bytes != 0,
-                        truncated
-                    )
-                    .is_ok()
+                    validate_terminal_summary(TerminalExecutionState::Unknown, &summary, false)
+                        .is_ok()
                 );
                 assert_eq!(
                     summary.error_code.as_deref(),
                     Some(error_codes::NODE_REVOKED)
                 );
                 assert_eq!(summary.duration_ms, Some(duration));
-                assert_eq!(
-                    (state.as_str(), finished_at, late_at),
-                    ("unknown", 100, None)
-                );
+                assert_eq!(summary.effect_may_have_occurred, Some(true));
             }
             Ok::<_, StorageError>(())
         })
@@ -268,7 +262,8 @@ async fn node_revoke_commits_invites_executions_events_and_waiters_together() ->
         Some(100)
     );
     // Revocation fences receipts even from the last issued epoch.
-    let mut receipt = f.receipt(accepted_id, TerminalExecutionState::Failed);
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
+    let mut receipt = f.receipt(accepted_id, request_id, TerminalExecutionState::Failed);
     receipt.frame_epoch = 7;
     assert_eq!(
         handle.apply_receipt(receipt).await?,
@@ -290,8 +285,12 @@ async fn disabling_demoted_manager_revokes_all_enrollment_relations_and_keeps_ch
     let node = f.node;
     let admin = f.principal;
     let manager = PrincipalId::new_service();
+    let second = NodeId::new();
+    let stale = NodeId::new();
     let active_child = PrincipalId::new_agent();
     let individually_disabled_child = PrincipalId::new_agent();
+    let invocation = handle.invoke(f.request(RequestId::new())).await?;
+    let waiter = invocation.waiter.ok_or("missing waiter")?;
     let (issued, managed, reenroll, unrelated) = handle
         .execute_work(0, move |tx| {
             seed_admin_grant(tx.conn(), admin)?;
@@ -312,6 +311,14 @@ async fn disabling_demoted_manager_revokes_all_enrollment_relations_and_keeps_ch
                 "UPDATE nodes SET managed_by_principal_id = ?1, session_epoch = 5 WHERE node_id = ?2",
                 params![manager.to_string(), node.to_string()],
             )?;
+            for (id, history) in [(second, tx.history_id), (stale, HistoryId::new())] {
+                tx.conn().execute(
+                    "INSERT INTO nodes(node_id, history_id, session_epoch, name, credential_hmac,
+                                       managed_by_principal_id, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 6, ?1, ?1, ?3, 0, 0)",
+                    params![id.to_string(), history.to_string(), manager.to_string()],
+                )?;
+            }
             let issued = seed_invite(tx.conn(), manager, None, InviteTarget::Name("issued"), None)?;
             let managed = seed_invite(tx.conn(), admin, Some(manager), InviteTarget::Name("managed"), None)?;
             let reenroll = seed_invite(tx.conn(), admin, None, InviteTarget::Node(node), None)?;
@@ -319,19 +326,20 @@ async fn disabling_demoted_manager_revokes_all_enrollment_relations_and_keeps_ch
             Ok::<_, WriteTxError<Infallible>>((issued, managed, reenroll, unrelated))
         })
         .await?;
-    let invocation = handle.invoke(f.request(RequestId::new())).await?;
-    let waiter = invocation.waiter.ok_or("missing waiter")?;
     let mut events = handle.subscribe_events()?;
     let mut watch = handle.subscribe_revocations()?;
     f.set_wall_ms(73);
     let close = handle
         .disable_principal(ActorId::Principal(admin), manager)
         .await?;
-    assert_eq!(close, Some(vec![(node, 5)]));
+    let mut sessions = [(node, 5), (second, 6)];
+    sessions.sort_unstable();
+    assert_eq!(close.as_deref(), Some(sessions.as_slice()));
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
     assert_eq!(waiter.borrow().state, ExecutionState::Unknown);
     let signal = watch.try_recv()?;
     assert_eq!(signal.reason, RevocationReason::PrincipalDisabled(manager));
-    assert_eq!(signal.affected_nodes, [node]);
+    assert_eq!(signal.affected_nodes, sessions.map(|(id, _)| id));
     assert_eq!(
         signal
             .affected_principals
@@ -344,16 +352,28 @@ async fn disabling_demoted_manager_revokes_all_enrollment_relations_and_keeps_ch
         events.try_recv()?.envelope.event,
         Event::PrincipalRevoked(id) if id == manager
     ));
-    assert!(matches!(
-        events.try_recv()?.envelope.event,
-        Event::NodeRevoked(id) if id == node
-    ));
-    assert!(matches!(
-        &events.try_recv()?.envelope.event,
-        Event::ExecutionFinished(payload) if payload.execution_id == invocation.execution_id
-    ));
+    for (revoked, _) in sessions {
+        assert!(matches!(
+            events.try_recv()?.envelope.event,
+            Event::NodeRevoked(id) if id == revoked
+        ));
+        if revoked == node {
+            assert!(matches!(
+                &events.try_recv()?.envelope.event,
+                Event::ExecutionFinished(payload) if payload.execution_id == invocation.execution_id
+            ));
+        }
+    }
     handle
         .read_snapshot(move |conn| {
+            for (id, expected) in [(node, Some(73)), (second, Some(73)), (stale, None)] {
+                let revoked_at: Option<i64> = conn.query_row(
+                    "SELECT revoked_at_ms FROM nodes WHERE node_id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(revoked_at, expected);
+            }
             for invite in [issued, managed, reenroll] {
                 assert_eq!(invite_revoked_at(conn, invite)?, Some(73));
             }
@@ -379,6 +399,7 @@ async fn disabling_demoted_manager_revokes_all_enrollment_relations_and_keeps_ch
             .await?
             .is_none()
     );
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
     assert!(matches!(
         events.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -447,13 +468,192 @@ async fn concurrent_disable_and_grant_revoke_preserve_one_global_admin() -> Test
             Ok::<_, StorageError>(conn.query_row(
                 "SELECT COUNT(*) FROM principals p JOIN grants g USING(principal_id)
              WHERE p.kind = 'admin' AND p.disabled_at_ms IS NULL
-               AND g.scope_kind = 'global' AND g.scope_id = '' AND g.capability = 'admin'",
+               AND g.capability = 'admin'",
                 [],
                 |row| row.get::<_, usize>(0),
             )?)
         })
         .await?;
     assert_eq!(live, 1);
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_and_cancellation_isolate_history_and_increment_only_on_change() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let node = f.node;
+    let admin = f.principal;
+    let actor = ActorId::Principal(admin);
+    let stale = handle
+        .invoke(f.request(RequestId::new()))
+        .await?
+        .execution_id;
+    let live = handle
+        .invoke(f.request(RequestId::new()))
+        .await?
+        .execution_id;
+    let old_history = HistoryId::new();
+    let invite = handle
+        .execute_work(0, move |tx| {
+            let invite = seed_invite(tx.conn(), admin, None, InviteTarget::Node(node), None)?;
+            tx.conn().execute(
+                "UPDATE executions SET origin_history_id = ?1 WHERE execution_id = ?2",
+                params![old_history.to_string(), stale.to_string()],
+            )?;
+            tx.conn().execute(
+                "UPDATE nodes SET history_id = ?1 WHERE node_id = ?2",
+                params![old_history.to_string(), node.to_string()],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(invite)
+        })
+        .await?;
+    assert_eq!(handle.revoke_node(actor, node).await?, None);
+    assert_eq!(handle.status_snapshot().await?.access_revision, 0);
+    handle
+        .execute_work(0, move |tx| {
+            assert_eq!(invite_revoked_at(tx.conn(), invite)?, None);
+            tx.conn().execute(
+                "UPDATE nodes SET history_id = ?1 WHERE node_id = ?2",
+                params![tx.history_id.to_string(), node.to_string()],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    assert!(!handle.cancel_execution(stale).await?);
+    f.set_wall_ms(11);
+    assert!(handle.cancel_execution(live).await?);
+    f.set_wall_ms(12);
+    assert!(!handle.cancel_execution(live).await?);
+    assert_eq!(handle.revoke_node(actor, node).await?, Some((node, 1)));
+    handle.read_snapshot(move |conn| {
+        assert_eq!(invite_revoked_at(conn, invite)?, Some(12));
+        let snapshot = |id: ExecutionId| {
+            conn.query_row(
+                "SELECT revision, state, cancel_requested_at_ms FROM executions WHERE execution_id = ?1",
+                [id.to_string()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)),
+            )
+        };
+        assert_eq!(snapshot(stale)?, (1, "accepted".to_owned(), None));
+        assert_eq!(snapshot(live)?, (3, "unknown".to_owned(), Some(11)));
+        Ok::<_, StorageError>(())
+    }).await?;
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    let (reopened, runtime) = f.start()?;
+    assert_eq!(reopened.status_snapshot().await?.active_waiters_count, 0);
+    assert!(reopened.subscribe_waiter(stale).await?.is_none());
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revision_overflow_rolls_back_revocation_and_staged_events() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let node = f.node;
+    let admin = f.principal;
+    let actor = ActorId::Principal(admin);
+    let execution = handle.invoke(f.request(RequestId::new())).await?;
+    let id = execution.execution_id;
+    let waiter = execution.waiter.ok_or("missing waiter")?;
+    let invite = handle
+        .execute_work(0, move |tx| {
+            tx.conn().execute(
+                "UPDATE executions SET revision = ?1 WHERE execution_id = ?2",
+                params![i64::MAX, id.to_string()],
+            )?;
+            let invite = seed_invite(tx.conn(), admin, None, InviteTarget::Node(node), None)?;
+            Ok::<_, WriteTxError<Infallible>>(invite)
+        })
+        .await?;
+    let mut events = handle.subscribe_events()?;
+    assert!(matches!(
+        handle.cancel_execution(id).await,
+        Err(WriteError::Storage(StorageError::Sqlite(
+            rusqlite::Error::IntegralValueOutOfRange(..)
+        )))
+    ));
+    assert!(matches!(
+        handle.revoke_node(actor, node).await,
+        Err(WriteError::Storage(StorageError::Sqlite(
+            rusqlite::Error::IntegralValueOutOfRange(..)
+        )))
+    ));
+    assert_eq!(handle.status_snapshot().await?.access_revision, 0);
+    assert!(!waiter.has_changed()?);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    handle
+        .read_snapshot(move |conn| {
+            assert_eq!(invite_revoked_at(conn, invite)?, None);
+            let revision: i64 = conn.query_row(
+                "SELECT e.revision FROM executions e JOIN nodes n USING (node_id)
+             WHERE e.execution_id = ?1 AND e.state = 'accepted' AND e.cancel_requested_at_ms IS NULL
+               AND n.revoked_at_ms IS NULL",
+                [id.to_string()],
+                |r| r.get(0),
+            )?;
+            assert_eq!(revision, i64::MAX);
+            Ok::<_, StorageError>(())
+        })
+        .await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_grant_revoke_invalidates_access_once_and_token_revoke_does_not() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let profile = f.seed_profile(&handle).await?;
+    let edition = f.edition_id;
+    let node = f.node;
+    let owner = f.principal;
+    let pinned = GrantId::new();
+    let follow = GrantId::new();
+    handle
+        .execute_work(0, move |tx| {
+            for (grant, pin) in [(pinned, Some(edition)), (follow, None)] {
+                tx.conn().execute(
+                "INSERT INTO grants(grant_id, principal_id, profile_id, edition_id, follow, node_id,
+                                    capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'invoke', ?2, 0)",
+                params![grant.to_string(), owner.to_string(), profile.to_string(),
+                        pin.map(|id| id.to_string()), pin.is_none(), node.to_string()],
+            )?;
+            }
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let mut watch = handle.subscribe_revocations()?;
+    assert!(handle.revoke_grant(pinned).await?);
+    assert!(!handle.revoke_grant(pinned).await?);
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
+    let signal = watch.try_recv()?;
+    assert_eq!(signal.reason, RevocationReason::GrantRevoked(pinned));
+    assert_eq!(signal.affected_principals, [owner]);
+    assert!(
+        handle
+            .revoke_token(ActorId::Principal(owner), f.token)
+            .await?
+    );
+    assert_eq!(
+        watch.try_recv()?.reason,
+        RevocationReason::TokenRevoked(f.token)
+    );
+    assert_eq!(handle.status_snapshot().await?.access_revision, 1);
+    assert!(handle.revoke_grant(follow).await?);
+    assert_eq!(
+        watch.try_recv()?.reason,
+        RevocationReason::GrantRevoked(follow)
+    );
+    assert_eq!(handle.status_snapshot().await?.access_revision, 2);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

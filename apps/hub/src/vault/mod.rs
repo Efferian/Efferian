@@ -3,12 +3,17 @@
 pub mod auth;
 
 use std::fmt;
+#[cfg(test)]
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::inout::InOutBuf};
+use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, aead::inout::InOutBuf};
+#[cfg(test)]
+use chacha20poly1305::{Tag, XNonce};
+#[cfg(test)]
+use efferian_protocol::{AccountId, AccountKind};
 use efferian_protocol::{
-    AccountId, AccountKind, EnrollmentId, ExecutionId, HubId, NodeId, PrincipalId, SecretString,
+    EnrollmentId, ExecutionId, HistoryId, HubId, HubMode, NodeId, PrincipalId, SecretString,
     TokenId,
 };
 use hmac::{Hmac, Mac, digest::FixedOutput};
@@ -37,10 +42,12 @@ pub enum VaultError {
     Hmac,
     #[error("Vault payload exceeds the byte limit")]
     PayloadTooLarge,
+    #[cfg(test)]
     #[error("invalid Vault envelope")]
     InvalidEnvelope,
     #[error("Vault encryption failed")]
     Seal,
+    #[cfg(test)]
     #[error("Vault authentication failed")]
     Open,
     #[error("Vault background task failed")]
@@ -96,18 +103,15 @@ impl VaultKeys {
         let identity = self.expected_hub_identity();
         NewHubIdentity {
             hub_id,
+            history_id: HistoryId::new(),
+            mode: HubMode::Live,
             active_key_id: identity.active_key_id,
             master_key_fingerprint: identity.master_key_fingerprint,
         }
     }
 
     pub fn bind_hub(self, hub_id: HubId) -> Vault {
-        Vault {
-            hub_id,
-            keys: self,
-            #[cfg(test)]
-            before_result_open: Default::default(),
-        }
+        Vault { hub_id, keys: self }
     }
 
     pub fn issue_token(&self, id: TokenId) -> Result<IssuedCredential, VaultError> {
@@ -162,8 +166,6 @@ impl VaultKeys {
 pub struct Vault {
     hub_id: HubId,
     keys: VaultKeys,
-    #[cfg(test)]
-    pub(crate) before_result_open: crate::test_support::TestPause,
 }
 
 impl fmt::Debug for Vault {
@@ -174,6 +176,7 @@ impl fmt::Debug for Vault {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct AccountAad {
     pub account_id: AccountId,
@@ -221,10 +224,12 @@ impl Vault {
         self.keys.issue(CredentialFamily::Node, id)
     }
 
+    #[cfg(test)]
     pub fn seal_account(&self, aad: &AccountAad, plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
         self.seal(&self.account_aad(aad), plaintext)
     }
 
+    #[cfg(test)]
     pub fn open_account(
         &self,
         aad: &AccountAad,
@@ -241,6 +246,7 @@ impl Vault {
         self.seal(&self.execution_aad(aad), plaintext)
     }
 
+    #[cfg(test)]
     pub fn open_execution(
         &self,
         aad: &ExecutionAad,
@@ -273,13 +279,12 @@ impl Vault {
     }
 
     /// Run outside the SQLite actor.
+    #[cfg(test)]
     pub async fn open_execution_async(
         self: &Arc<Self>,
         aad: ExecutionAad,
         envelope: Vec<u8>,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        #[cfg(test)]
-        self.before_result_open.wait_if_armed().await;
         if envelope.len() > MAX_WORK_BYTES {
             return Err(VaultError::PayloadTooLarge);
         }
@@ -318,6 +323,7 @@ impl Vault {
         Ok(envelope)
     }
 
+    #[cfg(test)]
     fn open(&self, aad: &str, envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         if envelope.len() > MAX_WORK_BYTES {
             return Err(VaultError::PayloadTooLarge);
@@ -341,6 +347,7 @@ impl Vault {
         Ok(plaintext)
     }
 
+    #[cfg(test)]
     fn account_aad(&self, aad: &AccountAad) -> String {
         let kind = match aad.kind {
             AccountKind::HttpAuth => "http_auth",

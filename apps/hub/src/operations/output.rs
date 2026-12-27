@@ -78,7 +78,7 @@ pub(super) fn publish_private_file(
 }
 
 pub(super) struct FileOutput {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     directory: File,
 }
 
@@ -115,12 +115,19 @@ impl FileOutput {
         }
         let state_meta = fs::metadata(state_dir)
             .map_err(|error| path_io("inspect state directory", state_dir, error))?;
-        if same_inode(&parent_meta, &state_meta) && RESERVED.contains(&name) {
+        if same_inode(&parent_meta, &state_meta)
+            && RESERVED
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
             return Err(invalid_output(path, "reserved Hub state filename"));
         }
         let state_dir = fs::canonicalize(state_dir)
             .map_err(|error| path_io("resolve state directory", state_dir, error))?;
-        if parent.starts_with(state_dir.join(super::STAGING)) {
+        if [super::STAGING_DIR, super::RESTORE_STAGING_DIR]
+            .iter()
+            .any(|name| parent.starts_with(state_dir.join(name)))
+        {
             return Err(invalid_output(
                 path,
                 "output is inside the Hub staging directory",
@@ -165,13 +172,29 @@ impl TemporaryFile {
             .ok_or_else(|| invalid_output(&self.path, "expected a UTF-8 path"))
     }
 
-    pub(super) fn publish(mut self, target: FileOutput) -> Result<(), OperationError> {
+    fn publish(self, target: FileOutput) -> Result<(), OperationError> {
+        self.publish_checked(target, |_, _| Ok(()))
+    }
+
+    pub(super) fn publish_snapshot(self, target: FileOutput) -> Result<(), OperationError> {
+        self.publish_checked(target, |temporary, target| {
+            require_no_sidecars(temporary)?;
+            require_no_sidecars(target)
+        })
+    }
+
+    fn publish_checked(
+        mut self,
+        target: FileOutput,
+        check: impl FnOnce(&Path, &Path) -> Result<(), OperationError>,
+    ) -> Result<(), OperationError> {
         if !self.path_is_open_file()? {
             return Err(invalid_output(&self.path, "temporary file was replaced"));
         }
         self.file
             .sync_all()
             .map_err(|error| path_io("sync temporary output", &self.path, error))?;
+        check(&self.path, &target.path)?;
         fs::hard_link(&self.path, &target.path)
             .map_err(|error| path_io("publish output without replacing", &target.path, error))?;
 
@@ -234,11 +257,28 @@ pub(super) fn absent(path: &Path) -> Result<bool, OperationError> {
     }
 }
 
-fn same_inode(first: &Metadata, second: &Metadata) -> bool {
+pub(super) fn sidecars(path: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
+pub(super) fn require_no_sidecars(path: &Path) -> Result<(), OperationError> {
+    for sidecar in sidecars(path) {
+        if !absent(&sidecar)? {
+            return Err(OperationError::SnapshotSidecar(sidecar));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn same_inode(first: &Metadata, second: &Metadata) -> bool {
     first.dev() == second.dev() && first.ino() == second.ino()
 }
 
-fn invalid_output(path: &Path, reason: &'static str) -> OperationError {
+pub(super) fn invalid_output(path: &Path, reason: &'static str) -> OperationError {
     OperationError::InvalidOutput {
         path: path.to_owned(),
         reason,

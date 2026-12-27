@@ -1,9 +1,15 @@
 //! Wire contracts and pure validation shared by Efferian applications.
 //!
+//! Pin both [`HubId`] and [`HistoryId`] before a mutation. Restoring a snapshot
+//! preserves the former and replaces the latter. [`RequestKey`] records the
+//! original history of an execution, its caller and its normalized request ID.
+//! Parse [`EventCursor`] and [`PageCursor`] before checking their scope against
+//! the current installation, authenticated subject and filters.
+//!
 //! Use [`ToolDefinition::validate`] for authored catalog input and
 //! [`ToolDefinition::freeze_revision`] to snapshot the schema and its digest.
 //! [`ToolDefinition::resolve_managed`] produces an [`ExecuteReqPayload`] from
-//! arguments and an authorized account. Node calls
+//! an execution ID, request key, arguments and an authorized account. Node calls
 //! [`ExecuteReqPayload::validate_resolved`] after [`decode_bridge_frame`], using
 //! its own runtime and egress limits.
 //!
@@ -15,11 +21,20 @@
 //! [`EventStreamFrame`] serializes to one JSON value per NDJSON line.
 //! Enable `openapi` to export schemas for public API contracts.
 
+pub const API_CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_UPGRADE_TOKEN: &str = "efferian-v2";
+
+pub const HEADER_CONTRACT_VERSION: &str = "x-efferian-contract";
+pub const HEADER_HUB_ID: &str = "x-efferian-hub";
+pub const HEADER_HISTORY_ID: &str = "x-efferian-history";
+
+pub mod cursor;
 pub mod digest;
 pub mod domain;
 pub mod id;
 pub mod problem;
 
+pub use cursor::*;
 pub use digest::*;
 pub use domain::*;
 pub use id::*;
@@ -35,6 +50,7 @@ pub mod result;
 pub mod secret;
 pub mod ssh_key;
 pub mod ssrf;
+pub mod token_limits;
 pub mod tool;
 pub mod validate;
 mod validation_error;

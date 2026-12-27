@@ -5,6 +5,13 @@ use serde::{
     de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
+/// Parse an already decoded wire tag with the enum's regular string decoder.
+pub(crate) fn parse_tag<'de, T: Deserialize<'de>>(
+    value: &'de str,
+) -> Result<T, serde::de::value::Error> {
+    T::deserialize(serde::de::value::StrDeserializer::new(value))
+}
+
 /// Decode named fields from a wire object, rejecting positional sequences.
 pub fn deserialize_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
@@ -234,7 +241,7 @@ macro_rules! strict_enum {
         decode = $decode:ident,
         $(#[$attr:meta])*
         $vis:vis enum $name:ident {
-            $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty),* $(,)? }),+ $(,)?
+            $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty $(=> ($($schema:tt)*))?),* $(,)? }),+ $(,)?
         }
     ) => {
         $(#[$attr])*
@@ -250,7 +257,7 @@ macro_rules! strict_enum {
             #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
             #[allow(dead_code, clippy::large_enum_variant)]
             enum Wire {
-                $($variant { $($(#[$field_attr])* $field: $type),* }),+
+                $($variant { $($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),* }),+
             }
 
             $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($field),* }),+ });

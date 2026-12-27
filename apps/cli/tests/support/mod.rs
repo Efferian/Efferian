@@ -20,8 +20,8 @@ use std::{
     time::Duration,
 };
 
-use efferian_protocol::{HubId, ProblemDetails};
-use serde_json::Value;
+use efferian_protocol::{HistoryId, HubId, PrincipalId, ProblemDetails};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -49,11 +49,20 @@ pub struct Reply {
     status: &'static str,
     media_type: &'static str,
     body: Vec<u8>,
-    pub interrupted: bool,
+    interrupted: bool,
     before_write: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 impl Reply {
+    pub fn info(hub_id: HubId, history_id: HistoryId) -> TestResult<Self> {
+        Self::json(
+            "200 OK",
+            &json!({
+                "hub_id": hub_id, "history_id": history_id, "contract_version": 2, "version": "0.1.0"
+            }),
+        )
+    }
+
     pub fn json(status: &'static str, value: &Value) -> TestResult<Self> {
         Ok(Self {
             status,
@@ -77,6 +86,12 @@ impl Reply {
             interrupted,
             before_write: None,
         })
+    }
+
+    pub fn incomplete_frame(mut self) -> Self {
+        self.body
+            .extend_from_slice(br#"{"type":"event","event":{"seq":"#);
+        self
     }
 
     pub fn problem(status: &'static str, problem: &ProblemDetails) -> TestResult<Self> {
@@ -114,6 +129,8 @@ impl Reply {
 pub struct Harness {
     pub directory: PathBuf,
     pub hub_id: HubId,
+    pub history_id: HistoryId,
+    pub principal_id: PrincipalId,
     listener: TcpListener,
 }
 
@@ -122,18 +139,20 @@ impl Harness {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let hub_id = HubId::new();
-        let directory =
-            std::env::temp_dir().join(format!("efferian-execute-test-{}", Uuid::now_v7()));
+        let history_id = HistoryId::new();
+        let directory = std::env::temp_dir().join(format!("efferian-cli-test-{}", Uuid::now_v7()));
         DirBuilder::new().mode(0o700).create(&directory)?;
         let harness = Self {
             directory,
             hub_id,
+            history_id,
+            principal_id: PrincipalId::new_user(),
             listener,
         };
         let token_file = format!("tok-{}.secret", Uuid::now_v7());
         write_private(&harness.directory.join(&token_file), TEST_TOKEN.as_bytes())?;
         let config = format!(
-            "current_context = 'default'\n[contexts.default]\nhub_url = 'http://{}'\nhub_id = '{hub_id}'\ntoken_file = '{token_file}'\ndefault_profile = 'default-profile'\n",
+            "version = 2\ncurrent_context = 'default'\n[contexts.default]\nhub_url = 'http://{}'\nhub_id = '{hub_id}'\nhistory_id = '{history_id}'\ntoken_file = '{token_file}'\ndefault_profile = 'default-profile'\n",
             harness.listener.local_addr()?,
         );
         write_private(&harness.directory.join("config.toml"), config.as_bytes())?;
@@ -146,6 +165,10 @@ impl Harness {
 
     pub fn hub_url(&self) -> TestResult<String> {
         Ok(format!("http://{}", self.listener.local_addr()?))
+    }
+
+    pub fn info(&self) -> TestResult<Reply> {
+        Reply::info(self.hub_id, self.history_id)
     }
 
     pub fn run_with_input(

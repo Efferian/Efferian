@@ -79,6 +79,7 @@ reject '/^test\/packages\/efferian-authz: devkit_loader /d'
 reject '/isolated.sh ssh_e2e/s/^\t/\t# /'
 reject '/isolated.sh ssh_e2e/s/^\t/\t-/'
 reject '/isolated.sh ssh_e2e/s/$/ 2>\&1 | tee ssh.log/'
+reject '/^e2e_cli_hub:/s/ build-node//'
 reject 's|sh scripts/e2e_cli_hub.sh|true|'
 reject '/sh scripts\/gate_no_internal_leaks.sh/d'
 

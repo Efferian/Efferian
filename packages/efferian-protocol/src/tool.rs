@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 use crate::{
     AccountId, AccountKind, AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding,
     ExecuteReqPayload, ExecutionId, HttpBodyBinding, HttpMethod, MAX_RESOLVED_ACTION_BYTES, NodeId,
-    ResolvedAction, SecretString, ToolKind, UpstreamAccountMode, UpstreamId, ValidationError,
+    RequestKey, ResolvedAction, SecretString, ToolKind, UpstreamAccountMode, UpstreamId,
+    ValidationError,
     action::{validate_runtime_limits, validate_runtime_structure, validate_ssh_fields},
     binding::copy_text,
     compute_input_schema_sha256,
@@ -479,6 +480,7 @@ impl ToolDefinition {
     pub fn resolve_managed(
         &self,
         execution_id: ExecutionId,
+        request_key: RequestKey,
         arguments: &Map<String, Value>,
         account: Option<ManagedAccount<'_>>,
         max_runtime_ms: u64,
@@ -589,6 +591,7 @@ impl ToolDefinition {
 
         let request = ExecuteReqPayload {
             execution_id,
+            request_key,
             action,
             env_secrets,
             http_auth_headers,

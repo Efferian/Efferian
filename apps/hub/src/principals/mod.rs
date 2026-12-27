@@ -1,7 +1,7 @@
 //! Principal management and the caller's current identity.
 
 mod data;
-pub(crate) mod introspection;
+mod introspection;
 
 use axum::{Json, extract::State};
 use efferian_authz::{PrincipalAccess, authorize_principal_manage};
@@ -11,7 +11,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
     ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageQuery, RouteGroups, point_missing, require_unrestricted_operator,
+    Page, PageQuery, PageScope, RouteGroups, point_missing, require_live,
+    require_unrestricted_operator,
 };
 use crate::node_bridge::BridgeCloseReason;
 use crate::storage::{PriorityKind, WriteTxError, read_principal};
@@ -37,7 +38,7 @@ pub(crate) fn routes() -> RouteGroups {
     tag = "Principals",
     params(
         ("limit" = Option<u16>, Query, minimum = 1, maximum = 200, description = "Page size (default 50)"),
-        ("cursor" = Option<PrincipalId>, Query, description = "Return items after this principal ID")
+        ("cursor" = Option<String>, Query, description = "Opaque continuation from a previous principals page")
     ),
     responses(
         (status = 200, description = "Visible principals page", body = Page<Principal>)
@@ -47,16 +48,17 @@ pub(crate) fn routes() -> RouteGroups {
 async fn list(
     State(state): State<AppState>,
     ApiCaller(caller): ApiCaller,
-    ApiQuery(query): ApiQuery<PageQuery<PrincipalId>>,
+    ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<Principal>>> {
     let limit = query.checked_limit()?;
-    let cursor = query.cursor.map(|id| id.to_string());
+    let scope = PageScope::principals(&state.storage);
     let clock = state.clock;
     let page = state
         .storage
         .read_snapshot(move |conn| -> ApiResult<_> {
             let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
-            data::list_principals(conn, &ctx, cursor.as_deref(), limit)
+            let page = scope.validate(&ctx, query.cursor.as_deref())?;
+            data::list_principals(conn, &ctx, page, limit)
         })
         .await?;
     Ok(Json(page))
@@ -117,12 +119,12 @@ async fn put(
     let new_id = request.new_id();
     let bytes = name.len() + request.work_bytes();
     let config = state.config;
-    let upstream = state.upstream;
     let result = state
         .storage
         .execute_work(bytes, move |tx| {
             let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
-            upsert_principal(tx, &ctx, &config, &upstream, name, new_id, request)
+            require_live(tx)?;
+            upsert_principal(tx, &ctx, &config, name, new_id, request)
         })
         .await?;
     Ok((result.status(), Json(result)))
@@ -147,25 +149,21 @@ async fn disable(
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     let bridge = state.bridge;
-    let upstream = state.upstream;
     state
         .storage
         .execute_priority(PriorityKind::DisablePrincipal, move |tx| {
             let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
                 read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;
             authorize_principal_manage(&ctx, &target, PrincipalAccess::Disable)?;
-            if let Some(disabled) =
+            if let Some(revoked_nodes) =
                 tx.disable_principal(ActorId::Principal(ctx.caller.principal_id), principal)?
+                && !revoked_nodes.is_empty()
             {
                 tx.on_commit(move || {
-                    for affected in disabled.affected_principals {
-                        upstream.invalidate(
-                            crate::upstream_dispatch::UpstreamInvalidation::Principal(affected),
-                        );
-                    }
-                    for (node, epoch) in disabled.revoked_nodes {
+                    for (node, epoch) in revoked_nodes {
                         bridge.close_session(node, epoch, BridgeCloseReason::NodeRevoked);
                     }
                 });
@@ -197,6 +195,7 @@ async fn enable(
         .storage
         .execute_work(0, move |tx| {
             let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
                 read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;
@@ -229,6 +228,7 @@ async fn delete(
         .storage
         .execute_work(0, move |tx| {
             let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
                 read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;

@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use efferian_protocol::{
-    EgressPolicy, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, PlatformOs, RosterSyncPayload,
+    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, PlatformOs, RosterSyncPayload,
 };
 use serde::Deserialize;
 
@@ -32,6 +32,8 @@ pub(crate) struct Enroll {
     pub hub: String,
     #[arg(long)]
     pub hub_id: HubId,
+    #[arg(long)]
+    pub history_id: HistoryId,
     #[arg(
         long,
         required_unless_present = "token_file",

@@ -4,10 +4,8 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use efferian_client::{HubClient, MintToken, PrincipalPut, PutGrant, SubjectPageQuery};
-use efferian_protocol::{
-    Capability, GrantId, GrantScope, NodeId, PrincipalId, PrincipalKind, ProfileId, TokenId,
-};
+use efferian_client::{MintToken, PrincipalPut, SubjectPageQuery};
+use efferian_protocol::{Capability, PrincipalId, PrincipalKind, TokenId};
 
 use crate::{
     CliError, Result, Runtime,
@@ -36,7 +34,7 @@ pub(crate) enum PrincipalCommand {
     Disable { id: PrincipalId },
     /// Enable a principal by ID.
     Enable { id: PrincipalId },
-    /// Remove a principal by ID.
+    /// Remove a disabled managed agent by ID if no references block removal.
     Rm { id: PrincipalId },
 }
 
@@ -89,7 +87,7 @@ pub(crate) enum TokenCommand {
 
 #[derive(Args)]
 pub(crate) struct SubjectPagination {
-    #[arg(long, visible_alias = "principal-id")]
+    #[arg(long)]
     principal: Option<PrincipalId>,
     #[command(flatten)]
     page: Pagination,
@@ -101,18 +99,13 @@ pub(crate) struct TokenCreate {
     principal_id: Option<PrincipalId>,
     /// Read a complete JSON mint request from a file, or use "-" for stdin.
     #[arg(short = 'f', long, value_name = "FILE",
-        conflicts_with_all = ["principal_id", "label", "max_capability", "allowed_profile", "allowed_node",
+        conflicts_with_all = ["principal_id", "label", "max_capability",
             "withhold_sensitive", "ttl", "expires_at_ms"])]
     file: Option<PathBuf>,
     #[arg(long, required_unless_present = "file")]
     label: Option<String>,
     #[arg(long, value_parser = parse_capability)]
     max_capability: Option<Capability>,
-    /// Restrict the token to one or more profile IDs, or slugs for admins.
-    #[arg(long)]
-    allowed_profile: Vec<String>,
-    #[arg(long)]
-    allowed_node: Vec<NodeId>,
     #[arg(long)]
     withhold_sensitive: bool,
     /// Calculate expiry using the local clock (e.g. 30m). Allow for Hub clock skew.
@@ -124,7 +117,7 @@ pub(crate) struct TokenCreate {
 }
 
 impl TokenCreate {
-    async fn request(self, client: &HubClient) -> Result<MintToken> {
+    fn request(self) -> Result<MintToken> {
         if let Some(file) = self.file {
             return json_input(&file);
         }
@@ -138,17 +131,11 @@ impl TokenCreate {
             Some(ttl) => Some(expiry_after(ttl)?),
             None => self.expires_at_ms,
         };
-        let mut allowed_profiles = Vec::new();
-        let mut profiles = ProfileLookup::default();
-        for value in &self.allowed_profile {
-            allowed_profiles.push(profiles.resolve(client, value).await?);
-        }
         Ok(MintToken {
             principal_id,
             label,
             max_capability: self.max_capability,
-            allowed_profiles: (!allowed_profiles.is_empty()).then_some(allowed_profiles),
-            allowed_nodes: (!self.allowed_node.is_empty()).then_some(self.allowed_node),
+            limits: None,
             withhold_sensitive: self.withhold_sensitive.then_some(true),
             expires_at_ms,
         })
@@ -172,10 +159,10 @@ impl TokenCommand {
                 runtime.output.print(&result)
             }
             Self::Create(args) => {
-                let result = client.mint_token(&args.request(client).await?).await?;
+                let result = client.mint_token(&args.request()?).await?;
                 write_token(result.token.expose_secret()).map_err(|error| {
                     CliError::message(format!(
-                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}'. {error}",
+                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}' using the same --config-dir and --context (or an unrestricted authorized operator token for the same installation if the current token is narrowed). {error}",
                         result.token_id, result.token_id
                     ))
                 })?;
@@ -187,105 +174,6 @@ impl TokenCommand {
                 runtime.output.done()
             }
         }
-    }
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GrantCommand {
-    /// List visible grants.
-    List(SubjectPagination),
-    /// Grant a capability globally or on a profile.
-    Put(GrantPut),
-    /// Remove a grant by ID.
-    Rm { id: GrantId },
-}
-
-#[derive(Args)]
-pub(crate) struct GrantPut {
-    #[arg(required_unless_present = "file")]
-    principal_id: Option<PrincipalId>,
-    #[arg(required_unless_present = "file", value_parser = parse_capability)]
-    capability: Option<Capability>,
-    /// Profile ID, or a slug for admins. Omit for a global grant.
-    #[arg(long)]
-    profile: Option<String>,
-    /// Read the JSON request from a file, or use "-" for stdin.
-    #[arg(short = 'f', long, value_name = "FILE", conflicts_with_all = ["principal_id", "capability", "profile"])]
-    file: Option<PathBuf>,
-}
-
-impl GrantPut {
-    async fn request(self, client: &HubClient) -> Result<PutGrant> {
-        if let Some(file) = self.file {
-            return json_input(&file);
-        }
-        let principal_id = self
-            .principal_id
-            .ok_or_else(|| CliError::message("supply a principal ID"))?;
-        let capability = self
-            .capability
-            .ok_or_else(|| CliError::message("supply a capability"))?;
-        let scope = match self.profile {
-            None => GrantScope::Global,
-            Some(value) => {
-                GrantScope::Profile(ProfileLookup::default().resolve(client, &value).await?)
-            }
-        };
-        Ok(PutGrant {
-            principal_id,
-            scope,
-            capability,
-        })
-    }
-}
-
-impl GrantCommand {
-    pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let client = &runtime.client;
-        match self {
-            Self::List(args) => {
-                let principal_id = args.principal;
-                let result = args
-                    .page
-                    .collect(async |page| {
-                        client
-                            .list_grants(&SubjectPageQuery { principal_id, page })
-                            .await
-                    })
-                    .await?;
-                runtime.output.print(&result)
-            }
-            Self::Put(args) => {
-                let result = client.put_grant(&args.request(client).await?).await?;
-                runtime.output.print(&result)
-            }
-            Self::Rm { id } => {
-                client.delete_grant(id).await?;
-                runtime.output.done()
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ProfileLookup {
-    checked_admin: bool,
-}
-
-impl ProfileLookup {
-    async fn resolve(&mut self, client: &HubClient, value: &str) -> Result<ProfileId> {
-        if let Ok(id) = value.parse() {
-            return Ok(id);
-        }
-        if !self.checked_admin {
-            if client.me().await?.principal.kind != PrincipalKind::Admin {
-                return Err(CliError::message(
-                    "use a profile ID. Only admins can resolve profile slugs",
-                ));
-            }
-            self.checked_admin = true;
-        }
-        Ok(client.get_profile(value).await?.summary.profile_id)
     }
 }
 

@@ -30,9 +30,6 @@ case "$crate/$feature" in
     *) usage ;;
 esac
 
-if [[ $crate == efferian-hub ]]; then
-    make build-cli
-fi
 # DevKit 0.6.0 read-only exec uses tmpfs. Writable exec invalidates setup.
 # Use the admitted image and keep Cargo's compiler hooks and fingerprints
 # consistent with the normal tests so the focused run reuses their target.

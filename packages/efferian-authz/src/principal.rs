@@ -1,7 +1,7 @@
-use efferian_protocol::{Capability, GrantScope, PrincipalKind};
+use efferian_protocol::PrincipalKind;
 
 use crate::{
-    AuthContext, AuthzError, GrantView, PrincipalView,
+    AuthContext, AuthzError, PrincipalView,
     policy::{ActiveContext, guard, validate_parents},
 };
 
@@ -11,19 +11,6 @@ pub enum PrincipalAccess {
     Disable,
     Enable,
     Delete,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubjectMetadata {
-    Grants,
-    Tokens,
-    AccountBindings,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantMutation {
-    Put,
-    Remove,
 }
 
 pub fn authorize_principal_upsert(
@@ -67,37 +54,6 @@ pub fn authorize_principal_manage(
     allow_subject_mutation(active, target)
 }
 
-pub fn authorize_subject_metadata_read(
-    ctx: &AuthContext,
-    target: &PrincipalView,
-    metadata: SubjectMetadata,
-) -> Result<(), AuthzError> {
-    check_subject_metadata(guard(ctx)?, target, metadata)
-}
-
-pub(crate) fn check_subject_metadata(
-    active: ActiveContext<'_>,
-    target: &PrincipalView,
-    metadata: SubjectMetadata,
-) -> Result<(), AuthzError> {
-    target.validate()?;
-    if !can_read_principal(active, target) {
-        return Err(AuthzError::Forbidden);
-    }
-    let caller = &active.context().caller;
-    let member = caller.kind == PrincipalKind::Member
-        && (caller.principal_id == target.principal_id || active.owns(target));
-    let orchestrator = metadata != SubjectMetadata::AccountBindings
-        && caller.orchestrator()
-        && active.manages(target);
-
-    if active.unrestricted_admin() || member || orchestrator {
-        Ok(())
-    } else {
-        Err(AuthzError::Forbidden)
-    }
-}
-
 fn can_read_principal(active: ActiveContext<'_>, target: &PrincipalView) -> bool {
     active.unrestricted_admin()
         || active.context().caller.principal_id == target.principal_id
@@ -113,38 +69,4 @@ fn allow_subject_mutation(
         return active.require_unrestricted();
     }
     Err(AuthzError::Forbidden)
-}
-
-pub fn authorize_grant_mutation(
-    ctx: &AuthContext,
-    target: &PrincipalView,
-    grant: GrantView,
-    mutation: GrantMutation,
-) -> Result<(), AuthzError> {
-    let active = guard(ctx)?;
-    target.validate()?;
-    if grant.capability == Capability::Admin && mutation == GrantMutation::Put {
-        if grant.scope != GrantScope::Global {
-            return Err(AuthzError::InvalidGrantScope);
-        }
-        if ctx.caller.kind != PrincipalKind::Admin || target.kind != PrincipalKind::Admin {
-            return Err(AuthzError::AdminHumanRequired);
-        }
-    }
-    if active.global_admin() {
-        return active.require_unrestricted();
-    }
-    let GrantScope::Profile(profile) = grant.scope else {
-        return Err(AuthzError::Forbidden);
-    };
-    if !active.manages(target) || grant.capability == Capability::Admin {
-        return Err(AuthzError::Forbidden);
-    }
-    active.require_unrestricted()?;
-    if mutation == GrantMutation::Put
-        && active.checked().effective_profile_capability(profile) < Some(grant.capability)
-    {
-        return Err(AuthzError::GrantEscalation);
-    }
-    Ok(())
 }

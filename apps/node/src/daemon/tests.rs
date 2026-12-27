@@ -1,3 +1,6 @@
+mod admission;
+mod handshake;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -6,18 +9,22 @@ use std::{
 
 use clap::Parser;
 use efferian_protocol::{
-    BRIDGE_CLOSE_NODE_REVOKED, BridgeEnvelope, BridgeReceiver, HelloAckPayload, HubId,
-    ResolvedAction, decode_bridge_frame, encode_bridge_frame,
+    BRIDGE_CLOSE_HISTORY_CHANGED, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED,
+    BridgeEnvelope, BridgeReceiver, HelloAckPayload, HistoryId, HubId, ResolvedAction,
+    decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use tokio_tungstenite::{
     WebSocketStream, accept_async,
     tungstenite::{Message, protocol::CloseFrame},
 };
 
 use super::*;
-use crate::{Cli, config::Command as CliCommand, storage::Identity};
+use crate::{Cli, config::Command as CliCommand, executor::fixture_key, storage::Identity};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Peer = WebSocketStream<TcpStream>;
@@ -25,6 +32,21 @@ type Peer = WebSocketStream<TcpStream>;
 struct Temp(PathBuf);
 
 impl Temp {
+    fn settings(&self) -> TestResult<Settings> {
+        let cli = Cli::try_parse_from([
+            std::ffi::OsStr::new("efferian-node"),
+            std::ffi::OsStr::new("serve"),
+            std::ffi::OsStr::new("--state-dir"),
+            self.0.join("state").as_os_str(),
+            std::ffi::OsStr::new("--allowed-cwd-root"),
+            self.0.join("work").as_os_str(),
+        ])?;
+        let CliCommand::Serve(args) = cli.command else {
+            return Err("expected serve args".into());
+        };
+        Ok(Settings::load(args)?)
+    }
+
     fn new() -> Self {
         Self(std::env::temp_dir().join(format!("efferian-node-bridge-{}", NodeId::new())))
     }
@@ -46,6 +68,17 @@ struct Fixture {
     executor: Executor,
 }
 
+impl Runtime<'_> {
+    async fn run_hub(self, hub: &Hub, control: watch::Sender<Stop>) -> Result<(), Error> {
+        let mut connections = Connector::new(hub, self.concurrency);
+        let initial = connections
+            .next(&control)
+            .await?
+            .ok_or(Error::Invalid("no handshake"))?;
+        self.run(connections, initial, control).await
+    }
+}
+
 impl Fixture {
     async fn start() -> TestResult<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -53,21 +86,11 @@ impl Fixture {
         let state = LockedState::acquire(&temp.0.join("state"), true)?;
         let cwd = temp.0.join("work/cwd");
         fs::create_dir_all(&cwd)?;
-        let cli = Cli::try_parse_from([
-            std::ffi::OsStr::new("efferian-node"),
-            std::ffi::OsStr::new("serve"),
-            std::ffi::OsStr::new("--state-dir"),
-            state.path().as_os_str(),
-            std::ffi::OsStr::new("--allowed-cwd-root"),
-            temp.0.join("work").as_os_str(),
-        ])?;
-        let CliCommand::Serve(args) = cli.command else {
-            return Err("expected serve args".into());
-        };
-        let settings = Settings::load(args)?;
+        let settings = temp.settings()?;
         let peer = TcpListener::bind("127.0.0.1:0").await?;
         let identity = Identity {
             hub_id: HubId::new(),
+            history_id: HistoryId::new(),
             node_id: NodeId::new(),
             hub_url: efferian_protocol::parse_hub_base_url(
                 &format!("http://{}", peer.local_addr()?),
@@ -76,7 +99,7 @@ impl Fixture {
         };
         storage::create_staged(&state, &identity, settings.max_page_count)?;
         let (conn, _) = storage::open_existing(&state, settings.max_page_count)?;
-        let store = Store::start(conn)?;
+        let store = Store::start(conn).await?;
         let hub = Hub::new(
             identity.clone(),
             format!("eff_{}.{}", identity.node_id, "a".repeat(64)).as_bytes(),
@@ -97,48 +120,105 @@ impl Fixture {
 }
 
 async fn send(peer: &mut Peer, message: BridgeMessage) -> TestResult {
-    let frame = encode_bridge_frame(&BridgeEnvelope { epoch: 1, message })?;
+    send_at(peer, 1, message).await
+}
+
+async fn send_at(peer: &mut Peer, epoch: u64, message: BridgeMessage) -> TestResult {
+    let frame = encode_bridge_frame(&BridgeEnvelope { epoch, message })?;
     peer.send(Message::text(std::str::from_utf8(&frame)?.to_owned()))
         .await?;
     Ok(())
 }
 
 async fn pull(peer: &mut Peer) -> TestResult<BridgeMessage> {
+    pull_at(peer, 1).await
+}
+
+async fn pull_at(peer: &mut Peer, epoch: u64) -> TestResult<BridgeMessage> {
     let message = tokio::time::timeout(Duration::from_secs(3), peer.next())
         .await?
         .ok_or("test peer closed")??;
-    Ok(decode_bridge_frame(&message.into_data(), BridgeReceiver::Hub)?.message)
+    let frame = decode_bridge_frame(&message.into_data(), BridgeReceiver::Hub)?;
+    assert_eq!(frame.epoch, epoch);
+    Ok(frame.message)
 }
 
-async fn enter(peer: &TcpListener, identity: Identity) -> TestResult<Peer> {
+async fn upgrade(peer: &TcpListener, identity: &Identity) -> TestResult<Peer> {
+    let (mut stream, _) = peer.accept().await?;
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        headers.push(stream.read_u8().await?);
+    }
+    assert!(headers.starts_with(b"GET /v1/info "));
+    let info = serde_json::json!({
+        "hub_id": identity.hub_id,
+        "history_id": identity.history_id,
+        "contract_version": 2,
+        "version": "0.1.0"
+    })
+    .to_string();
+    stream.write_all(format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        info.len(), info
+    ).as_bytes()).await?;
+    drop(stream);
     let (stream, _) = peer.accept().await?;
-    let mut peer = accept_async(stream).await?;
-    send(
+    Ok(accept_async(stream).await?)
+}
+
+async fn enter(peer: &TcpListener, identity: &Identity) -> TestResult<Peer> {
+    enter_at(peer, identity, 1).await
+}
+
+async fn enter_at(peer: &TcpListener, identity: &Identity, epoch: u64) -> TestResult<Peer> {
+    let mut peer = upgrade(peer, identity).await?;
+    send_at(
         &mut peer,
+        epoch,
         BridgeMessage::HelloAck(HelloAckPayload {
             hub_id: identity.hub_id,
+            history_id: identity.history_id,
             node_id: identity.node_id,
-            session_epoch: 1,
+            session_epoch: epoch,
         }),
     )
     .await?;
     Ok(peer)
 }
 
-async fn revoke(peer: &mut Peer) -> TestResult {
-    peer.send(Message::Close(Some(CloseFrame {
-        code: CloseCode::Library(BRIDGE_CLOSE_NODE_REVOKED),
+fn close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Library(code),
         reason: "".into(),
-    })))
-    .await?;
+    }))
+}
+
+async fn revoke(peer: &mut Peer) -> TestResult {
+    peer.send(close(BRIDGE_CLOSE_NODE_REVOKED)).await?;
     Ok(())
 }
 
-fn request(cwd: &Path, marker: &Path, text: &str) -> TestResult<ExecuteReqPayload> {
+async fn acknowledge(peer: &mut Peer, id: ExecutionId) -> TestResult {
+    send(
+        peer,
+        BridgeMessage::ReceiptAck(ReceiptAckPayload {
+            execution_ids: vec![id],
+        }),
+    )
+    .await
+}
+
+fn request(
+    history_id: HistoryId,
+    cwd: &Path,
+    marker: &Path,
+    text: &str,
+) -> TestResult<ExecuteReqPayload> {
     let cwd = cwd.to_str().ok_or("invalid fixture path")?;
     let marker = marker.to_str().ok_or("invalid fixture path")?;
     Ok(ExecuteReqPayload {
         execution_id: ExecutionId::new(),
+        request_key: fixture_key(history_id),
         action: ResolvedAction::Command {
             program: "/bin/sh".into(),
             cwd: cwd.into(),
@@ -191,45 +271,61 @@ async fn roster_recovers_automatically_after_durable_and_volatile_orphans_expire
     let active = ExecutionId::new();
     let durable = ExecutionId::new();
     let volatile = ExecutionId::new();
+    let active_key = fixture_key(identity.history_id);
+    let durable_key = fixture_key(identity.history_id);
     let now = now_ms();
     let past = now.saturating_sub(storage::UNACKED_TTL_MS + 1);
     store
         .call(move |conn| {
-            storage::insert_running(conn, active, past)?;
-            storage::insert_running(conn, durable, past)?;
+            storage::insert_running(conn, active, active_key, past)?;
+            storage::insert_running(conn, durable, durable_key, past)?;
             Ok(())
         })
         .await?;
     let mut runtime = Runtime::new(&store, executor, 4);
     assert!(runtime.pending.insert(
-        Completed::failure(durable, error_codes::NODE_HTTP_REQUEST_FAILED, true),
-        true,
+        Completed::failure(
+            ExecutionIdentity {
+                id: durable,
+                key: durable_key
+            },
+            error_codes::NODE_HTTP_REQUEST_FAILED,
+            true
+        ),
+        Backing::Running,
         now - 1
     ));
     assert!(runtime.pending.insert(
-        Completed::failure(volatile, error_codes::NODE_POLICY_DENIED, false),
-        false,
+        Completed::failure(
+            ExecutionIdentity {
+                id: volatile,
+                key: fixture_key(identity.history_id)
+            },
+            error_codes::NODE_POLICY_DENIED,
+            false
+        ),
+        Backing::Volatile,
         now - 1
     ));
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         ready(&mut peer).await?;
         revoke(&mut peer).await
     });
     let (control, _) = watch::channel(Stop::Running);
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), runtime.run(&hub, control)).await?,
+        tokio::time::timeout(Duration::from_secs(5), runtime.run_hub(&hub, control)).await?,
         Err(Error::Revoked)
     ));
     task.await??;
     assert_eq!(
         store
             .call(move |conn| Ok((
-                storage::contains(conn, active)?,
-                storage::contains(conn, durable)?
+                storage::lookup(conn, active, active_key, now_ms())?,
+                storage::lookup(conn, durable, durable_key, now_ms())?
             )))
             .await?,
-        (true, false)
+        (Lookup::Known, Lookup::Missing)
     );
     store.close().await?;
     drop((state, temp));
@@ -248,21 +344,22 @@ async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> Tes
         executor,
     } = Fixture::start().await?;
     let orphan = ExecutionId::new();
+    let orphan_key = fixture_key(identity.history_id);
     let expiry = now_ms() + 15_000;
     store
         .call(move |conn| {
-            storage::insert_running(conn, orphan, expiry - storage::UNACKED_TTL_MS)?;
+            storage::insert_running(conn, orphan, orphan_key, expiry - storage::UNACKED_TTL_MS)?;
             Ok(())
         })
         .await?;
     let mut runtime = Runtime::new(&store, executor, 4);
-    assert!(
-        runtime
-            .pending
-            .insert(Completed::with_fixture_stdout(orphan, 0), true, expiry,)
-    );
+    assert!(runtime.pending.insert(
+        Completed::with_fixture_stdout(orphan, orphan_key, 0),
+        Backing::Running,
+        expiry,
+    ));
     let task = tokio::spawn(async move {
-        let mut first = enter(&peer, identity.clone()).await?;
+        let mut first = enter(&peer, &identity).await?;
         assert!(
             matches!(pull(&mut first).await?, BridgeMessage::RosterSync(roster) if roster.pending_receipt_count == 1)
         );
@@ -284,7 +381,7 @@ async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> Tes
         }
         assert!(sent.elapsed() >= ACK_TIMEOUT.saturating_sub(Duration::from_secs(1)));
 
-        let mut second = enter(&peer, identity).await?;
+        let mut second = enter(&peer, &identity).await?;
         ready(&mut second).await?;
         revoke(&mut second).await
     });
@@ -292,16 +389,17 @@ async fn an_unacknowledged_orphan_reconnects_after_the_receipt_deadline() -> Tes
     assert!(matches!(
         tokio::time::timeout(
             ACK_TIMEOUT + Duration::from_secs(8),
-            runtime.run(&hub, control)
+            runtime.run_hub(&hub, control)
         )
         .await?,
         Err(Error::Revoked)
     ));
     task.await??;
-    assert!(
-        !store
-            .call(move |conn| storage::contains(conn, orphan))
-            .await?
+    assert_eq!(
+        store
+            .call(move |conn| storage::lookup(conn, orphan, orphan_key, now_ms()))
+            .await?,
+        Lookup::Missing
     );
     store.close().await?;
     drop((state, temp));
@@ -321,10 +419,15 @@ async fn active_duplicate_is_acknowledged_after_its_working_directory_disappears
     } = Fixture::start().await?;
     let cwd = temp.0.join("work/cwd");
     let marker = temp.0.join("work/started");
-    let request = request(&cwd, &marker, "touch {path}; exec /bin/sleep 1")?;
+    let request = request(
+        identity.history_id,
+        &cwd,
+        &marker,
+        "touch {path}; exec /bin/sleep 1",
+    )?;
     let id = request.execution_id;
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         ready(&mut peer).await?;
         started(&mut peer, request.clone(), &marker).await?;
         fs::remove_dir(cwd)?;
@@ -342,7 +445,7 @@ async fn active_duplicate_is_acknowledged_after_its_working_directory_disappears
     assert!(matches!(
         tokio::time::timeout(
             Duration::from_secs(5),
-            Runtime::new(&store, executor, 4).run(&hub, control)
+            Runtime::new(&store, executor, 4).run_hub(&hub, control)
         )
         .await?,
         Err(Error::Revoked)
@@ -366,6 +469,7 @@ async fn ws_revocation_interrupts_node_shutdown_grace() -> TestResult {
     } = Fixture::start().await?;
     let marker = temp.0.join("work/revoke-started");
     let request = request(
+        identity.history_id,
         &temp.0.join("work/cwd"),
         &marker,
         "trap '' TERM; printf '%s' \"$$\" > {path}; exec /bin/sleep 30",
@@ -374,7 +478,7 @@ async fn ws_revocation_interrupts_node_shutdown_grace() -> TestResult {
     let (control, _) = watch::channel(Stop::Running);
     let stop = control.clone();
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         ready(&mut peer).await?;
         started(&mut peer, request, &marker).await?;
         stop.send_replace(Stop::Shutdown);
@@ -390,7 +494,7 @@ async fn ws_revocation_interrupts_node_shutdown_grace() -> TestResult {
     assert!(matches!(
         tokio::time::timeout(
             Duration::from_secs(4),
-            Runtime::new(&store, executor, 4).run(&hub, control)
+            Runtime::new(&store, executor, 4).run_hub(&hub, control)
         )
         .await?,
         Err(Error::Revoked)
@@ -409,55 +513,27 @@ async fn ws_revocation_interrupts_node_shutdown_grace() -> TestResult {
 }
 
 #[tokio::test]
-async fn wrong_hello_hub_pin_is_rejected_before_sending_roster() -> TestResult {
-    let Fixture {
-        temp,
-        state,
-        identity,
-        peer,
-        store,
-        hub,
-        executor,
-    } = Fixture::start().await?;
-    let task = tokio::spawn(async move {
-        let mut wrong = identity.clone();
-        wrong.hub_id = HubId::new();
-        let mut first = enter(&peer, wrong).await?;
-        let response = tokio::time::timeout(Duration::from_secs(2), first.next()).await?;
-        assert!(!matches!(
-            response,
-            Some(Ok(Message::Text(_) | Message::Binary(_)))
-        ));
-        let mut current = enter(&peer, identity).await?;
-        ready(&mut current).await?;
-        revoke(&mut current).await
-    });
-    let (control, _) = watch::channel(Stop::Running);
-    assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            Runtime::new(&store, executor, 4).run(&hub, control)
-        )
-        .await?,
-        Err(Error::Revoked)
-    ));
-    task.await??;
-    store.close().await?;
-    drop((state, temp));
-    Ok(())
-}
-
-#[tokio::test]
 async fn revocation_bypasses_a_busy_acknowledgement_writer() -> TestResult {
-    stop_while_receipt_write_is_busy(Stop::Revoked).await
+    stop_while_receipt_write_is_busy(Some(BRIDGE_CLOSE_NODE_REVOKED)).await
 }
 
 #[tokio::test]
 async fn shutdown_flush_bypasses_a_busy_acknowledgement_writer() -> TestResult {
-    stop_while_receipt_write_is_busy(Stop::Shutdown).await
+    stop_while_receipt_write_is_busy(None).await
 }
 
-async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
+#[tokio::test]
+async fn fatal_version_and_history_bypass_full_queue_and_busy_writer() -> TestResult {
+    for code in [
+        BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
+        BRIDGE_CLOSE_HISTORY_CHANGED,
+    ] {
+        stop_while_receipt_write_is_busy(Some(code)).await?;
+    }
+    Ok(())
+}
+
+async fn stop_while_receipt_write_is_busy(fatal_code: Option<u16>) -> TestResult {
     let Fixture {
         temp,
         state,
@@ -470,19 +546,20 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
     let marker = temp.0.join("work/long");
     let cwd = temp.0.join("work/cwd");
     let request_long = request(
+        identity.history_id,
         &cwd,
         &marker,
         "printf '%s' \"$$\" > {path}; exec /bin/sleep 30",
     )?;
     let requests = (0..RECEIPT_WINDOW)
-        .map(|_| request(&cwd, &marker, "true"))
+        .map(|_| request(identity.history_id, &cwd, &marker, "true"))
         .collect::<Result<Vec<_>, _>>()?;
     let long = request_long.execution_id;
     let db = state.path().join("node.sqlite3");
     let (control, _) = watch::channel(Stop::Running);
     let signal = control.clone();
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         ready(&mut peer).await?;
         started(&mut peer, request_long, &marker).await?;
         let pid = fs::read_to_string(&marker)?;
@@ -508,8 +585,22 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
         )
         .await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if stop == Stop::Revoked {
-            revoke(&mut peer).await?;
+        if let Some(code) = fatal_code {
+            // Fill the queue while SQLite still holds the ACK. A fatal frame
+            // can also arrive right after the first dropped application frame.
+            let overflow = usize::from(code != BRIDGE_CLOSE_NODE_REVOKED);
+            for _ in 0..link::capacity(4) + overflow {
+                acknowledge(&mut peer, ExecutionId::new()).await?;
+            }
+            if code == BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL {
+                peer.send(Message::text(
+                    r#"{"v":1,"kind":"receipt_ack","epoch":1,"payload":{"execution_ids":[]}}"#,
+                ))
+                .await?;
+                handshake::assert_close(&mut peer, code).await?;
+            } else {
+                peer.send(close(code)).await?;
+            }
             tokio::time::timeout(Duration::from_secs(2), async {
                 while tokio::process::Command::new("/bin/sh")
                     .args(["-c", "kill -0 \"$1\"", "sh", &pid])
@@ -551,12 +642,16 @@ async fn stop_while_receipt_write_is_busy(stop: Stop) -> TestResult {
     });
     let outcome = tokio::time::timeout(
         Duration::from_secs(8),
-        Runtime::new(&store, executor, 4).run(&hub, control),
+        Runtime::new(&store, executor, 4).run_hub(&hub, control),
     )
     .await?;
     task.await??;
-    if stop == Stop::Revoked {
-        assert!(matches!(outcome, Err(Error::Revoked)));
+    if let Some(code) = fatal_code {
+        if code == BRIDGE_CLOSE_NODE_REVOKED {
+            assert!(matches!(outcome, Err(Error::Revoked)));
+        } else {
+            assert!(matches!(outcome, Err(Error::Fatal(_))));
+        }
     } else {
         outcome?;
         let saved = store
@@ -599,14 +694,15 @@ async fn durable_zero_byte_results_exhaust_admission_until_the_hub_acknowledges_
     let runtime = Runtime::new(&store, executor, 64);
     let total = runtime.pending_limit;
     assert_eq!(total, 256);
-    let rejected = request(&cwd, &marker, "true")?;
+    let rejected = request(identity.history_id, &cwd, &marker, "true")?;
     let rejected_id = rejected.execution_id;
+    let rejected_key = rejected.request_key;
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         ready(&mut peer).await?;
         let mut received = VecDeque::new();
         for _ in 0..total {
-            let req = request(&cwd, &marker, "true")?;
+            let req = request(identity.history_id, &cwd, &marker, "true")?;
             let id = req.execution_id;
             send(&mut peer, BridgeMessage::ExecuteReq(req)).await?;
             wait_for_execute_ack(&mut peer, id, &mut received).await?;
@@ -627,7 +723,7 @@ async fn durable_zero_byte_results_exhaust_admission_until_the_hub_acknowledges_
             }),
         )
         .await?;
-        let next = request(&cwd, &marker, "true")?;
+        let next = request(identity.history_id, &cwd, &marker, "true")?;
         let next_id = next.execution_id;
         send(&mut peer, BridgeMessage::ExecuteReq(next)).await?;
         wait_for_execute_ack(&mut peer, next_id, &mut received).await?;
@@ -657,15 +753,14 @@ async fn durable_zero_byte_results_exhaust_admission_until_the_hub_acknowledges_
     });
     let (control, _) = watch::channel(Stop::Running);
     assert!(matches!(
-        tokio::time::timeout(ACK_TIMEOUT, runtime.run(&hub, control)).await?,
+        tokio::time::timeout(ACK_TIMEOUT, runtime.run_hub(&hub, control)).await?,
         Err(Error::Revoked)
     ));
     task.await??;
-    assert!(
-        !store
-            .call(move |conn| storage::contains(conn, rejected_id))
-            .await?
-    );
+    assert!(matches!(
+        store.call(move |conn| storage::lookup(conn, rejected_id, rejected_key, now_ms())).await?,
+        Lookup::Pending(receipt, _) if receipt.error_code.as_deref() == Some(error_codes::NODE_BUSY) && !receipt.effect_may_have_occurred
+    ));
     store.close().await?;
     drop((state, temp));
     Ok(())
@@ -687,7 +782,7 @@ async fn wait_for_execute_ack(
 
 #[tokio::test]
 async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestResult {
-    use efferian_protocol::OutputDiscardedReason;
+    use efferian_protocol::OutputLossReason;
     let Fixture {
         temp,
         state,
@@ -701,22 +796,23 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
     let mut ids = Vec::new();
     for _ in 0..31 {
         let id = ExecutionId::new();
+        let key = fixture_key(identity.history_id);
         let started = now_ms();
         store
             .call(move |conn| {
-                storage::insert_running(conn, id, started)?;
+                storage::insert_running(conn, id, key, started)?;
                 Ok(())
             })
             .await?;
         ids.push(id);
         assert!(runtime.pending.insert(
-            Completed::with_fixture_stdout(id, 1024 * 1024),
-            true,
+            Completed::with_fixture_stdout(id, key, 1024 * 1024),
+            Backing::Running,
             started.saturating_add(storage::UNACKED_TTL_MS)
         ));
     }
     let task = tokio::spawn(async move {
-        let mut peer = enter(&peer, identity).await?;
+        let mut peer = enter(&peer, &identity).await?;
         assert!(
             matches!(pull(&mut peer).await?, BridgeMessage::RosterSync(roster) if roster.pending_receipt_count == 31)
         );
@@ -729,10 +825,7 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
             assert_eq!(receipt.execution_id, id);
             awaiting_ack.push(id);
             if i == 0 {
-                assert_eq!(
-                    receipt.output_discarded_reason,
-                    Some(OutputDiscardedReason::RamCap)
-                );
+                assert_eq!(receipt.loss_reason, Some(OutputLossReason::RamCap));
                 assert!(receipt.stdout_b64.is_none() && receipt.stderr_b64.is_none());
                 assert_eq!(
                     receipt.error_code.as_deref(),
@@ -764,7 +857,7 @@ async fn replay_window_sends_discarded_metadata_and_waits_for_credit() -> TestRe
     });
     let (control, _) = watch::channel(Stop::Running);
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(30), runtime.run(&hub, control)).await?,
+        tokio::time::timeout(Duration::from_secs(30), runtime.run_hub(&hub, control)).await?,
         Err(Error::Revoked)
     ));
     task.await??;

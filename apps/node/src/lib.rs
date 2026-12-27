@@ -38,6 +38,8 @@ pub enum Error {
     HubStatus(u16),
     #[error("Hub connection failed")]
     HubConnection,
+    #[error("{0}")]
+    Fatal(&'static str),
     #[error("Hub revoked or rotated this Node credential")]
     Revoked,
 }

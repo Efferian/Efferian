@@ -8,27 +8,14 @@ use std::{
 use clap::{Args, ValueEnum};
 use efferian_client::{ClientError, Page, PageQuery};
 use efferian_platform::{PlatformError, PrivateFs};
-use efferian_protocol::SecretString;
+use efferian_protocol::{SecretString, deserialize_object};
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::{CliError, Result};
 
-pub(crate) const MAX_INPUT_BYTES: u64 = 256 * 1024;
+const MAX_INPUT_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_BEARER_BYTES: u64 = 512;
-
-pub(crate) fn mutation_outcome_unknown(error: &ClientError) -> bool {
-    error.is_transport()
-        || error
-            .status()
-            .is_some_and(|status| status.is_success() || status.is_server_error())
-        || matches!(
-            error,
-            ClientError::InvalidJson { .. }
-                | ClientError::ResponseTooLarge { .. }
-                | ClientError::UnexpectedHttpStatus(_)
-        )
-}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Output {
@@ -72,7 +59,7 @@ pub(crate) struct Pagination {
 }
 
 impl Pagination {
-    pub(crate) fn query(&self) -> PageQuery {
+    fn query(&self) -> PageQuery {
         PageQuery {
             limit: self.limit,
             cursor: self.cursor.clone(),
@@ -137,7 +124,7 @@ fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(std::mem::take(&mut *bytes))
 }
 
-pub(crate) fn read_input(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+fn read_input(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     if path == Path::new("-") {
         read_bounded(io::stdin().lock(), max_bytes)
     } else {
@@ -147,52 +134,37 @@ pub(crate) fn read_input(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
 
 pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = Zeroizing::new(read_input(path, MAX_INPUT_BYTES)?);
-    decode_json_input(&bytes)
-}
-
-pub(crate) fn decode_json_input<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|error| {
-        CliError::message(format!(
-            "invalid JSON input at line {}, column {}",
-            error.line(),
-            error.column(),
-        ))
-    })
-}
-
-pub(crate) fn read_private_input(
-    path: Option<&Path>,
-    max_bytes: u64,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let bytes = match path {
-        Some(path) => PrivateFs::read_private_file(path, max_bytes)?,
-        None => read_bounded(io::stdin().lock(), max_bytes)?,
-    };
-    Ok(Zeroizing::new(bytes))
+    let mut input = serde_json::Deserializer::from_slice(&bytes);
+    deserialize_object(&mut input)
+        .and_then(|value| input.end().map(|()| value))
+        .map_err(|error| {
+            CliError::message(format!(
+                "invalid JSON input at line {}, column {}",
+                error.line(),
+                error.column(),
+            ))
+        })
 }
 
 pub(crate) fn read_bearer(path: Option<&Path>) -> Result<SecretString> {
-    read_bearer_with_limit(path, MAX_BEARER_BYTES)
-}
-
-pub(crate) fn read_bearer_with_limit(path: Option<&Path>, max_bytes: u64) -> Result<SecretString> {
-    let bytes = read_private_input(path, max_bytes + 2)?;
-    parse_bearer_with_limit(&bytes, max_bytes)
+    let bytes = Zeroizing::new(match path {
+        Some(path) => PrivateFs::read_private_file(path, MAX_BEARER_BYTES + 2)?,
+        None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2)?,
+    });
+    parse_bearer(&bytes)
 }
 
 pub(crate) fn parse_bearer(bytes: &[u8]) -> Result<SecretString> {
-    parse_bearer_with_limit(bytes, MAX_BEARER_BYTES)
-}
-
-fn parse_bearer_with_limit(bytes: &[u8], max_bytes: u64) -> Result<SecretString> {
     let bytes = bytes
         .strip_suffix(b"\r\n")
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(bytes);
-    if bytes.is_empty() || bytes.len() as u64 > max_bytes || !bytes.iter().all(u8::is_ascii_graphic)
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_BEARER_BYTES
+        || !bytes.iter().all(u8::is_ascii_graphic)
     {
         return Err(CliError::message(format!(
-            "token must contain 1 to {max_bytes} printable ASCII bytes without whitespace"
+            "token must contain 1 to {MAX_BEARER_BYTES} printable ASCII bytes without whitespace"
         )));
     }
     let token =

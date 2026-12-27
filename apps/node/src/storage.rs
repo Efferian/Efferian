@@ -1,11 +1,12 @@
 mod lifecycle;
 
-use std::thread;
+use std::{collections::HashSet, thread};
 
 use efferian_protocol::{
-    ExecuteResPayload, ExecutionId, HubId, NodeId, TerminalExecutionState, error_codes,
+    ExecuteResPayload, ExecutionId, HistoryId, HubId, NodeId, OutputLossReason, RequestKey,
+    TerminalExecutionState, error_codes,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, Row, params};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
@@ -17,13 +18,15 @@ pub use lifecycle::{LockedState, create_staged, inspect, open_existing};
 
 pub(crate) const UNACKED_TTL_MS: i64 = 86_400_000;
 const ACKED_TTL_MS: i64 = 3_600_000;
+const INVALID_RECEIPT: &str = "invalid stored receipt metadata";
 pub const DEFAULT_MAX_PAGE_COUNT: u32 = 65_536;
 pub(crate) const MAX_PAGE_COUNT: u32 = 1_073_741_822;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub node_id: NodeId,
     pub hub_id: HubId,
+    pub history_id: HistoryId,
     pub hub_url: Url,
 }
 
@@ -35,39 +38,59 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub fn start(mut conn: Connection) -> Result<Self, Error> {
+    pub async fn start(mut conn: Connection) -> Result<Self, Error> {
         let (queue, mut commands) = mpsc::channel::<Operation>(16);
-        let thread = thread::Builder::new().name("node-storage".into()).spawn(move || {
-            let result = (|| {
+        let (ready, initialized) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("node-storage".into())
+            .spawn(move || {
                 conn.execute(
                     "UPDATE execution_receipts
-                     SET state='unknown', error_code=?1, error_message='node restarted before receipt acknowledgement',
-                         finished_at_ms=?2 WHERE state='running'",
+                     SET state='unknown', error_code=?1, loss_reason='node_restarted',
+                         effect_may_have_occurred=1, finished_at_ms=?2
+                     WHERE acked_by_hub=0 AND state='running'",
                     params![error_codes::NODE_RESTARTED, now_ms()],
                 )?;
-                collect(&conn)?;
+                collect(&mut conn, &[])?;
+                let _ = ready.send(());
                 while let Some(operation) = commands.blocking_recv() {
                     operation(&mut conn);
                 }
-                Ok(())
-            })();
-            result.and(lifecycle::checkpoint(&conn))
-        })?;
-        Ok(Self { queue, thread })
+                lifecycle::checkpoint(&conn)
+            })?;
+        let store = Self { queue, thread };
+        if initialized.await.is_err() {
+            store.close().await?;
+            return Err(Error::Invalid("Node database worker failed to initialize"));
+        }
+        Ok(store)
+    }
+
+    pub fn try_enqueue(&self, operation: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+        self.queue.try_send(Box::new(operation)).is_ok()
+    }
+
+    #[cfg(test)]
+    pub fn queued_ops(&self) -> usize {
+        self.queue.max_capacity() - self.queue.capacity()
+    }
+
+    pub async fn reserve(&self) -> Result<StorePermit<'_>, Error> {
+        let permit = self
+            .queue
+            .reserve()
+            .await
+            .map_err(|_| Error::Invalid("Node database worker stopped"))?;
+        Ok(StorePermit { permit })
     }
 
     pub async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let (reply, result) = oneshot::channel();
-        self.queue
-            .send(Box::new(move |conn| {
-                let _ = reply.send(operation(conn));
-            }))
-            .await
-            .map_err(|_| Error::Invalid("Node database worker stopped"))?;
-        result
+        self.reserve()
+            .await?
+            .send(operation)
             .await
             .map_err(|_| Error::Invalid("Node database worker stopped"))?
     }
@@ -81,17 +104,81 @@ impl Store {
     }
 }
 
-pub(crate) fn contains(conn: &Connection, execution_id: ExecutionId) -> Result<bool, Error> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM execution_receipts WHERE execution_id=?1)",
-        [execution_id.to_string()],
-        |row| row.get(0),
-    )?)
+pub(crate) struct StorePermit<'a> {
+    permit: mpsc::Permit<'a, Operation>,
 }
 
-pub(crate) fn has_receipt_capacity(conn: &Connection) -> Result<bool, Error> {
+impl StorePermit<'_> {
+    pub fn send<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    ) -> oneshot::Receiver<Result<T, Error>> {
+        let (reply, result) = oneshot::channel();
+        self.permit.send(Box::new(move |conn| {
+            let _ = reply.send(operation(conn));
+        }));
+        result
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    Missing,
+    Collision,
+    /// An exact reservation with no receipt to replay from disk.
+    Known,
+    Pending(ExecuteResPayload, i64),
+}
+
+// Each side of the OR is unique. An exact match cannot coexist with
+// a collision, and if the two keys name different rows either suffices.
+const LOOKUP_RECEIPT: &str = "
+    SELECT *, execution_id=?1 AND origin_history_id=?2
+              AND caller_principal_id=?3 AND request_id=?4 AS exact
+    FROM execution_receipts
+    WHERE execution_id=?1
+       OR (origin_history_id=?2 AND caller_principal_id=?3 AND request_id=?4)
+    LIMIT 1";
+
+pub(crate) fn lookup(
+    conn: &Connection,
+    id: ExecutionId,
+    key: RequestKey,
+    now: i64,
+) -> Result<Lookup, Error> {
+    let mut statement = conn.prepare_cached(LOOKUP_RECEIPT)?;
+    let mut rows = statement.query(receipt_ids(id, key))?;
+    let Some(row) = rows.next()? else {
+        return Ok(Lookup::Missing);
+    };
+    if !row.get::<_, bool>("exact")? {
+        return Ok(Lookup::Collision);
+    }
+    let expires = row.get("expires_at_ms")?;
+    if row.get::<_, bool>("acked_by_hub")?
+        || expires <= now
+        || row.get::<_, String>("state")? == "running"
+    {
+        return Ok(Lookup::Known);
+    }
+    Ok(Lookup::Pending(read_receipt(row)?, expires))
+}
+
+fn receipt_ids(id: ExecutionId, key: RequestKey) -> [String; 4] {
+    [
+        id.to_string(),
+        key.origin_history_id.to_string(),
+        key.caller_principal_id.to_string(),
+        key.request_id.to_string(),
+    ]
+}
+
+pub(crate) fn has_receipt_capacity(
+    conn: &mut Connection,
+    protected: &[ExecutionId],
+) -> Result<bool, Error> {
     if pressure(conn, 75)? {
-        collect(conn)?;
+        collect(conn, protected)?;
         return Ok(!pressure(conn, 85)?);
     }
     Ok(true)
@@ -101,18 +188,132 @@ pub(crate) fn has_receipt_capacity(conn: &Connection) -> Result<bool, Error> {
 pub(crate) fn insert_running(
     conn: &Connection,
     id: ExecutionId,
+    key: RequestKey,
     started: i64,
 ) -> Result<(), Error> {
-    conn.execute(
-        "INSERT INTO execution_receipts(execution_id,state,started_at_ms,expires_at_ms)
-         VALUES (?1,'running',?2,?3)",
-        params![
-            id.to_string(),
+    reserve(conn, id, key, started, None)
+}
+
+pub(crate) fn reject(conn: &Connection, result: &ExecuteResPayload) -> Result<(), Error> {
+    reserve(
+        conn,
+        result.execution_id,
+        result.request_key,
+        result.finished_at_ms,
+        Some(rejection_code(result)?),
+    )
+}
+
+fn reserve(
+    conn: &Connection,
+    id: ExecutionId,
+    key: RequestKey,
+    started: i64,
+    rejection: Option<&str>,
+) -> Result<(), Error> {
+    let [id, history, caller, request] = receipt_ids(id, key);
+    let (state, effect, finished) = match rejection {
+        None => ("running", None, None),
+        Some(_) => ("failed", Some(false), Some(started)),
+    };
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO execution_receipts(
+                 execution_id,origin_history_id,caller_principal_id,request_id,
+                 state,error_code,effect_may_have_occurred,started_at_ms,finished_at_ms,expires_at_ms)
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 FROM node_meta
+             WHERE id=1 AND history_id=?2",
+        )?
+        .execute(params![
+            id,
+            history,
+            caller,
+            request,
+            state,
+            rejection,
+            effect,
             started,
+            finished,
             started.saturating_add(UNACKED_TTL_MS)
-        ],
-    )?;
+        ])?;
+    if inserted != 1 {
+        return Err(Error::Invalid(
+            "receipt history does not match Node registration",
+        ));
+    }
     maintain_after_commit(conn);
+    Ok(())
+}
+
+fn rejection_code(result: &ExecuteResPayload) -> Result<&str, Error> {
+    if result.state != TerminalExecutionState::Failed || result.effect_may_have_occurred {
+        return Err(Error::Invalid("invalid pre-start rejection"));
+    }
+    result
+        .error_code
+        .as_deref()
+        .ok_or(Error::Invalid("missing rejection reason"))
+}
+
+pub(crate) fn reject_running(conn: &Connection, result: &ExecuteResPayload) -> Result<(), Error> {
+    let [id, history, caller, request] = receipt_ids(result.execution_id, result.request_key);
+    let changed = conn
+        .prepare_cached(
+            "UPDATE execution_receipts
+             SET state='failed', error_code=?5, effect_may_have_occurred=0, finished_at_ms=?6
+             WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
+                 AND request_id=?4 AND state='running'",
+        )?
+        .execute(params![
+            id,
+            history,
+            caller,
+            request,
+            rejection_code(result)?,
+            result.finished_at_ms
+        ])?;
+    if changed != 1 {
+        return Err(Error::Invalid("no matching running reservation"));
+    }
+    maintain_after_commit(conn);
+    Ok(())
+}
+
+/// Persist a batch of pre-start failures in one SQLite transaction, skipping
+/// rows that were already settled earlier without aborting the batch.
+pub(crate) fn reject_running_batch(
+    conn: &mut Connection,
+    receipts: &[ExecuteResPayload],
+) -> Result<(), Error> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut statement = tx.prepare_cached(
+            "UPDATE execution_receipts
+             SET state='failed', error_code=?5, effect_may_have_occurred=0, finished_at_ms=?6
+             WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
+                 AND request_id=?4 AND state='running'",
+        )?;
+        for result in receipts {
+            let [id, history, caller, request] =
+                receipt_ids(result.execution_id, result.request_key);
+            updated += statement.execute(params![
+                id,
+                history,
+                caller,
+                request,
+                rejection_code(result)?,
+                result.finished_at_ms
+            ])?;
+        }
+    }
+    tx.commit()?;
+    if updated > 0 {
+        maintain_after_commit(conn);
+    }
     Ok(())
 }
 
@@ -122,23 +323,38 @@ pub(crate) fn acknowledge(
 ) -> Result<(), Error> {
     let tx = conn.transaction()?;
     {
-        let mut update = tx.prepare(
-            "UPDATE execution_receipts SET state=?2, exit_code=?3, error_code=?4, error_message=?5,
-                 truncated=?6, acked_by_hub=1, finished_at_ms=?7, expires_at_ms=min(expires_at_ms,?8)
-             WHERE execution_id=?1 AND acked_by_hub=0",
+        let mut update = tx.prepare_cached(
+            "UPDATE execution_receipts
+             SET state=?5, exit_code=?6, http_status=?7, error_code=?8, loss_reason=?9,
+                 effect_may_have_occurred=?10, finished_at_ms=?11, acked_by_hub=1,
+                 expires_at_ms=min(expires_at_ms,?12)
+             WHERE execution_id=?1 AND origin_history_id=?2 AND caller_principal_id=?3
+                 AND request_id=?4 AND acked_by_hub=0",
         )?;
         let expiry = now_ms().saturating_add(ACKED_TTL_MS);
         for result in receipts {
-            update.execute(params![
-                result.execution_id.to_string(),
+            let [id, history, caller, request] =
+                receipt_ids(result.execution_id, result.request_key);
+            let changed = update.execute(params![
+                id,
+                history,
+                caller,
+                request,
                 terminal_name(result.state),
                 result.exit_code,
+                result.http_status,
                 result.error_code,
-                result.error_message,
-                result.truncated,
+                result.loss_reason.map(|reason| match reason {
+                    OutputLossReason::RamCap => "ram_cap",
+                    OutputLossReason::NodeRestarted => "node_restarted",
+                }),
+                result.effect_may_have_occurred,
                 result.finished_at_ms,
                 expiry
             ])?;
+            if changed != 1 {
+                return Err(Error::Invalid("no matching receipt for acknowledgement"));
+            }
         }
     }
     tx.commit()?;
@@ -146,35 +362,81 @@ pub(crate) fn acknowledge(
     Ok(())
 }
 
-pub(crate) fn recovered_count(conn: &Connection) -> Result<u32, Error> {
+pub(crate) fn recovered_count(conn: &Connection, now: i64) -> Result<u32, Error> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM execution_receipts WHERE acked_by_hub=0 AND state!='running' AND expires_at_ms>?1",
-        [now_ms()],
+        "SELECT count(*) FROM execution_receipts
+         WHERE acked_by_hub=0 AND state!='running' AND expires_at_ms>?1",
+        [now],
         |row| row.get(0),
     )?)
 }
 
+const NEXT_RECEIPT: &str = "
+    SELECT rowid,execution_id,origin_history_id,caller_principal_id,request_id,
+           state,exit_code,http_status,error_code,loss_reason,effect_may_have_occurred,
+           started_at_ms,finished_at_ms
+    FROM execution_receipts
+    WHERE acked_by_hub=0 AND state!='running' AND rowid>?1 AND expires_at_ms>?2
+    ORDER BY rowid LIMIT 1";
+
 pub(crate) fn recovered_after(
     conn: &Connection,
     cursor: i64,
+    now: i64,
 ) -> Result<Option<(i64, ExecuteResPayload)>, Error> {
-    conn.query_row(
-        "SELECT rowid,execution_id,state,exit_code,error_code,error_message,truncated,finished_at_ms
-         FROM execution_receipts WHERE acked_by_hub=0 AND state!='running' AND rowid>?1
-             AND expires_at_ms>?2 ORDER BY rowid LIMIT 1",
-        params![cursor, now_ms()], |row| Ok((
-            row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-            row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
-        )),
-    ).optional()?.map(|(rowid, id, state, exit_code, error_code, error_message, truncated, finished_at_ms)| {
-        Ok((rowid, ExecuteResPayload {
-            execution_id: id.parse().map_err(|_| Error::Invalid("invalid execution ID on disk"))?,
-            state: serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&state)).map_err(|_| Error::Invalid("invalid receipt state on disk"))?,
-            effect_may_have_occurred: true,
-            exit_code, error_code, error_message, truncated, finished_at_ms,
-            http_status: None, stdout_b64: None, stderr_b64: None, output_discarded_reason: None,
-        }))
-    }).transpose()
+    let mut statement = conn.prepare_cached(NEXT_RECEIPT)?;
+    let mut rows = statement.query([cursor, now])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    // A fresh connection would fail on the same malformed receipt.
+    let receipt = read_receipt(row).map_err(|_| Error::Fatal(INVALID_RECEIPT))?;
+    Ok(Some((row.get(0)?, receipt)))
+}
+
+fn read_receipt(row: &Row<'_>) -> Result<ExecuteResPayload, Error> {
+    fn parse<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Error> {
+        T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
+            .map_err(|_| Error::Invalid(INVALID_RECEIPT))
+    }
+    fn parse_canonical<T>(value: String) -> Result<T, Error>
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Display,
+    {
+        let parsed: T = parse(&value)?;
+        if parsed.to_string() != value {
+            return Err(Error::Invalid(INVALID_RECEIPT));
+        }
+        Ok(parsed)
+    }
+    let loss_reason = row
+        .get::<_, Option<String>>("loss_reason")?
+        .as_deref()
+        .map(parse)
+        .transpose()?;
+    let receipt = ExecuteResPayload {
+        execution_id: parse_canonical(row.get("execution_id")?)?,
+        request_key: RequestKey {
+            origin_history_id: parse_canonical(row.get("origin_history_id")?)?,
+            caller_principal_id: parse_canonical(row.get("caller_principal_id")?)?,
+            request_id: parse_canonical(row.get("request_id")?)?,
+        },
+        state: parse(&row.get::<_, String>("state")?)?,
+        effect_may_have_occurred: row.get("effect_may_have_occurred")?,
+        exit_code: row.get("exit_code")?,
+        http_status: row.get("http_status")?,
+        error_code: row.get("error_code")?,
+        error_message: None,
+        finished_at_ms: row.get("finished_at_ms")?,
+        truncated: loss_reason.is_some(),
+        loss_reason,
+        stdout_b64: None,
+        stderr_b64: None,
+    };
+    receipt
+        .decode_and_validate_output(0)
+        .map_err(|_| Error::Invalid(INVALID_RECEIPT))?;
+    Ok(receipt)
 }
 
 pub(crate) fn expire_completed(
@@ -185,7 +447,7 @@ pub(crate) fn expire_completed(
     let tx = conn.transaction()?;
     {
         let mut settle = tx.prepare_cached(
-            "UPDATE execution_receipts SET state='unknown', finished_at_ms=?2
+            "UPDATE execution_receipts SET state='unknown', finished_at_ms=?2, effect_may_have_occurred=1
              WHERE execution_id=?1 AND expires_at_ms<=?2 AND state='running' AND acked_by_hub=0",
         )?;
         let mut delete = tx.prepare_cached(
@@ -212,8 +474,10 @@ fn pressure(conn: &Connection, percent: u64) -> Result<bool, Error> {
 
 fn maintain_after_commit(conn: &Connection) {
     if let Err(error) = (|| -> Result<(), Error> {
+        // ACKs may arrive during replay. Keep the unacknowledged snapshot
+        // intact and skip the long tail of 24-hour rows via the expiry index.
         if pressure(conn, 75)? {
-            collect(conn)?;
+            purge_acknowledged(conn, now_ms().saturating_add(ACKED_TTL_MS))?;
         }
         Ok(())
     })() {
@@ -221,24 +485,70 @@ fn maintain_after_commit(conn: &Connection) {
     }
 }
 
-pub(crate) fn collect(conn: &Connection) -> Result<(), Error> {
-    conn.execute(
-        "DELETE FROM execution_receipts WHERE execution_id IN (
-            SELECT execution_id FROM execution_receipts WHERE expires_at_ms<=?1 AND state!='running'
-            ORDER BY expires_at_ms LIMIT 500)",
-        [now_ms()],
-    )?;
-    if pressure(conn, 75)? {
-        conn.execute(
+pub(crate) fn collect(conn: &mut Connection, protected: &[ExecutionId]) -> Result<(), Error> {
+    let now = now_ms();
+    if protected.is_empty() {
+        conn.prepare_cached(
             "DELETE FROM execution_receipts WHERE execution_id IN (
-                SELECT execution_id FROM execution_receipts WHERE acked_by_hub=1 AND state!='running'
-                ORDER BY expires_at_ms LIMIT 500)", [],
-        )?;
+                SELECT execution_id FROM execution_receipts
+                WHERE expires_at_ms<=?1 AND state!='running'
+                ORDER BY expires_at_ms LIMIT 500)",
+        )?
+        .execute([now])?;
+    } else {
+        // Keep expired terminal rows that currently hold wire credit, a
+        // pending ACK write, or an unsent RAM terminal entry.
+        let limit = 500usize.saturating_add(protected.len());
+        let candidates: Vec<String> = {
+            let mut select = conn.prepare_cached(
+                "SELECT execution_id FROM execution_receipts
+                 WHERE expires_at_ms<=?1 AND state!='running'
+                 ORDER BY expires_at_ms LIMIT ?2",
+            )?;
+            select
+                .query_map(
+                    params![now, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let protected_ids: HashSet<String> = protected.iter().map(ToString::to_string).collect();
+        let victims: Vec<String> = candidates
+            .into_iter()
+            .filter(|id| !protected_ids.contains(id))
+            .take(500)
+            .collect();
+        if !victims.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                let mut delete = tx.prepare_cached(
+                    "DELETE FROM execution_receipts WHERE execution_id=?1 AND state!='running'",
+                )?;
+                for id in victims {
+                    delete.execute([id])?;
+                }
+            }
+            tx.commit()?;
+        }
+    }
+    if pressure(conn, 75)? {
+        // Include older ACKs even if the wall clock moved backwards.
+        purge_acknowledged(conn, i64::MAX)?;
     }
     conn.prepare("PRAGMA incremental_vacuum(32)")?
         .query([])?
         .mapped(|_| Ok(()))
         .try_for_each(|row| row)?;
+    Ok(())
+}
+
+const PURGE_ACKNOWLEDGED: &str = "
+    DELETE FROM execution_receipts WHERE execution_id IN (
+        SELECT execution_id FROM execution_receipts WHERE acked_by_hub=1 AND expires_at_ms<=?1
+        ORDER BY expires_at_ms LIMIT 500)";
+
+fn purge_acknowledged(conn: &Connection, until: i64) -> Result<(), Error> {
+    conn.prepare_cached(PURGE_ACKNOWLEDGED)?.execute([until])?;
     Ok(())
 }
 
@@ -253,57 +563,4 @@ fn terminal_name(state: TerminalExecutionState) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs, path::PathBuf};
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    struct Dir(PathBuf);
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn reserve_protects_ack_writes_and_pressure_cleanup_never_evicts_running() -> TestResult {
-        let temp = Dir(std::env::temp_dir().join(format!("efferian-pressure-{}", NodeId::new())));
-        let state = LockedState::acquire(&temp.0, true)?;
-        let id = Identity {
-            node_id: NodeId::new(),
-            hub_id: HubId::new(),
-            hub_url: efferian_protocol::parse_hub_base_url("http://localhost:8080", false)?,
-        };
-        create_staged(&state, &id, 64)?;
-        let (mut conn, _) = open_existing(&state, 64)?;
-        let running = ExecutionId::new();
-        assert!(has_receipt_capacity(&conn)?);
-        insert_running(&conn, running, 0)?;
-        let finished = ExecutionId::new();
-        assert!(has_receipt_capacity(&conn)?);
-        insert_running(&conn, finished, now_ms())?;
-        let deadline = now_ms().saturating_add(UNACKED_TTL_MS);
-        while !pressure(&conn, 85)? {
-            conn.execute(
-                "INSERT INTO execution_receipts(execution_id,state,error_message,started_at_ms,expires_at_ms)
-                VALUES (?1,'unknown',?2,1,?3)",
-                params![ExecutionId::new().to_string(), "x".repeat(512), deadline],
-            )?;
-        }
-        assert!(!has_receipt_capacity(&conn)?);
-        assert!(contains(&conn, running)?);
-        conn.execute(
-            "UPDATE execution_receipts SET acked_by_hub=1 WHERE state='unknown'",
-            [],
-        )?;
-        let acked = crate::executor::Completed::with_fixture_stdout(finished, 0).metadata;
-        acknowledge(&mut conn, &[acked])?;
-        assert!(contains(&conn, running)?);
-        assert!(!contains(&conn, finished)?);
-        assert!(!pressure(&conn, 75)?);
-        assert!(has_receipt_capacity(&conn)?);
-        Ok(())
-    }
-}
+mod tests;
