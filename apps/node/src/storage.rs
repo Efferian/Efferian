@@ -70,6 +70,11 @@ impl Store {
         self.queue.try_send(Box::new(operation)).is_ok()
     }
 
+    #[cfg(test)]
+    pub fn queued_ops(&self) -> usize {
+        self.queue.max_capacity() - self.queue.capacity()
+    }
+
     pub async fn reserve(&self) -> Result<StorePermit<'_>, Error> {
         let permit = self
             .queue

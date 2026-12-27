@@ -2364,24 +2364,38 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
     let (control, _) = watch::channel(Stop::Running);
     let shutdown_control = control.clone();
     let runtime = Runtime::new(&store, executor, 2);
-    let exchange = async {
-        let mut socket = enter(&peer, &identity).await?;
-        ready(&mut socket).await?;
-        send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
-        send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
-        let mut results = 0;
-        while results < 2 {
-            match pull(&mut socket).await? {
-                BridgeMessage::ExecuteAck(_) => {}
-                BridgeMessage::ExecuteRes(_) => results += 1,
-                other => return Err(format!("unexpected frame {other:?}").into()),
-            }
+    async fn drive<T>(
+        run: &mut std::pin::Pin<&mut impl std::future::Future<Output = Result<(), Error>>>,
+        peer_step: impl std::future::Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        tokio::select! {
+            status = run.as_mut() => Err(format!("runtime stopped early: {status:?}").into()),
+            out = peer_step => out,
         }
+    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut run = std::pin::pin!(runtime.run_hub(&hub, control));
+        let mut socket = drive(&mut run, async {
+            let mut socket = enter(&peer, &identity).await?;
+            ready(&mut socket).await?;
+            send(&mut socket, BridgeMessage::ExecuteReq(req_a)).await?;
+            send(&mut socket, BridgeMessage::ExecuteReq(req_b)).await?;
+            let mut results = 0;
+            while results < 2 {
+                match pull(&mut socket).await? {
+                    BridgeMessage::ExecuteAck(_) => {}
+                    BridgeMessage::ExecuteRes(_) => results += 1,
+                    other => return Err(format!("unexpected frame {other:?}").into()),
+                }
+            }
+            Ok(socket)
+        })
+        .await?;
         // Deterministically drive Runtime::run() into End::Reconnect's persist_acks
         // (daemon.rs:186-210) parked on store.reserve() with ACK(B) still in
-        // window.acknowledged:
-        // 1. Park the Store worker in barrier 1, send ACK(A) so acknowledge(A) sits
-        //    in Store slot 1, then enqueue barrier 2 directly behind acknowledge(A).
+        // window.acknowledged — without sleeps or production test hooks:
+        // 1. Park the Store worker in barrier 1, send ACK(A), wait until
+        //    acknowledge(A) occupies Store slot 1, then enqueue barrier 2 behind it.
         let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
         let (release1_tx, release1_rx) = std::sync::mpsc::channel();
         assert!(store.try_enqueue(move |_| {
@@ -2389,8 +2403,14 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
             let _ = release1_rx.recv();
         }));
         entered1_rx.recv_timeout(Duration::from_secs(2))?;
-        acknowledge(&mut socket, id_a).await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        drive(&mut run, async {
+            acknowledge(&mut socket, id_a).await?;
+            while store.queued_ops() == 0 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+        .await?;
         let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
         let (release2_tx, release2_rx) = std::sync::mpsc::channel();
         assert!(store.try_enqueue(move |_| {
@@ -2399,16 +2419,18 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
         }));
         // 2. Deliver ACK(B) + Close(1001) and wait for Node's Close reply so ACK(B)
         //    is guaranteed in link.inbound and link.outcome() == Some(End::Reconnect).
-        acknowledge(&mut socket, id_b).await?;
-        socket
-            .send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Away,
-                reason: "".into(),
-            })))
-            .await?;
-        handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await?;
-        // 3. Synchronously (without awaiting, so run_hub cannot poll on this
-        //    current_thread runtime): release barrier 1, wait until barrier 2 runs
+        drive(&mut run, async {
+            acknowledge(&mut socket, id_b).await?;
+            socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "".into(),
+                })))
+                .await?;
+            handshake::assert_close(&mut socket, u16::from(CloseCode::Away)).await
+        })
+        .await?;
+        // 3. Synchronously (zero .await): release barrier 1, wait for barrier 2
         //    (confirming acknowledge(A) committed), verify A=acked & B=unacked,
         //    and saturate all 16 Store channel slots.
         let _ = release1_tx.send(());
@@ -2436,21 +2458,27 @@ async fn shutdown_during_reconnect_persist_acks_preserves_drained_ack() -> TestR
             assert!(filler <= 32, "expected bounded Store channel");
         }
         assert!(filler >= 16);
-        // 4. Yield so session() finishes handle(A), exits on Link::ended, enters
-        //    End::Reconnect, runs drain_acks (staging B), and parks on store.reserve()
-        //    with window.acknowledged[id_b] == Some(meta_b).
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // 4. Poll `run` directly (before Stop::Shutdown): session() finishes
+        //    handle(A), exits at `while link.outcome().is_none()`, enters
+        //    End::Reconnect, runs drain_acks (staging B), and parks on
+        //    store.reserve().await with window.acknowledged[id_b] == Some(meta_b).
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "run must park on End::Reconnect persist_acks store.reserve()"
+        );
+        // Trigger Stop::Shutdown and poll `run` again: shutdown(Some(...)) must
+        // keep window and park on finish_connection's persist_acks store.reserve()
+        // (reverting to shutdown(None) would resolve Ready(Ok(())) immediately).
         shutdown_control.send_replace(Stop::Shutdown);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "shutdown(Some(...)) must park on finish_connection persist_acks"
+        );
         let _ = release2_tx.send(());
+        run.await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    };
-    let (status, peer_res) = tokio::time::timeout(Duration::from_secs(6), async {
-        tokio::join!(runtime.run_hub(&hub, control), exchange)
     })
-    .await?;
-    peer_res?;
-    status?;
+    .await??;
     assert!(marker_a.exists() && marker_b.exists());
     store.close().await?;
 
