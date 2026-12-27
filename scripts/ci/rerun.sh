@@ -6,20 +6,20 @@ usage() {
     exit 2
 }
 
-[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([a-zA-Z0-9_-]+)/(default|process|openapi)/([a-zA-Z0-9_:]+)$ ]] || usage
+[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([^/]+)/(default|process|openapi)/([[:alnum:]_:#]+)$ ]] || usage
 crate=${BASH_REMATCH[1]}
 target=${BASH_REMATCH[2]}
 feature=${BASH_REMATCH[3]}
 name=${BASH_REMATCH[4]}
 echo "Partial run only: $TEST_CASE"
-case "$target" in
-    lib) selection=(--lib) ;;
-    bin)
-        bin=$crate
-        if [[ $crate == efferian-cli ]]; then bin=efferian; fi
-        selection=(--bin "$bin") ;;
-    *) selection=(--test "$target") ;;
-esac
+# An integration test named lib or bin is distinct from a unit test.
+if [[ $target == lib ]]; then
+    selection=(--lib)
+elif [[ $target =~ ^(bin|test):([a-zA-Z0-9_-]+)$ ]]; then
+    selection=("--${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+else
+    usage
+fi
 case "$crate/$feature" in
     */default) ;;
     efferian-platform/process) selection+=(--features process) ;;

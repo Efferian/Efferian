@@ -15,7 +15,7 @@ for goals in check test build 'check test build' ci-checks ci-applications test-
             /^# Finished Make data base/p
             /^\t/ { p; d; }
             /=/d
-            /^[[:alnum:]_\/-]*:/p
+            /^[.[:alnum:]_\/-]*:/p
         }')
     validate <<<"$rules" || { echo "Invalid graph for make $goals" >&2; exit 1; }
 done
@@ -37,5 +37,8 @@ reject '/^gate_crate_dag:/s/:.*/:/'
 reject '/^test-cli:/s/$/ test\/packages\/efferian-client/'
 reject '/isolated.sh ssh_e2e/s/^\t/\t# /'
 reject '/isolated.sh ssh_e2e/s/^\t/\t-/'
+reject '/isolated.sh ssh_e2e/s/$/ 2>\&1 | tee ssh.log/'
+reject 's|sh scripts/e2e_cli_hub.sh|true|'
+reject '/^# Files$/a .IGNORE: test_ssh_e2e'
 reject '/sh scripts\/gate_no_internal_leaks.sh/d'
 echo 'CI plan covers the full Make graph'

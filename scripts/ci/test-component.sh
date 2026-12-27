@@ -24,8 +24,8 @@ echo "Testing $component (default features)"
             sub(/`$/, "")
             target = ""
             if ($NF == "--lib") target = "lib"
-            if ($(NF-1) == "--bin") target = "bin"
-            if ($(NF-1) == "--test") target = $NF
+            if ($(NF-1) == "--bin") target = "bin:" $NF
+            if ($(NF-1) == "--test") target = "test:" $NF
             if (FILENAME == ARGV[1]) { outer = target; next }
             # Nested Cargo failures appear in the captured test output.
             if ($7 == "`-p" && $8 ~ /^efferian-[a-z-]+$/) {
@@ -37,7 +37,7 @@ echo "Testing $component (default features)"
             count = 0
         }
         /^failures:/ { details = 1 }
-        /^test [[:alnum:]_:]+( - should panic)? \.\.\. FAILED$/ {
+        /^test [[:alnum:]_:#]+( - should panic)? \.\.\. FAILED$/ {
             if (details) inner[++count] = $2
             else hint(package, outer, "default", $2)
         }
@@ -63,7 +63,7 @@ awk -v component="$component" -v expected="$expected" '
         rows++; discovered = $6; ignored = $8
     }
     /^test result: ok\. .* 0 filtered out;/ { passed += $4; skipped += $8 }
-    /^test [[:alnum:]_:]+ \.\.\. ok$/ { ran[$2]++ }
+    /^test [[:alnum:]_:#]+ \.\.\. ok$/ { ran[$2]++ }
     END {
         n = split(ENVIRON["EFFERIAN_REQUIRED_TESTS"], required)
         for (i = 1; i <= n; i++)

@@ -17,12 +17,12 @@ Every pull request and push to `main` launches two independent jobs with their o
 
 ## Reproduce a failure
 
-The native logs give the component, Cargo target, test name and failure. For a single ordinary Rust test, copy the printed `make rerun case=PACKAGE/TARGET/FEATURES/EXACT_NAME` command. For a nested failure, start with the inner case and then rerun the enclosing check. Use the Cargo package name, `lib`, `bin` or the integration target name without `.rs`, and the full test name including module paths.
+The native logs give the component, Cargo target, test name and failure. For a single ordinary Rust test, copy the printed `make rerun case=PACKAGE/TARGET/FEATURES/EXACT_NAME` command. For a nested failure, start with the inner case and then rerun the enclosing check. Use the Cargo package name and the full test name including module paths. The target is `lib` for library unit tests, `bin:NAME` for a named binary or `test:NAME` for an integration target without `.rs`. For example, `test:lib` selects `tests/lib.rs`.
 
 ```sh
-make rerun case=efferian-authz/cargo_gates/default/gate_crate_dag
-make rerun case=efferian-platform/process_group/process/spawn_failure_is_returned_without_a_handle
-make rerun case=efferian-protocol/identity/openapi/openapi_identifier_schemas_agree_with_parsers
+make rerun case=efferian-authz/test:cargo_gates/default/gate_crate_dag
+make rerun case=efferian-platform/test:process_group/process/spawn_failure_is_returned_without_a_handle
+make rerun case=efferian-protocol/test:identity/openapi/openapi_identifier_schemas_agree_with_parsers
 ```
 
 The local rerun checks readiness with `make doctor`, builds the CLI for Hub tests and uses `flock` to serialize access to the checkout. It runs Cargo offline in the verified Rust image, with read-only sources and Cargo cache and a writable disk-backed `target/`. This keeps the checkout ready for normal DevKit commands. It requires exactly one passing match and reports a partial result. For documentation tests use the component command. For the CLI shell scenario, SSH and recovery, use their dedicated Make targets above. An individual rerun never replaces either CI job.
@@ -36,6 +36,7 @@ Add ordinary tests to the component that owns the behavior. DevKit discovers the
 - Protocol and Platform run their unit, integration and documentation tests with `openapi` and `process` respectively. New feature-specific tests belong alongside ordinary tests in the same component. Platform's default suite runs the workspace policy checks once, including Clippy for both optional features.
 - The root Makefile names the tests that drive mandatory gates, optional suites and portable CLI apply in `EFFERIAN_REQUIRED_TESTS`. Update the corresponding entry when renaming one of these tests. Ordinary tests need no registration.
 - The applications group and the full graph use the same end-to-end targets. DevKit checks the workspace snapshot after `check`, after the remaining library tests and at the end of `build` in the applications group. Recheck that contract and Cargo output when changing the pinned environment.
+- Express new work as Make prerequisites. The plan checks ownership, complete recipes and error propagation for required targets. When changing a command, update [the plan checks](../scripts/ci/plan.awk) and run `make ci-plan`.
 - Do not silently ignore tests. The default discovery count must match the named cases in [ssh_e2e.tests](../scripts/ci/ssh_e2e.tests) or [hub_cli.tests](../scripts/ci/hub_cli.tests). The corresponding current executable must list those exact ignored cases. The isolated run must pass each assigned case. Other components and nested optional suites allow no unassigned ignored tests. Add an execution path and verify it before adding a new exception.
 
 The [Extended verification workflow](../.github/workflows/verification.yml) runs the full command and SQLite recovery in independent jobs on Mondays at 04:17 UTC on the default branch. Run it manually on the selected ref to check a release candidate. Confirm the recovery result for that revision. Locally, allow space for compilation plus at least 5 GiB free under `.artifacts/ci` after building. The database uses a fresh disk-backed directory mounted as `TMPDIR` in the offline image. The test binary runs against a read-only target. The runner removes the container and temporary directory on exit, including failure.

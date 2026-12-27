@@ -26,6 +26,7 @@ test: $(end_to_end)
 
 SSH_TEST_RECIPE := tests/ssh-image/Dockerfile
 SSH_TEST_IMAGE := efferian-ssh-test:$(shell sha256sum $(SSH_TEST_RECIPE) | cut -d ' ' -f 1)
+SSH_TEST_SETUP_HINT := OpenSSH test image is missing. Run make setup with network access.
 .PHONY: setup_ssh_e2e doctor_ssh_e2e
 setup: setup_ssh_e2e
 doctor: doctor_ssh_e2e
@@ -34,7 +35,7 @@ setup_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || docker build --tag $(SSH_TEST_IMAGE) -f $(SSH_TEST_RECIPE) tests/ssh-image
 
 doctor_ssh_e2e:
-	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo 'OpenSSH test image is missing. Run make setup with network access.' >&2; exit 1; }
+	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }
 
 test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
 	@bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)

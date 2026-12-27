@@ -58,6 +58,8 @@ mapfile -t tests < "scripts/ci/$suite.tests"
 owner="efferian.test=$run-${work##*/}"
 container=$(docker create --label "$owner" "${options[@]}" "$image" "/workspace/$binary" --ignored --exact "${tests[@]}")
 [[ $container =~ ^[0-9a-f]{64}$ ]] || fail "missing container ID"
-timeout --kill-after=20s 15m docker start --attach "$container" | tee "$work/output"
+# Bash can interrupt wait and run the cleanup trap while the test is active.
+timeout --kill-after=20s 15m docker start --attach "$container" | tee "$work/output" &
+wait "$!"
 sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$work/output" | LC_ALL=C sort |
     diff -u "scripts/ci/$suite.tests" -
