@@ -1,0 +1,78 @@
+name: Cold verification before and after the change
+
+on:
+  push:
+    branches: [chore/29-speed-up-pull-request-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  previous:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: 91b1cbc5430963195ec0749c3f07d31829591209
+          persist-credentials: false
+      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v5.6.0
+      - run: make setup
+      - run: make doctor
+      - run: make check
+      - run: make test
+      - run: make build
+
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - &compose
+        uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: v5.6.0
+      - run: make setup
+      - run: make doctor
+      - run: make check
+      - run: make test
+      - run: make build
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - run: make ci-checks
+
+  applications:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make doctor
+      - run: make ci-applications
+
+  verify:
+    name: timing-verdict
+    needs: [checks, applications]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both groups to pass
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          APPLICATIONS: ${{ needs.applications.result }}
+        run: |
+          echo "checks=$CHECKS applications=$APPLICATIONS"
+          test "$CHECKS" = success && test "$APPLICATIONS" = success
