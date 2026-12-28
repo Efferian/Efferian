@@ -760,11 +760,11 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
     );
 
     // inspect_input_schema visits referenced `definitions` without poisoning
-    // `visited`, deduplicates identical patterns, skips eager patterns already
-    // compiled by `jsonschema::build`, yields non-standard `x-ext` targets,
-    // pins error paths at `$ref` sites, and stays iterative across an 800-node
-    // flat `$ref` chain.
-    let mut seen_patterns = Vec::new();
+    // `visited`, deduplicates identical patterns, reports whether each unique
+    // pattern was eagerly compiled by `jsonschema::build`, yields non-standard
+    // `x-ext` targets, pins error paths at `$ref` sites, and stays iterative
+    // across an 800-node flat `$ref` chain.
+    let mut seen_patterns: Vec<(String, bool)> = Vec::new();
     let mut seen_nonstandard = Vec::new();
     let defs_and_ext = json!({
         "type": "object",
@@ -785,20 +785,20 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
             seen_nonstandard.push(target.clone());
             Ok(())
         },
-        |pat| {
-            seen_patterns.push(pat.to_owned());
+        |pat, eager| {
+            seen_patterns.push((pat.to_owned(), eager));
             Ok(())
         },
         |path| path,
     )
     .map_err(|path| format!("unexpected inspect error at {path}"))?;
-    assert!(!seen_patterns.contains(&"^eager$".to_owned()));
-    assert!(!seen_patterns.contains(&"^solo-if$".to_owned()));
-    assert!(seen_patterns.contains(&"[".to_owned()));
+    assert!(seen_patterns.contains(&("^eager$".to_owned(), true)));
+    assert!(seen_patterns.contains(&("^solo-if$".to_owned(), true)));
+    assert!(seen_patterns.contains(&("[".to_owned(), false)));
     assert_eq!(
         seen_patterns
             .iter()
-            .filter(|p| p.as_str() == "^dup$")
+            .filter(|(p, eager)| p.as_str() == "^dup$" && !*eager)
             .count(),
         1
     );
@@ -813,17 +813,23 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
             "then": {"$ref": "#/definitions/bad"}
         }),
         |_| Ok(()),
-        |pat| if pat == "[" { Err(()) } else { Ok(()) },
+        |pat, _| if pat == "[" { Err(()) } else { Ok(()) },
         |path| path,
     );
     assert_eq!(pinned_err, Err("/then/$ref".to_owned()));
 
     // Standalone `if` (without `then`/`else`) is skipped by `jsonschema::build`
-    // and therefore inspected as deferred.
+    // and therefore inspected as deferred (`eager == false`).
     let solo_if_err = efferian_protocol::inspect_input_schema(
         &json!({"type": "object", "if": {"type": "string", "pattern": "["}}),
         |_| Ok(()),
-        |pat| if pat == "[" { Err(()) } else { Ok(()) },
+        |pat, eager| {
+            if pat == "[" && !eager {
+                Err(())
+            } else {
+                Ok(())
+            }
+        },
         |path| path,
     );
     assert_eq!(solo_if_err, Err("/if/pattern".to_owned()));
@@ -838,7 +844,7 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
     efferian_protocol::inspect_input_schema(
         &chain_schema,
         |_| Ok(()),
-        |pat| {
+        |pat, _| {
             chain_pats.push(pat.to_owned());
             Ok(())
         },
@@ -1222,7 +1228,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
                 meta_calls += 1;
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
             |path| path,
         )
         .map_err(|path| format!("bottom-up inspect (reversed={reversed}) failed at {path}"))?;
@@ -1447,11 +1453,10 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         .is_ok()
     );
 
-    // Same-instance `unevaluatedProperties` / `unevaluatedItems` composition > 4
-    // Stacked `allOf` + `unevaluatedProperties` / `unevaluatedItems` grows by
-    // Pell numbers (`3, 8, 21, 55` visits under `mark_evaluated_*`): depth 3
-    // (`21 <= 32`) passes while depth 4 (`55 > 32`) fails; branching > 4 also
-    // fails upfront.
+    // Same-instance `unevaluatedProperties` / `unevaluatedItems` composition:
+    // with exact `M`-pass propagation of `u_obj`/`u_arr`, a 2-link nested
+    // `allOf` + `unevaluated*` chain executes 3 evaluations (`<= 4`), while a
+    // 3-link chain executes 8 evaluations (`> 4`).
     let make_uneval_chain = |kw: &str, depth: usize, root_object: bool| {
         let mut node =
             json!({"type": if kw == "unevaluatedProperties" { "object" } else { "array" }});
@@ -1463,9 +1468,6 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         }
         node
     };
-    // With exact `M`-pass propagation of `u_obj`/`u_arr`, a 2-link nested
-    // `allOf` + `unevaluated*` chain executes 3 evaluations (`<= 4`), while a
-    // 3-link chain executes 8 evaluations (`> 4`).
     assert!(
         validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 2, true))
             .is_ok()
@@ -1503,10 +1505,11 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     assert!(validate_input_schema_structure(&uneval_root).is_err());
 
     // Non-string `enum` cardinality (> 32) and >8-item weight (4), `uniqueItems`
-    // scalar/`maxItems <= 64` guard and weight (5), `pattern` weight (2),
-    // weighted costly evals (`multipleOf`, `dependentRequired`, large `required`,
-    // `contains`, `dependentSchemas` propagation), exact `(V, M)` cross-container
-    // and cascading `unevaluated*` amplification, cross-container `unevaluated*`
+    // mandatory `maxItems <= 64` guard and weight (5), `pattern` /
+    // `patternProperties` weight (3), type-aware weighted costly evals
+    // (`multipleOf`, `dependentRequired`, large `required`, `contains`,
+    // `dependentSchemas` propagation), exact `(V, M)` cross-container and
+    // cascading `unevaluated*` amplification, cross-container `unevaluated*`
     // count (4 OK / 5 ERR), and true depth-15 fan-out (> 32 at depth 15).
     let int_enum_8: Vec<_> = (0..8).map(|i| json!(i)).collect();
     let int_enum_9: Vec<_> = (0..9).map(|i| json!(i)).collect();
@@ -1668,8 +1671,9 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         "unevaluatedProperties": false
     });
     // Two-level cascading `allOf` under `unevaluatedProperties` with ZERO
-    // costly keywords: each single level passes on its own, while composing
-    // two levels multiplies to `6 * 6 = 36 > 32` at depth 2.
+    // costly keywords: each single level passes on its own (`21 <= 32` at
+    // depth 0, `6 <= 32` at depth 1), while composing two levels amplifies
+    // past `32` at depth 1 (`127 > 32`).
     let mut c4_inner = json!({"properties": {"b": {"type": "string"}}});
     for _ in 0..4 {
         c4_inner = json!({"allOf": [c4_inner]});
@@ -1720,37 +1724,6 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         "type": "object",
         "unevaluatedProperties": false,
         "allOf": (0..3).map(|_| json!({"properties": {"payload": {"unevaluatedItems": false}}})).collect::<Vec<_>>()
-    });
-
-    // Nested `anyOf` error-collection (`is_valid` + `collect_errors`) bounds:
-    // 3 nested `anyOf` over weight-4 `enum` has e_r = 16 <= 16 (OK), 4 has
-    // e_r = 20 > 16 (ERR); 10 nested `anyOf` over lightweight `enum([1,2])`
-    // hits error fan-out `66 > 64`.
-    let make_nested_anyof = |leaf: Value, layers: usize| {
-        let mut node = leaf;
-        for _ in 0..layers {
-            node = json!({"anyOf": [node]});
-        }
-        node
-    };
-    let anyof_enum9_3 = json!({
-        "type": "object",
-        "properties": {"n": make_nested_anyof(json!({"enum": int_enum_9}), 3)}
-    });
-    let anyof_enum9_4 = json!({
-        "type": "object",
-        "properties": {"n": make_nested_anyof(json!({"enum": int_enum_9}), 4)}
-    });
-    let anyof_chain_12 = json!({
-        "type": "object",
-        "allOf": [make_nested_anyof(
-            json!({"properties": {"a": {"type": "array", "items": {"enum": [1, 2]}}}}),
-            12,
-        )]
-    });
-    let anyof_chain_10_flat = json!({
-        "type": "object",
-        "properties": {"n": make_nested_anyof(json!({"type": "integer"}), 10)}
     });
 
     // Diamond `$defs` DAG (`k=40`) under `uniqueItems: true` must fail fast
@@ -1884,13 +1857,21 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             json!({"type": "object", "patternProperties": patprops_2, "unevaluatedProperties": false}),
             "input schema costly evaluation count",
         ),
-        // Legacy Draft 2019-09 `$recursiveRef` / `$recursiveAnchor`
+        // Legacy Draft 2019-09 `$recursiveRef` / `$recursiveAnchor` (root and nested)
         (
             json!({"type": "object", "$recursiveRef": "#"}),
             "legacy input schema keyword",
         ),
         (
             json!({"type": "object", "$recursiveAnchor": true}),
+            "legacy input schema keyword",
+        ),
+        (
+            json!({"type": "object", "$defs": {"u": {"$recursiveRef": "#"}}}),
+            "legacy input schema keyword",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"$recursiveAnchor": true}}}),
             "legacy input schema keyword",
         ),
         (
@@ -1954,8 +1935,8 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "input schema costly evaluation count",
         ),
         // `uniqueItems: true` always requires `maxItems <= 64` on the same node,
-        // is disallowed under `anyOf`/`oneOf`, cannot stack (weight 5), and adds
-        // with `enum` on the same array instance.
+        // cannot stack across `allOf`/`anyOf`/`oneOf` (weight 5 -> 5 + 5 = 10 > 8),
+        // and adds with `enum` on the same array instance (5 + 4 = 9 > 8).
         (
             json!({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": true}}}),
             "input schema uniqueItems",
@@ -1977,12 +1958,11 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "input schema uniqueItems",
         ),
         (
-            json!({"type": "object", "anyOf": [{"type": "array", "uniqueItems": true, "maxItems": 64}]}),
-            "input schema uniqueItems",
-        ),
-        (
-            json!({"type": "object", "oneOf": [{"properties": {"a": {"$ref": "#/$defs/u"}}}], "$defs": {"u": {"type": "array", "uniqueItems": true, "maxItems": 64}}}),
-            "input schema uniqueItems",
+            json!({"type": "object", "anyOf": [
+                {"type": "array", "uniqueItems": true, "maxItems": 64},
+                {"type": "array", "uniqueItems": true, "maxItems": 64}
+            ]}),
+            "input schema costly evaluation count",
         ),
         (
             json!({"type": "object", "properties": {"a": {"type": "array", "allOf": [
@@ -1998,9 +1978,6 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         (diamond_unique_dag, "input schema complexity"),
         (outer_reval_props_3, "input schema unevaluated complexity"),
         (outer_reval_items_3, "input schema unevaluated complexity"),
-        (anyof_enum9_4, "input schema costly evaluation count"),
-        (anyof_chain_12, "input schema complexity"),
-        (anyof_chain_10_flat, "input schema complexity"),
         // Cross-container exponential & cascading `unevaluatedProperties` / `unevaluatedItems`
         (
             json!({"type": "object", "anyOf": [{"properties": {"a": {"$ref": "#"}}}, {"type": "string"}], "unevaluatedProperties": false}),
@@ -2068,17 +2045,20 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
     }
 
-    // Valid IPv6 / userinfo root `$id`, bounded `uniqueItems` (scalar items or
-    // `maxItems <= 64`), string/bounded enums, `oneOf` mixing `pattern` and
-    // `multipleOf`, bounded `allOf`, `dependentRequired`, recursive
-    // `unevaluatedItems` with `items` / `prefixItems`, static recursive
-    // `unevaluatedProperties`, deep linear chains, and `allOf` +
-    // `unevaluatedProperties` extending a base definition.
+    // Valid IPv6 / userinfo root `$id`, bounded `uniqueItems` (`maxItems <= 64`,
+    // including single-branch unions and separate-depth `items` composition),
+    // mutually exclusive multi-type keywords (`["array", "integer"]`),
+    // `$recursiveRef`/`$recursiveAnchor` as property names, string/bounded enums,
+    // `oneOf` mixing `pattern` and `multipleOf`, bounded `allOf`,
+    // `dependentRequired`, recursive `unevaluatedItems` with `items` /
+    // `prefixItems`, static recursive `unevaluatedProperties`, deep linear
+    // chains, and `allOf` + `unevaluatedProperties` extending a base definition.
     for valid_extra in [
         json!({"$id":"http://[::1]:8080/schema.json","type":"object"}),
         json!({"$id":"https://user:pass@example.com/schema.json","type":"object"}),
         json!({"$id":"https://user%5B1%5D@example.com/schema.json","type":"object"}),
         json!({"$id":"foo/bar:baz","type":"object"}),
+        json!({"type":"object","properties":{"$recursiveRef":{"type":"string"},"$recursiveAnchor":{"type":"boolean"}}}),
         json!({"type":"object","properties":{"n":{"enum": int_enum_32}}}),
         json!({"type":"object","properties":{"n":{"allOf":[{"enum": int_enum_9},{"enum": int_enum_9}]}}}),
         json!({"type":"object","properties":{"n":{"allOf": (0..8).map(|_| json!({"enum": int_enum_8})).collect::<Vec<_>>()}}}),
@@ -2088,8 +2068,32 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         json!({"type":"object","patternProperties": patprops_1,"unevaluatedProperties":false}),
         json!({"type":"object","patternProperties": patprops_2,"additionalProperties":false,"unevaluatedProperties":false}),
         outer_reval_props_1,
-        anyof_enum9_3,
         d15_fanout_ok,
+        // Depth-0 `uniqueItems` (weight 5 on array) must not mix with depth-1
+        // `items: {multipleOf: 2}` (weight 4 on elements) across `allOf`.
+        json!({
+            "type": "object",
+            "allOf": [
+                {"properties": {"x": {"uniqueItems": true, "maxItems": 64}}},
+                {"properties": {"x": {"items": {"multipleOf": 2}}}}
+            ]
+        }),
+        // Mutually exclusive type keywords (`multipleOf` on integer, `uniqueItems`
+        // on array) on the same node must not double-charge.
+        json!({
+            "type": "object",
+            "properties": {
+                "v": {"type": ["array", "integer"], "multipleOf": 2, "uniqueItems": true, "maxItems": 64}
+            }
+        }),
+        // Single bounded `uniqueItems` under `anyOf` is safe because union
+        // schemas validate via `is_valid` (`MaxItems` priority 23 < `UniqueItems` 35).
+        json!({
+            "type": "object",
+            "properties": {
+                "v": {"anyOf": [{"type": "array", "uniqueItems": true, "maxItems": 64}, {"type": "string"}]}
+            }
+        }),
         json!({
             "type":"object",
             "properties":{
@@ -2152,7 +2156,8 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     }
 
     // Exact RFC 6901 JSON Pointer paths for `uniqueItems: true` rejections
-    // (nested property with `~`/`/`, Pass-2 `x-ext` `$ref`, and `anyOf`/`oneOf`).
+    // (nested property with `~`/`/`, Pass-2 `x-ext` `$ref`, and `anyOf`/`oneOf`
+    // without `maxItems`).
     for (schema, expected_path) in [
         (
             json!({"type":"object","properties":{"a/b~c":{"type":"array","uniqueItems":true}}}),
@@ -2163,11 +2168,11 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "/input_schema/properties/a/$ref",
         ),
         (
-            json!({"type":"object","anyOf":[{"type":"array","uniqueItems":true,"maxItems":64}]}),
+            json!({"type":"object","anyOf":[{"type":"array","uniqueItems":true}]}),
             "/input_schema/anyOf/0/uniqueItems",
         ),
         (
-            json!({"type":"object","oneOf":[{"properties":{"a":{"$ref":"#/$defs/u"}}}],"$defs":{"u":{"type":"array","uniqueItems":true,"maxItems":64}}}),
+            json!({"type":"object","oneOf":[{"properties":{"a":{"$ref":"#/$defs/u"}}}],"$defs":{"u":{"type":"array","uniqueItems":true}}}),
             "/input_schema/$defs/u/uniqueItems",
         ),
     ] {
@@ -2231,7 +2236,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         let err = efferian_protocol::inspect_input_schema(
             &schema,
             |_| Ok(()),
-            |pat| if pat == "[" { Err(()) } else { Ok(()) },
+            |pat, _| if pat == "[" { Err(()) } else { Ok(()) },
             |path| path,
         );
         assert_eq!(err, Err(expected_path.to_owned()), "schema: {schema}");
@@ -2250,7 +2255,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
                 Ok(())
             }
         },
-        |_| Ok(()),
+        |_, _| Ok(()),
         |path| path,
     );
     assert_eq!(
@@ -2258,9 +2263,8 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         Err("/properties/x/$ref".to_owned())
     );
 
-    // 8. Cache weight estimate reflects literal byte amplification under `not`
-    //    and per-pattern regex cache overhead (verified on valid schemas so
-    //    error fallbacks cannot produce false passes).
+    // 8. `summarize_input_schema` reports `has_union` and cache weight scaling
+    //    under `not` and per-pattern regex overhead in a single pass.
     let big_const = "A".repeat(100_000);
     let flat_const = json!({"type": "object", "properties": {"x": {"const": big_const}}});
     let not4_const = json!({
@@ -2278,21 +2282,36 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "d": {"type": "string", "pattern": "^a$"}
         }
     });
-    for valid in [&flat_const, &not4_const, &one_pat, &four_pats] {
-        assert!(validate_input_schema_structure(valid).is_ok());
-    }
-    let flat_weight = efferian_protocol::estimate_input_schema_cache_bytes(&flat_const);
-    let not4_weight = efferian_protocol::estimate_input_schema_cache_bytes(&not4_const);
+    let flat_summary = efferian_protocol::summarize_input_schema(&flat_const)?;
+    let not4_summary = efferian_protocol::summarize_input_schema(&not4_const)?;
+    let one_pat_summary = efferian_protocol::summarize_input_schema(&one_pat)?;
+    let four_pats_summary = efferian_protocol::summarize_input_schema(&four_pats)?;
+    assert!(!flat_summary.has_union);
+    assert!(!not4_summary.has_union);
     assert!(
-        not4_weight >= flat_weight * 4,
-        "expected not=4 const estimate ({not4_weight}) >= 4x flat ({flat_weight})"
+        efferian_protocol::summarize_input_schema(
+            &json!({"type": "object", "anyOf": [{"type": "object"}]})
+        )?
+        .has_union
     );
-    let one_pat_weight = efferian_protocol::estimate_input_schema_cache_bytes(&one_pat);
-    let four_pats_weight = efferian_protocol::estimate_input_schema_cache_bytes(&four_pats);
+    assert!(
+        efferian_protocol::summarize_input_schema(
+            &json!({"type": "object", "properties": {"x": {"oneOf": [{"type": "string"}]}}})
+        )?
+        .has_union
+    );
+    assert!(
+        not4_summary.cache_bytes >= flat_summary.cache_bytes * 4,
+        "expected not=4 const estimate ({}) >= 4x flat ({})",
+        not4_summary.cache_bytes,
+        flat_summary.cache_bytes
+    );
     let expected_pat_delta = 3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 64;
     assert!(
-        four_pats_weight >= one_pat_weight + expected_pat_delta,
-        "expected repeated patterns estimate ({four_pats_weight}) to scale per occurrence from ({one_pat_weight})"
+        four_pats_summary.cache_bytes >= one_pat_summary.cache_bytes + expected_pat_delta,
+        "expected repeated patterns estimate ({}) to scale per occurrence from ({})",
+        four_pats_summary.cache_bytes,
+        one_pat_summary.cache_bytes
     );
 
     // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate

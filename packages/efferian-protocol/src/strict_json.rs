@@ -104,6 +104,14 @@ pub fn deserialize_strict_json_with_depth<'de, D: Deserializer<'de>>(
     Json::<true, false>(max_depth).deserialize(d)
 }
 
+/// Deserialize one strict JSON value (`MAX_JSON_DEPTH`, duplicate keys
+/// rejected, `0.0` / `-0.0` normalized to integer `0`). Callers must still
+/// reject lossy numbers via [`find_lossy_json_number_path`] or
+/// [`first_lossy_json_number_offset`].
+pub fn deserialize_strict_json<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    deserialize_value(d)
+}
+
 pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     Json::<true, true>(MAX_JSON_DEPTH).deserialize(d)
 }

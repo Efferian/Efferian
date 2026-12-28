@@ -11,10 +11,16 @@ use std::{
 };
 
 use efferian_protocol::{
-    CanonicalHasher, MAX_API_BODY_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest,
-    ToolSpec, ToolValidationError, canonical_json_sha256, json_fits_byte_limit, parse_strict_json,
-    validate_slug,
+    CanonicalHasher, MAX_API_BODY_BYTES, MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate,
+    ToolDefinition, ToolPlanRequest, ToolSpec, ToolValidationError, ValidationError,
+    canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
+    json_fits_byte_limit, truncate_json_pointer, validate_slug,
 };
+use regex_automata::{
+    dfa::{StartKind, dense},
+    nfa::thompson::{self, WhichCaptures},
+};
+use serde::Deserializer;
 use serde_json::{Map, Value};
 
 pub(crate) use report::{SourceSummary, check};
@@ -193,7 +199,8 @@ impl Inputs {
     }
 
     fn json(&mut self, file: &Path, pointer: &str) -> Result<Value> {
-        parse_strict_json(&self.read(file, pointer)?).map_err(|error| invalid(pointer, error))
+        let bytes = self.read(file, pointer)?;
+        parse_strict_json_at(&bytes, pointer)
     }
 
     fn operation(
@@ -248,12 +255,86 @@ impl Inputs {
     }
 }
 
+struct StrictJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_strict_json(deserializer).map(Self)
+    }
+}
+
+fn format_serde_path(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let mut out = String::new();
+    for part in path {
+        let key = match part {
+            Segment::Seq { index } => index.to_string(),
+            Segment::Map { key } => {
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                if escaped.len() > MAX_ERROR_PATH_SEGMENT_BYTES {
+                    break;
+                }
+                escaped
+            }
+            _ => break,
+        };
+        out.push('/');
+        out.push_str(&key);
+    }
+    out
+}
+
+fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let StrictJsonValue(value) =
+        serde_path_to_error::deserialize(&mut decoder).map_err(|error| {
+            let full = truncate_json_pointer(&format!(
+                "{root_pointer}{}",
+                format_serde_path(error.path())
+            ));
+            invalid(&full, ValidationError::InvalidJson)
+        })?;
+    decoder
+        .end()
+        .map_err(|_| invalid(root_pointer, ValidationError::InvalidJson))?;
+    if let Some(inner) = find_lossy_json_number_path(bytes, MAX_ERROR_PATH_SEGMENT_BYTES, None) {
+        let full = truncate_json_pointer(&format!("{root_pointer}{inner}"));
+        return Err(invalid(&full, ValidationError::InvalidJson));
+    }
+    Ok(value)
+}
+
+fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
+    let translated = jsonschema_regex::to_rust_regex(pattern)?;
+    dense::Builder::new()
+        .thompson(
+            thompson::Config::new()
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+                )),
+        )
+        .configure(
+            dense::Config::new()
+                .start_kind(StartKind::Unanchored)
+                .dfa_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+                ))
+                .determinize_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+                )),
+        )
+        .build(&translated)
+        .map(drop)
+        .map_err(|_| ())
+}
+
 fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
     let source_error = |issue: ToolValidationError| {
         invalid(&format!("/candidate/definition{}", issue.path), issue.error)
     };
-    definition
-        .validate_source(has_account)
+    let summary = definition
+        .validate_source_with_summary(has_account)
         .map_err(source_error)?;
     let schema = definition
         .input_schema
@@ -272,7 +353,7 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
     };
     let validator = schema_options().build(schema).map_err(|error| {
         invalid(
-            &efferian_protocol::truncate_json_pointer(&format!(
+            &truncate_json_pointer(&format!(
                 "/candidate/definition/input_schema{}",
                 error.instance_path()
             )),
@@ -282,28 +363,38 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
     efferian_protocol::inspect_input_schema(
         schema,
         |target| jsonschema::meta::validate(target).map_err(|_| ()),
-        |pattern| {
+        |pattern, is_eager| {
+            verify_deterministic_pattern(pattern)?;
+            if is_eager {
+                return Ok(());
+            }
             let probe = serde_json::json!({ "pattern": pattern });
             schema_options().build(&probe).map(drop).map_err(|_| ())
         },
         |path| {
             invalid(
-                &efferian_protocol::truncate_json_pointer(&format!(
-                    "/candidate/definition/input_schema{path}"
-                )),
+                &truncate_json_pointer(&format!("/candidate/definition/input_schema{path}")),
                 "invalid JSON schema",
             )
         },
     )?;
-    validator.validate(example).map_err(|error| {
-        invalid(
-            &efferian_protocol::truncate_json_pointer(&format!(
-                "/candidate/example{}",
-                error.instance_path()
-            )),
-            "example violates the input schema",
-        )
-    })?;
+    // Union schemas (`anyOf`/`oneOf`) must never enter `Validator::validate`,
+    // because `jsonschema` calls unbounded `collect_errors` on branch failure.
+    if summary.has_union {
+        if !validator.is_valid(example) {
+            return Err(invalid(
+                "/candidate/example",
+                "example violates the input schema",
+            ));
+        }
+    } else {
+        validator.validate(example).map_err(|error| {
+            invalid(
+                &truncate_json_pointer(&format!("/candidate/example{}", error.instance_path())),
+                "example violates the input schema",
+            )
+        })?;
+    }
     let arguments = example
         .as_object()
         .ok_or_else(|| invalid("/candidate/example", "expected an example object"))?;

@@ -23,6 +23,8 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 jsonschema = { workspace = true }
+jsonschema-regex = { workspace = true }
+regex-automata = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 rusqlite = { workspace = true }

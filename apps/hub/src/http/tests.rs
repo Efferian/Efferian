@@ -1355,12 +1355,14 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
         assert_eq!(state.cpu_offload.available_permits(), 0);
         assert_eq!(entered.load(Ordering::SeqCst), super::MAX_APP_CPU_OFFLOAD);
 
-        // Phase 2: enqueue 48 additional waiting callers (total 64 = pool cap),
+        // Phase 2: enqueue 16 queued callers to cancel plus 48 waiting callers
+        // (16 active + 48 live waiters = 64 == `HUB_MAX_BLOCKING_THREADS`),
         // then deterministically abort BOTH the 16 active mid-flight callers
-        // AND 16 queued callers. Because `OwnedSemaphorePermit` lives inside
-        // the `spawn_blocking` closure, cancelling the 16 active async tasks
-        // must NOT release permits early or let any new task enter until the
-        // blocking closures actually unwind.
+        // AND the 16 queued callers. Because `OwnedSemaphorePermit` lives
+        // inside the `spawn_blocking` closure, cancelling the 16 active async
+        // tasks must NOT release permits early or let any waiting task enter
+        // until the blocking closures actually unwind.
+        let waiter_count = crate::cli::HUB_MAX_BLOCKING_THREADS - super::MAX_APP_CPU_OFFLOAD;
         let queued_started = Arc::new(AtomicUsize::new(0));
         let all_queued = Arc::new(Notify::new());
         let mut queued_to_cancel = Vec::new();
@@ -1383,8 +1385,8 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
         tokio::time::timeout(Duration::from_secs(5), all_queued.notified())
             .await
             .unwrap();
-        let mut waiters = Vec::new();
-        for _ in 0..super::MAX_APP_CPU_OFFLOAD {
+        let mut waiters = Vec::with_capacity(waiter_count);
+        for _ in 0..waiter_count {
             let state = state.clone();
             let entered = Arc::clone(&entered);
             waiters.push(tokio::spawn(async move {
@@ -1396,6 +1398,9 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
                     .unwrap();
             }));
         }
+        // Let the queued tasks enter `cpu_offload.acquire_owned()` before
+        // aborting them alongside the 16 active mid-flight tasks.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         for task in active {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -1404,7 +1409,7 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
         }
-        // Give the scheduler a window to prove none of the 16 waiting tasks
+        // Give the scheduler a window to prove none of the 48 waiting tasks
         // can sneak past the still-blocked 16 permits after active cancellation.
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(state.cpu_offload.available_permits(), 0);
@@ -1455,7 +1460,7 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
         drop(all_permits);
         assert_eq!(
             entered.load(Ordering::SeqCst),
-            super::MAX_APP_CPU_OFFLOAD * 2
+            super::MAX_APP_CPU_OFFLOAD + waiter_count
         );
         assert_eq!(
             state.cpu_offload.available_permits(),

@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "version": "0.6.0",
   "releaseIdentity": "1e3a61daf9a5a1527dd049d9f04f84a42ec22aaba783b66d16cbc95af285914c",
-  "generation": "c4734d88-11ef-4fa6-8da2-6bedcc163f24",
+  "generation": "3900bc22-bcde-4b55-bfea-8d239ffa4f14",
   "packageMode": "registry",
   "managed": {
     ".devkit/compose.apps.yaml": {
@@ -170,13 +170,13 @@
   },
   "cargoResolution": {
     "version": 1,
-    "lock": "efb409dbf71157bdb2e5c2556881eb9d2f5e20a3b30680dafe29b9f3f8e433a8",
+    "lock": "349de16a01d1fa325353e645f54496edeb1c8837b5182f3c74747f73c9e53124",
     "inputs": {
-      "digest": "56ec3adaece554022071b13054311a84801e7164bdfb4b56d999f7aa47a18b94",
-      "policy": "d777994e295538d82c27cd6e0d71dae4909a88093d4733e4b15568cc012ffc41",
+      "digest": "af594be0e50402a4b4f103d560915685cb5cd56a87aec50303b513e9bb04d24f",
+      "policy": "919e9ae9e8e30e19d601c06c97f903d68c0b97297926f460d76a0cac69656e80",
       "members": {
-        "apps/cli": "fd2579b77085f6c425afe3e1775824a55ffc24a7cc329eb7d9260ec091a1abe5",
-        "apps/hub": "3f2d82ba7167c8191c1712789a9551350bf8b053fd6263aec722690630436d37",
+        "apps/cli": "0142eabcc24678290cbd47ab8c65c69712390396137b774178d1d6d4604820e0",
+        "apps/hub": "7942fe7e93e198f53f25ff1d189e9866e23285349a2d273dd13e03830a95e5c9",
         "apps/node": "5f2d7bab5c3899debbaf7ca594dd3b8db3edde082fcf96fb2385ddcebcb14d71",
         "packages/efferian-authz": "f5b96ac551f479ade753f97321f3d4e75c1f197f6cdd4fe91b480a55144a5b5b",
         "packages/efferian-client": "e141ae7614569d3a64a9be00035b09fc5ccba31c7f64d2f29d9377764bf96e36",

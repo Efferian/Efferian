@@ -175,6 +175,13 @@
     "error": "/candidate/definition/input_schema/properties/sku/pattern"
   },
   {
+    "name": "dfa-explosion-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"a[ab]{138}c"}}},
+    "example": {"sku":"b"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
     "name": "definitions-bad-regex",
     "schema": {"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}},
     "example": {"sku":"A1"},

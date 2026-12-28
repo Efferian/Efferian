@@ -507,6 +507,49 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         .await?;
     assert_eq!(status, StatusCode::CREATED, "{tool}");
     let tool: efferian_protocol::ToolPutResponse = serde_json::from_value(tool)?;
+    let small_req = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest.clone(),
+        ..f.request.clone()
+    };
+    let (status, accepted_small) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/big-out/test",
+            Some(serde_json::to_value(&small_req)?),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted_small}");
+    let small_id: ExecutionId = serde_json::from_value(accepted_small["execution_id"].clone())?;
+    let small_meta = ExecuteResPayload {
+        execution_id: small_id,
+        request_key: small_req.request_key(),
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        stdout_b64: None,
+        stderr_b64: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: small_req.request_id.timestamp_ms(),
+    };
+    let small_frame = encode_execute_res_frame(1, &small_meta, Some(b"inline-small"), None)?;
+    let BridgeMessage::ExecuteRes(small_receipt) =
+        decode_bridge_frame(&small_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    f.finish(small_receipt).await?;
+
     let big_req = ToolTestRequest {
         request_id: RequestId::new(),
         tool_id: tool.tool_id,
@@ -552,14 +595,18 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     };
     f.finish(receipt).await?;
 
-    // Saturate all `MAX_APP_CPU_OFFLOAD` permits and verify a sensitive read
-    // of the >= 16 KiB sealed blob waits on the bulkhead rather than bypassing it.
+    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: a `< 16 KiB` sensitive read
+    // must complete inline without waiting, while a `>= 16 KiB` sealed blob
+    // must wait on the bulkhead.
     let held = f
         .hub
         .state
         .cpu_offload
         .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
+    let small_body = timeout(SHORT, f.lookup(small_id, "?sensitive=true")).await??;
+    assert_eq!(small_body["access"], "available");
+    assert_eq!(small_body["payload"]["stdout"], "inline-small");
     let body = {
         let read_fut = f.lookup(id, "?sensitive=true");
         tokio::pin!(read_fut);

@@ -271,3 +271,206 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() -> TestResult {
+    use efferian_protocol::ToolCandidate;
+    use std::time::Duration;
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let mut bad_example = script("print(1)");
+    bad_example["definition"]["spec"]["target_selector"] =
+        json!({"kind":"fixed","node_ids":[node]});
+    bad_example["definition"]["input_schema"] = json!({
+        "type": "object",
+        "properties": {"sku": {"type": "string"}},
+        "required": ["sku"]
+    });
+    bad_example["example"] = json!({"sku": 123});
+
+    let mut compiler_probe = script("print(1)");
+    compiler_probe["definition"]["spec"]["target_selector"] =
+        json!({"kind":"fixed","node_ids":[node]});
+    let compiler_candidate: ToolCandidate = serde_json::from_value(compiler_probe)?;
+
+    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: `/plan` compiles the schema
+    // on `efferian-schema` and then waits on `cpu_offload` before running
+    // `validate_example`, while direct `check_candidate` on `efferian-schema`
+    // completes immediately without HOL blocking.
+    let held = hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let (status, body) = {
+        let plan_fut = hub.request_admin(
+            Method::POST,
+            "/v1/tools/bad-example/plan",
+            Some(json!({"candidate": bad_example})),
+        );
+        tokio::pin!(plan_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut plan_fut)
+                .await
+                .is_err(),
+            "plan example validation must wait on AppState::cpu_offload"
+        );
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            hub.state.schemas.check_candidate(compiler_candidate),
+        )
+        .await??;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), plan_fut).await??
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
+    assert_eq!(body["extensions"]["path"], "/candidate/example/sku");
+    assert_eq!(body["detail"], "example violates the input schema");
+
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() -> TestResult {
+    let (hub, node) = fixture(Config::default()).await?;
+
+    let make_candidate = |schema: Value, example: Value| {
+        let mut c = script("print(1)");
+        c["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+        c["definition"]["input_schema"] = schema;
+        c["example"] = example;
+        c
+    };
+
+    // 1. Safe static `detail` is included on 400 `invalid_input` schema rejections.
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": make_candidate(
+                    json!({"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}),
+                    json!({"a":[]})
+                )
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(
+        body["extensions"]["path"],
+        "/candidate/definition/input_schema/properties/a/uniqueItems"
+    );
+    assert_eq!(body["detail"], "invalid input schema uniqueItems");
+
+    // 2. DFA-explosion regexes (eager `pattern`, `patternProperties`, deferred `$defs`)
+    //    are rejected at compile time with exact paths and static `detail`.
+    for (schema, expected_path) in [
+        (
+            json!({"type":"object","properties":{"s":{"type":"string","pattern":"a[ab]{138}c"}}}),
+            "/candidate/definition/input_schema/properties/s/pattern",
+        ),
+        (
+            json!({"type":"object","properties":{"s":{"type":"string","pattern":"^(?:a|b)*a(?:a|b){137}$"}}}),
+            "/candidate/definition/input_schema/properties/s/pattern",
+        ),
+        (
+            json!({"type":"object","properties":{"s":{"type":"string","pattern":"^.*a.{9}$"}}}),
+            "/candidate/definition/input_schema/properties/s/pattern",
+        ),
+        (
+            json!({"type":"object","properties":{"s":{"type":"string","pattern":"a[ab]{7}c"}}}),
+            "/candidate/definition/input_schema/properties/s/pattern",
+        ),
+        (
+            json!({"type":"object","patternProperties":{"a[ab]{138}c":{"type":"integer"}}}),
+            "/candidate/definition/input_schema/patternProperties/a[ab]{138}c",
+        ),
+        (
+            json!({"type":"object","$defs":{"u":{"type":"string","pattern":"a[ab]{138}c"}}}),
+            "/candidate/definition/input_schema/$defs/u/pattern",
+        ),
+    ] {
+        let (status, body) = hub
+            .request_admin(
+                Method::POST,
+                PLAN,
+                Some(json!({"candidate": make_candidate(schema, json!({}))})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(body["extensions"]["path"], expected_path);
+        assert_eq!(body["detail"], "invalid JSON schema");
+    }
+
+    // Practical deterministic regexes (`{1,64}`, UUID, ISO-8601, email, semver) pass.
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": make_candidate(
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "reference": {"type": "string", "pattern": "^[a-zA-Z0-9-]{1,64}$"},
+                            "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+                            "iso": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"},
+                            "email": {"type": "string", "pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"}
+                        }
+                    }),
+                    json!({
+                        "reference": "ref-123",
+                        "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                        "iso": "2026-12-28T12:00:00Z",
+                        "email": "ops@example.com"
+                    })
+                )
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 3. Union schemas (`anyOf`/`oneOf`) short-circuit via `is_valid` without
+    //    entering `collect_errors` (preventing `NotValidator::original.clone()`
+    //    and `ValidationError` OOM amplification).
+    let long_desc = "A".repeat(64 * 1024);
+    let long_key = "k".repeat(16 * 1024);
+    let many_zeros: Vec<Value> = vec![json!(0); 4_000];
+    for (schema, example) in [
+        (
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"anyOf": [{"type": "array", "items": {"not": {"description": long_desc}}}]}
+                }
+            }),
+            json!({"a": many_zeros}),
+        ),
+        (
+            json!({
+                "type": "object",
+                "oneOf": [{"properties": {long_key: {"type": "array", "items": {"type": "string"}}}}]
+            }),
+            json!({ "k".repeat(16 * 1024): many_zeros }),
+        ),
+    ] {
+        let (status, body) = hub
+            .request_admin(
+                Method::POST,
+                PLAN,
+                Some(json!({"candidate": make_candidate(schema, example)})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
+        assert_eq!(body["extensions"]["path"], "/candidate/example");
+        assert_eq!(body["detail"], "example violates the input schema");
+    }
+
+    hub.shutdown().await;
+    Ok(())
+}

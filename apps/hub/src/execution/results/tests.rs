@@ -297,15 +297,22 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     let cpu_offload = Arc::new(Semaphore::new(1));
     let held = Arc::clone(&cpu_offload).acquire_owned().await?;
 
-    // Below `OFFLOAD_BYTES` (16 KiB) seals inline even when `cpu_offload` is saturated.
-    let small_out = command(IoMode::Text, 256);
+    // Just below `OFFLOAD_BYTES` (12,285 raw -> 16,380 < 16,384 Base64 bytes)
+    // seals inline even when `cpu_offload` is saturated.
+    let small_bytes = vec![b's'; 12_285];
+    let small_out = command(IoMode::Text, 64 * 1024);
     let small_meta = success();
     let small_aad = ExecutionAad {
         execution_id: small_meta.execution_id,
         caller_principal_id: small_meta.request_key.caller_principal_id,
     };
+    let small_receipt = frame(&small_meta, Some(&small_bytes), None)?;
+    assert_eq!(
+        small_receipt.0.stdout_b64.as_deref().map(str::len),
+        Some(16_380)
+    );
     let small_sealed = prepare_and_seal_result(
-        frame(&small_meta, Some(b"ok"), None)?,
+        small_receipt,
         Some(small_out),
         &vault,
         small_aad,
@@ -317,13 +324,14 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(
         decode(&small_opened, small_out, ExecutionState::Succeeded)?,
         StoredResult::TextStreams {
-            stdout: "ok".into(),
+            stdout: "s".repeat(12_285),
             stderr: String::new(),
         }
     );
 
-    // At or above `OFFLOAD_BYTES` (16 KiB encoded) waits for `cpu_offload`.
-    let big_bytes = vec![b'a'; 16 * 1024];
+    // At `OFFLOAD_BYTES` (12,288 raw -> exactly 16,384 Base64 bytes) waits for
+    // `cpu_offload`.
+    let big_bytes = vec![b'a'; 12_288];
     let big_out = command(IoMode::Text, 64 * 1024);
     let big_meta = success();
     let big_aad = ExecutionAad {
@@ -331,6 +339,10 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
         caller_principal_id: big_meta.request_key.caller_principal_id,
     };
     let big_receipt = frame(&big_meta, Some(&big_bytes), None)?;
+    assert_eq!(
+        big_receipt.0.stdout_b64.as_deref().map(str::len),
+        Some(16_384)
+    );
     let vault_task = Arc::clone(&vault);
     let sem_task = Arc::clone(&cpu_offload);
     let mut task = tokio::spawn(async move {
@@ -350,7 +362,7 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(
         decode(&big_opened, big_out, ExecutionState::Succeeded)?,
         StoredResult::TextStreams {
-            stdout: "a".repeat(16 * 1024),
+            stdout: "a".repeat(12_288),
             stderr: String::new(),
         }
     );

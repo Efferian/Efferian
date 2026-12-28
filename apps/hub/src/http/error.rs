@@ -25,6 +25,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
+    detail: Option<String>,
     retryable: bool,
     extensions: BTreeMap<String, serde_json::Value>,
 }
@@ -34,6 +35,7 @@ impl ApiError {
         Self {
             status,
             code,
+            detail: None,
             retryable: false,
             extensions: BTreeMap::new(),
         }
@@ -41,6 +43,16 @@ impl ApiError {
 
     pub const fn retryable(mut self) -> Self {
         self.retryable = true;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: &'static str) -> Self {
+        self.detail = Some(detail.to_owned());
+        self
+    }
+
+    pub fn with_validation_error(mut self, error: efferian_protocol::ValidationError) -> Self {
+        self.detail = Some(error.to_string());
         self
     }
 
@@ -105,6 +117,9 @@ impl IntoResponse for ApiError {
             self.retryable,
             TraceId::new(),
         );
+        if let Some(detail) = self.detail {
+            problem = problem.with_detail(detail);
+        }
         for (key, value) in self.extensions {
             problem = problem.with_extension(key, value);
         }

@@ -324,7 +324,19 @@ impl ToolDefinition {
         upstream_hard_timeout_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<(), ValidationError> {
-        self.validate_structure()?;
+        self.validate_with_summary(max_runtime_ms, upstream_hard_timeout_ms, policy)
+            .map(drop)
+    }
+
+    /// Validate an authored definition and return the validated
+    /// [`InputSchemaSummary`] for managed tools without re-analyzing the schema.
+    pub fn validate_with_summary(
+        &self,
+        max_runtime_ms: u64,
+        upstream_hard_timeout_ms: u64,
+        policy: &EgressPolicy,
+    ) -> Result<Option<InputSchemaSummary>, ValidationError> {
+        let summary = self.validate_structure_with_summary()?;
         let limit = if self.kind() == ToolKind::UpstreamRef {
             max_runtime_ms.min(upstream_hard_timeout_ms)
         } else {
@@ -341,12 +353,18 @@ impl ToolDefinition {
         {
             validate_http_base_url(base_url, policy, account_id.is_some())?;
         }
-        Ok(())
+        Ok(summary)
     }
 
     /// Check an authored definition's policy-independent requirements. The Hub
     /// checks its runtime limits and egress policy when accepting the definition.
     pub fn validate_structure(&self) -> Result<(), ValidationError> {
+        self.validate_structure_with_summary().map(drop)
+    }
+
+    fn validate_structure_with_summary(
+        &self,
+    ) -> Result<Option<InputSchemaSummary>, ValidationError> {
         let ToolSpec::UpstreamRef {
             upstream_tool_name,
             account_mode,
@@ -356,7 +374,8 @@ impl ToolDefinition {
         } = &self.spec
         else {
             return self
-                .validate_source(self.spec.account_id().is_some())
+                .validate_source_with_summary(self.spec.account_id().is_some())
+                .map(Some)
                 .map_err(|issue| issue.error);
         };
         validate_definition_size(self)?;
@@ -376,7 +395,7 @@ impl ToolDefinition {
         if (*account_mode == UpstreamAccountMode::SharedAccount) != shared_account_id.is_some() {
             return Err(ValidationError::InvalidAccount);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Snapshot the schema used by this revision and hash the exact stored value.

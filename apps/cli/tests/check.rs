@@ -677,6 +677,45 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         r##"{"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}"##,
     )?;
     f.error("/candidate/definition/input_schema/$defs/u/$ref:")?;
+
+    // Strict JSON inner pointers on lossy numbers and duplicate object keys match Hub.
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"a/~":{"multipleOf":0.1234567890123456789}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/properties/a~1~0/multipleOf:")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"a":{"type":"string"},"a":{"type":"number"}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/properties:")?;
+
+    // DFA-explosion regexes (pattern and patternProperties) fail CLI check.
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"s":{"type":"string","pattern":"a[ab]{138}c"}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","patternProperties":{"a[ab]{7}c":{"type":"string"}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/patternProperties/a[ab]{7}c:")?;
+
+    // Union example validation short-circuits via `is_valid` without OOM.
+    f.file(
+        "ops/input.json",
+        format!(
+            r#"{{"type":"object","anyOf":[{{"properties":{{"a":{{"type":"array","items":{{"not":{{"description":"{}"}}}}}}}}}}]}}"#,
+            "A".repeat(32 * 1024)
+        ),
+    )?;
+    f.file(
+        "ops/example.json",
+        format!(r#"{{"a":[{}]}}"#, vec!["0"; 2_000].join(",")),
+    )?;
+    f.error("/candidate/example: example violates the input schema")?;
+    f.file("ops/example.json", r#"{}"#)?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
 
     // Oversized YAML template keys are truncated at the 128-byte segment limit.

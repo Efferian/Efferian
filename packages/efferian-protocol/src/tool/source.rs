@@ -16,6 +16,15 @@ impl ToolDefinition {
     /// checking locally, `has_account` reflects the presence of the shared slug.
     /// The Hub derives it from the resolved account ID.
     pub fn validate_source(&self, has_account: bool) -> Checked {
+        self.validate_source_with_summary(has_account).map(drop)
+    }
+
+    /// Check a managed source and return its validated [`InputSchemaSummary`]
+    /// from the same structural pass.
+    pub fn validate_source_with_summary(
+        &self,
+        has_account: bool,
+    ) -> Result<InputSchemaSummary, ToolValidationError> {
         validate_definition_size(self).map_err(at(""))?;
         let spec = &self.spec;
         let selector = spec.target_selector().ok_or_else(|| {
@@ -41,7 +50,7 @@ impl ToolDefinition {
                 ValidationError::InvalidField("input schema"),
             )
         })?;
-        check_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
+        let summary = check_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
         let output = spec.max_output_bytes().unwrap_or_default();
         validate_runtime_structure(spec.runtime_ms(), output).map_err(|error| {
             let path = if error == ValidationError::RuntimeLimit {
@@ -65,7 +74,7 @@ impl ToolDefinition {
         }
 
         let fields = SchemaFields::new(schema);
-        match spec {
+        let result = match spec {
             ToolSpec::Command {
                 program,
                 args,
@@ -183,7 +192,8 @@ impl ToolDefinition {
                 "/spec/kind",
                 ValidationError::InvalidField("managed tool kind"),
             )),
-        }
+        };
+        result.map(|()| summary)
     }
 }
 

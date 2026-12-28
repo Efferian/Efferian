@@ -122,7 +122,7 @@ struct PreparedTool {
 }
 
 fn definition_issue(issue: ToolValidationError) -> ApiError {
-    invalid_input(format!("/candidate/definition{}", issue.path))
+    invalid_input(format!("/candidate/definition{}", issue.path)).with_validation_error(issue.error)
 }
 
 fn check_node_ids(node_ids: &[NodeId], path: &'static str) -> ApiResult<()> {
@@ -181,7 +181,7 @@ async fn prepare_tool(
                 .as_ref()
                 .map(|pin| read_sealed_account(conn, pin));
             let current = if load_current {
-                load_current_revision(conn, &lookup_slug)?
+                load_current_revision(conn, &lookup_slug, None)?
             } else {
                 None
             };
@@ -224,17 +224,19 @@ async fn prepare_tool(
 fn load_current_revision(
     conn: &Connection,
     slug: &str,
+    matching_digest: Option<&str>,
 ) -> rusqlite::Result<Option<CurrentRevision>> {
     conn.prepare_cached(
         "SELECT t.tool_id, t.last_version, t.kind,
                 t.deleted_at_ms IS NULL AND t.disabled_at_ms IS NULL,
                 r.definition_digest, r.input_schema_sha256, r.account_id,
-                r.upstream_id IS NULL, r.definition_json
+                r.upstream_id IS NULL,
+                CASE WHEN ?2 IS NULL OR r.definition_digest = ?2 THEN r.definition_json END
          FROM tools t LEFT JOIN tool_revisions r
            ON r.tool_id = t.tool_id AND r.version = t.last_version
          WHERE t.slug = ?1",
     )?
-    .query_row([slug], |row| {
+    .query_row(params![slug, matching_digest], |row| {
         Ok(CurrentRevision {
             tool_id: id(row, 0)?,
             last_version: NonZeroU64::new(row.get(1)?)
@@ -427,32 +429,7 @@ impl PreparedTool {
     /// Planning and writing use the same comparison. A missing last body
     /// leaves its version reserved. Only the current body can be replayed.
     fn assess(&self, conn: &Connection, expected: Option<ToolExpected>) -> ApiResult<Decision> {
-        let current = conn
-            .prepare_cached(
-                "SELECT t.tool_id, t.last_version, t.kind,
-                    t.deleted_at_ms IS NULL AND t.disabled_at_ms IS NULL,
-                    r.definition_digest, r.input_schema_sha256, r.account_id,
-                    r.upstream_id IS NULL,
-                    CASE WHEN r.definition_digest = ?2 THEN r.definition_json END
-             FROM tools t LEFT JOIN tool_revisions r
-               ON r.tool_id = t.tool_id AND r.version = t.last_version
-             WHERE t.slug = ?1",
-            )?
-            .query_row([&self.slug, &self.digest], |row| {
-                Ok(CurrentRevision {
-                    tool_id: id(row, 0)?,
-                    last_version: NonZeroU64::new(row.get(1)?)
-                        .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
-                    kind: scalar(row, 2)?,
-                    active: row.get(3)?,
-                    digest: row.get(4)?,
-                    schema_digest: row.get(5)?,
-                    account_id: opt_id(row, 6)?,
-                    no_upstream: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                    definition_json: row.get(8)?,
-                })
-            })
-            .optional()?;
+        let current = load_current_revision(conn, &self.slug, Some(&self.digest))?;
         self.decide(current, expected)
     }
 

@@ -37,8 +37,10 @@ hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "tokio", "service"] }
 ipnet = "2"
 jsonschema = { version = "0.60", default-features = false }
-libc = "0.2"
+jsonschema-regex = "0.60"
+libc = { version = "0.2" }
 proc-macro2 = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "dfa-build"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider"] }
 rmcp = { version = "3", default-features = false, features = ["client", "server", "base64", "transport-streamable-http-client", "transport-streamable-http-server", "schemars"] }
 rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }

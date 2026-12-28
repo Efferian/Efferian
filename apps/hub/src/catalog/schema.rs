@@ -14,6 +14,10 @@ use efferian_protocol::{
 use hashlink::LruCache;
 use http::StatusCode;
 use jsonschema::{Draft, PatternOptions, Validator};
+use regex_automata::{
+    dfa::{StartKind, dense},
+    nfa::thompson::{self, WhichCaptures},
+};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -26,8 +30,13 @@ const MAX_PENDING_COMPILES: usize = 64;
 
 type CacheKey = (ToolId, NonZeroU64, String, String);
 
+pub(crate) struct CompiledSchema {
+    validator: Validator,
+    has_union: bool,
+}
+
 struct CacheEntry {
-    validator: Arc<Validator>,
+    schema: Arc<CompiledSchema>,
     weight_bytes: usize,
 }
 
@@ -48,22 +57,22 @@ impl CacheState {
         }
     }
 
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Validator>> {
-        self.entries.get(key).map(|entry| entry.validator.clone())
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<CompiledSchema>> {
+        self.entries.get(key).map(|entry| entry.schema.clone())
     }
 
-    /// Inserts a compiled validator and returns any replaced/evicted validators
+    /// Inserts a compiled schema and returns any replaced/evicted schemas
     /// so the caller drops them outside the `state` lock on the compiler thread.
     fn insert(
         &mut self,
         key: CacheKey,
-        validator: Arc<Validator>,
+        schema: Arc<CompiledSchema>,
         weight_bytes: usize,
-    ) -> Vec<Arc<Validator>> {
+    ) -> Vec<Arc<CompiledSchema>> {
         let mut evicted = Vec::new();
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.weight_bytes);
-            evicted.push(previous.validator);
+            evicted.push(previous.schema);
         }
         if weight_bytes > self.max_bytes {
             return evicted;
@@ -74,14 +83,14 @@ impl CacheState {
         {
             if let Some((_, entry)) = self.entries.remove_lru() {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.weight_bytes);
-                evicted.push(entry.validator);
+                evicted.push(entry.schema);
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(weight_bytes);
         self.entries.insert(
             key,
             CacheEntry {
-                validator,
+                schema,
                 weight_bytes,
             },
         );
@@ -105,11 +114,11 @@ pub(crate) struct RevisionCompileRequest {
 enum CompileJob {
     CheckCandidate {
         candidate: Box<ToolCandidate>,
-        reply: oneshot::Sender<ApiResult<(Box<ToolCandidate>, Validator)>>,
+        reply: oneshot::Sender<ApiResult<(Box<ToolCandidate>, CompiledSchema)>>,
     },
     CompileRevision {
         request: Box<RevisionCompileRequest>,
-        reply: oneshot::Sender<ApiResult<(Arc<Validator>, String)>>,
+        reply: oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
     },
 }
 
@@ -128,7 +137,7 @@ type CompileHook = Arc<dyn Fn() + Send + Sync>;
 /// never park Tokio `spawn_blocking` threads used by Control/Auth lanes.
 /// Compiled `regex::Regex` validators keep lazy per-thread `Pool<Cache>`
 /// buffers across concurrent `AppState::run_cpu` workers, accounted for in
-/// `estimate_input_schema_cache_bytes`.
+/// `summarize_input_schema`.
 pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
@@ -223,7 +232,7 @@ impl SchemaCache {
         version: NonZeroU64,
         definition_digest: &str,
         schema_digest: &str,
-    ) -> Option<Arc<Validator>> {
+    ) -> Option<Arc<CompiledSchema>> {
         let key = (
             id,
             version,
@@ -236,12 +245,22 @@ impl SchemaCache {
             .get(&key)
     }
 
-    pub(crate) fn validate_with(validator: &Validator, arguments: &Value) -> ApiResult<()> {
-        validate(validator, arguments, "/arguments")
+    pub(crate) fn validate_with(schema: &CompiledSchema, arguments: &Value) -> ApiResult<()> {
+        validate(
+            schema,
+            arguments,
+            "/arguments",
+            "arguments violate the input schema",
+        )
     }
 
-    pub(super) fn validate_example(validator: &Validator, example: &Value) -> ApiResult<()> {
-        validate(validator, example, "/candidate/example")
+    pub(super) fn validate_example(schema: &CompiledSchema, example: &Value) -> ApiResult<()> {
+        validate(
+            schema,
+            example,
+            "/candidate/example",
+            "example violates the input schema",
+        )
     }
 
     /// Validates a candidate's source invariants and compiles its Draft 2020-12
@@ -251,24 +270,24 @@ impl SchemaCache {
     pub(super) async fn check_candidate(
         &self,
         candidate: ToolCandidate,
-    ) -> ApiResult<(ToolCandidate, Validator)> {
+    ) -> ApiResult<(ToolCandidate, CompiledSchema)> {
         let (reply, rx) = oneshot::channel();
         self.enqueue(CompileJob::CheckCandidate {
             candidate: Box::new(candidate),
             reply,
         })?;
-        let (candidate, validator) = rx.await.map_err(|_| ApiError::internal())??;
-        Ok((*candidate, validator))
+        let (candidate, compiled) = rx.await.map_err(|_| ApiError::internal())??;
+        Ok((*candidate, compiled))
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler
     /// thread after re-checking the LRU cache (avoiding duplicate JSON parses
-    /// and compilations under concurrent cold misses). Returns `(validator, raw)`
+    /// and compilations under concurrent cold misses). Returns `(schema, raw)`
     /// without cloning `raw`.
     pub(crate) async fn compile_revision(
         &self,
         request: RevisionCompileRequest,
-    ) -> ApiResult<(Arc<Validator>, String)> {
+    ) -> ApiResult<(Arc<CompiledSchema>, String)> {
         let (reply, rx) = oneshot::channel();
         self.enqueue(CompileJob::CompileRevision {
             request: Box::new(request),
@@ -347,19 +366,28 @@ fn run_compiler(
 
 fn run_check_candidate(
     candidate: Box<ToolCandidate>,
-) -> ApiResult<(Box<ToolCandidate>, Validator)> {
+) -> ApiResult<(Box<ToolCandidate>, CompiledSchema)> {
     let has_account = candidate.definition.spec.account_id().is_some();
-    candidate
+    let summary = candidate
         .definition
-        .validate_source(has_account)
-        .map_err(|issue| invalid_input(format!("/candidate/definition{}", issue.path)))?;
+        .validate_source_with_summary(has_account)
+        .map_err(|issue| {
+            invalid_input(format!("/candidate/definition{}", issue.path))
+                .with_validation_error(issue.error)
+        })?;
     let schema = candidate
         .definition
         .input_schema
         .as_ref()
         .ok_or_else(ApiError::internal)?;
     let validator = compile(schema)?;
-    Ok((candidate, validator))
+    Ok((
+        candidate,
+        CompiledSchema {
+            validator,
+            has_union: summary.has_union,
+        },
+    ))
 }
 
 struct RevisionCompileTarget {
@@ -377,7 +405,7 @@ fn run_compile_revision(
     target: RevisionCompileTarget,
     #[cfg(test)] compiles: &AtomicUsize,
     #[cfg(test)] before_compile: Option<&CompileHook>,
-) -> ApiResult<(Arc<Validator>, String)> {
+) -> ApiResult<(Arc<CompiledSchema>, String)> {
     let definition: ToolDefinition =
         serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
     let schema = definition.input_schema.as_ref().ok_or_else(conflict)?;
@@ -391,25 +419,54 @@ fn run_compile_revision(
     {
         return Err(conflict());
     }
-    definition
-        .validate(target.max_runtime_ms, target.max_runtime_ms, &target.policy)
-        .map_err(|_| conflict())?;
+    let summary = definition
+        .validate_with_summary(target.max_runtime_ms, target.max_runtime_ms, &target.policy)
+        .map_err(|_| conflict())?
+        .ok_or_else(conflict)?;
     #[cfg(test)]
     if let Some(hook) = before_compile {
         hook();
     }
     #[cfg(test)]
     compiles.fetch_add(1, Ordering::AcqRel);
-    let validator = Arc::new(compile(schema).map_err(|_| conflict())?);
-    let weight_bytes = efferian_protocol::estimate_input_schema_cache_bytes(schema);
+    let validator = compile(schema).map_err(|_| conflict())?;
+    let compiled = Arc::new(CompiledSchema {
+        validator,
+        has_union: summary.has_union,
+    });
     let evicted = state.lock().unwrap_or_else(PoisonError::into_inner).insert(
         key,
-        validator.clone(),
-        weight_bytes,
+        compiled.clone(),
+        summary.cache_bytes,
     );
     drop(evicted);
     drop(definition);
-    Ok((validator, raw))
+    Ok((compiled, raw))
+}
+
+fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
+    let translated = jsonschema_regex::to_rust_regex(pattern)?;
+    dense::Builder::new()
+        .thompson(
+            thompson::Config::new()
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+                )),
+        )
+        .configure(
+            dense::Config::new()
+                .start_kind(StartKind::Unanchored)
+                .dfa_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+                ))
+                .determinize_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+                )),
+        )
+        .build(&translated)
+        .map(drop)
+        .map_err(|_| ())
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -429,14 +486,21 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
             "/candidate/definition/input_schema{}",
             error.instance_path()
         )))
+        .with_detail("invalid JSON schema")
     })?;
     // Eagerly meta-validate referenced non-standard subschemas (e.g. `x-*`,
-    // `definitions`) and compile unique deferred regexes (`$defs`, standalone
-    // `if`/`then`/`else`, `contentSchema`, `$ref` targets) with linear-time regex.
+    // `definitions`), verify every unique pattern builds a bounded
+    // deterministic DFA (preventing PikeVM CPU fallback), and compile deferred
+    // regexes (`$defs`, standalone `if`/`then`/`else`, `contentSchema`,
+    // `$ref` targets) with linear-time regex.
     efferian_protocol::inspect_input_schema(
         schema,
         |target| jsonschema::meta::validate(target).map_err(|_| ()),
-        |pattern| {
+        |pattern, is_eager| {
+            verify_deterministic_pattern(pattern)?;
+            if is_eager {
+                return Ok(());
+            }
             let probe = serde_json::json!({ "pattern": pattern });
             options().build(&probe).map(drop).map_err(|_| ())
         },
@@ -444,16 +508,38 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
             invalid_input(efferian_protocol::truncate_json_pointer(&format!(
                 "/candidate/definition/input_schema{path}"
             )))
+            .with_detail("invalid JSON schema")
         },
     )?;
     Ok(validator)
 }
 
-fn validate(validator: &Validator, value: &Value, path: &str) -> ApiResult<()> {
-    validator.validate(value).map_err(|error| {
+fn validate(
+    compiled: &CompiledSchema,
+    value: &Value,
+    path: &str,
+    detail: &'static str,
+) -> ApiResult<()> {
+    // Union schemas (`anyOf`/`oneOf`) must never enter `Validator::validate`,
+    // because `jsonschema` calls unbounded `collect_errors` on branch failure.
+    if compiled.has_union {
+        if compiled.validator.is_valid(value) {
+            return Ok(());
+        }
+        return Err(
+            ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+                .with_detail(detail)
+                .with_extension(
+                    "path",
+                    efferian_protocol::truncate_json_pointer(path).into(),
+                ),
+        );
+    }
+    compiled.validator.validate(value).map_err(|error| {
         let full =
             efferian_protocol::truncate_json_pointer(&format!("{path}{}", error.instance_path()));
         ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+            .with_detail(detail)
             .with_extension("path", full.into())
     })
 }
@@ -600,7 +686,7 @@ mod tests {
     async fn schema_cache_evicts_lru_entries_when_byte_budget_is_reached() -> TestResult {
         let schema =
             json!({"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z0-9]+$"}}});
-        let weight = efferian_protocol::estimate_input_schema_cache_bytes(&schema);
+        let weight = efferian_protocol::summarize_input_schema(&schema)?.cache_bytes;
         // Budget fits two entries comfortably, but inserting a third must evict the LRU entry.
         let cache = SchemaCache::with_limits(16, weight * 2 + 1);
         let node = NodeId::new();
