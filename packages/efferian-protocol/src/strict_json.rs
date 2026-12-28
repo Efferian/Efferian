@@ -100,11 +100,16 @@ pub fn deserialize_strict_json_with_depth<'de, D: Deserializer<'de>>(
     d: D,
     max_depth: usize,
 ) -> Result<Value, D::Error> {
-    Json::<true>(max_depth).deserialize(d)
+    // Preserve float `0.0` (while still normalizing `-0.0`) so callers that
+    // decode typed structs from the resulting `Value` (such as YAML operation
+    // files) still reject float zeros on integer fields like `max_output_bytes`.
+    // Embedded JSON payloads (`HttpBodyBinding::LiteralJson`, `input_schema`,
+    // `arguments`) subsequently pass through `deserialize_value` (`ZERO_INT = true`).
+    Json::<true, false>(max_depth).deserialize(d)
 }
 
 pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
-    Json::<true>(MAX_JSON_DEPTH).deserialize(d)
+    Json::<true, true>(MAX_JSON_DEPTH).deserialize(d)
 }
 
 pub(crate) fn deserialize_optional_value<'de, D: Deserializer<'de>>(
@@ -124,9 +129,9 @@ pub(crate) fn deserialize_arguments<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Clone, Copy)]
-struct Json<const KEEP: bool>(usize);
+struct Json<const KEEP: bool, const ZERO_INT: bool = true>(usize);
 
-impl<const KEEP: bool> Json<KEEP> {
+impl<const KEEP: bool, const ZERO_INT: bool> Json<KEEP, ZERO_INT> {
     fn nested<E: de::Error>(self) -> Result<Self, E> {
         self.0
             .checked_sub(1)
@@ -135,14 +140,14 @@ impl<const KEEP: bool> Json<KEEP> {
     }
 }
 
-impl<'de, const KEEP: bool> DeserializeSeed<'de> for Json<KEEP> {
+impl<'de, const KEEP: bool, const ZERO_INT: bool> DeserializeSeed<'de> for Json<KEEP, ZERO_INT> {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
+impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZERO_INT> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -171,7 +176,12 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
         if value == 0.0 {
-            return Ok(0u64.into());
+            if ZERO_INT {
+                return Ok(0u64.into());
+            }
+            return serde_json::Number::from_f64(0.0)
+                .map(Value::Number)
+                .ok_or_else(|| E::custom("non-finite number"));
         }
         serde_json::Number::from_f64(value)
             .map(Value::Number)

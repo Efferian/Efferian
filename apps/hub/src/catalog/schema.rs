@@ -71,11 +71,17 @@ impl CacheState {
     }
 }
 
-pub(crate) struct SchemaCache(Mutex<CacheState>);
+pub(crate) struct SchemaCache {
+    state: Mutex<CacheState>,
+    compile_gate: Mutex<()>,
+}
 
 impl Default for SchemaCache {
     fn default() -> Self {
-        Self(Mutex::new(CacheState::new(MAX_SCHEMAS, MAX_CACHE_BYTES)))
+        Self {
+            state: Mutex::new(CacheState::new(MAX_SCHEMAS, MAX_CACHE_BYTES)),
+            compile_gate: Mutex::new(()),
+        }
     }
 }
 
@@ -93,7 +99,7 @@ impl SchemaCache {
             definition_digest.to_owned(),
             schema_digest.to_owned(),
         );
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
@@ -121,22 +127,39 @@ impl SchemaCache {
             schema_digest.to_owned(),
         );
         let cached = self
-            .0
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key);
-        // Keep both compilation and validation outside the LRU lock. Concurrent
-        // misses can safely compile the same immutable revision independently.
+        // Fast-path hits stay fully parallel without touching `compile_gate`.
+        // Cold misses serialize through `compile_gate` (outside `state`) to
+        // deduplicate concurrent misses on the same key and bound peak compile
+        // memory and allocator arenas under multi-thread cache churn.
         let validator = match cached {
             Some(validator) => validator,
             None => {
-                let validator = Arc::new(compile(schema)?);
-                let weight_bytes = efferian_protocol::estimate_input_schema_cache_bytes(schema);
-                self.0
+                let _compile = self
+                    .compile_gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let rechecked = self
+                    .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, validator.clone(), weight_bytes);
-                validator
+                    .get(&key);
+                match rechecked {
+                    Some(validator) => validator,
+                    None => {
+                        let validator = Arc::new(compile(schema)?);
+                        let weight_bytes =
+                            efferian_protocol::estimate_input_schema_cache_bytes(schema);
+                        self.state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(key, validator.clone(), weight_bytes);
+                        validator
+                    }
+                }
             }
         };
         validate(&validator, arguments, "/arguments")
@@ -201,7 +224,10 @@ mod tests {
 
     #[test]
     fn only_valid_schemas_are_cached_by_exact_revision_and_digest() -> TestResult {
-        let cache = SchemaCache(Mutex::new(CacheState::new(2, MAX_CACHE_BYTES)));
+        let cache = SchemaCache {
+            state: Mutex::new(CacheState::new(2, MAX_CACHE_BYTES)),
+            compile_gate: Mutex::new(()),
+        };
         let id = ToolId::new();
         let other_id = ToolId::new();
         let first = NonZeroU64::MIN;
@@ -230,7 +256,7 @@ mod tests {
 
         assert!(cache.get(id, first, &def_digest, &digest).is_some());
         assert!(cache.get(id, first, &other_def, &digest).is_none());
-        let cached = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let cached = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
             cached
                 .entries
@@ -256,7 +282,10 @@ mod tests {
             json!({"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z0-9]+$"}}});
         let weight = efferian_protocol::estimate_input_schema_cache_bytes(&schema);
         // Budget fits two entries comfortably, but inserting a third must evict the LRU entry.
-        let cache = SchemaCache(Mutex::new(CacheState::new(16, weight * 2 + 1)));
+        let cache = SchemaCache {
+            state: Mutex::new(CacheState::new(16, weight * 2 + 1)),
+            compile_gate: Mutex::new(()),
+        };
         let digest = efferian_protocol::compute_input_schema_sha256(&schema)?;
         let def_digest = "c".repeat(64);
         let args = json!({"sku":"A1"});
@@ -279,9 +308,43 @@ mod tests {
                 .get(ids[2], NonZeroU64::MIN, &def_digest, &digest)
                 .is_some()
         );
-        let state = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(state.entries.len(), 2);
         assert_eq!(state.total_bytes, weight * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn schema_cache_singleflight_populates_once_under_concurrent_misses() -> TestResult {
+        let cache = Arc::new(SchemaCache::default());
+        let id = ToolId::new();
+        let schema = Arc::new(json!({
+            "type": "object",
+            "properties": {"sku": {"type": "string", "pattern": "^[A-Z0-9]+$"}}
+        }));
+        let digest = Arc::new(efferian_protocol::compute_input_schema_sha256(&schema)?);
+        let def_digest = Arc::new("d".repeat(64));
+        let args = Arc::new(json!({"sku": "A1"}));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let schema = Arc::clone(&schema);
+            let digest = Arc::clone(&digest);
+            let def_digest = Arc::clone(&def_digest);
+            let args = Arc::clone(&args);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.validate(id, NonZeroU64::MIN, &def_digest, &digest, &schema, &args)
+            }));
+        }
+        for handle in handles {
+            let result = handle.join().map_err(|_| "worker panicked")?;
+            result?;
+        }
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.entries.len(), 1);
         Ok(())
     }
 }

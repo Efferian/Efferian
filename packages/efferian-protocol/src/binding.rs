@@ -149,6 +149,9 @@ fn resolve_text(value: &Value, remaining: &mut usize) -> Result<String, Validati
         Value::Bool(true) => copy_text("true", remaining),
         Value::Bool(false) => copy_text("false", remaining),
         Value::Number(number) => {
+            if number.as_f64().is_some_and(|value| value == 0.0) {
+                return copy_text("0", remaining);
+            }
             let text = number.to_string();
             spend_action_bytes(remaining, text.len())?;
             Ok(text)

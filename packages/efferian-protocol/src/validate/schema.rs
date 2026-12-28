@@ -16,10 +16,10 @@ use crate::{ToolValidationError, ValidationError, validation_error::MAX_ERROR_PA
 const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
 const MAX_SCHEMA_EXPANSIONS: usize = 1_024;
 const MAX_INPUT_SCHEMA_NOT_DEPTH: usize = 4;
+const MAX_INPUT_SCHEMA_REGEX_EVALS: usize = 8;
 
 pub const MAX_INPUT_SCHEMA_PATTERNS: usize = 32;
 pub const MAX_INPUT_SCHEMA_PATTERN_PROPERTIES: usize = 8;
-pub const MAX_INPUT_SCHEMA_REGEX_EVALS: usize = 8;
 pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const MAX_INPUT_SCHEMA_LOCATION_BYTES: usize = 1024 * 1024;
@@ -70,11 +70,11 @@ pub fn estimate_input_schema_cache_bytes(schema: &Value) -> usize {
         Ok(walk) => {
             let not_factor = walk.max_not_depth.saturating_add(1);
             walk.node_count
-                .saturating_mul(512)
+                .saturating_mul(2_048)
                 .saturating_add(walk.string_bytes.saturating_mul(2))
                 .saturating_mul(not_factor)
                 .saturating_add(walk.location_bytes.saturating_mul(2))
-                .saturating_add(walk.patterns.len().saturating_mul(256 * 1024))
+                .saturating_add(walk.pattern_count.saturating_mul(384 * 1024))
                 .max(4 * 1024)
         }
         Err(_) => MAX_INPUT_SCHEMA_LOCATION_BYTES,
@@ -214,7 +214,6 @@ pub fn inspect_input_schema<E>(
         ref_depth: 0,
     }];
     let mut deferred_worklist: Vec<Item<'_>> = Vec::new();
-    let mut pending_anchor_refs: Vec<(&str, Option<usize>)> = Vec::new();
     let mut unvisited_definitions: Vec<Item<'_>> = Vec::new();
 
     loop {
@@ -222,20 +221,6 @@ pub fn inspect_input_schema<E>(
             item
         } else if let Some(item) = deferred_worklist.pop() {
             item
-        } else if !pending_anchor_refs.is_empty() {
-            for (fragment, ref_node) in std::mem::take(&mut pending_anchor_refs) {
-                if let Some(&(target, ref_depth)) = anchors.get(fragment) {
-                    deferred_worklist.push(Item {
-                        value: target,
-                        path_node: ref_node,
-                        from_ref: true,
-                        pinned_path: true,
-                        eager: false,
-                        ref_depth,
-                    });
-                }
-            }
-            continue;
         } else if let Some(item) = unvisited_definitions.pop() {
             item
         } else {
@@ -252,13 +237,6 @@ pub fn inspect_input_schema<E>(
         let Some(node) = item.value.as_object() else {
             continue;
         };
-        if item.from_ref {
-            for anchor_key in ["$anchor", "$dynamicAnchor"] {
-                if let Some(anchor) = node.get(anchor_key).and_then(Value::as_str) {
-                    anchors.insert(anchor, (item.value, item.ref_depth));
-                }
-            }
-        }
         if let Some(pattern) = node.get("pattern").and_then(Value::as_str)
             && seen_patterns.insert(pattern)
             && !item.eager
@@ -323,8 +301,6 @@ pub fn inspect_input_schema<E>(
                             eager: false,
                             ref_depth,
                         });
-                    } else {
-                        pending_anchor_refs.push((fragment, ref_node));
                     }
                 }
                 "definitions" => {
@@ -580,7 +556,7 @@ struct SchemaWalk<'a> {
     checked_schemas: HashSet<*const Value>,
     checked_non_schemas: HashSet<*const Value>,
     schema_nodes: Vec<&'a Value>,
-    patterns: HashSet<&'a str>,
+    pattern_count: usize,
     location_bytes: usize,
     node_count: usize,
     string_bytes: usize,
@@ -725,9 +701,9 @@ fn check_schema_node<'a>(
 
     if schema {
         walk.schema_nodes.push(value);
-        if let Some(pattern) = node.get("pattern").and_then(Value::as_str) {
-            walk.patterns.insert(pattern);
-            if walk.patterns.len() > MAX_INPUT_SCHEMA_PATTERNS {
+        if node.get("pattern").and_then(Value::as_str).is_some() {
+            walk.pattern_count = walk.pattern_count.saturating_add(1);
+            if walk.pattern_count > MAX_INPUT_SCHEMA_PATTERNS {
                 return Err(schema_issue("input schema pattern count").under("pattern"));
             }
         }
@@ -792,9 +768,9 @@ fn check_schema_node<'a>(
                 }
                 if charge_tree {
                     walk.string_bytes = walk.string_bytes.saturating_add(anchor.len());
-                }
-                if walk.anchors.insert(anchor, value).is_some() {
-                    return Err(schema_issue("duplicate input schema anchor").under(key));
+                    if walk.anchors.insert(anchor, value).is_some() {
+                        return Err(schema_issue("duplicate input schema anchor").under(key));
+                    }
                 }
                 Ok(())
             }
@@ -955,8 +931,8 @@ fn check_schema_map<'a>(
             walk.string_bytes = walk.string_bytes.saturating_add(name.len());
         }
         if is_pattern_props {
-            walk.patterns.insert(name.as_str());
-            if walk.patterns.len() > MAX_INPUT_SCHEMA_PATTERNS {
+            walk.pattern_count = walk.pattern_count.saturating_add(1);
+            if walk.pattern_count > MAX_INPUT_SCHEMA_PATTERNS {
                 return Err(schema_issue("input schema pattern count").under(name));
             }
         }
@@ -1047,9 +1023,8 @@ fn check_schema_complexity(
         items: Option<Option<usize>>,
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
-        // Direct `contentSchema` (annotation only at runtime, still in AST).
-        content_schema: Option<Option<usize>>,
         has_pattern: bool,
+        has_unique_items: bool,
     }
 
     impl NodeEdges {
@@ -1059,23 +1034,6 @@ fn check_schema_complexity(
                 .copied()
                 .chain(self.ref_same_any.iter().copied())
                 .chain(self.not_child)
-        }
-
-        fn all_direct_children(&self) -> impl Iterator<Item = Option<usize>> + '_ {
-            self.direct_same_any
-                .iter()
-                .copied()
-                .chain(self.same_obj.iter().copied())
-                .chain(self.properties.iter().copied())
-                .chain(self.pattern_properties.iter().copied())
-                .chain(self.additional_properties)
-                .chain(self.unevaluated_properties)
-                .chain(self.property_names)
-                .chain(self.prefix_items.iter().copied())
-                .chain(self.items)
-                .chain(self.unevaluated_items)
-                .chain(self.contains)
-                .chain(self.content_schema)
         }
     }
 
@@ -1091,6 +1049,7 @@ fn check_schema_complexity(
         let mut e = NodeEdges::default();
         if let Some(map) = node.as_object() {
             e.has_pattern = map.get("pattern").and_then(Value::as_str).is_some();
+            e.has_unique_items = map.get("uniqueItems").and_then(Value::as_bool) == Some(true);
             for key in ["$ref", "$dynamicRef"] {
                 if let Some(reference) = map.get(key).and_then(Value::as_str)
                     && let Some(fragment) = reference.strip_prefix('#')
@@ -1156,9 +1115,6 @@ fn check_schema_complexity(
             }
             if let Some(child) = map.get("contains") {
                 e.contains = Some(idx_of(child));
-            }
-            if let Some(child) = map.get("contentSchema") {
-                e.content_schema = Some(idx_of(child));
             }
         }
         edges.push(e);
@@ -1229,40 +1185,38 @@ fn check_schema_complexity(
         max_not_depth = max_not_depth.max(depth);
     }
 
-    let mut tree_not: Vec<Option<usize>> = vec![None; node_count];
-    let mut dfs: Vec<(usize, bool)> = Vec::new();
-    for start in 0..node_count {
-        if tree_not[start].is_some() {
-            continue;
-        }
-        dfs.push((start, false));
-        while let Some((u, exiting)) = dfs.pop() {
-            if tree_not[u].is_some() {
-                continue;
-            }
-            let e = &edges[u];
-            if exiting {
-                let mut depth = 0usize;
-                for v in e.all_direct_children().flatten() {
-                    depth = depth.max(tree_not[v].unwrap_or(0));
-                }
-                if let Some(child) = e.not_child {
-                    let child_depth = child.and_then(|v| tree_not[v]).unwrap_or(0);
-                    depth = depth.max(child_depth.saturating_add(1));
-                }
-                if depth > MAX_INPUT_SCHEMA_NOT_DEPTH {
-                    return Err(schema_issue("input schema negation depth"));
-                }
-                tree_not[u] = Some(depth);
-                max_not_depth = max_not_depth.max(depth);
-                continue;
-            }
-            dfs.push((u, true));
-            for v in e.all_direct_children().chain(e.not_child).flatten() {
-                if tree_not[v].is_none() {
-                    dfs.push((v, false));
+    // Check AST negation nesting across the entire JSON document (including
+    // `$defs`, `definitions`, arrays, and Pass-2 `x-*` subschemas) so
+    // `NotValidator::original` subschema cloning in `jsonschema::build` cannot
+    // bypass `MAX_INPUT_SCHEMA_NOT_DEPTH`.
+    let mut ast_stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    while let Some((value, anc_nots)) = ast_stack.pop() {
+        match value {
+            Value::Object(map) => {
+                let is_schema = walk.checked_schemas.contains(&(value as *const Value));
+                for (key, child) in map {
+                    if is_schema && matches!(classify_keyword(key), SchemaKeyword::Literal) {
+                        continue;
+                    }
+                    let next_nots = if is_schema && key == "not" {
+                        let next = anc_nots.saturating_add(1);
+                        if next > MAX_INPUT_SCHEMA_NOT_DEPTH {
+                            return Err(schema_issue("input schema negation depth"));
+                        }
+                        max_not_depth = max_not_depth.max(next);
+                        next
+                    } else {
+                        anc_nots
+                    };
+                    ast_stack.push((child, next_nots));
                 }
             }
+            Value::Array(items) => {
+                for item in items {
+                    ast_stack.push((item, anc_nots));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1327,6 +1281,7 @@ fn check_schema_complexity(
                 obj = obj.saturating_add(co);
             }
 
+            let mut arr_child_r = 0usize;
             if depth > 0 {
                 let prev_cost = |child: Option<usize>| child.map_or(1, |v| prev_any[v]);
                 let prev_r = |child: Option<usize>| child.map_or(0, |v| prev_r_any[v]);
@@ -1394,13 +1349,12 @@ fn check_schema_complexity(
                 let items_r = e.items.map_or(0, prev_r);
                 let uneval_items_r = e.unevaluated_items.map_or(0, prev_r);
                 let contains_r = e.contains.map_or(0, prev_r);
-                r_arr = r_arr.saturating_add(
-                    max_r_prefix
-                        .max(items_r)
-                        .max(uneval_items_r)
-                        .saturating_add(contains_r),
-                );
+                arr_child_r = max_r_prefix
+                    .max(items_r)
+                    .max(uneval_items_r)
+                    .saturating_add(contains_r);
             }
+            r_arr = r_arr.saturating_add(arr_child_r.max(usize::from(e.has_unique_items)));
 
             if obj > MAX_SCHEMA_EXPANSIONS || arr > MAX_SCHEMA_EXPANSIONS {
                 return Err(schema_issue("input schema complexity"));
@@ -1458,6 +1412,58 @@ fn is_valid_root_schema_id(id: &str) -> bool {
             }
             _ => i += 1,
         }
+    }
+    // RFC 3986 §3.1 / §4.2: a colon before the first `/` or `?` (outside a
+    // network-path `//` reference) must be preceded by a valid URI scheme.
+    let mut rest = id;
+    if !id.starts_with("//") {
+        let first_delim = id.find([':', '/', '?']);
+        if let Some(pos) = first_delim
+            && id.as_bytes()[pos] == b':'
+        {
+            let scheme = &id.as_bytes()[..pos];
+            if !scheme.first().is_some_and(u8::is_ascii_alphabetic)
+                || !scheme[1..]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                return false;
+            }
+            rest = &id[pos + 1..];
+        }
+    }
+    // RFC 3986 §3.2.2: `[` and `]` are only permitted wrapping an IP-literal
+    // host inside an authority component (`//authority`), never in path/query.
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let auth_end = after_slashes
+            .find(['/', '?'])
+            .unwrap_or(after_slashes.len());
+        let authority = &after_slashes[..auth_end];
+        let tail = &after_slashes[auth_end..];
+        if tail.contains(['[', ']']) {
+            return false;
+        }
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        if host_port.contains(['[', ']']) {
+            let Some(after_open) = host_port.strip_prefix('[') else {
+                return false;
+            };
+            let Some((ip_literal, after_close)) = after_open.split_once(']') else {
+                return false;
+            };
+            if ip_literal.is_empty()
+                || ip_literal.contains(['[', ']'])
+                || after_close.contains(['[', ']'])
+                || !(after_close.is_empty()
+                    || after_close
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
+            {
+                return false;
+            }
+        }
+    } else if rest.contains(['[', ']']) {
+        return false;
     }
     url::Url::parse("https://example.invalid/")
         .and_then(|base| base.join(id))

@@ -623,18 +623,23 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.success()?;
 
-    // Zero representations (`0`, `-0`, `0.0`, `-0.0`) canonicalize identically across YAML and JSON.
-    let mut zero_digests = Vec::new();
-    for zero in ["0", "-0", "0.0", "-0.0"] {
-        f.operation(&format!(
-            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      data: [{zero}]"
-        ))?;
-        zero_digests.push(f.success()?);
+    // Float zeros are rejected on integer operation fields (`max_output_bytes`),
+    // while all zero spellings in `literal_json` pass and canonicalize identically.
+    for float_zero in ["0.0", "-0.0"] {
+        f.file(
+            "ops/tool.yaml",
+            format!(
+                "name: example\ndescription: Check only\ninput: input.json\nexample: example.json\nruntime_ms: 1000\nmax_output_bytes: {float_zero}\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n"
+            ),
+        )?;
+        f.error("/max_output_bytes")?;
     }
-    assert!(
-        zero_digests.windows(2).all(|w| w[0] == w[1]),
-        "expected identical check output for all zero spellings: {zero_digests:?}"
-    );
+    // Reject trailing `/.` on `cwd` (Command and Script) matching Node policy.
+    for bad_cwd in ["/absent/.", "/absent/./", "/absent/.///"] {
+        f.deployment(&format!("echo: echo\n  work: {bad_cwd}"))?;
+        f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
+        f.error("/candidate/definition/spec/cwd:")?;
+    }
 
     // RejectTagMap unknown tag & unknown field paths in CLI YAML.
     f.deployment("echo: echo\n  work: /absent")?;

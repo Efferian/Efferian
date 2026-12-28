@@ -1253,10 +1253,13 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     }
 
     // 6. Legacy Draft-07 keywords (`dependencies`, `additionalItems`), `not`
-    //    depth > 4 across `$ref` / `$dynamicRef` / `x/*` (in both key orders) /
-    //    container nesting, regex amplification via `allOf`, non-string
-    //    `$anchor`, invalid `dependentRequired`, invalid root `$id`, and
-    //    `dependentRequired` array element location overflow are all rejected.
+    //    depth > 4 across `$ref` / `$dynamicRef` / `x/*` (in both key orders,
+    //    with inner object ref) / `$defs` / `definitions` / `properties` /
+    //    `x-*` AST nesting, regex & `uniqueItems` amplification via `allOf`,
+    //    repeated regex occurrences > 32, non-string `$anchor`, Pass-2 `x-*`
+    //    `$anchor`, invalid `dependentRequired`, invalid RFC 3986 root `$id`,
+    //    and `dependentRequired` array element location overflow are all
+    //    rejected.
     let mut allof_patprops = Vec::new();
     for _ in 0..2 {
         let mut pp = serde_json::Map::new();
@@ -1274,10 +1277,73 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     let allof_propnames_patterns: Vec<_> = (0..9)
         .map(|_| json!({"propertyNames": {"pattern": "^a+$"}}))
         .collect();
-    let mut x_not5 = json!(false);
-    for _ in 0..5 {
-        x_not5 = json!({"not": x_not5});
+    let allof_unique_items: Vec<_> = (0..9).map(|_| json!({"uniqueItems": true})).collect();
+    let repeated_patterns: serde_json::Map<String, Value> = (0..33)
+        .map(|i| {
+            (
+                format!("p{i}"),
+                json!({"type": "string", "pattern": "^a+$"}),
+            )
+        })
+        .collect();
+    let mut x_not4 = json!(false);
+    for _ in 0..4 {
+        x_not4 = json!({"not": x_not4});
     }
+    let x_not5 = json!({"not": x_not4});
+    for reversed in [false, true] {
+        // Depth 4 passes in both orders (inner ref targets an object, not `false`).
+        let mut defs4 = serde_json::Map::new();
+        let mut defs5 = serde_json::Map::new();
+        let pairs = if reversed {
+            [("#/x/root", "#/x/root/not/not")]
+        } else {
+            [("#/x/root/not/not", "#/x/root")]
+        };
+        let (first, second) = pairs[0];
+        defs4.insert("r0".into(), json!({"$ref": first}));
+        defs4.insert("r1".into(), json!({"$ref": second}));
+        defs5.insert("r0".into(), json!({"$ref": first}));
+        defs5.insert("r1".into(), json!({"$ref": second}));
+        assert!(
+            validate_input_schema_structure(&json!({
+                "type": "object",
+                "x": {"root": x_not4},
+                "$defs": defs4
+            }))
+            .is_ok(),
+            "expected not depth 4 in x/root to pass (reversed={reversed})"
+        );
+        assert_eq!(
+            validate_input_schema_structure(&json!({
+                "type": "object",
+                "x": {"root": x_not5},
+                "$defs": defs5
+            })),
+            Err(ValidationError::InvalidField("input schema negation depth")),
+            "expected not depth 5 in x/root to fail (reversed={reversed})"
+        );
+    }
+
+    // AST `not` nesting through `$defs`, `definitions`, and `x-*` (5 levels).
+    let mut not_via_defs = json!({"const": "leaf"});
+    let mut not_via_definitions = json!({"const": "leaf"});
+    let mut not_via_x = json!({"const": "leaf"});
+    for _ in 0..5 {
+        not_via_defs = json!({"not": {"$defs": {"d": not_via_defs}}});
+        not_via_definitions = json!({"not": {"definitions": {"d": not_via_definitions}}});
+        not_via_x = json!({"not": {"x": not_via_x}});
+    }
+    let not_via_x_schema = json!({
+        "type": "object",
+        "not": not_via_x["not"],
+        "properties": {
+            "p1": {"$ref": "#/not/x"},
+            "p2": {"$ref": "#/not/x/not/x"},
+            "p3": {"$ref": "#/not/x/not/x/not/x"},
+            "p4": {"$ref": "#/not/x/not/x/not/x/not/x"}
+        }
+    });
     let long_dep_key = "~".repeat(40_000);
     let many_dep_items: Vec<_> = (0..20).map(|i| json!(format!("p{i}"))).collect();
 
@@ -1296,44 +1362,71 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "$defs":{"n":{"$dynamicAnchor":"n","not":{"not":{"not":{"not":false}}}}},
             "not":{"$dynamicRef":"#n"}
         }),
-        // `not` depth > 4 inside `x/*` with bottom-up refs
-        json!({
-            "type":"object",
-            "x":{"root": x_not5},
-            "$defs":{
-                "r0":{"$ref":"#/x/root/not/not/not/not/not"},
-                "r1":{"$ref":"#/x/root"}
-            }
-        }),
-        // `not` depth > 4 nested across `properties`
+        // `not` depth > 4 nested across `properties`, `$defs`, `definitions`, and `x-*`
         json!({
             "type":"object",
             "not":{"properties":{"a":{"not":{"properties":{"b":{"not":{"properties":{"c":{"not":{"properties":{"d":{"not":false}}}}}}}}}}}}
         }),
-        // Regex evaluation amplification via `allOf`
+        json!({"type":"object","not": not_via_defs["not"]}),
+        json!({"type":"object","not": not_via_definitions["not"]}),
+        not_via_x_schema,
+        // Regex & `uniqueItems` evaluation amplification via `allOf`, and > 32 total regex entries
         json!({"type":"object","allOf": allof_patprops}),
         json!({"type":"object","properties":{"a":{"type":"array","items":{"allOf": allof_str_patterns}}}}),
         json!({"type":"object","properties":{"a":{"type":"array","allOf": allof_items_patterns}}}),
         json!({"type":"object","allOf": allof_propnames_patterns}),
-        // Non-string / empty `$anchor` and non-array `dependentRequired`
+        json!({"type":"object","properties":{"a":{"type":"array","allOf": allof_unique_items}}}),
+        json!({"type":"object","properties": repeated_patterns}),
+        // Non-string / empty `$anchor`, Pass-2 `x-*` `$anchor`, and non-array `dependentRequired`
         json!({"type":"object","$defs":{"a":{"$anchor":[0,1,2]}}}),
         json!({"type":"object","$defs":{"a":{"$anchor":""}}}),
+        json!({
+            "type":"object",
+            "x":{"a":{"$anchor":"anc","type":"string"}},
+            "properties":{"p0":{"$ref":"#/x/a"},"p1":{"$ref":"#anc"}}
+        }),
         json!({
             "type":"object",
             "dependentRequired":{"a":{"$id":"urn:evil","type":"string"}},
             "properties":{"x":{"$ref":"#/dependentRequired/a"}}
         }),
         json!({"type":"object","dependentRequired":{"a":[123]}}),
-        // Invalid root `$id` syntax
+        // Invalid RFC 3986 root `$id` syntax
         json!({"$id":"not a valid uri","type":"object"}),
         json!({"$id":"http://[::1","type":"object"}),
         json!({"$id":"%","type":"object"}),
+        json!({"$id":":foo","type":"object"}),
+        json!({"$id":"://bad","type":"object"}),
+        json!({"$id":"1a:b","type":"object"}),
+        json!({"$id":"a[b]","type":"object"}),
+        json!({"$id":"https://example.com/a[b]","type":"object"}),
+        json!({"$id":"https://example.com/a?b=[1]","type":"object"}),
         // `dependentRequired` array element location budget (> 1 MiB)
         json!({"type":"object","dependentRequired":{long_dep_key: many_dep_items}}),
     ] {
         assert!(
             validate_input_schema_structure(&rejected).is_err(),
             "expected schema rejection: {rejected}"
+        );
+    }
+
+    // Valid IPv6 root `$id`, recursive `uniqueItems`, and properties literally named `"not"`.
+    for valid_extra in [
+        json!({"$id":"http://[::1]:8080/schema.json","type":"object"}),
+        json!({"$id":"foo/bar:baz","type":"object"}),
+        json!({
+            "type":"object",
+            "$defs":{"arr":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/arr"}}},
+            "properties":{"a":{"$ref":"#/$defs/arr"}}
+        }),
+        json!({
+            "type":"object",
+            "not":{"properties":{"not":{"properties":{"not":{"properties":{"not":{"properties":{"not":{"type":"string"}}}}}}}}}
+        }),
+    ] {
+        assert!(
+            validate_input_schema_structure(&valid_extra).is_ok(),
+            "expected valid schema to pass: {valid_extra}"
         );
     }
 
@@ -1374,8 +1467,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
         assert_eq!(err, Err(expected_path.to_owned()), "schema: {schema}");
     }
-    let mut saw_x_ext_via_defs_anchor = false;
-    efferian_protocol::inspect_input_schema(
+    let x_ext_via_defs_anchor_err = efferian_protocol::inspect_input_schema(
         &json!({
             "type":"object",
             "x-ext":{"bad":{"required":42}},
@@ -1384,26 +1476,53 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         }),
         |target| {
             if target == &json!({"required": 42}) {
-                saw_x_ext_via_defs_anchor = true;
+                Err(())
+            } else {
+                Ok(())
             }
-            Ok(())
         },
         |_| Ok(()),
         |path| path,
-    )
-    .map_err(|path| format!("unexpected inspect error at {path}"))?;
-    assert!(saw_x_ext_via_defs_anchor);
+    );
+    assert_eq!(
+        x_ext_via_defs_anchor_err,
+        Err("/properties/x/$ref".to_owned())
+    );
 
     // 8. Cache weight estimate reflects literal byte amplification under `not`
-    //    and per-pattern regex cache overhead.
+    //    and per-pattern regex cache overhead (verified on valid schemas so
+    //    error fallbacks cannot produce false passes).
     let big_const = "A".repeat(100_000);
+    let flat_const = json!({"type": "object", "properties": {"x": {"const": big_const}}});
     let not4_const = json!({
         "type": "object",
         "not": {"not": {"not": {"not": {"const": big_const}}}}
     });
+    let one_pat =
+        json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "^a$"}}});
+    let four_pats = json!({
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "pattern": "^a$"},
+            "b": {"type": "string", "pattern": "^a$"},
+            "c": {"type": "string", "pattern": "^a$"},
+            "d": {"type": "string", "pattern": "^a$"}
+        }
+    });
+    for valid in [&flat_const, &not4_const, &one_pat, &four_pats] {
+        assert!(validate_input_schema_structure(valid).is_ok());
+    }
+    let flat_weight = efferian_protocol::estimate_input_schema_cache_bytes(&flat_const);
+    let not4_weight = efferian_protocol::estimate_input_schema_cache_bytes(&not4_const);
     assert!(
-        efferian_protocol::estimate_input_schema_cache_bytes(&not4_const) >= 900_000,
-        "expected not=4 const estimate to reflect literal cloning"
+        not4_weight >= flat_weight * 4,
+        "expected not=4 const estimate ({not4_weight}) >= 4x flat ({flat_weight})"
+    );
+    let one_pat_weight = efferian_protocol::estimate_input_schema_cache_bytes(&one_pat);
+    let four_pats_weight = efferian_protocol::estimate_input_schema_cache_bytes(&four_pats);
+    assert!(
+        four_pats_weight >= one_pat_weight + 3 * 384 * 1024,
+        "expected repeated patterns estimate ({four_pats_weight}) to scale per occurrence from ({one_pat_weight})"
     );
 
     // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate
@@ -1465,14 +1584,31 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     };
     assert_eq!(header_err.path, "/spec/headers");
 
-    // 10. `validate_ssh_path` rejects directory-like trailing `/` and `/.`.
+    // 10. `validate_ssh_path` and `validate_absolute_path_syntax` (`cwd`) reject
+    //     trailing `/.` / `/./`, while allowing valid directory trailing `/` on `cwd`.
     assert!(efferian_protocol::validate_ssh_path("/etc/ssh/known_hosts").is_ok());
+    assert!(efferian_protocol::validate_absolute_path_syntax("/").is_ok());
+    assert!(efferian_protocol::validate_absolute_path_syntax("/work/").is_ok());
     for dir_path in ["/etc/ssh/", "/etc/ssh/.", "/."] {
         assert!(
             efferian_protocol::validate_ssh_path(dir_path).is_err(),
             "expected SSH path rejection for {dir_path}"
         );
     }
+    for dot_cwd in ["/work/.", "/work/./", "/work/.///", "/.", "/./"] {
+        assert!(
+            efferian_protocol::validate_absolute_path_syntax(dot_cwd).is_err(),
+            "expected cwd rejection for {dot_cwd}"
+        );
+    }
+
+    // 11. `ArgBinding::resolve_text` normalizes `-0.0` / `0.0` to `"0"` directly.
+    let mut rem = 64usize;
+    let neg_zero_num = serde_json::Number::from_f64(-0.0).ok_or("f64")?;
+    let args = serde_json::Map::from_iter([("n".into(), Value::Number(neg_zero_num))]);
+    let text = ArgBinding::Arg { name: "n".into() }.resolve_text(&args, &mut rem)?;
+    assert_eq!(text, "0");
+    assert_eq!(rem, 63);
     Ok(())
 }
 

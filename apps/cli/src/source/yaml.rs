@@ -456,3 +456,61 @@ impl OperationFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_json_zero_spellings_canonicalize_identically_while_float_max_output_fails()
+    -> Result<()> {
+        let mut encoded = Vec::new();
+        for zero in ["0", "-0", "0.0", "-0.0"] {
+            let doc = document(
+                format!(
+                    "name: z\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: 0\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      data: [{zero}]\n"
+                )
+                .as_bytes(),
+                "op.yaml",
+            )?;
+            let op: OperationFile = decode(&doc, "operation")?;
+            let Some(http) = op.http else {
+                return Err(invalid("", "missing http"));
+            };
+            let Some(HttpBodyBinding::LiteralJson { value }) = http.body else {
+                return Err(invalid("", "missing literal_json"));
+            };
+            let bytes = efferian_protocol::canonical_json_bytes(&value)
+                .map_err(|error| invalid("", error))?;
+            assert_eq!(bytes, br#"{"data":[0]}"#);
+            encoded.push(bytes);
+        }
+        assert!(encoded.windows(2).all(|w| w[0] == w[1]));
+
+        // Negative control: non-zero produces a distinct canonical payload.
+        let one_doc = document(
+            b"name: z\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: 0\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      data: [1]\n",
+            "op.yaml",
+        )?;
+        let one_op: OperationFile = decode(&one_doc, "operation")?;
+        let Some(HttpBodyBinding::LiteralJson { value }) = one_op.http.and_then(|h| h.body) else {
+            return Err(invalid("", "missing literal_json"));
+        };
+        let one_bytes =
+            efferian_protocol::canonical_json_bytes(&value).map_err(|error| invalid("", error))?;
+        assert_ne!(one_bytes, encoded[0]);
+
+        // Float zeros are rejected on integer fields like `max_output_bytes`.
+        for float_zero in ["0.0", "-0.0"] {
+            let doc = document(
+                format!(
+                    "name: z\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: {float_zero}\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n"
+                )
+                .as_bytes(),
+                "op.yaml",
+            )?;
+            assert!(decode::<OperationFile>(&doc, "operation").is_err());
+        }
+        Ok(())
+    }
+}
