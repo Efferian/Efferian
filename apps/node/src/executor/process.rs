@@ -734,10 +734,7 @@ mod tests {
         // 2. Cancel path synchronized via marker file preserves both stderr
         //    messages and withholds JSON stdout.
         let marker = work.join("ready.marker");
-        let cancel_code = format!(
-            "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; : > '{}'; sleep 30 & wait $!",
-            marker.to_str().ok_or("invalid marker path")?
-        );
+        let cancel_code = "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; : > ready.marker; sleep 30 & wait $!".into();
         let request = make_req(cancel_code, 10_000)?;
         executor.validate(&request)?;
         let prepared = executor.prepare(request)?;

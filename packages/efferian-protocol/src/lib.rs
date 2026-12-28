@@ -76,4 +76,4 @@ pub use tool::*;
 pub use tools_api::*;
 pub use validate::*;
 pub use validation_error::{ToolValidationError, ValidationError};
-pub use wire::{KindFirstValue, deserialize_object, json_fits_byte_limit};
+pub use wire::{KindFirstValue, deserialize_object, deserialize_version, json_fits_byte_limit};

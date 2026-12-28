@@ -745,12 +745,15 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
     );
 
     // inspect_input_schema visits referenced `definitions` without poisoning
-    // `visited`, deduplicates identical patterns, yields non-standard `x-ext`
-    // targets, and stays iterative across an 800-node flat $ref chain.
+    // `visited`, deduplicates identical patterns, skips eager patterns already
+    // compiled by `jsonschema::build`, yields non-standard `x-ext` targets,
+    // pins error paths at `$ref` sites, and stays iterative across an 800-node
+    // flat `$ref` chain.
     let mut seen_patterns = Vec::new();
     let mut seen_nonstandard = Vec::new();
     let defs_and_ext = json!({
         "type": "object",
+        "properties": {"eager": {"type": "string", "pattern": "^eager$"}},
         "definitions": {"bad": {"type": "string", "pattern": "["}},
         "x-ext": {"bad": {"required": 42}},
         "$defs": {
@@ -758,20 +761,24 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
             "b": {"type": "string", "pattern": "^dup$"},
             "ext": {"$ref": "#/x-ext/bad"}
         },
+        "if": {"type": "string", "pattern": "^solo-if$"},
         "then": {"$ref": "#/definitions/bad"}
     });
     efferian_protocol::inspect_input_schema(
         &defs_and_ext,
-        |path, target| {
-            seen_nonstandard.push((path.to_owned(), target.clone()));
-            Ok::<_, ()>(())
+        |target| {
+            seen_nonstandard.push(target.clone());
+            Ok(())
         },
-        |_path, pat| {
+        |pat| {
             seen_patterns.push(pat.to_owned());
-            Ok::<_, ()>(())
+            Ok(())
         },
+        |path| path,
     )
-    .map_err(|()| "inspect failed")?;
+    .map_err(|path| format!("unexpected inspect error at {path}"))?;
+    assert!(!seen_patterns.contains(&"^eager$".to_owned()));
+    assert!(!seen_patterns.contains(&"^solo-if$".to_owned()));
     assert!(seen_patterns.contains(&"[".to_owned()));
     assert_eq!(
         seen_patterns
@@ -780,11 +787,31 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
             .count(),
         1
     );
-    assert!(
-        seen_nonstandard
-            .iter()
-            .any(|(_, t)| t == &json!({"required": 42}))
+    assert!(seen_nonstandard.contains(&json!({"required": 42})));
+
+    // Error inside a referenced `definitions` subschema reports the exact
+    // originating `$ref` pointer (`/then/$ref`), not `/then/$ref/pattern`.
+    let pinned_err = efferian_protocol::inspect_input_schema(
+        &json!({
+            "type": "object",
+            "definitions": {"bad": {"type": "string", "pattern": "["}},
+            "then": {"$ref": "#/definitions/bad"}
+        }),
+        |_| Ok(()),
+        |pat| if pat == "[" { Err(()) } else { Ok(()) },
+        |path| path,
     );
+    assert_eq!(pinned_err, Err("/then/$ref".to_owned()));
+
+    // Standalone `if` (without `then`/`else`) is skipped by `jsonschema::build`
+    // and therefore inspected as deferred.
+    let solo_if_err = efferian_protocol::inspect_input_schema(
+        &json!({"type": "object", "if": {"type": "string", "pattern": "["}}),
+        |_| Ok(()),
+        |pat| if pat == "[" { Err(()) } else { Ok(()) },
+        |path| path,
+    );
+    assert_eq!(solo_if_err, Err("/if/pattern".to_owned()));
 
     let mut chain = serde_json::Map::new();
     for i in 0..800 {
@@ -795,13 +822,14 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
     let mut chain_pats = Vec::new();
     efferian_protocol::inspect_input_schema(
         &chain_schema,
-        |_, _| Ok::<_, ()>(()),
-        |_, pat| {
+        |_| Ok(()),
+        |pat| {
             chain_pats.push(pat.to_owned());
-            Ok::<_, ()>(())
+            Ok(())
         },
+        |path| path,
     )
-    .map_err(|()| "chain inspect failed")?;
+    .map_err(|path| format!("chain inspect failed at {path}"))?;
     assert_eq!(chain_pats, vec!["^end$".to_owned()]);
 
     // RejectTagMap rejects unknown string tags and unknown fields for
@@ -994,5 +1022,240 @@ fn valid_target_names_and_fixed_node_limits() -> Result {
     );
     let binding: EnvBinding = serde_json::from_value(json!({"kind":"secret","key":"good"}))?;
     assert_eq!(binding, EnvBinding::Secret { key: "good".into() });
+    Ok(())
+}
+
+#[test]
+fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers() -> Result {
+    // 1. Quadratic JSON Pointer location amplification (20 x 6 KiB keys + 100 leaf
+    //    properties) exceeds `MAX_INPUT_SCHEMA_LOCATION_BYTES` and is rejected upfront.
+    let mut leaf_props = serde_json::Map::new();
+    for i in 0..100 {
+        leaf_props.insert(format!("p{i}"), json!({}));
+    }
+    let mut nested = json!({"type": "object", "properties": leaf_props});
+    let long_key = "k".repeat(6 * 1024);
+    for _ in 0..20 {
+        nested = json!({"type": "object", "properties": { long_key.clone(): nested }});
+    }
+    assert!(validate_input_schema_structure(&nested).is_err());
+
+    // 2. Exponential container-stepping schemas are rejected upfront.
+    for bomb in [
+        // properties -> allOf branching
+        json!({"type":"object","properties":{"a":{"allOf":[{"$ref":"#"},{"$ref":"#"}]}}}),
+        // overlapping patternProperties
+        json!({"type":"object","patternProperties":{"^a":{"$ref":"#"},"a$":{"$ref":"#"}}}),
+        // properties + patternProperties overlap
+        json!({"type":"object","properties":{"a":{"$ref":"#"}},"patternProperties":{"^a":{"$ref":"#"}}}),
+        // items + contains overlap
+        json!({"type":"object","properties":{"a":{"$ref":"#/$defs/arr"}},"$defs":{"arr":{"type":"array","items":{"$ref":"#/$defs/arr"},"contains":{"$ref":"#/$defs/arr"}}}}),
+        // anyOf failing branch + unevaluatedProperties doubling
+        json!({"type":"object","anyOf":[{"properties":{"a":{"$ref":"#"}},"required":["never"]},true],"unevaluatedProperties":{"$ref":"#"}}),
+        // cross-$id $dynamicRef + $dynamicAnchor exponential override
+        json!({
+            "$id":"urn:outer",
+            "$dynamicAnchor":"node",
+            "type":"object",
+            "allOf":[{"$ref":"#/$defs/inner"},{"$ref":"#/$defs/inner"}],
+            "$defs":{
+                "inner":{
+                    "$id":"urn:inner",
+                    "$dynamicAnchor":"node",
+                    "type":"object",
+                    "properties":{"a":{"$dynamicRef":"#node"}}
+                }
+            }
+        }),
+        // duplicate $anchor / $dynamicAnchor in the same resource
+        json!({
+            "type":"object",
+            "$defs":{
+                "a":{"$anchor":"dup","type":"string"},
+                "b":{"$anchor":"dup","type":"number"}
+            }
+        }),
+        json!({
+            "type":"object",
+            "$defs":{
+                "a":{"$anchor":"dup","type":"string"},
+                "b":{"$dynamicAnchor":"dup","type":"number"}
+            }
+        }),
+    ] {
+        assert!(
+            validate_input_schema_structure(&bomb).is_err(),
+            "expected rejection for {bomb}"
+        );
+    }
+
+    // 3. Legitimate recursive schemas stay linear and pass validation.
+    for valid in [
+        // recursive binary tree with strict unevaluatedProperties
+        json!({
+            "type":"object",
+            "properties":{"left":{"$ref":"#"},"right":{"$ref":"#"}},
+            "unevaluatedProperties":false
+        }),
+        // recursive JSON value (object / array / scalar)
+        json!({
+            "type":"object",
+            "properties":{"data":{"$ref":"#/$defs/json"}},
+            "$defs":{
+                "json":{
+                    "oneOf":[
+                        {"type":"object","additionalProperties":{"$ref":"#/$defs/json"}},
+                        {"type":"array","items":{"$ref":"#/$defs/json"}},
+                        {"type":"string"}
+                    ]
+                }
+            }
+        }),
+        // Draft 2020-12 extensible tree using $dynamicRef / $dynamicAnchor
+        json!({
+            "$id":"urn:strict-tree",
+            "$dynamicAnchor":"node",
+            "type":"object",
+            "$ref":"#/$defs/tree",
+            "unevaluatedProperties":false,
+            "$defs":{
+                "tree":{
+                    "$id":"urn:tree",
+                    "$dynamicAnchor":"node",
+                    "type":"object",
+                    "properties":{
+                        "data":true,
+                        "children":{"type":"array","items":{"$dynamicRef":"#node"}}
+                    }
+                }
+            }
+        }),
+        // embedded $id inside referenced `definitions` resolves against itself
+        json!({
+            "type":"object",
+            "definitions":{
+                "sub":{
+                    "$id":"urn:sub",
+                    "$defs":{"s":{"type":"string"}},
+                    "properties":{"a":{"$ref":"#/$defs/s"}}
+                }
+            },
+            "properties":{"x":{"$ref":"#/definitions/sub"}}
+        }),
+    ] {
+        assert!(
+            validate_input_schema_structure(&valid).is_ok(),
+            "expected valid schema to pass: {valid}"
+        );
+    }
+
+    // 4. RFC 6901 §4 rejects signed array indices like `+0` / `+00`.
+    for signed in ["#/$defs/a/allOf/+0", "#/$defs/a/allOf/+00"] {
+        assert!(
+            validate_input_schema_structure(&json!({
+                "type":"object",
+                "$defs":{"a":{"allOf":[{"type":"string"}]}},
+                "properties":{"x":{"$ref": signed}}
+            }))
+            .is_err(),
+            "expected {signed} to be rejected"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() -> Result {
+    // ExecutionDetail rejects tool_version and credential_version > i64::MAX.
+    let over_i64 = (i64::MAX as u64) + 1;
+    let base_detail = json!({
+        "hub_id": HubId::new(),
+        "history_id": HistoryId::new(),
+        "origin_history_id": HistoryId::new(),
+        "caller_principal_id": PrincipalId::new_user(),
+        "request_id": RequestId::new(),
+        "execution_id": ExecutionId::new(),
+        "invoke_kind": "tool_test",
+        "tool_id": ToolId::new(),
+        "tool_version": 1,
+        "definition_digest": "0".repeat(64),
+        "public_name": "summary",
+        "node_id": NodeId::new(),
+        "runtime_ms": 1000,
+        "max_output_bytes": 4096,
+        "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+        "revision": 1,
+        "state": "succeeded",
+        "access": "withheld",
+        "preview_truncated": false,
+        "summary": {"truncated": false, "stdout_truncated": false, "stderr_truncated": false}
+    });
+    assert!(serde_json::from_value::<ExecutionDetail>(base_detail.clone()).is_ok());
+
+    let mut bad_tool_ver = base_detail.clone();
+    bad_tool_ver["tool_version"] = json!(over_i64);
+    assert!(serde_json::from_value::<ExecutionDetail>(bad_tool_ver).is_err());
+
+    let mut bad_cred_ver = base_detail;
+    bad_cred_ver["credential_version"] = json!(over_i64);
+    assert!(serde_json::from_value::<ExecutionDetail>(bad_cred_ver).is_err());
+
+    // Dynamic HTTP path_segments are included in the authoring URL length lower bound.
+    let prefix = "https://example.com/";
+    let base_url = format!(
+        "{prefix}{}",
+        "a".repeat(MAX_HTTP_URL_BYTES - prefix.len() - 1)
+    );
+    let http_def = ToolDefinition {
+        description: Some("long url".into()),
+        input_schema: Some(json!({
+            "type": "object",
+            "properties": {"seg": {"type": "string"}},
+            "required": ["seg"]
+        })),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url,
+            path_segments: vec![ArgBinding::Arg { name: "seg".into() }],
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: target(),
+            runtime_ms: 100,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+        },
+    };
+    assert!(http_def.validate_source(false).is_err());
+
+    // Direct zeroizing secret decoders accept out-of-order `"kind"` and reject
+    // cross-variant or duplicate fields.
+    let bearer: HttpAuthSecret = serde_json::from_str(r#"{"token":"s3cr3t","kind":"bearer"}"#)?;
+    assert!(matches!(bearer, HttpAuthSecret::Bearer { .. }));
+    assert!(
+        serde_json::from_str::<HttpAuthSecret>(r#"{"token":"a","name":"X-Api","kind":"bearer"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<HttpAuthSecret>(r#"{"token":"a","token":"b","kind":"bearer"}"#)
+            .is_err()
+    );
+
+    let kv: AccountSecretPayload =
+        serde_json::from_str(r#"{"entries":{"KEY":"val"},"kind":"secret_kv"}"#)?;
+    assert_eq!(kv.kind(), AccountKind::SecretKv);
+    assert!(
+        serde_json::from_str::<AccountSecretPayload>(
+            r#"{"entries":{"K":"1","K":"2"},"kind":"secret_kv"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<AccountSecretPayload>(
+            r#"{"entries":{"K":"1"},"private_key_pem":"x","kind":"secret_kv"}"#
+        )
+        .is_err()
+    );
     Ok(())
 }

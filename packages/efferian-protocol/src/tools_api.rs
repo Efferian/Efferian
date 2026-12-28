@@ -272,6 +272,7 @@ strict_struct! {
         pub execution_id: ExecutionId,
         pub invoke_kind: InvokeKind,
         pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
         pub public_name: String,
@@ -280,7 +281,11 @@ strict_struct! {
         pub account_id: Option<AccountId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub account_kind: Option<AccountKind>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "crate::wire::deserialize_optional_version",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub credential_version: Option<NonZeroU64> => (value_type = Option<u64>, minimum = 1),
         pub runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
         pub max_output_bytes: u32 => (maximum = 1_048_576),

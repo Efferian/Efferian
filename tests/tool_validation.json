@@ -168,6 +168,27 @@
     "error": "/candidate/definition/input_schema/$defs/u/pattern"
   },
   {
+    "name": "definitions-bad-regex",
+    "schema": {"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/then/$ref"
+  },
+  {
+    "name": "x-ext-bad-meta",
+    "schema": {"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/$defs/u/$ref"
+  },
+  {
+    "name": "standalone-if-bad-regex",
+    "schema": {"type":"object","if":{"type":"string","pattern":"["}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/if/pattern"
+  },
+  {
     "name": "default-ref-smuggle",
     "schema": {"type":"object","default":{"m":{"$ref":"https://json-schema.org/draft/2020-12/schema"}},"properties":{"sku":{"$ref":"#/default/m"}},"required":["sku"]},
     "example": {"sku":{"type":"string"}},

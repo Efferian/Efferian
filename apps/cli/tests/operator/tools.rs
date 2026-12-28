@@ -719,7 +719,7 @@ fn example_test_size_is_checked_before_the_first_write_even_if_every_put_fits() 
         }
         let size_probe = json!({
             "hub_id":f.hub.hub_id,"history_id":f.hub.history_id,"caller_principal_id":f.hub.principal_id,
-            "request_id":RequestId::new(),"tool_id":ToolId::new(),"tool_version":u64::MAX,
+            "request_id":RequestId::new(),"tool_id":ToolId::new(),"tool_version":1,
             "definition_digest":"0".repeat(64),"node_id":f.node,"arguments":{"x":""},"wait_ms":15000
         });
         let length = MAX_API_BODY_BYTES - serde_json::to_vec(&size_probe)?.len() + over;
@@ -893,6 +893,66 @@ fn execution_get_reports_failed_tests_without_treating_the_read_as_a_failure() -
         assert_eq!(requests[1].method, "GET");
         assert_eq!(requests[1].query()["sensitive"], sensitive.to_string());
         assert_eq!(output_json(&output)?, detail);
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_and_prepared_artifacts_reject_versions_exceeding_int64_offline() -> TestResult {
+    let f = Files::new(&["first", "second"])?;
+    f.plan()?;
+    let over_i64 = (i64::MAX as u64) + 1;
+
+    // 1. Corrupt proposed_version > i64::MAX in plan.json -> `stage` fails before any HTTP call.
+    let mut bad_plan = f.read("review/plan.json")?;
+    bad_plan["entries"][0]["proposed_version"] = json!(over_i64);
+    f.write("review/bad-plan.json", &bad_plan)?;
+    let (output, requests) = f.run(
+        &[
+            "stage",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--plan",
+            &f.path("review/bad-plan.json"),
+            "--out",
+            &f.path("staged/ready.json"),
+        ],
+        |_| Err("unexpected request".into()),
+    )?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+
+    // 2. Stage cleanly, then corrupt tool_version > i64::MAX in selected and
+    //    non-selected entries of prepared.json -> `test` fails before any HTTP call.
+    let node = f.node;
+    let (output, _) = f.stage(move |request| {
+        if request.method == "PUT" {
+            put_reply(request, ToolId::new(), "created")
+        } else {
+            plan_reply(request, &[node], None)
+        }
+    })?;
+    require_success(&output)?;
+
+    for entry_idx in [0usize, 1usize] {
+        let mut bad_prepared = f.read("staged/ready.json")?;
+        bad_prepared["entries"][entry_idx]["tool_version"] = json!(over_i64);
+        let rel = format!("staged/bad-{entry_idx}.json");
+        f.write(&rel, &bad_prepared)?;
+        let (output, requests) = f.run(
+            &[
+                "test",
+                "-f",
+                &f.path("inputs/deploy.yaml"),
+                "--prepared",
+                &f.path(&rel),
+                "--operation",
+                "first",
+            ],
+            |_| Err("unexpected request".into()),
+        )?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
     }
     Ok(())
 }

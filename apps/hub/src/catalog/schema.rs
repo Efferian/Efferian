@@ -14,9 +14,7 @@ use serde_json::Value;
 use super::invalid_input;
 use crate::http::{ApiError, ApiResult};
 
-const MAX_SCHEMAS: usize = 2048;
-const PATTERN_SIZE_LIMIT_BYTES: usize = 1024 * 1024;
-const PATTERN_BACKTRACK_LIMIT: usize = 100_000;
+const MAX_SCHEMAS: usize = 256;
 
 type CacheKey = (ToolId, NonZeroU64, String, String);
 
@@ -104,10 +102,9 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
             .offline()
             .should_validate_formats(false)
             .with_pattern_options(
-                PatternOptions::fancy_regex()
-                    .size_limit(PATTERN_SIZE_LIMIT_BYTES)
-                    .dfa_size_limit(PATTERN_SIZE_LIMIT_BYTES)
-                    .backtrack_limit(PATTERN_BACKTRACK_LIMIT),
+                PatternOptions::regex()
+                    .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)
+                    .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES),
             )
     };
     let validator = options().build(schema).map_err(|error| {
@@ -117,21 +114,16 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
         ))
     })?;
     // Eagerly meta-validate referenced non-standard subschemas (e.g. `x-*`,
-    // `definitions`) and compile unique regexes across unreachable Draft 2020-12
-    // positions (`$defs`, standalone `then`/`else`, `contentSchema`).
+    // `definitions`) and compile unique deferred regexes (`$defs`, standalone
+    // `then`/`else`, `contentSchema`, `$ref` targets) with linear-time regex.
     efferian_protocol::inspect_input_schema(
         schema,
-        |path, target| {
-            jsonschema::meta::validate(target)
-                .map_err(|_| invalid_input(format!("/candidate/definition/input_schema{path}")))
-        },
-        |path, pattern| {
+        |target| jsonschema::meta::validate(target).map_err(|_| ()),
+        |pattern| {
             let probe = serde_json::json!({ "pattern": pattern });
-            options()
-                .build(&probe)
-                .map(drop)
-                .map_err(|_| invalid_input(format!("/candidate/definition/input_schema{path}")))
+            options().build(&probe).map(drop).map_err(|_| ())
         },
+        |path| invalid_input(format!("/candidate/definition/input_schema{path}")),
     )?;
     Ok(validator)
 }

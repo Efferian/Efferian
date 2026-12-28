@@ -419,12 +419,25 @@ macro_rules! string_enum {
 
 pub(crate) use string_enum;
 
-pub(crate) fn deserialize_version<'de, D>(deserializer: D) -> Result<std::num::NonZeroU64, D::Error>
+pub fn deserialize_version<'de, D>(deserializer: D) -> Result<std::num::NonZeroU64, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = std::num::NonZeroU64::deserialize(deserializer)?;
     if value.get() > i64::MAX as u64 {
+        return Err(serde::de::Error::custom("version exceeds maximum int64"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn deserialize_optional_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::num::NonZeroU64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<std::num::NonZeroU64>::deserialize(deserializer)?;
+    if value.is_some_and(|version| version.get() > i64::MAX as u64) {
         return Err(serde::de::Error::custom("version exceeds maximum int64"));
     }
     Ok(value)

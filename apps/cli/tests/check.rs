@@ -642,12 +642,12 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         "ops/input.json",
         r##"{"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}}"##,
     )?;
-    f.error("/candidate/definition/input_schema")?;
+    f.error("/candidate/definition/input_schema/then/$ref")?;
     f.file(
         "ops/input.json",
         r##"{"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}"##,
     )?;
-    f.error("/candidate/definition/input_schema")?;
+    f.error("/candidate/definition/input_schema/$defs/u/$ref")?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
 
     // Trailing slash and /. on file paths are rejected.

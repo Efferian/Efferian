@@ -326,7 +326,7 @@ async fn revocation_after_read_validation_prevents_the_catalog_write() -> TestRe
 #[tokio::test]
 async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subschemas() -> TestResult
 {
-    let (hub, _) = fixture(Config::default()).await?;
+    let (hub, node) = fixture(Config::default()).await?;
 
     // Referenced `definitions` with bad regex and `x-ext` with invalid meta-schema fail plan & PUT.
     for bad_schema in [
@@ -338,6 +338,15 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
         let (status, error) = hub
             .request_admin(Method::POST, PLAN, Some(json!({"candidate": candidate})))
             .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["code"], error_codes::INVALID_INPUT);
+
+        let put_req = json!({
+            "candidate": candidate,
+            "expected": {"kind":"absent"},
+            "pins": {"node_ids": [node]},
+        });
+        let (status, error) = put(&hub, &put_req).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error["code"], error_codes::INVALID_INPUT);
     }

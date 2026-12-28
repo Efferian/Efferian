@@ -275,15 +275,15 @@ fn check_sizes(
     writes: &[Write],
     prepared: &mut Document<Prepared>,
 ) -> Result<()> {
-    // IDs have fixed widths. Use the longest principal prefix and version
-    // representation to measure the exact wire shapes. These size probes
-    // are discarded before any write, never sent or persisted.
+    // IDs have fixed widths. Use the longest principal prefix and the planned
+    // version to measure the exact wire shapes. These size probes are
+    // discarded before any write, never sent or persisted.
     let caller_principal_id = PrincipalId::new_user();
     let request_id = RequestId::new();
     for write in writes {
         let p = &write.observed;
         check_body(&p.slug, "stage", &write.request)?;
-        let preview = write.reference(ToolId::new(), NonZeroU64::MAX);
+        let preview = write.reference(ToolId::new(), p.proposed_version);
         let test = ToolTestRequest {
             hub_id: runtime.context.hub_id,
             history_id: runtime.context.history_id,

@@ -127,9 +127,10 @@ impl ToolDefinition {
                 }
                 let literal_parts: Vec<String> = path_segments
                     .iter()
-                    .filter_map(|binding| match binding {
-                        ArgBinding::Literal { value } => Some(value.clone()),
-                        ArgBinding::Arg { .. } => None,
+                    .map(|binding| match binding {
+                        ArgBinding::Literal { value } => value.clone(),
+                        // Dynamic path segments must be non-empty (>= 1 byte).
+                        ArgBinding::Arg { .. } => "x".to_owned(),
                     })
                     .collect();
                 let literal_query: BTreeMap<String, String> = query

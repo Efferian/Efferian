@@ -265,10 +265,9 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
             .offline()
             .should_validate_formats(false)
             .with_pattern_options(
-                jsonschema::PatternOptions::fancy_regex()
-                    .size_limit(1024 * 1024)
-                    .dfa_size_limit(1024 * 1024)
-                    .backtrack_limit(100_000),
+                jsonschema::PatternOptions::regex()
+                    .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)
+                    .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES),
             )
     };
     let validator = schema_options().build(schema).map_err(|error| {
@@ -282,22 +281,16 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
     })?;
     efferian_protocol::inspect_input_schema(
         schema,
-        |path, target| {
-            jsonschema::meta::validate(target).map_err(|_| {
-                invalid(
-                    &format!("/candidate/definition/input_schema{path}"),
-                    "invalid JSON schema",
-                )
-            })
-        },
-        |path, pattern| {
+        |target| jsonschema::meta::validate(target).map_err(|_| ()),
+        |pattern| {
             let probe = serde_json::json!({ "pattern": pattern });
-            schema_options().build(&probe).map(drop).map_err(|_| {
-                invalid(
-                    &format!("/candidate/definition/input_schema{path}"),
-                    "invalid JSON schema",
-                )
-            })
+            schema_options().build(&probe).map(drop).map_err(|_| ())
+        },
+        |path| {
+            invalid(
+                &format!("/candidate/definition/input_schema{path}"),
+                "invalid JSON schema",
+            )
         },
     )?;
     validator.validate(example).map_err(|error| {

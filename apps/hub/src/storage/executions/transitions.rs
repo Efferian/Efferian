@@ -439,6 +439,7 @@ impl WriteTx<'_> {
         // usage would already enter the 85% hard reserve.
         let mut blob = match blob {
             Some(bytes) if self.would_hit_hard_pressure(bytes.len())? => {
+                self.note_catalog_pressure();
                 summary.truncated = true;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
                 None
@@ -494,6 +495,7 @@ impl WriteTx<'_> {
                 // writes and finalize without the blob so earlier fresh results
                 // and in-flight execution settlements remain protected.
                 sp.finish()?;
+                self.note_catalog_pressure();
                 summary.truncated = true;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
                 blob = None;

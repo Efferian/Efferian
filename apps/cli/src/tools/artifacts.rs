@@ -68,6 +68,7 @@ pub(super) struct Planned {
     pub pins: ToolPins,
     pub expected: ToolExpected,
     pub change: Outcome,
+    #[serde(deserialize_with = "efferian_protocol::deserialize_version")]
     pub proposed_version: NonZeroU64,
 }
 
@@ -87,6 +88,7 @@ pub(super) struct Prepared {
     pub definition_digest: String,
     pub pins: ToolPins,
     pub tool_id: ToolId,
+    #[serde(deserialize_with = "efferian_protocol::deserialize_version")]
     pub tool_version: NonZeroU64,
 }
 
