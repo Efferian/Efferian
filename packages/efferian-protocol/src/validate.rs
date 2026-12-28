@@ -1,7 +1,7 @@
 //! Pure validators used on both sides of the Hub–Node bridge.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::IpAddr,
 };
 
@@ -565,21 +565,269 @@ pub fn validate_input_schema_structure(schema: &Value) -> Result<(), ValidationE
     check_input_schema(schema).map_err(|issue| issue.error)
 }
 
+/// Visit every regex in `pattern` and `patternProperties` across all Draft
+/// 2020-12 subschema positions (including unused `$defs`, `then`, `else`, and
+/// `contentSchema`), yielding `(rfc6901_pointer, regex_pattern)`.
+pub fn visit_input_schema_patterns<E>(
+    schema: &Value,
+    mut visit: impl FnMut(&str, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut visited = HashSet::new();
+    let mut path = String::new();
+    visit_patterns_node(schema, schema, true, &mut path, &mut visited, &mut visit)
+}
+
+fn visit_patterns_node<'a, E>(
+    value: &'a Value,
+    resource: &'a Value,
+    schema: bool,
+    path: &mut String,
+    visited: &mut HashSet<*const Value>,
+    visit: &mut impl FnMut(&str, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(node) = value.as_object() else {
+        return Ok(());
+    };
+    if !visited.insert(value as *const Value) {
+        return Ok(());
+    }
+    let resource = if schema && node.get("$id").and_then(Value::as_str).is_some() {
+        value
+    } else {
+        resource
+    };
+
+    if schema {
+        if let Some(pattern) = node.get("pattern").and_then(Value::as_str) {
+            let saved = path.len();
+            push_pointer_segment(path, "pattern");
+            let result = visit(path, pattern);
+            path.truncate(saved);
+            result?;
+        }
+        if let Some(patterns) = node.get("patternProperties").and_then(Value::as_object) {
+            let saved_kw = path.len();
+            push_pointer_segment(path, "patternProperties");
+            for (regex, subschema) in patterns {
+                let saved_key = path.len();
+                push_pointer_segment(path, regex);
+                let result = visit(path, regex);
+                if result.is_ok() {
+                    let sub_res =
+                        visit_patterns_node(subschema, resource, true, path, visited, visit);
+                    path.truncate(saved_key);
+                    sub_res?;
+                } else {
+                    path.truncate(saved_key);
+                    path.truncate(saved_kw);
+                    return result;
+                }
+            }
+            path.truncate(saved_kw);
+        }
+    }
+
+    for (key, child) in node {
+        match key.as_str() {
+            "const" | "default" | "examples" | "enum" | "dependentRequired"
+            | "patternProperties"
+                if schema => {}
+            "$defs" | "properties" | "dependentSchemas" | "definitions" => {
+                let schema_map = schema && key != "definitions";
+                if let Some(entries) = child.as_object() {
+                    let saved_kw = path.len();
+                    push_pointer_segment(path, key);
+                    for (name, entry) in entries {
+                        let saved_name = path.len();
+                        push_pointer_segment(path, name);
+                        let res =
+                            visit_patterns_node(entry, resource, schema_map, path, visited, visit);
+                        path.truncate(saved_name);
+                        res?;
+                    }
+                    path.truncate(saved_kw);
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" if schema => {
+                if let Some(items) = child.as_array() {
+                    let saved_kw = path.len();
+                    push_pointer_segment(path, key);
+                    for (idx, item) in items.iter().enumerate() {
+                        let saved_idx = path.len();
+                        path.push('/');
+                        path.push_str(&idx.to_string());
+                        let res = visit_patterns_node(item, resource, true, path, visited, visit);
+                        path.truncate(saved_idx);
+                        res?;
+                    }
+                    path.truncate(saved_kw);
+                }
+            }
+            "not"
+            | "if"
+            | "then"
+            | "else"
+            | "items"
+            | "contains"
+            | "additionalProperties"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contentSchema" => {
+                let saved_kw = path.len();
+                push_pointer_segment(path, key);
+                let res = visit_patterns_node(child, resource, schema, path, visited, visit);
+                path.truncate(saved_kw);
+                res?;
+            }
+            "$ref" | "$dynamicRef" if schema => {
+                if let Some(reference) = child.as_str()
+                    && let Ok((target, target_resource)) =
+                        resolve_pointer_target(resource, reference)
+                {
+                    let saved_kw = path.len();
+                    push_pointer_segment(path, key);
+                    let res =
+                        visit_patterns_node(target, target_resource, true, path, visited, visit);
+                    path.truncate(saved_kw);
+                    res?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_input_schema(schema: &Value) -> Result<(), ToolValidationError> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(schema_issue("object input schema").under("type"));
     }
-    check_schema_node(schema, true, 0)
+    let mut walk = SchemaWalk::default();
+    let mut path = String::new();
+    check_schema_node(schema, true, 0, schema, &mut path, &mut walk)?;
+
+    let mut cursor = 0;
+    while cursor < walk.refs.len() {
+        let entry = walk.refs[cursor].clone();
+        cursor += 1;
+        let Some(fragment) = entry.target.strip_prefix('#') else {
+            return Err(ToolValidationError::new(
+                entry.path,
+                ValidationError::InvalidField("non-local input schema reference"),
+            ));
+        };
+        if fragment.is_empty() || fragment.starts_with('/') {
+            let (target, target_resource) = resolve_pointer_target(entry.resource, entry.target)
+                .map_err(|_| {
+                    ToolValidationError::new(
+                        entry.path.clone(),
+                        ValidationError::InvalidField("input schema reference"),
+                    )
+                })?;
+            if !(target.is_object() || target.is_boolean()) {
+                return Err(ToolValidationError::new(
+                    entry.path,
+                    ValidationError::InvalidField("input schema reference"),
+                ));
+            }
+            if !walk.checked_schemas.contains(&(target as *const Value)) {
+                let mut target_path = String::new();
+                check_schema_node(
+                    target,
+                    true,
+                    0,
+                    target_resource,
+                    &mut target_path,
+                    &mut walk,
+                )
+                .map_err(|issue| ToolValidationError::new(entry.path.clone(), issue.error))?;
+            }
+        } else {
+            let resource_key = entry.resource as *const Value;
+            let resolved = if entry.is_dynamic {
+                walk.dynamic_anchors.contains(fragment)
+                    || walk.anchors.contains(&(resource_key, fragment))
+            } else {
+                walk.anchors.contains(&(resource_key, fragment))
+            };
+            if !resolved {
+                return Err(ToolValidationError::new(
+                    entry.path,
+                    ValidationError::InvalidField("input schema reference"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct SchemaRef<'a> {
+    target: &'a str,
+    is_dynamic: bool,
+    path: String,
+    resource: &'a Value,
+}
+
+#[derive(Default)]
+struct SchemaWalk<'a> {
+    anchors: HashSet<(*const Value, &'a str)>,
+    dynamic_anchors: HashSet<&'a str>,
+    refs: Vec<SchemaRef<'a>>,
+    checked_schemas: HashSet<*const Value>,
 }
 
 fn schema_issue(field: &'static str) -> ToolValidationError {
     ToolValidationError::new("", ValidationError::InvalidField(field))
 }
 
+fn push_pointer_segment(path: &mut String, segment: &str) {
+    path.push('/');
+    for ch in segment.chars() {
+        match ch {
+            '~' => path.push_str("~0"),
+            '/' => path.push_str("~1"),
+            other => path.push(other),
+        }
+    }
+}
+
+fn check_json_depth(value: &Value, depth: usize) -> Result<(), ToolValidationError> {
+    match value {
+        Value::Object(map) => {
+            if depth >= crate::MAX_JSON_DEPTH {
+                return Err(schema_issue("input schema depth"));
+            }
+            for (key, child) in map {
+                check_json_depth(child, depth + 1).map_err(|issue| issue.under(key))?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            if depth >= crate::MAX_JSON_DEPTH {
+                return Err(schema_issue("input schema depth"));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                check_json_depth(item, depth + 1).map_err(|issue| issue.under(&idx.to_string()))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 // Unknown keywords and nested definitions may be reached by local pointers.
 // Also check them for references, without assigning schema semantics to their
 // contents. Literal data and property names are not schema keywords.
-fn check_schema_node(value: &Value, schema: bool, depth: usize) -> Result<(), ToolValidationError> {
+fn check_schema_node<'a>(
+    value: &'a Value,
+    schema: bool,
+    depth: usize,
+    resource: &'a Value,
+    path: &mut String,
+    walk: &mut SchemaWalk<'a>,
+) -> Result<(), ToolValidationError> {
     if depth >= crate::MAX_JSON_DEPTH && (value.is_array() || value.is_object()) {
         return Err(schema_issue("input schema depth"));
     }
@@ -588,33 +836,102 @@ fn check_schema_node(value: &Value, schema: bool, depth: usize) -> Result<(), To
             return Err(schema_issue("input subschema"));
         }
         if let Some(items) = value.as_array() {
-            check_schema_array(items, false, depth + 1)?;
+            check_schema_array(items, false, depth + 1, resource, path, walk)?;
         }
         return Ok(());
     };
 
+    let resource = if schema && node.get("$id").and_then(Value::as_str).is_some() {
+        value
+    } else {
+        resource
+    };
+    if schema {
+        walk.checked_schemas.insert(value as *const Value);
+    }
+
     for (key, child) in node {
+        let saved = path.len();
+        push_pointer_segment(path, key);
         let result = match key.as_str() {
-            "const" | "default" | "examples" | "enum" => continue,
+            "const" | "default" | "examples" | "enum" if schema => {
+                check_json_depth(child, depth + 1)
+            }
             "$schema" if child.as_str() != Some(DRAFT_2020_12_SCHEMA_URI) => {
                 Err(schema_issue("input schema draft"))
             }
-            "$ref" | "$dynamicRef" if !child.as_str().is_some_and(|s| s.starts_with('#')) => {
-                Err(schema_issue("non-local input schema reference"))
+            "$ref" | "$dynamicRef" => match child.as_str() {
+                Some(target) if target.starts_with('#') => {
+                    walk.refs.push(SchemaRef {
+                        target,
+                        is_dynamic: key == "$dynamicRef",
+                        path: path.clone(),
+                        resource,
+                    });
+                    Ok(())
+                }
+                _ => Err(schema_issue("non-local input schema reference")),
+            },
+            "$anchor" if schema => {
+                if let Some(anchor) = child.as_str() {
+                    walk.anchors.insert((resource as *const Value, anchor));
+                }
+                Ok(())
             }
+            "$dynamicAnchor" if schema => {
+                if let Some(anchor) = child.as_str() {
+                    walk.anchors.insert((resource as *const Value, anchor));
+                    walk.dynamic_anchors.insert(anchor);
+                }
+                Ok(())
+            }
+            "dependentRequired" if schema => match child.as_object() {
+                Some(entries) => {
+                    if depth + 1 >= crate::MAX_JSON_DEPTH {
+                        Err(schema_issue("input schema depth"))
+                    } else {
+                        entries.iter().try_for_each(|(name, entry)| {
+                            check_json_depth(entry, depth + 2).map_err(|issue| issue.under(name))
+                        })
+                    }
+                }
+                None => Err(schema_issue("input subschema map")),
+            },
             "$defs" | "properties" | "patternProperties" | "dependentSchemas" | "definitions" => {
                 let schema_map = schema && key != "definitions";
                 match child.as_object() {
-                    Some(entries) => entries.iter().try_for_each(|(name, entry)| {
-                        check_schema_node(entry, schema_map, depth + 2)
-                            .map_err(|issue| issue.under(name))
-                    }),
+                    Some(entries) => {
+                        if depth + 1 >= crate::MAX_JSON_DEPTH {
+                            Err(schema_issue("input schema depth"))
+                        } else {
+                            entries.iter().try_for_each(|(name, entry)| {
+                                let saved_name = path.len();
+                                push_pointer_segment(path, name);
+                                let res = check_schema_node(
+                                    entry,
+                                    schema_map,
+                                    depth + 2,
+                                    resource,
+                                    path,
+                                    walk,
+                                );
+                                path.truncate(saved_name);
+                                res.map_err(|issue| issue.under(name))
+                            })
+                        }
+                    }
                     None if schema_map => Err(schema_issue("input subschema map")),
-                    None => check_schema_node(child, false, depth + 1),
+                    None => check_schema_node(child, false, depth + 1, resource, path, walk),
                 }
             }
             "allOf" | "anyOf" | "oneOf" | "prefixItems" if schema => match child.as_array() {
-                Some(items) => check_schema_array(items, true, depth + 2),
+                Some(items) => {
+                    if depth + 1 >= crate::MAX_JSON_DEPTH {
+                        Err(schema_issue("input schema depth"))
+                    } else {
+                        check_schema_array(items, true, depth + 2, resource, path, walk)
+                    }
+                }
                 None => Err(schema_issue("input subschema array")),
             },
             "not"
@@ -627,22 +944,161 @@ fn check_schema_node(value: &Value, schema: bool, depth: usize) -> Result<(), To
             | "propertyNames"
             | "unevaluatedItems"
             | "unevaluatedProperties"
-            | "contentSchema" => check_schema_node(child, schema, depth + 1),
-            _ => check_schema_node(child, false, depth + 1),
+            | "contentSchema" => check_schema_node(child, schema, depth + 1, resource, path, walk),
+            _ => check_schema_node(child, false, depth + 1, resource, path, walk),
         };
+        path.truncate(saved);
         result.map_err(|issue| issue.under(key))?;
     }
     Ok(())
 }
 
-fn check_schema_array(
-    items: &[Value],
+fn check_schema_array<'a>(
+    items: &'a [Value],
     schema: bool,
     depth: usize,
+    resource: &'a Value,
+    path: &mut String,
+    walk: &mut SchemaWalk<'a>,
 ) -> Result<(), ToolValidationError> {
     items.iter().enumerate().try_for_each(|(index, item)| {
-        check_schema_node(item, schema, depth).map_err(|issue| issue.under(&index.to_string()))
+        let saved = path.len();
+        path.push('/');
+        let index_str = index.to_string();
+        path.push_str(&index_str);
+        let res = check_schema_node(item, schema, depth, resource, path, walk);
+        path.truncate(saved);
+        res.map_err(|issue| issue.under(&index_str))
     })
+}
+
+fn resolve_pointer_target<'a>(
+    resource: &'a Value,
+    reference: &str,
+) -> Result<(&'a Value, &'a Value), ()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Pos {
+        Schema,
+        SchemaMap,
+        SchemaArray,
+        NonSchema,
+    }
+
+    let fragment = reference.strip_prefix('#').ok_or(())?;
+    if fragment.is_empty() {
+        return Ok((resource, resource));
+    }
+    if !fragment.starts_with('/') {
+        return Err(());
+    }
+    let decoded = percent_decode_utf8(&fragment[1..])?;
+    let mut current = resource;
+    let mut current_resource = resource;
+    let mut pos = Pos::Schema;
+    for raw in decoded.split('/') {
+        let token = unescape_pointer_segment(raw)?;
+        if pos == Pos::Schema && matches!(token.as_str(), "const" | "default" | "examples" | "enum")
+        {
+            return Err(());
+        }
+        match current {
+            Value::Object(map) => {
+                let next = map.get(&token).ok_or(())?;
+                pos = match pos {
+                    Pos::Schema => match token.as_str() {
+                        "$defs" | "properties" | "patternProperties" | "dependentSchemas"
+                        | "definitions" => Pos::SchemaMap,
+                        "allOf" | "anyOf" | "oneOf" | "prefixItems" => Pos::SchemaArray,
+                        "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "items"
+                        | "contains"
+                        | "additionalProperties"
+                        | "propertyNames"
+                        | "unevaluatedItems"
+                        | "unevaluatedProperties"
+                        | "contentSchema" => Pos::Schema,
+                        _ => Pos::NonSchema,
+                    },
+                    Pos::SchemaMap => Pos::Schema,
+                    Pos::SchemaArray | Pos::NonSchema => Pos::NonSchema,
+                };
+                current = next;
+            }
+            Value::Array(items) => {
+                if token.is_empty() || (token.len() > 1 && token.starts_with('0')) {
+                    return Err(());
+                }
+                let idx: usize = token.parse().map_err(|_| ())?;
+                current = items.get(idx).ok_or(())?;
+                pos = if pos == Pos::SchemaArray {
+                    Pos::Schema
+                } else {
+                    Pos::NonSchema
+                };
+            }
+            _ => return Err(()),
+        }
+        if pos == Pos::Schema
+            && current
+                .as_object()
+                .and_then(|o| o.get("$id"))
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            current_resource = current;
+        }
+    }
+    Ok((current, current_resource))
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1).ok_or(())?)?;
+            let lo = hex_nibble(*bytes.get(i + 2).ok_or(())?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, ()> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(()),
+    }
+}
+
+fn unescape_pointer_segment(segment: &str) -> Result<String, ()> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            match bytes.get(i + 1) {
+                Some(b'0') => out.push(b'~'),
+                Some(b'1') => out.push(b'/'),
+                _ => return Err(()),
+            }
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 pub(crate) fn spend_action_bytes(

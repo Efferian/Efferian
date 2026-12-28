@@ -18,8 +18,8 @@ strict_struct! {
     /// Raw byte limits. Each stream has its own reservation, regardless of drain order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct OutputBudget {
-        pub stdout_bytes: u32,
-        pub stderr_bytes: u32,
+        pub stdout_bytes: u32 => (maximum = 1_048_576),
+        pub stderr_bytes: u32 => (maximum = 1_048_576),
     }
 }
 

@@ -508,6 +508,13 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| r.method == "GET"));
     }
+    // Tampering with a non-selected entry's pins.account.kind must fail offline before any request.
+    let mut bad_kind = doc.clone();
+    bad_kind["entries"][1]["pins"]["account"]["kind"] = json!("http_auth");
+    f.write("staged/ready.json", &bad_kind)?;
+    let (output, requests) = f.test(node, |_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
     Ok(())
 }
 

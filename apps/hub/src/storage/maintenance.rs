@@ -25,6 +25,10 @@ const PRUNE_EVENTS_LIMIT: usize = GC_ROWS - 1;
 const REACTIVE_VACUUM_MIN_FREE_PAGES: u32 = 64;
 const SAMPLE_COMMITS: usize = 100;
 const SHORT_CHECKPOINT: Duration = Duration::from_millis(50);
+/// Reserve one 4 KiB page per in-flight execution so settling active work
+/// (started/finished events + execution update + B-tree split headroom) and
+/// emergency node revocation never exhaust the 15% reserve above 85%.
+pub(super) const ACTIVE_EXECUTION_RESERVE_PAGES: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +95,16 @@ fn pressure(percent: u32) -> StoragePressure {
 
 pub(crate) fn storage_pressure(conn: &Connection, cap: u32) -> rusqlite::Result<StoragePressure> {
     Ok(pressure(Pages::read(conn)?.percent(cap)))
+}
+
+pub(super) fn storage_pressure_with_reserve(
+    conn: &Connection,
+    cap: u32,
+    reserve_pages: u64,
+) -> rusqlite::Result<StoragePressure> {
+    Ok(pressure(
+        Pages::read(conn)?.projected_percent(cap, reserve_pages),
+    ))
 }
 
 impl StorageConfig {
@@ -165,14 +179,24 @@ impl StorageHandle {
 }
 
 impl WriteTx<'_> {
+    pub(super) fn active_execution_reserve_pages(&self) -> u64 {
+        (self.active_execution_count() as u64).saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES)
+    }
+
+    pub(super) fn remaining_active_reserve_pages(&self) -> u64 {
+        (self.active_execution_count().saturating_sub(1) as u64)
+            .saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES)
+    }
+
     pub(super) fn observe_storage_pressure(&mut self) -> Result<StoragePressure, StorageError> {
         let current = storage_pressure(self.conn(), self.config.max_page_count)?;
         self.note_pressure_observation(current);
         Ok(current)
     }
 
-    /// Check whether current page usage or writing `extra_bytes` of overflow
-    /// payload would reach the 85% hard reserve threshold.
+    /// Check whether current page usage, settlement reserve for other active
+    /// executions, or writing `extra_bytes` of overflow payload would reach the
+    /// 85% hard reserve threshold.
     pub(super) fn would_hit_hard_pressure(
         &mut self,
         extra_bytes: usize,
@@ -185,7 +209,9 @@ impl WriteTx<'_> {
             return Ok(true);
         }
         // Each SQLite overflow page stores PAGE_SIZE - 4 payload bytes (4-byte next pointer).
-        let extra_pages = (extra_bytes as u64).div_ceil(u64::from(PAGE_SIZE - 4));
+        let extra_pages = (extra_bytes as u64)
+            .div_ceil(u64::from(PAGE_SIZE - 4))
+            .saturating_add(self.remaining_active_reserve_pages());
         Ok(pressure(pages.projected_percent(cap, extra_pages)) == StoragePressure::Hard)
     }
 
@@ -193,16 +219,36 @@ impl WriteTx<'_> {
         let cap = self.config.max_page_count;
         let pages = Pages::read(self.conn())?;
         self.note_pressure_observation(pressure(pages.percent(cap)));
-        if pressure(pages.projected_percent(cap, extra_pages)) != StoragePressure::Normal {
+        let projected = extra_pages.saturating_add(self.active_execution_reserve_pages());
+        if pressure(pages.projected_percent(cap, projected)) != StoragePressure::Normal {
             self.note_catalog_pressure();
             return Err(StorageError::StoragePressure);
         }
         Ok(())
     }
 
-    /// Read the current transaction's page usage after the replay lookup.
+    /// Read the current transaction's page usage plus active-execution reserve.
     pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
-        if self.observe_storage_pressure()? == StoragePressure::Hard {
+        self.check_hard_storage_pressure_with(0)
+    }
+
+    pub(super) fn check_hard_storage_pressure_with<E>(
+        &mut self,
+        extra_pages: u64,
+    ) -> Result<(), WriteTxError<E>> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        let actual = pressure(pages.percent(cap));
+        self.note_pressure_observation(actual);
+        let projected = self
+            .active_execution_reserve_pages()
+            .saturating_add(extra_pages);
+        if actual == StoragePressure::Hard
+            || pressure(pages.projected_percent(cap, projected)) == StoragePressure::Hard
+        {
+            if actual != StoragePressure::Hard {
+                self.note_catalog_pressure();
+            }
             return Err(WriteTxError::StoragePressure);
         }
         Ok(())

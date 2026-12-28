@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::cutover::SubmissionValidationError;
 use super::events::{id, json, scalar, scalar_text};
+use super::maintenance::ACTIVE_EXECUTION_RESERVE_PAGES;
 use super::{StorageError, WriteError, read_principal};
 
 mod transitions;
@@ -226,7 +227,7 @@ impl WriteTx<'_> {
             .filter(|principal| principal.disabled_at_ms.is_none())
             .ok_or(WriteTxError::Domain(InvokeWriteError::PrincipalUnavailable))?;
         if recorded.is_none() {
-            self.check_hard_storage_pressure()?;
+            self.check_hard_storage_pressure_with(ACTIVE_EXECUTION_RESERVE_PAGES)?;
         }
         let action = self.resolve_action(request.invocation, recorded.as_ref())?;
         let digest = request
@@ -355,11 +356,13 @@ impl WriteTx<'_> {
             state,
             finished_at_ms: None,
         };
+        let waiter = self.stage_waiter_register(execution_id, snapshot);
+        self.check_hard_storage_pressure()?;
         Ok(InvokeOutcome {
             execution_id,
             snapshot,
             replayed: false,
-            waiter: Some(self.stage_waiter_register(execution_id, snapshot)),
+            waiter: Some(waiter),
         })
     }
 

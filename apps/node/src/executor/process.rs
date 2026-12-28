@@ -249,6 +249,13 @@ enum Interrupted {
     Wait,
 }
 
+enum FinalStatus {
+    Exited(ExitStatus),
+    PostReapStop(Stop, ExitStatus),
+    PostReapTimeout(ExitStatus),
+    Interrupted(Interrupted, Option<ExitStatus>),
+}
+
 pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Completed {
     let RunContext {
         execution,
@@ -277,60 +284,141 @@ pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Compl
     let mut delivered = !json;
     let mut stdout = Capture::new(budget.stdout_bytes);
     let mut stderr = Capture::new(budget.stderr_bytes);
-    // Take all three descriptors before the handle starts waiting. The scope
-    // drops any pending I/O, including a blocked write, before termination.
-    let ended = {
-        let input = deliver(handle.take_stdin(), prepared.stdin_json);
+    // Keep stdout/stderr drains alive across termination so buffered stderr
+    // diagnostics are preserved on input_delivery_failed, Timeout, and Cancel,
+    // while ChildStdin is still dropped in an inner scope before terminate().
+    let outcome = {
         let out = handle.take_stdout();
         let err = handle.take_stderr();
+        let mut drained = false;
         let drains = async {
             tokio::join!(drain(out, &mut stdout), drain(err, &mut stderr));
         };
-        let mut drained = false;
-        let signal = stopped(&mut stop, &mut control);
-        let expired = deadline(start, runtime);
-        let wait = handle.wait_and_cleanup();
-        tokio::pin!(signal, expired, wait, input, drains);
-        loop {
-            tokio::select! {
-                biased;
-                reason = &mut signal => break Err(Interrupted::Stop(reason)),
-                () = &mut expired => break Err(Interrupted::Timeout),
-                status = &mut wait => {
-                    let Ok(status) = status else { break Err(Interrupted::Wait) };
-                    if !drained {
-                        // An escaped descendant can retain a pipe indefinitely.
-                        let elapsed = start.elapsed().unwrap_or(runtime);
-                        let flush = runtime.min(elapsed.saturating_add(POST_REAP_FLUSH));
+        tokio::pin!(drains);
+
+        enum LoopEnd {
+            Exited(ExitStatus),
+            PostReapStop(Stop, ExitStatus),
+            PostReapTimeout(ExitStatus),
+            Interrupted(Interrupted),
+        }
+
+        let ended = {
+            let input = deliver(handle.take_stdin(), prepared.stdin_json);
+            let signal = stopped(&mut stop, &mut control);
+            let expired = deadline(start, runtime);
+            let wait = handle.wait_and_cleanup();
+            tokio::pin!(signal, expired, wait, input);
+            loop {
+                tokio::select! {
+                    biased;
+                    reason = &mut signal => break LoopEnd::Interrupted(Interrupted::Stop(reason)),
+                    () = &mut expired => break LoopEnd::Interrupted(Interrupted::Timeout),
+                    status = &mut wait => {
+                        let Ok(status) = status else {
+                            break LoopEnd::Interrupted(Interrupted::Wait);
+                        };
+                        if !drained {
+                            // An escaped descendant can retain a pipe indefinitely.
+                            let elapsed = start.elapsed().unwrap_or(runtime);
+                            let cap_flush = elapsed.saturating_add(POST_REAP_FLUSH);
+                            let flush = runtime.min(cap_flush);
+                            let flush_hit_runtime = flush < cap_flush || elapsed >= runtime;
+                            enum FlushStop {
+                                Drained,
+                                FlushBudget,
+                                Runtime,
+                                Signal(Stop),
+                            }
+                            let stop_reason = tokio::select! {
+                                biased;
+                                () = &mut drains => {
+                                    drained = true;
+                                    FlushStop::Drained
+                                }
+                                reason = &mut signal => FlushStop::Signal(reason),
+                                () = deadline(start, flush) => {
+                                    if flush_hit_runtime {
+                                        FlushStop::Runtime
+                                    } else {
+                                        FlushStop::FlushBudget
+                                    }
+                                }
+                            };
+                            match stop_reason {
+                                FlushStop::Drained | FlushStop::FlushBudget => {}
+                                FlushStop::Signal(reason) => {
+                                    break LoopEnd::PostReapStop(reason, status);
+                                }
+                                FlushStop::Runtime => {
+                                    break LoopEnd::PostReapTimeout(status);
+                                }
+                            }
+                        }
+                        break LoopEnd::Exited(status);
+                    }
+                    written = &mut input, if !delivered => {
+                        if written.is_err() {
+                            break LoopEnd::Interrupted(Interrupted::Delivery);
+                        }
+                        delivered = true;
+                    }
+                    () = &mut drains, if !drained => drained = true,
+                }
+            }
+        };
+
+        match ended {
+            LoopEnd::Exited(status) => FinalStatus::Exited(status),
+            LoopEnd::PostReapStop(reason, status) => FinalStatus::PostReapStop(reason, status),
+            LoopEnd::PostReapTimeout(status) => FinalStatus::PostReapTimeout(status),
+            LoopEnd::Interrupted(reason) => {
+                let grace = match reason {
+                    Interrupted::Stop(Stop::Revoked) | Interrupted::Wait => Duration::ZERO,
+                    _ => GRACE,
+                };
+                let status = if drained {
+                    terminate(&mut handle, grace, &mut control).await
+                } else {
+                    let term = terminate(&mut handle, grace, &mut control);
+                    tokio::pin!(term);
+                    loop {
                         tokio::select! {
                             biased;
-                            _ = &mut signal => {},
-                            () = deadline(start, flush) => {},
-                            () = &mut drains => {},
+                            status = &mut term => break status,
+                            () = &mut drains, if !drained => drained = true,
                         }
                     }
-                    break Ok(status);
-                }
-                written = &mut input, if !delivered => {
-                    if written.is_err() {
-                        break Err(Interrupted::Delivery);
+                };
+                if !drained && !matches!(reason, Interrupted::Stop(Stop::Revoked | Stop::Shutdown))
+                {
+                    tokio::select! {
+                        biased;
+                        () = &mut drains => {},
+                        () = revoked(&mut control) => {},
+                        () = tokio::time::sleep(POST_REAP_FLUSH) => {},
                     }
-                    delivered = true;
                 }
-                () = &mut drains, if !drained => drained = true,
+                FinalStatus::Interrupted(reason, status)
             }
         }
     };
-    let mut result = match ended {
-        Ok(status) if delivered => exit_result(execution, status.code()),
-        Ok(status) => interrupted(execution, Interrupted::Delivery, Some(status)),
-        Err(reason) => {
-            let grace = match reason {
-                Interrupted::Stop(Stop::Revoked) | Interrupted::Wait => Duration::ZERO,
-                _ => GRACE,
-            };
-            let status = terminate(&mut handle, grace, &mut control).await;
-            interrupted(execution, reason, status)
+    let mut result = match outcome {
+        FinalStatus::Interrupted(reason, status) => interrupted(execution, reason, status),
+        FinalStatus::PostReapStop(reason, status) if json && !stdout.eof => {
+            interrupted(execution, Interrupted::Stop(reason), Some(status))
+        }
+        FinalStatus::PostReapTimeout(status) if json && !stdout.eof => {
+            interrupted(execution, Interrupted::Timeout, Some(status))
+        }
+        FinalStatus::Exited(status)
+        | FinalStatus::PostReapStop(_, status)
+        | FinalStatus::PostReapTimeout(status) => {
+            if delivered {
+                exit_result(execution, status.code())
+            } else {
+                interrupted(execution, Interrupted::Delivery, Some(status))
+            }
         }
     };
     if json {
@@ -579,6 +667,61 @@ mod tests {
         let output = receipt.decode_and_validate_output(256 * 1024)?;
         assert_eq!(output.stdout.as_slice(), input.as_bytes());
         assert!(output.stderr.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stderr_diagnostics_survive_timeout_and_cancel_without_leaking_json_stdout()
+    -> TestResult {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = Directory::new()?;
+        let state = PrivateFs::ensure_private_dir(&fixture.0.join("state"))?;
+        let work = PrivateFs::ensure_private_dir(&fixture.0.join("work"))?;
+        let mut settings = settings(&state, &state.join("ephemeral"), &fixture.0);
+        settings.allowed_cwd_roots.push(work.clone());
+        let executor = Executor::new(settings, &state)?;
+        let code = "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; sleep 30 & wait $!";
+        let request = ExecuteReqPayload {
+            execution_id: ExecutionId::new(),
+            request_key: crate::executor::fixture_key(HistoryId::new()),
+            action: ResolvedAction::Script {
+                interpreter: "/bin/sh".into(),
+                code: code.into(),
+                io: ProcessInput::Json {
+                    stdin_json: SecretString::new("{}"),
+                },
+                cwd: work.to_str().ok_or("invalid fixture path")?.into(),
+                env: BTreeMap::new(),
+            },
+            env_secrets: BTreeMap::new(),
+            http_auth_headers: vec![],
+            ssh_key_pem: None,
+            runtime_ms: 250,
+            max_output_bytes: 4096,
+        };
+        executor.validate(&request)?;
+        let prepared = executor.prepare(request)?;
+        let (_stop, stop) = watch::channel(Stop::Running);
+        let (started, _) = tokio::sync::oneshot::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            prepared.run(stop.clone(), stop, started),
+        )
+        .await?;
+        assert_eq!(result.metadata.state, TerminalExecutionState::TimedOut);
+        assert_eq!(
+            result.metadata.error_code.as_deref(),
+            Some(error_codes::DEADLINE_EXCEEDED)
+        );
+        let frame = decode_bridge_frame(&result.encode_frame(1)?, BridgeReceiver::Hub)?;
+        let BridgeMessage::ExecuteRes(receipt) = frame.message else {
+            return Err("expected ExecuteRes".into());
+        };
+        assert!(receipt.stdout_b64.is_none());
+        let stderr = receipt.decode_and_validate_output(4096)?.stderr;
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        assert!(stderr_text.contains("started"), "{stderr_text}");
+        assert!(stderr_text.contains("shutting-down"), "{stderr_text}");
         Ok(())
     }
 

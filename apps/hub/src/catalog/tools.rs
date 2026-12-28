@@ -308,7 +308,16 @@ impl PreparedTool {
                 state.config.max_runtime_ms,
                 &state.config.egress_policy(),
             )
-            .map_err(definition_issue)?;
+            .map_err(|issue| match issue.error {
+                efferian_protocol::ValidationError::ActionLimit => {
+                    ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+                        .with_extension(
+                            "path",
+                            format!("/candidate/definition{}", issue.path).into(),
+                        )
+                }
+                _ => definition_issue(issue),
+            })?;
         let value = serde_json::to_value(&definition).map_err(|_| ApiError::internal())?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {

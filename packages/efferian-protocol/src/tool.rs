@@ -29,7 +29,7 @@ strict_enum! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum TargetSelector {
         Fixed { node_ids: Vec<NodeId> => (min_items = 1, max_items = 64) },
-        Tag { tag: String },
+        Tag { tag: String => (pattern = "^[a-z0-9][a-z0-9._-]{0,63}$") },
     }
 }
 

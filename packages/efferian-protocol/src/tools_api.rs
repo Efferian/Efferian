@@ -2,15 +2,18 @@
 
 use std::{fmt, num::NonZeroU64};
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::{
     AccountId, AccountKind, AccountSecretPayload, ExecutionId, ExecutionState, ExecutionSummary,
     HistoryId, HubId, InvokeKind, NodeId, OutputBudget, PrincipalId, RequestId, RequestKey,
-    ResultAccess, StoredResult, ToolDefinition, ToolId, ToolKind, ValidationError,
-    wire::{BoundedJsonError, encode_json, strict_enum, strict_struct},
+    ResultAccess, StoredResult, ToolAnnotations, ToolDefinition, ToolId, ToolSpec, ValidationError,
+    wire::{
+        BoundedJsonError, deserialize_object_forbidding_tag, encode_json, strict_enum,
+        strict_struct,
+    },
 };
 
 pub const MAX_API_BODY_BYTES: usize = 256 * 1024;
@@ -34,12 +37,39 @@ crate::wire::string_enum! {
     }
 }
 
+fn deserialize_managed_spec<'de, D: Deserializer<'de>>(d: D) -> Result<ToolSpec, D::Error> {
+    deserialize_object_forbidding_tag(d, "kind", "upstream_ref", "expected a managed tool")
+}
+
 fn managed<'de, D: Deserializer<'de>>(d: D) -> Result<ToolDefinition, D::Error> {
-    let definition = ToolDefinition::deserialize(d)?;
-    if definition.kind() == ToolKind::UpstreamRef {
-        return Err(de::Error::custom("expected a managed tool"));
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ManagedDefinition {
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present")]
+        description: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::strict_json::deserialize_optional_value"
+        )]
+        input_schema: Option<Value>,
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present")]
+        annotations: Option<ToolAnnotations>,
+        #[serde(deserialize_with = "deserialize_managed_spec")]
+        spec: ToolSpec,
     }
-    Ok(definition)
+
+    let ManagedDefinition {
+        description,
+        input_schema,
+        annotations,
+        spec,
+    } = crate::wire::deserialize_object(d)?;
+    Ok(ToolDefinition {
+        description,
+        input_schema,
+        annotations,
+        spec,
+    })
 }
 
 strict_enum! {

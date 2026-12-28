@@ -263,6 +263,21 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
                 "invalid JSON schema",
             )
         })?;
+    efferian_protocol::visit_input_schema_patterns(schema, |path, pattern| {
+        let probe = serde_json::json!({ "pattern": pattern });
+        jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .offline()
+            .should_validate_formats(false)
+            .build(&probe)
+            .map(drop)
+            .map_err(|_| {
+                invalid(
+                    &format!("/candidate/definition/input_schema{path}"),
+                    "invalid JSON schema",
+                )
+            })
+    })?;
     validator.validate(example).map_err(|error| {
         invalid(
             &format!("/candidate/example{}", error.instance_path()),
@@ -281,5 +296,19 @@ fn digest(value: &Value) -> Result<String> {
 
 fn invalid(path: &str, error: impl fmt::Display) -> CliError {
     let pointer = if path.is_empty() { "/" } else { path };
-    CliError::message(format!("{}: {error}", pointer.escape_debug()))
+    CliError::message(format!("{}: {error}", sanitize_pointer(pointer)))
+}
+
+// Escape only control characters so valid JSON Pointers (including apostrophes
+// and UTF-8 keys) remain intact without allowing terminal injection.
+fn sanitize_pointer(pointer: &str) -> String {
+    let mut clean = String::with_capacity(pointer.len());
+    for ch in pointer.chars() {
+        if ch.is_control() {
+            clean.extend(ch.escape_default());
+        } else {
+            clean.push(ch);
+        }
+    }
+    clean
 }

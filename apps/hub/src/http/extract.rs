@@ -117,9 +117,16 @@ where
             }
         }
         let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        let value: Self = serde_path_to_error::deserialize(&mut decoder)
-            .map_err(|error| json_rejection(&error))?;
+        let value: Self = match serde_path_to_error::deserialize(&mut decoder) {
+            Ok(value) => value,
+            Err(error) => return Err(refine_json_rejection::<Self>(&bytes, &error)),
+        };
         decoder.end().map_err(|error| json_rejection(&error))?;
+        if let Some(path) =
+            efferian_protocol::find_lossy_json_number_path(&bytes, 128, Some("/secret"))
+        {
+            return Err(ApiError::bad_input().with_extension("path", path.into()));
+        }
         Ok(value)
     }
 }
@@ -132,24 +139,176 @@ fn check_json_content_type(headers: &HeaderMap) -> ApiResult<()> {
         )
     };
     let value = super::single_header(headers, CONTENT_TYPE)?.ok_or_else(unsupported)?;
-    let essence = value.split(';').next().unwrap_or("").trim();
+    let (media, params) = match value.split_once(';') {
+        Some((media, params)) => (media, Some(params)),
+        None => (value, None),
+    };
+    let essence = media.trim_end_matches([' ', '\t']);
     let Some((kind, subtype)) = essence.split_once('/') else {
         return Err(unsupported());
     };
     let is_json = kind.eq_ignore_ascii_case("application")
+        && is_http_token(subtype)
         && (subtype.eq_ignore_ascii_case("json")
             || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
                 !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
             }));
-    if !is_json {
+    if !is_json || !params.is_none_or(valid_media_parameters) {
         return Err(unsupported());
     }
     Ok(())
 }
 
+fn is_http_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(is_tchar)
+}
+
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+// RFC 9110 §8.3.1 / §5.6.6 media-type parameters after the first `;`.
+// Rejects empty segments, missing `=`, non-token names/values and unterminated quotes.
+fn valid_media_parameters(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && is_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start || i >= bytes.len() || bytes[i] != b'=' {
+            return false;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return false;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 1;
+                        let Some(&escaped) = bytes.get(i) else {
+                            return false;
+                        };
+                        if escaped != b'\t' && !(0x20..=0x7E).contains(&escaped) && escaped < 0x80 {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b if b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80 => i += 1,
+                    _ => return false,
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && is_tchar(bytes[i]) {
+                i += 1;
+            }
+            if i == val_start {
+                return false;
+            }
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+        if bytes[i] != b';' {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+struct StrictDoc(serde_json::Value);
+
+impl<'de> Deserialize<'de> for StrictDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        efferian_protocol::deserialize_strict_json(deserializer).map(Self)
+    }
+}
+
+fn refine_json_rejection<T: DeserializeOwned>(
+    bytes: &[u8],
+    primary: &serde_path_to_error::Error<serde_json::Error>,
+) -> ApiError {
+    let primary_path = extract_json_path(primary);
+    if primary_path == "/secret" {
+        return ApiError::bad_input().with_extension("path", primary_path.into());
+    }
+    let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);
+    let path = match serde_path_to_error::deserialize::<_, StrictDoc>(&mut strict_decoder) {
+        Ok(StrictDoc(value)) => {
+            if strict_decoder.end().is_err() {
+                primary_path
+            } else {
+                match serde_path_to_error::deserialize::<_, T>(efferian_protocol::KindFirstValue(
+                    &value,
+                )) {
+                    Err(refined) => {
+                        let refined_path = extract_json_path(&refined);
+                        if refined_path.len() > primary_path.len() {
+                            refined_path
+                        } else {
+                            primary_path
+                        }
+                    }
+                    Ok(_) => primary_path,
+                }
+            }
+        }
+        Err(strict_error) => {
+            let strict_path = extract_json_path(&strict_error);
+            if strict_path.len() > primary_path.len() {
+                strict_path
+            } else {
+                primary_path
+            }
+        }
+    };
+    ApiError::bad_input().with_extension("path", path.into())
+}
+
 // Extract the Serde path. Keep only the location and never return the
 // offending value, a validator message or secret key names.
 fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
+    ApiError::bad_input().with_extension("path", extract_json_path(error).into())
+}
+
+fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> String {
     use serde_path_to_error::Segment;
     let mut current = Some(error);
     let mut path = String::new();
@@ -173,7 +332,7 @@ fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
         }
         current = cause.source();
     }
-    ApiError::bad_input().with_extension("path", path.into())
+    path
 }
 
 /// Reject a bodyless mutation as soon as the request declares or delivers bytes.

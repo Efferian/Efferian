@@ -8,8 +8,7 @@ use efferian_protocol::{
     InvokeKind, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, ManagedAccount, NodeId,
     PreparedArgumentsDigest, RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId,
     ToolDefinition, ToolId, ToolKind, ToolSpec, ToolTestRequest, ValidationError,
-    canonical_json_sha256, compute_input_schema_sha256, error_codes as code, is_sha256_hex,
-    sha256_hex, validate_slug,
+    compute_input_schema_sha256, error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -80,6 +79,9 @@ pub(crate) async fn admit(
     }
     if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
         return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
+    }
+    if i64::try_from(request.tool_version.get()).is_err() {
+        return Err(ApiError::bad_input().with_extension("path", "/tool_version".into()));
     }
     validate_slug(&slug)
         .map_err(|_| ApiError::bad_input().with_extension("path", "/slug".into()))?;
@@ -307,16 +309,18 @@ impl Test {
         let raw = revision.body.ok_or_else(ApiError::internal)?;
         let policy = state.config.egress_policy();
         let maximum = state.config.max_runtime_ms;
-        let raw_digest_matches = raw.len() <= MAX_TOOL_DEFINITION_BYTES
-            && sha256_hex(raw.as_bytes()) == self.definition_digest;
+        if raw.len() > MAX_TOOL_DEFINITION_BYTES
+            || sha256_hex(raw.as_bytes()) != self.definition_digest
+        {
+            return Err(revision_conflict());
+        }
 
-        let definition = if raw_digest_matches
-            && let Some(validator) = state.schemas.get(
-                self.tool_id,
-                self.version,
-                &self.definition_digest,
-                &revision.schema_digest,
-            ) {
+        let definition = if let Some(validator) = state.schemas.get(
+            self.tool_id,
+            self.version,
+            &self.definition_digest,
+            &revision.schema_digest,
+        ) {
             // Cryptographic match on canonical bytes plus a cache hit prove the
             // immutable revision's source invariants and schema digest already
             // passed full validation under this Hub's policy.
@@ -337,14 +341,6 @@ impl Test {
         } else {
             let definition: ToolDefinition =
                 serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-            let digest_matches = raw_digest_matches
-                || serde_json::to_value(&definition)
-                    .ok()
-                    .and_then(|value| canonical_json_sha256(&value).ok())
-                    .is_some_and(|digest| digest == self.definition_digest);
-            if !digest_matches {
-                return Err(revision_conflict());
-            }
             let schema = definition
                 .input_schema
                 .as_ref()

@@ -648,9 +648,27 @@ async fn warm_schema_cache_fast_path_preserves_node_argument_and_tamper_checks()
     let (status, second) = f.post(&warm_ok).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{second}");
 
+    // Space-padded / non-canonical / oversized definition_json must also fail
+    // 409 revision_conflict without parsing or re-canonicalizing a fallback.
+    let tool_id = f.request.tool_id;
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = definition_json || printf('%.*c', 270000, ' ')
+                 WHERE tool_id = ?1 AND version = 1",
+                [tool_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let mut padded = f.request.clone();
+    padded.request_id = RequestId::new();
+    let (status, err) = f.post(&padded).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], code::REVISION_CONFLICT);
+
     // Tampering with definition_json in SQLite breaks the raw SHA-256 match and
     // must be rejected as 409 revision_conflict rather than hitting the cache.
-    let tool_id = f.request.tool_id;
     f.hub
         .write(move |conn| {
             conn.execute(

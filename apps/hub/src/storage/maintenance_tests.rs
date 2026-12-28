@@ -1255,3 +1255,50 @@ fn catalog_reclamation_wakes_all_scheduled_steps_and_exhausted_soft_lane() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn active_execution_reserve_keeps_node_revocation_within_page_budget() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let mut admitted = 0usize;
+    let mut stopped_on_pressure = false;
+    for _ in 0..512 {
+        match handle.invoke(f.request(RequestId::new())).await {
+            Ok(_) => admitted += 1,
+            Err(WriteError::Storage(StorageError::StoragePressure)) => {
+                stopped_on_pressure = true;
+                break;
+            }
+            Err(other) => return Err(format!("unexpected invoke error: {other}").into()),
+        }
+    }
+    assert!(admitted > 0, "expected at least one admitted execution");
+    assert!(
+        stopped_on_pressure,
+        "admission must stop with StoragePressure before active settlements can exhaust max_page_count"
+    );
+
+    let revoked = handle
+        .revoke_node(efferian_protocol::ActorId::Principal(f.principal), f.node)
+        .await?;
+    assert!(
+        revoked.is_some(),
+        "revoke_node must succeed using reserved headroom"
+    );
+
+    let active: i64 = handle
+        .read_snapshot(|conn| {
+            Ok::<_, StorageError>(conn.query_row(
+                "SELECT COUNT(*) FROM executions WHERE state IN ('accepted', 'running')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(active, 0, "no active executions may remain stranded");
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

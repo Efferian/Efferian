@@ -4,8 +4,10 @@ use std::{
 };
 
 use efferian_protocol::{
-    ArgBinding, EnvBinding, HttpBodyBinding, HttpMethod, IoMode, NodeId, TargetSelector,
-    ToolAnnotations, ToolSpec, deserialize_object, validate_resource_name, validate_slug,
+    ArgBinding, EnvBinding, HttpBodyBinding, HttpMethod, IoMode, KindFirstValue, MAX_JSON_DEPTH,
+    NodeId, TargetSelector, ToolAnnotations, ToolSpec, deserialize_object,
+    deserialize_strict_json_with_depth, is_exact_json_number, validate_resource_name,
+    validate_slug,
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -13,11 +15,16 @@ use serde_json::Value;
 use super::{Inputs, invalid, resolve_relative};
 use crate::{Result, support::present};
 
+// Account for the 3 fixed wrapper containers (`operation -> http -> body`)
+// around `http.body.literal_json.value`, which enforces MAX_JSON_DEPTH (64)
+// on its own payload during `yaml::decode`.
+const MAX_YAML_DEPTH: usize = MAX_JSON_DEPTH + 3;
+
 struct StrictYaml(Value);
 
 impl<'de> Deserialize<'de> for StrictYaml {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        efferian_protocol::deserialize_strict_json(deserializer).map(Self)
+        deserialize_strict_json_with_depth(deserializer, MAX_YAML_DEPTH).map(Self)
     }
 }
 
@@ -26,7 +33,7 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
     let options = serde_saphyr::options! {
         budget: serde_saphyr::budget! {
             max_documents: 1,
-            max_depth: 64,
+            max_depth: MAX_YAML_DEPTH,
             max_anchors: 0,
             max_aliases: 0,
         },
@@ -45,6 +52,7 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
             });
             invalid(path, format!("invalid YAML{location}"))
         })?;
+    check_yaml_number_precision(text, path)?;
     if !value.is_object() {
         return Err(invalid(path, "expected a YAML object"));
     }
@@ -55,6 +63,117 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
         ));
     }
     Ok(value)
+}
+
+fn check_yaml_number_precision(text: &str, path: &str) -> Result<()> {
+    use serde_saphyr::granit_parser::{ScalarStyle, Scanner, StrInput, TokenType};
+
+    let mut pending_tag: Option<(String, String)> = None;
+    for item in Scanner::new(StrInput::new(text)) {
+        let Ok(token) = item else {
+            return Ok(());
+        };
+        let (span, kind) = token.into_parts();
+        match kind {
+            TokenType::Tag(handle, suffix) => {
+                pending_tag = Some((handle.into_owned(), suffix.into_owned()));
+            }
+            TokenType::Scalar(style, raw) => {
+                let tag = pending_tag.take();
+                let forced_str = tag
+                    .as_ref()
+                    .is_some_and(|(h, s)| (h == "!" && s.is_empty()) || (h == "!!" && s == "str"));
+                let explicit_num = tag
+                    .as_ref()
+                    .is_some_and(|(h, s)| h == "!!" && matches!(s.as_str(), "int" | "float"));
+                if !forced_str && (style == ScalarStyle::Plain || explicit_num) {
+                    let trimmed = raw.trim_matches([' ', '\t']);
+                    if let Some(normalized) = yaml_decimal_number(trimmed)
+                        && !is_exact_json_number(&normalized)
+                    {
+                        return Err(invalid(
+                            path,
+                            format!(
+                                "invalid YAML at line {}, column {}",
+                                span.start.line(),
+                                span.start.col() + 1
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                pending_tag = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn yaml_decimal_number(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (negative, rest) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+        None => (rest, None),
+    };
+    if let Some(exp) = exp {
+        let exp_digits = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, Some(frac_part)),
+        None => (mantissa, None),
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if int_part.is_empty() && frac_part.is_none_or(str::is_empty) {
+        return None;
+    }
+    // Plain leading-zero integers like `0123` are preserved as strings by serde-saphyr
+    // when `leading_zero_numbers_as_strings` is enabled; avoid flagging octal/ID-like strings
+    // unless they contain a decimal point or exponent.
+    if frac_part.is_none() && exp.is_none() && int_part.len() > 1 && int_part.starts_with('0') {
+        return None;
+    }
+    let mut normalized = String::with_capacity(raw.len() + 2);
+    if negative {
+        normalized.push('-');
+    }
+    if int_part.is_empty() {
+        normalized.push('0');
+    } else {
+        normalized.push_str(int_part);
+    }
+    if let Some(frac) = frac_part {
+        normalized.push('.');
+        if frac.is_empty() {
+            normalized.push('0');
+        } else {
+            normalized.push_str(frac);
+        }
+    }
+    if let Some(exp) = exp {
+        normalized.push('e');
+        normalized.push_str(exp);
+    }
+    Some(normalized)
 }
 
 fn template_path(value: &Value) -> Option<String> {
@@ -77,7 +196,7 @@ fn template_path(value: &Value) -> Option<String> {
 
 pub(super) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Result<T> {
     use serde_path_to_error::Segment;
-    serde_path_to_error::deserialize(value).map_err(|error| {
+    serde_path_to_error::deserialize(KindFirstValue(value)).map_err(|error| {
         let mut path = String::new();
         for segment in error.path() {
             let key = match segment {
@@ -87,6 +206,20 @@ pub(super) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Resul
             };
             path.push('/');
             path.push_str(&key);
+        }
+        // Serde's static missing-field diagnostic only carries a Rust struct
+        // field identifier, never user input or secret values.
+        let inner = error.inner().to_string();
+        if let Some(field) = inner
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.strip_suffix('`'))
+            && !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            path.push('/');
+            path.push_str(field);
         }
         invalid(&path, format!("invalid {context} field"))
     })

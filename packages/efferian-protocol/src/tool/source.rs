@@ -101,7 +101,7 @@ impl ToolDefinition {
                 let url = validate_egress_url_syntax(base_url)
                     .map_err(ValidationError::from)
                     .map_err(at("/spec/base_url"))?;
-                check_http_base_url(url).map_err(at("/spec/base_url"))?;
+                let url = check_http_base_url(url).map_err(at("/spec/base_url"))?;
                 validate_http_headers_no_auth_collision(headers, None)
                     .map_err(at("/spec/headers"))?;
                 for (index, binding) in path_segments.iter().enumerate() {
@@ -125,6 +125,25 @@ impl ToolDefinition {
                         .binding(binding, |_| Ok(()))
                         .map_err(|issue| issue.under(key).under("query").under("spec"))?;
                 }
+                let literal_parts: Vec<String> = path_segments
+                    .iter()
+                    .filter_map(|binding| match binding {
+                        ArgBinding::Literal { value } => Some(value.clone()),
+                        ArgBinding::Arg { .. } => None,
+                    })
+                    .collect();
+                let literal_query: BTreeMap<String, String> = query
+                    .iter()
+                    .map(|(key, binding)| {
+                        let value = match binding {
+                            ArgBinding::Literal { value } => value.clone(),
+                            ArgBinding::Arg { .. } => String::new(),
+                        };
+                        (key.clone(), value)
+                    })
+                    .collect();
+                resolve_http_url(&url, &literal_parts, &literal_query)
+                    .map_err(at("/spec/base_url"))?;
                 match body {
                     Some(HttpBodyBinding::ArgText { name }) => fields.required(name, true),
                     Some(HttpBodyBinding::ArgJson { name }) => fields.required(name, false),

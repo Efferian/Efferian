@@ -378,10 +378,10 @@ fn yaml_depth_counts_container_nodes_and_literal_json_is_preserved() -> TestResu
             "]".repeat(depth)
         )
     };
-    // The operation, action and body maps use three levels.
-    f.operation(&fields(61))?;
+    // `literal_json.value` allows the full 64-container JSON depth, matching the Hub API.
+    f.operation(&fields(64))?;
     f.success()?;
-    f.operation(&fields(62))?;
+    f.operation(&fields(65))?;
     f.error("YAML")?;
     Ok(())
 }
@@ -573,5 +573,40 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     f.deployment("echo: echo\n  work: /absent")?;
     f.operation("annotations:\n  title: null\ncommand:\n  program: echo\n  cwd: work\n  io: text")?;
     f.error("invalid operation field")?;
+
+    // Missing required field appends the field name to the pointer.
+    f.operation("command:\n  program: echo\n  cwd: work")?;
+    f.error("/command/io")?;
+
+    // Nested strict_enum! deserialization errors preserve exact paths.
+    f.operation(
+        "selector:\n  kind: fixed\n  node_ids: [bad-node]\ncommand:\n  program: echo\n  cwd: work\n  io: text",
+    )?;
+    f.error("/selector/node_ids/0")?;
+    f.operation(
+        "command:\n  program: echo\n  cwd: work\n  io: text\n  args: [{kind: arg, name: 123}]",
+    )?;
+    f.error("/command/args/0/name")?;
+
+    // Apostrophe keys in JSON Pointer are preserved verbatim (not escape_debug backslash-escaped).
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"book's key":{"type":"string"}},"required":["book's key"]}"#,
+    )?;
+    f.file("ops/example.json", r#"{"book's key": 123}"#)?;
+    f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
+    let err = f.error("/candidate/example/book's key")?;
+    assert!(!err.contains(r"book\'s key"), "{err}");
+
+    // Lossy YAML numbers in literal_json must fail offline check.
+    f.file("ops/input.json", r#"{"type":"object"}"#)?;
+    f.file("ops/example.json", "{}")?;
+    f.deployment("api: https://example.com")?;
+    for bad_num in ["18446744073709551617", "1e-500", "9007199254740993.0"] {
+        f.operation(&format!(
+            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      n: {bad_num}"
+        ))?;
+        f.error("YAML")?;
+    }
     Ok(())
 }

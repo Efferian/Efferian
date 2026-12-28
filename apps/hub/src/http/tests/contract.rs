@@ -729,6 +729,120 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             json!({"tool_version":0}),
             "/tool_version",
         ),
+        (
+            Method::POST,
+            "/v1/tools/stock/test",
+            json!({
+                "hub_id": fixture.state.storage.hub_id(),
+                "history_id": fixture.state.storage.history_id(),
+                "caller_principal_id": fixture.admin_id,
+                "request_id": efferian_protocol::RequestId::new(),
+                "tool_id": efferian_protocol::ToolId::new(),
+                "tool_version": (i64::MAX as u64) + 1,
+                "definition_digest": "a".repeat(64),
+                "node_id": efferian_protocol::NodeId::new(),
+                "arguments": {}
+            }),
+            "/tool_version",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            json!({
+                "candidate": {
+                    "definition": {
+                        "description": "d",
+                        "input_schema": {"type": "object"},
+                        "spec": {
+                            "runtime_ms": "fast",
+                            "kind": "command",
+                            "program": "echo",
+                            "io": "text",
+                            "args": [],
+                            "cwd": "/work",
+                            "env": {},
+                            "target_selector": {"kind": "tag", "tag": "a"},
+                            "max_output_bytes": 1024
+                        }
+                    },
+                    "example": {}
+                }
+            }),
+            "/candidate/definition/spec/runtime_ms",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            json!({
+                "candidate": {
+                    "definition": {
+                        "description": "d",
+                        "input_schema": {"type": "object"},
+                        "spec": {
+                            "kind": "command",
+                            "program": "echo",
+                            "io": "text",
+                            "args": [{"kind": "arg", "name": 123}],
+                            "cwd": "/work",
+                            "env": {},
+                            "target_selector": {"kind": "tag", "tag": "a"},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 1024
+                        }
+                    },
+                    "example": {}
+                }
+            }),
+            "/candidate/definition/spec/args/0/name",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            json!({
+                "candidate": {
+                    "definition": {
+                        "description": "d",
+                        "input_schema": {"type": "object"},
+                        "spec": {
+                            "kind": "upstream_ref",
+                            "upstream_id": efferian_protocol::UpstreamId::new(),
+                            "upstream_tool_name": "x",
+                            "account_mode": "none",
+                            "runtime_ms": 1000
+                        }
+                    },
+                    "example": {}
+                }
+            }),
+            "/candidate/definition/spec/kind",
+        ),
+        (
+            Method::PUT,
+            "/v1/tools/stock",
+            json!({
+                "expected": {"kind": "existing", "tool_id": "bad", "last_version": 1},
+                "pins": {"node_ids": [efferian_protocol::NodeId::new()]},
+                "candidate": {
+                    "definition": {
+                        "description": "d",
+                        "input_schema": {"type": "object"},
+                        "spec": {
+                            "kind": "command",
+                            "program": "echo",
+                            "io": "text",
+                            "args": [],
+                            "cwd": "/work",
+                            "env": {},
+                            "target_selector": {"kind": "tag", "tag": "a"},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 1024
+                        }
+                    },
+                    "example": {}
+                }
+            }),
+            "/expected/tool_id",
+        ),
     ] {
         let req = json_request(&fixture, method, path, &data);
         let error = problem(
@@ -744,5 +858,100 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
         );
         assert_eq!(error.extensions["path"], location);
     }
+
+    // Strict RFC 9110 Content-Type validation rejects malformed tokens and params.
+    for bad_ct in [
+        "application/ +json",
+        "application/foo bar+json",
+        "application/foo/bar+json",
+        "application/xml, application/problem+json",
+        "application/(bad)+json",
+        "application/json; bogus",
+        "application/json; =val",
+        "application/json; a=\"unterm",
+        "application/json;",
+        "application/json; a=b c",
+    ] {
+        let mut req = fixture.request(
+            Method::POST,
+            "/v1/tools/stock/plan",
+            Some(&fixture.api),
+            Body::from("{}"),
+        );
+        req.headers_mut().insert(CONTENT_TYPE, value(bad_ct));
+        let _ = problem(
+            send(hub.clone(), req).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code::UNSUPPORTED_MEDIA_TYPE,
+        )
+        .await;
+    }
+
+    // Valid quoted parameter with embedded semicolon passes MIME check.
+    let mut valid_ct_req = fixture.request(
+        Method::POST,
+        "/v1/tools/stock/plan",
+        Some(&fixture.api),
+        Body::from("{}"),
+    );
+    valid_ct_req.headers_mut().insert(
+        CONTENT_TYPE,
+        value("application/vnd.test+json; profile=\"a;b\""),
+    );
+    let _ = problem(
+        send(hub.clone(), valid_ct_req).await,
+        StatusCode::BAD_REQUEST,
+        code::INVALID_INPUT,
+    )
+    .await;
+
+    // Lossy JSON numbers fail 400 with exact path, while /secret never leaks key names.
+    for (path, raw, expected_loc) in [
+        (
+            "/v1/tools/stock/test",
+            format!(
+                "{{\"hub_id\":\"{}\",\"history_id\":\"{}\",\"caller_principal_id\":\"{}\",\"request_id\":\"{}\",\"tool_id\":\"{}\",\"tool_version\":1,\"definition_digest\":\"{}\",\"node_id\":\"{}\",\"arguments\":{{\"id\":18446744073709551617}}}}",
+                fixture.state.storage.hub_id(),
+                fixture.state.storage.history_id(),
+                fixture.admin_id,
+                efferian_protocol::RequestId::new(),
+                efferian_protocol::ToolId::new(),
+                "a".repeat(64),
+                efferian_protocol::NodeId::new(),
+            ),
+            "/arguments/id",
+        ),
+        (
+            "/v1/accounts/secret-num?visibility=shared",
+            r#"{"expected":{"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"SECRET_KEY_NAME":1e-500}}}"#.to_owned(),
+            "/secret",
+        ),
+    ] {
+        let mut req = fixture.request(
+            if path.contains("/accounts/") {
+                Method::PUT
+            } else {
+                Method::POST
+            },
+            path,
+            Some(&fixture.api),
+            Body::from(raw),
+        );
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        let error = problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+        assert_eq!(error.extensions["path"], expected_loc);
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("SECRET_KEY_NAME")
+        );
+    }
+
     fixture.finish().await;
 }

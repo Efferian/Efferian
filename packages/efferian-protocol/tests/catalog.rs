@@ -668,7 +668,10 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
     }
     for valid in [
         json!({"type":"object","properties":{"$ref":{"type":"string"},"$dynamicRef":{"type":"string"}}}),
+        json!({"type":"object","properties":{"$ref":{"type":"string"},"$schema":{"type":"string"},"$dynamicRef":{"type":"string"},"b":{"type":"string"}},"dependentRequired":{"$ref":["b"],"$schema":["b"],"$dynamicRef":["b"]}}),
         json!({"type":"object","$defs":{"a":{"type":"string"}},"properties":{"ref":{"$ref":"#/$defs/a"}}}),
+        json!({"type":"object","$defs":{"a":{"$anchor":"item","type":"string"}},"properties":{"x":{"$ref":"#item"}}}),
+        json!({"type":"object","$defs":{"a":{"$dynamicAnchor":"dyn","type":"string"}},"properties":{"x":{"$dynamicRef":"#dyn"}}}),
         json!({"type":"object","const":{"$ref":"https://example.org/schema"},
             "default":{"$dynamicRef":"https://example.org/schema"},"examples":[{"$ref":"https://example.org/schema"}],
             "enum":[{"$ref":"https://example.org/schema"}]}),
@@ -678,6 +681,87 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
         command.validate(100, 1, &policy)?;
         assert_eq!(command.input_schema.as_ref(), Some(&valid));
     }
+    for smuggled_or_broken in [
+        json!({"type":"object","default":{"m":{"$ref":"https://json-schema.org/draft/2020-12/schema"}},"properties":{"x":{"$ref":"#/default/m"}}}),
+        json!({"type":"object","examples":[{"$schema":"http://json-schema.org/draft-07/schema#","type":"string"}],"properties":{"x":{"$ref":"#/examples/0"}}}),
+        json!({"type":"object","$defs":{"c":{"const":{"$ref":"https://example.org/x"}}},"properties":{"x":{"$ref":"#/$defs/c/const"}}}),
+        json!({"type":"object","$defs":{"c":{"enum":[{"$ref":"https://example.org/x"}]}},"properties":{"x":{"$ref":"#/$defs/c/enum/0"}}}),
+        json!({"type":"object","x-custom":{"default":{"$ref":"https://example.org/x"}}}),
+        json!({"type":"object","$defs":{"u":{"$ref":"#/$defs/missing"}}}),
+        json!({"type":"object","$defs":{"u":{"$ref":"#missing"}}}),
+        json!({"type":"object","$defs":{"u":{"$dynamicRef":"#missing"}}}),
+        json!({"type":"object","$defs":{"u":{"$ref":"#/a~2b"}}}),
+        json!({"type":"object","$defs":{"u":{"$ref":"#/%ZZ"}}}),
+        json!({"type":"object","then":{"$ref":"#/$defs/missing"}}),
+        json!({"type":"object","else":{"$ref":"#/$defs/missing"}}),
+        json!({"type":"object","properties":{"s":{"type":"string","contentSchema":{"$ref":"#/$defs/missing"}}}}),
+    ] {
+        command.input_schema = Some(smuggled_or_broken.clone());
+        assert!(
+            command.validate(100, 1, &policy).is_err(),
+            "expected rejection: {smuggled_or_broken}"
+        );
+    }
+    // Depth 65 empty container in properties/allOf or nested default must fail.
+    let mut deep_prop = json!({"properties": {}});
+    for _ in 0..63 {
+        deep_prop = json!({"not": deep_prop});
+    }
+    deep_prop["type"] = json!("object");
+    assert!(validate_input_schema_structure(&deep_prop).is_err());
+    let mut deep_default = json!([]);
+    for _ in 0..63 {
+        deep_default = json!([deep_default]);
+    }
+    assert!(
+        validate_input_schema_structure(&json!({"type":"object","default":deep_default})).is_err()
+    );
+
+    // Literal HTTP URL exceeding 65_534 bytes fails in validate_source.
+    let huge_http = ToolDefinition {
+        description: Some("huge".into()),
+        input_schema: Some(json!({"type":"object"})),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url: "https://example.com".into(),
+            path_segments: vec![ArgBinding::Literal {
+                value: " ".repeat(25_000),
+            }],
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: vec![NodeId::new()],
+            },
+            runtime_ms: 1000,
+            max_output_bytes: 1024,
+        },
+    };
+    assert!(huge_http.validate_source(false).is_err());
+
+    // HttpBodyBinding LiteralJson & ArgJson serialize canonically sorted keys
+    // even when serde_json/preserve_order is active (as in dev-dependencies).
+    let unsorted: Value = serde_json::from_str(r#"{"z":1,"a":2}"#)?;
+    let mut rem = 1024;
+    assert_eq!(
+        HttpBodyBinding::LiteralJson {
+            value: unsorted.clone()
+        }
+        .resolve(&serde_json::Map::new(), &mut rem)?,
+        r#"{"a":2,"z":1}"#
+    );
+    let mut args = serde_json::Map::new();
+    args.insert("body".into(), unsorted);
+    let mut rem = 1024;
+    assert_eq!(
+        HttpBodyBinding::ArgJson {
+            name: "body".into()
+        }
+        .resolve(&args, &mut rem)?,
+        r#"{"a":2,"z":1}"#
+    );
     Ok(())
 }
 

@@ -71,13 +71,20 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex_lower(&hash)
 }
 
-struct SortedJson<'a>(&'a Value);
+pub(crate) struct SortedJson<'a>(pub(crate) &'a Value);
 
 impl Serialize for SortedJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Value::Object(object) => SortedObject(object).serialize(serializer),
             Value::Array(array) => serializer.collect_seq(array.iter().map(Self)),
+            Value::Number(number)
+                if number
+                    .as_f64()
+                    .is_some_and(|value| value == 0.0 && value.is_sign_negative()) =>
+            {
+                serializer.serialize_f64(0.0)
+            }
             primitive => primitive.serialize(serializer),
         }
     }

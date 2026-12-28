@@ -151,7 +151,35 @@
     "schema": {"type":"object","$ref":"#/$defs/missing"},
     "example": {"sku":"A1"},
     "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
-    "error": "/candidate/definition/input_schema"
+    "error": "/candidate/definition/input_schema/$ref"
+  },
+  {
+    "name": "unused-defs-unresolved-ref",
+    "schema": {"type":"object","$defs":{"u":{"$ref":"#/$defs/missing"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/$defs/u/$ref"
+  },
+  {
+    "name": "unused-defs-bad-regex",
+    "schema": {"type":"object","$defs":{"u":{"type":"string","pattern":"["}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/$defs/u/pattern"
+  },
+  {
+    "name": "default-ref-smuggle",
+    "schema": {"type":"object","default":{"m":{"$ref":"https://json-schema.org/draft/2020-12/schema"}},"properties":{"sku":{"$ref":"#/default/m"}},"required":["sku"]},
+    "example": {"sku":{"type":"string"}},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/$ref"
+  },
+  {
+    "name": "dependent-required-ref-property",
+    "schema": {"type":"object","properties":{"$ref":{"type":"string"},"b":{"type":"string"}},"dependentRequired":{"$ref":["b"]}},
+    "example": {"$ref":"x","b":"y"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": null
   },
   {
     "name": "external-ref",

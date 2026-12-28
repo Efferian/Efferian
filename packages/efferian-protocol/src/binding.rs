@@ -5,8 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     ValidationError,
+    digest::SortedJson,
     validate::spend_action_bytes,
-    wire::{BoundedJsonError, encode_json},
+    wire::{BoundedJsonError, deserialize_object_forbidding_tag, encode_json},
 };
 
 strict_enum! {
@@ -44,9 +45,14 @@ impl TryFrom<ValueBinding> for ArgBinding {
 
 impl<'de> Deserialize<'de> for ArgBinding {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ValueBinding::deserialize(d)?
-            .try_into()
-            .map_err(de::Error::custom)
+        deserialize_object_forbidding_tag::<ValueBinding, _>(
+            d,
+            "kind",
+            "secret",
+            "ValueBinding::Secret is forbidden in argv and HTTP fields",
+        )?
+        .try_into()
+        .map_err(de::Error::custom)
     }
 }
 
@@ -87,9 +93,14 @@ impl TryFrom<ValueBinding> for EnvBinding {
 
 impl<'de> Deserialize<'de> for EnvBinding {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ValueBinding::deserialize(d)?
-            .try_into()
-            .map_err(de::Error::custom)
+        deserialize_object_forbidding_tag::<ValueBinding, _>(
+            d,
+            "kind",
+            "arg",
+            "ValueBinding::Arg is forbidden in env",
+        )?
+        .try_into()
+        .map_err(de::Error::custom)
     }
 }
 
@@ -117,8 +128,8 @@ impl HttpBodyBinding {
         match self {
             Self::LiteralText { value } => copy_text(value, remaining),
             Self::ArgText { name } => resolve_text(argument(args, name)?, remaining),
-            Self::LiteralJson { value } => resolve_json(value, remaining),
-            Self::ArgJson { name } => resolve_json(argument(args, name)?, remaining),
+            Self::LiteralJson { value } => resolve_json(&SortedJson(value), remaining),
+            Self::ArgJson { name } => resolve_json(&SortedJson(argument(args, name)?), remaining),
         }
     }
 }

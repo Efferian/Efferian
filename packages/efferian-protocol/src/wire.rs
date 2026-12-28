@@ -2,8 +2,12 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+        value::MapAccessDeserializer,
+    },
 };
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 /// Decode an explicit optional field while rejecting JSON `null`.
@@ -26,30 +30,10 @@ where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_map(ObjectVisitor {
-        tag: None,
-        target: std::marker::PhantomData,
-    })
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
 
-pub(crate) fn deserialize_tagged_object<'de, T, D>(
-    deserializer: D,
-    tag: &'static str,
-) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    deserializer.deserialize_map(ObjectVisitor {
-        tag: Some(tag),
-        target: std::marker::PhantomData,
-    })
-}
-
-struct ObjectVisitor<T> {
-    tag: Option<&'static str>,
-    target: std::marker::PhantomData<T>,
-}
+struct ObjectVisitor<T>(std::marker::PhantomData<T>);
 
 impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
     type Value = T;
@@ -59,14 +43,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-        match self.tag {
-            Some(tag) => T::deserialize(MapAccessDeserializer::new(TaggedMap {
-                map,
-                tag,
-                reading_tag: false,
-            })),
-            None => T::deserialize(MapAccessDeserializer::new(map)),
-        }
+        T::deserialize(MapAccessDeserializer::new(map))
     }
 }
 
@@ -106,21 +83,38 @@ impl<'de> Deserialize<'de> for WireString<'de> {
 // Internally tagged enums may be nested inside Serde's buffered content, where
 // numeric identifiers can mean variant indexes. Enforce text at the tag field
 // before handing it to the derive, preserving duplicate fields and key order.
-struct TaggedMap<A> {
+pub(crate) struct TaggedMap<'a, A> {
+    first: Option<Cow<'a, str>>,
     map: A,
     tag: &'static str,
     reading_tag: bool,
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<A> {
+impl<'a, A> TaggedMap<'a, A> {
+    pub(crate) fn with_first(first: Cow<'a, str>, map: A, tag: &'static str) -> Self {
+        Self {
+            first: Some(first),
+            map,
+            tag,
+            reading_tag: false,
+        }
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<'de, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
-        let Some(WireString(key)) = self.map.next_key()? else {
-            return Ok(None);
+        let key = if let Some(first) = self.first.take() {
+            first
+        } else {
+            let Some(WireString(key)) = self.map.next_key()? else {
+                return Ok(None);
+            };
+            key
         };
         self.reading_tag = key == self.tag;
         seed.deserialize(key.into_deserializer()).map(Some)
@@ -137,6 +131,246 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<A> {
             self.map.next_value_seed(seed)
         }
     }
+}
+
+pub(crate) fn matches_variant_tag(wire: &str, pascal: &str) -> bool {
+    let mut w = wire.bytes();
+    for (idx, b) in pascal.bytes().enumerate() {
+        if b.is_ascii_uppercase() {
+            if idx != 0 && w.next() != Some(b'_') {
+                return false;
+            }
+            if w.next() != Some(b.to_ascii_lowercase()) {
+                return false;
+            }
+        } else if w.next() != Some(b) {
+            return false;
+        }
+    }
+    w.next().is_none()
+}
+
+/// Deserializer wrapper over `&serde_json::Value` that yields `"kind"` first
+/// in every JSON object so `strict_enum!` streams fields directly without
+/// losing `serde_path_to_error` paths.
+#[derive(Clone, Copy)]
+pub struct KindFirstValue<'a>(pub &'a Value);
+
+impl<'de> Deserializer<'de> for KindFirstValue<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Null => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(*b),
+            Value::Number(n) => n.deserialize_any(visitor),
+            Value::String(s) => visitor.visit_borrowed_str(s),
+            Value::Array(items) => visitor.visit_seq(KindFirstSeq { iter: items.iter() }),
+            Value::Object(map) => visitor.visit_map(KindFirstMap::new(map)),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Object(map) => visitor.visit_map(KindFirstMap::new(map)),
+            other => other.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        identifier ignored_any
+    }
+}
+
+struct KindFirstSeq<'a> {
+    iter: std::slice::Iter<'a, Value>,
+}
+
+impl<'de> SeqAccess<'de> for KindFirstSeq<'de> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        match self.iter.next() {
+            Some(value) => seed.deserialize(KindFirstValue(value)).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+struct KindFirstMap<'a> {
+    kind: Option<(&'a String, &'a Value)>,
+    iter: serde_json::map::Iter<'a>,
+    value: Option<&'a Value>,
+}
+
+impl<'a> KindFirstMap<'a> {
+    fn new(map: &'a Map<String, Value>) -> Self {
+        let kind = map.get_key_value("kind");
+        Self {
+            kind,
+            iter: map.iter(),
+            value: None,
+        }
+    }
+}
+
+impl<'de> MapAccess<'de> for KindFirstMap<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if let Some((k, v)) = self.kind.take() {
+            self.value = Some(v);
+            return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+        }
+        for (k, v) in self.iter.by_ref() {
+            if k == "kind" {
+                continue;
+            }
+            self.value = Some(v);
+            return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self
+            .value
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("missing map value"))?;
+        seed.deserialize(KindFirstValue(value))
+    }
+}
+
+/// Reject a specific tag value while keeping `serde_path_to_error` positioned
+/// on the tag field itself (e.g. `.../spec/kind`).
+pub(crate) fn deserialize_object_forbidding_tag<'de, T, D>(
+    deserializer: D,
+    tag: &'static str,
+    forbidden: &'static str,
+    message: &'static str,
+) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct RejectTagVisitor<T> {
+        tag: &'static str,
+        forbidden: &'static str,
+        message: &'static str,
+        target: std::marker::PhantomData<T>,
+    }
+
+    struct RejectTagMap<A> {
+        map: A,
+        tag: &'static str,
+        forbidden: &'static str,
+        message: &'static str,
+        reading_tag: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for RejectTagMap<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            let Some(WireString(key)) = self.map.next_key()? else {
+                return Ok(None);
+            };
+            self.reading_tag = key == self.tag;
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            if self.reading_tag {
+                struct ForbidTagSeed {
+                    forbidden: &'static str,
+                    message: &'static str,
+                }
+                impl<'de> DeserializeSeed<'de> for ForbidTagSeed {
+                    type Value = Cow<'de, str>;
+
+                    fn deserialize<D: Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        let WireString(value) = WireString::deserialize(deserializer)?;
+                        if value == self.forbidden {
+                            return Err(serde::de::Error::custom(self.message));
+                        }
+                        Ok(value)
+                    }
+                }
+                let value = self.map.next_value_seed(ForbidTagSeed {
+                    forbidden: self.forbidden,
+                    message: self.message,
+                })?;
+                seed.deserialize(value.into_deserializer())
+            } else {
+                self.map.next_value_seed(seed)
+            }
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for RejectTagVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(RejectTagMap {
+                map,
+                tag: self.tag,
+                forbidden: self.forbidden,
+                message: self.message,
+                reading_tag: false,
+            }))
+        }
+    }
+
+    deserializer.deserialize_map(RejectTagVisitor {
+        tag,
+        forbidden,
+        message,
+        target: std::marker::PhantomData,
+    })
 }
 
 /// Unit variants have a single JSON representation: their declared string.
@@ -268,7 +502,7 @@ macro_rules! strict_enum {
                 $($variant { $($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),* }),+
             }
 
-            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($field),* }),+ });
+            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($(#[$field_attr])* $field: $type),* }),+ });
 
             #[cfg(feature = "openapi")]
             impl utoipa::PartialSchema for $name {
@@ -288,13 +522,80 @@ macro_rules! strict_enum {
 
     (@decode custom $tag:tt $name:ident { $($fields:tt)* }) => {};
 
-    (@decode object $tag:tt $name:ident { $($variant:ident { $($field:ident),* }),+ }) => {
+    (@decode object $tag:tt $name:ident { $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty),* }),+ }) => {
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let wire: Wire = $crate::wire::deserialize_tagged_object(deserializer, $tag)?;
-                Ok(match wire {
-                    $(Wire::$variant { $($field),* } => Self::$variant { $($field),* }),+
-                })
+                struct StreamingVisitor;
+
+                #[derive(Clone, Copy)]
+                enum Tag {
+                    $($variant),+
+                }
+
+                struct TagSeed;
+
+                impl<'de> serde::de::DeserializeSeed<'de> for TagSeed {
+                    type Value = Tag;
+
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        let $crate::wire::WireString(raw) =
+                            serde::Deserialize::deserialize(deserializer)?;
+                        $(
+                            if $crate::wire::matches_variant_tag(raw.as_ref(), stringify!($variant)) {
+                                return Ok(Tag::$variant);
+                            }
+                        )+
+                        Err(serde::de::Error::custom("unknown variant"))
+                    }
+                }
+
+                impl<'de> serde::de::Visitor<'de> for StreamingVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("an object")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<$name, A::Error> {
+                        let Some($crate::wire::WireString(first_key)) = map.next_key()? else {
+                            return Err(serde::de::Error::missing_field($tag));
+                        };
+                        if first_key == $tag {
+                            let tag = map.next_value_seed(TagSeed)?;
+                            let rest = serde::de::value::MapAccessDeserializer::new(map);
+                            return match tag {
+                                $(
+                                    Tag::$variant => {
+                                        #[derive(serde::Deserialize)]
+                                        #[serde(deny_unknown_fields)]
+                                        struct Fields {
+                                            $($(#[$field_attr])* $field: $type),*
+                                        }
+                                        let Fields { $($field),* } =
+                                            serde::Deserialize::deserialize(rest)?;
+                                        Ok($name::$variant { $($field),* })
+                                    }
+                                )+
+                            };
+                        }
+                        let wire: Wire = serde::Deserialize::deserialize(
+                            serde::de::value::MapAccessDeserializer::new(
+                                $crate::wire::TaggedMap::with_first(first_key, map, $tag),
+                            ),
+                        )?;
+                        Ok(match wire {
+                            $(Wire::$variant { $($field),* } => $name::$variant { $($field),* }),+
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(StreamingVisitor)
             }
         }
     };

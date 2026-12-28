@@ -96,7 +96,7 @@ pub(super) fn check_example(schema: &Value, example: &Value) -> ApiResult<()> {
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
-    jsonschema::options()
+    let validator = jsonschema::options()
         .with_draft(Draft::Draft202012)
         .offline()
         .should_validate_formats(false)
@@ -106,7 +106,20 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
                 "/candidate/definition/input_schema{}",
                 error.instance_path()
             ))
-        })
+        })?;
+    // Eagerly compile regexes in unreachable subschema positions ($defs,
+    // standalone then/else, contentSchema) using the same Draft 2020-12 engine.
+    efferian_protocol::visit_input_schema_patterns(schema, |path, pattern| {
+        let probe = serde_json::json!({ "pattern": pattern });
+        jsonschema::options()
+            .with_draft(Draft::Draft202012)
+            .offline()
+            .should_validate_formats(false)
+            .build(&probe)
+            .map(drop)
+            .map_err(|_| invalid_input(format!("/candidate/definition/input_schema{path}")))
+    })?;
+    Ok(validator)
 }
 
 fn validate(validator: &Validator, value: &Value, path: &str) -> ApiResult<()> {

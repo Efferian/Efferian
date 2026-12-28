@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, insert_event, json_write_error, opt_id, scalar, scalar_text};
+use super::super::maintenance::storage_pressure_with_reserve;
 use super::super::{StorageError, StoragePressure, WriteError, next_revision, storage_pressure};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
@@ -465,6 +466,7 @@ impl WriteTx<'_> {
         };
         let stored_event = if let Some(bytes) = blob {
             let cap = self.config.max_page_count;
+            let remaining_reserve = self.remaining_active_reserve_pages();
             let sp = self.savepoint()?;
             write_finished_execution(
                 &sp,
@@ -485,12 +487,12 @@ impl WriteTx<'_> {
                 actor,
                 build_event(&summary),
             )?;
-            let post = storage_pressure(&sp, cap)?;
-            if post == StoragePressure::Hard {
-                // B-tree leaf, ptrmap, or events splits pushed actual usage into
-                // the 85% hard reserve; roll back both writes and finalize
-                // without the blob so earlier fresh results are not evicted by
-                // hard-pressure GC.
+            let projected = storage_pressure_with_reserve(&sp, cap, remaining_reserve)?;
+            if projected == StoragePressure::Hard {
+                // B-tree leaf, ptrmap, or events splits pushed actual or
+                // reserved usage into the 85% hard reserve; roll back both
+                // writes and finalize without the blob so earlier fresh results
+                // and in-flight execution settlements remain protected.
                 sp.finish()?;
                 summary.truncated = true;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
@@ -517,8 +519,9 @@ impl WriteTx<'_> {
                 let _ = self.observe_storage_pressure()?;
                 stored
             } else {
+                let actual = storage_pressure(&sp, cap)?;
                 sp.commit()?;
-                self.note_pressure_observation(post);
+                self.note_pressure_observation(actual);
                 stored
             }
         } else {

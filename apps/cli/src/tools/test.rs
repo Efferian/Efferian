@@ -118,6 +118,11 @@ fn select(
             || entry.example_digest != operation.example_digest
             || entry.summary != operation.summary
             || entry.pins.account.is_some() != operation.account.is_some()
+            || entry.pins.account.map(|pin| pin.kind)
+                != operation
+                    .account
+                    .as_ref()
+                    .and_then(|_| operation.definition.spec.expected_account_kind())
             || !ids.insert(entry.tool_id)
             || entry.definition_digest
                 != fixed_digest(

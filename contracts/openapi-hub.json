@@ -5431,6 +5431,7 @@
               "secret_version": {
                 "type": "integer",
                 "format": "int64",
+                "maximum": 9223372036854775807,
                 "minimum": 1
               }
             },
@@ -5467,6 +5468,7 @@
           "secret_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           }
         },
@@ -6917,6 +6919,7 @@
               "null"
             ],
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           },
           "definition_digest": {
@@ -7010,6 +7013,7 @@
           "tool_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           }
         },
@@ -7676,11 +7680,13 @@
           "stderr_bytes": {
             "type": "integer",
             "format": "int32",
+            "maximum": 1048576,
             "minimum": 0
           },
           "stdout_bytes": {
             "type": "integer",
             "format": "int32",
+            "maximum": 1048576,
             "minimum": 0
           }
         },
@@ -8079,6 +8085,7 @@
           "secret_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           },
           "slug": {
@@ -8299,7 +8306,8 @@
                   "$ref": "#/components/schemas/NodeId"
                 },
                 "maxItems": 64,
-                "minItems": 1
+                "minItems": 1,
+                "uniqueItems": true
               }
             },
             "additionalProperties": false
@@ -8318,7 +8326,8 @@
                 ]
               },
               "tag": {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
               }
             },
             "additionalProperties": false
@@ -8439,7 +8448,8 @@
               "$ref": "#/components/schemas/NodeId"
             },
             "maxItems": 64,
-            "minItems": 1
+            "minItems": 1,
+            "uniqueItems": true
           }
         },
         "additionalProperties": false
@@ -8515,6 +8525,7 @@
               "last_version": {
                 "type": "integer",
                 "format": "int64",
+                "maximum": 9223372036854775807,
                 "minimum": 1
               },
               "tool_id": {
@@ -8544,7 +8555,8 @@
               "$ref": "#/components/schemas/NodeId"
             },
             "maxItems": 64,
-            "minItems": 1
+            "minItems": 1,
+            "uniqueItems": true
           }
         },
         "additionalProperties": false
@@ -8588,6 +8600,7 @@
           "proposed_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           },
           "runtime_ms": {
@@ -8664,6 +8677,7 @@
           "tool_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           }
         },
@@ -8999,6 +9013,7 @@
           "tool_version": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 1
           },
           "wait_ms": {

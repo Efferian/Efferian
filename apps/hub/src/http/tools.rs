@@ -119,6 +119,65 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
             }
         }
     }
+    // Enforce uniqueItems on node ID arrays and exact int64 maximum on version fields.
+    let set_unique_items = |schema: &mut RefOr<Schema>| {
+        if let RefOr::T(Schema::Array(array)) = schema {
+            array.unique_items = true;
+        }
+    };
+    if let Some(RefOr::T(Schema::OneOf(selector))) = schemas.get_mut("TargetSelector") {
+        for variant in &mut selector.items {
+            if let RefOr::T(Schema::Object(object)) = variant
+                && let Some(node_ids) = object.properties.get_mut("node_ids")
+            {
+                set_unique_items(node_ids);
+            }
+        }
+    }
+    for (name, field) in [
+        ("ToolCandidate", "pinned_node_ids"),
+        ("ToolPins", "node_ids"),
+    ] {
+        if let Some(RefOr::T(Schema::Object(object))) = schemas.get_mut(name)
+            && let Some(prop) = object.properties.get_mut(field)
+        {
+            set_unique_items(prop);
+        }
+    }
+    let set_max_i64 = |schema: &mut RefOr<Schema>| {
+        if let RefOr::T(Schema::Object(prop)) = schema {
+            prop.maximum = Some(utoipa::Number::Int(i64::MAX as isize));
+        }
+    };
+    for (name, field) in [
+        ("SharedAccount", "secret_version"),
+        ("AccountPin", "secret_version"),
+        ("ToolPlan", "proposed_version"),
+        ("ToolPutResponse", "tool_version"),
+        ("ToolTestRequest", "tool_version"),
+        ("ExecutionDetail", "tool_version"),
+        ("ExecutionDetail", "credential_version"),
+    ] {
+        if let Some(RefOr::T(Schema::Object(object))) = schemas.get_mut(name)
+            && let Some(prop) = object.properties.get_mut(field)
+        {
+            set_max_i64(prop);
+        }
+    }
+    for (name, field) in [
+        ("AccountExpected", "secret_version"),
+        ("ToolExpected", "last_version"),
+    ] {
+        if let Some(RefOr::T(Schema::OneOf(tagged))) = schemas.get_mut(name) {
+            for variant in &mut tagged.items {
+                if let RefOr::T(Schema::Object(object)) = variant
+                    && let Some(prop) = object.properties.get_mut(field)
+                {
+                    set_max_i64(prop);
+                }
+            }
+        }
+    }
 }
 
 // Extract parts before ApiJson can poll an untrusted body. The resource

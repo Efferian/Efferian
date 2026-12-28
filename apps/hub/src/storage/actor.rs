@@ -681,6 +681,7 @@ pub(crate) struct WriteTx<'a> {
     now_ms: i64,
     effects: Effects,
     batch_waiters: &'a Waiters,
+    batch_finished: usize,
     batch_dispatches: &'a [Dispatch],
     waiters: &'a Waiters,
     probe: &'a mut PressureProbe,
@@ -705,6 +706,7 @@ impl<'a> WriteTx<'a> {
             catalog: probe.catalog,
             effects: Effects::default(),
             batch_waiters: &batch.registered,
+            batch_finished: batch.finished.len(),
             batch_dispatches: &batch.dispatches,
             waiters,
             probe,
@@ -815,6 +817,17 @@ impl<'a> WriteTx<'a> {
         snapshot: ExecutionSnapshot,
     ) {
         self.effects.finished.push((execution_id, snapshot));
+    }
+
+    /// Exact active execution count including committed rows and earlier
+    /// successful savepoints in the current writer batch.
+    pub(super) fn active_execution_count(&self) -> usize {
+        self.waiters
+            .len()
+            .saturating_add(self.batch_waiters.len())
+            .saturating_add(self.effects.registered.len())
+            .saturating_sub(self.batch_finished)
+            .saturating_sub(self.effects.finished.len())
     }
 
     /// Runs on the writer thread after event publication and must return promptly.

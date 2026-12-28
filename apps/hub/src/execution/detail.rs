@@ -129,20 +129,28 @@ async fn wait(
             .wait_for(|snapshot| snapshot.state.is_terminal())
             .await;
     };
-    let deadline = match expiry {
+    let wait_deadline = deadline;
+    let next_deadline = |now_ms: i64| match expiry {
         Some(expires_at) => {
-            let remaining = expires_at.saturating_sub(state.clock.wall_now_ms()).max(0) as u64;
-            deadline.min(Instant::now() + Duration::from_millis(remaining.min(u64::from(wait_ms))))
+            let remaining = expires_at.saturating_sub(now_ms).max(0) as u64;
+            wait_deadline
+                .min(Instant::now() + Duration::from_millis(remaining.min(u64::from(wait_ms))))
         }
-        None => deadline,
+        None => wait_deadline,
     };
-    let timeout = sleep_until(deadline);
+    let timeout = sleep_until(next_deadline(state.clock.wall_now_ms()));
     tokio::pin!(terminal, timeout);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => break,
-            () = &mut timeout => break,
+            () = &mut timeout => {
+                let now_ms = state.clock.wall_now_ms();
+                if Instant::now() >= wait_deadline || expiry.is_some_and(|exp| now_ms >= exp) {
+                    break;
+                }
+                timeout.as_mut().reset(next_deadline(now_ms));
+            }
             () = &mut terminal => break,
             event = revocations.recv() => {
                 if event.map_or(true, |s| s.affects_identity(principal, credential.id())) {

@@ -30,11 +30,71 @@ fn parse<const KEEP: bool>(bytes: &[u8]) -> Result<Value, ValidationError> {
         .deserialize(&mut decoder)
         .map_err(|_| ValidationError::InvalidJson)?;
     decoder.end().map_err(|_| ValidationError::InvalidJson)?;
+    validate_json_numbers(bytes)?;
     Ok(value)
+}
+
+/// Verify every number token in valid RFC 8259 JSON preserves its exact value
+/// in `serde_json::Value` (`i64`, `u64`, or shortest-roundtrip `f64`).
+pub fn validate_json_numbers(bytes: &[u8]) -> Result<(), ValidationError> {
+    match first_lossy_number_offset(bytes) {
+        None => Ok(()),
+        Some(_) => Err(ValidationError::InvalidJson),
+    }
+}
+
+/// Find the RFC 6901 JSON Pointer of the first lossy number in valid RFC 8259
+/// JSON, truncating overly long keys and stopping at `redact_root` if given.
+pub fn find_lossy_json_number_path(
+    bytes: &[u8],
+    max_key_len: usize,
+    redact_root: Option<&str>,
+) -> Option<String> {
+    let offset = first_lossy_number_offset(bytes)?;
+    Some(pointer_at_offset(bytes, offset, max_key_len, redact_root))
+}
+
+/// Verify that a valid RFC 8259 JSON number token preserves its exact value
+/// when represented as `i64`, `u64`, or IEEE 754 `f64` shortest roundtrip.
+pub fn is_exact_json_number(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let is_float = token.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
+    if !is_float {
+        return token == "-0" || token.parse::<u64>().is_ok() || token.parse::<i64>().is_ok();
+    }
+    let Ok(raw_f) = token.parse::<f64>() else {
+        return false;
+    };
+    if !raw_f.is_finite() {
+        return false;
+    }
+    let normalized = if raw_f == 0.0 { 0.0 } else { raw_f };
+    let Some(number) = serde_json::Number::from_f64(normalized) else {
+        return false;
+    };
+    let mut rendered = StackBuf::new();
+    if serde_json::to_writer(&mut rendered, &number).is_err() {
+        return false;
+    }
+    let Ok(rendered) = std::str::from_utf8(rendered.as_bytes()) else {
+        return false;
+    };
+    DecimalRepr::parse(token)
+        .zip(DecimalRepr::parse(rendered))
+        .is_some_and(|(a, b)| a == b)
 }
 
 pub fn deserialize_strict_json<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     deserialize_value(d)
+}
+
+pub fn deserialize_strict_json_with_depth<'de, D: Deserializer<'de>>(
+    d: D,
+    max_depth: usize,
+) -> Result<Value, D::Error> {
+    Json::<true>(max_depth).deserialize(d)
 }
 
 pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
@@ -104,6 +164,7 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        let value = if value == 0.0 { 0.0 } else { value };
         serde_json::Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite number"))
@@ -155,6 +216,244 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
     }
 }
 
+struct StackBuf {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 40],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::io::Write for StackBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let end = self
+            .len
+            .checked_add(data.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        if end > self.buf.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.buf[self.len..end].copy_from_slice(data);
+        self.len = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct DecimalRepr {
+    negative: bool,
+    digits: [u8; 24],
+    len: usize,
+    exp: i64,
+}
+
+impl DecimalRepr {
+    fn parse(token: &str) -> Option<Self> {
+        let (negative, rest) = match token.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, token),
+        };
+        let (mantissa, exp_part) = match rest.find(['e', 'E']) {
+            Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+            None => (rest, None),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((int_part, frac_part)) => (int_part, frac_part),
+            None => (mantissa, ""),
+        };
+        if int_part.is_empty()
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut first_nz: Option<usize> = None;
+        let mut last_nz: usize = 0;
+        for (idx, b) in int_part.bytes().chain(frac_part.bytes()).enumerate() {
+            if b != b'0' {
+                if first_nz.is_none() {
+                    first_nz = Some(idx);
+                }
+                last_nz = idx;
+            }
+        }
+        let Some(first_nz) = first_nz else {
+            return Some(Self {
+                negative: false,
+                digits: [0; 24],
+                len: 0,
+                exp: 0,
+            });
+        };
+        let raw_exp: i64 = match exp_part {
+            Some(s) => s.parse().ok()?,
+            None => 0,
+        };
+        let sig_len = last_nz - first_nz + 1;
+        if sig_len > 24 {
+            return None;
+        }
+        let mut digits = [0u8; 24];
+        for (dst, b) in digits[..sig_len]
+            .iter_mut()
+            .zip(int_part.bytes().chain(frac_part.bytes()).skip(first_nz))
+        {
+            *dst = b;
+        }
+        let total_len = int_part.len() + frac_part.len();
+        let trailing_zeros = (total_len - 1) - last_nz;
+        let exp = raw_exp
+            .checked_sub(i64::try_from(frac_part.len()).ok()?)?
+            .checked_add(i64::try_from(trailing_zeros).ok()?)?;
+        Some(Self {
+            negative,
+            digits,
+            len: sig_len,
+            exp,
+        })
+    }
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.saturating_add(2),
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn first_lossy_number_offset(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = skip_json_string(bytes, i),
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let Ok(token) = std::str::from_utf8(&bytes[start..i]) else {
+                    return Some(start);
+                };
+                if !is_exact_json_number(token) {
+                    return Some(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn pointer_at_offset(
+    bytes: &[u8],
+    target: usize,
+    max_key_len: usize,
+    redact_root: Option<&str>,
+) -> String {
+    enum Frame {
+        Object {
+            key: Option<String>,
+            expect_key: bool,
+        },
+        Array {
+            index: usize,
+        },
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    while i < target && i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                stack.push(Frame::Object {
+                    key: None,
+                    expect_key: true,
+                });
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Frame::Array { index: 0 });
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b':' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                i += 1;
+            }
+            b',' => {
+                match stack.last_mut() {
+                    Some(Frame::Object { key, expect_key }) => {
+                        *key = None;
+                        *expect_key = true;
+                    }
+                    Some(Frame::Array { index }) => *index += 1,
+                    None => {}
+                }
+                i += 1;
+            }
+            b'"' => {
+                let end = skip_json_string(bytes, i);
+                if let Some(Frame::Object {
+                    key,
+                    expect_key: true,
+                }) = stack.last_mut()
+                {
+                    *key = serde_json::from_slice::<String>(&bytes[i..end]).ok();
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut path = String::new();
+    for frame in &stack {
+        match frame {
+            Frame::Array { index } => {
+                path.push('/');
+                path.push_str(&index.to_string());
+            }
+            Frame::Object { key: Some(key), .. } if key.len() <= max_key_len => {
+                path.push('/');
+                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+            }
+            Frame::Object { .. } => break,
+        }
+        if redact_root.is_some_and(|root| path == root) {
+            break;
+        }
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +493,62 @@ mod tests {
                 {"x":null}, {"x":"\0"}, true, -1.5, u64::MAX
             ]))
         );
+    }
+
+    #[test]
+    fn rejects_lossy_json_numbers_normalizes_negative_zero_and_locates_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for exact in [
+            "0",
+            "-0",
+            "0.0",
+            "-0.0",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "9007199254740993",
+            "9007199254740992.0",
+            "0.1",
+            "1.50e2",
+            "1e-323",
+            "0.12345678901234568",
+            "1.7976931348623157e308",
+        ] {
+            assert!(
+                parse_strict_json(exact.as_bytes()).is_ok(),
+                "expected exact: {exact}"
+            );
+            assert!(validate_strict_json(exact.as_bytes()).is_ok());
+        }
+        for lossy in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+            "99999999999999999999999999999999999999",
+            "9007199254740993.0",
+            "0.12345678901234567890123",
+            "1e-324",
+            "1e-500",
+            "-1e-500",
+            "18446744073709551617e0",
+        ] {
+            assert!(
+                parse_strict_json(lossy.as_bytes()).is_err(),
+                "expected lossy rejection: {lossy}"
+            );
+            assert!(validate_strict_json(lossy.as_bytes()).is_err());
+        }
+        let neg_zero = parse_strict_json(b"{\"z\":-0.0}")?;
+        assert_eq!(crate::canonical_json_bytes(&neg_zero)?, b"{\"z\":0.0}");
+        let raw = br#"{"arguments":{"a/b~c":[1,18446744073709551617]}}"#;
+        assert_eq!(
+            find_lossy_json_number_path(raw, 128, Some("/secret")).as_deref(),
+            Some("/arguments/a~1b~0c/1")
+        );
+        let secret = br#"{"secret":{"entries":{"MY_KEY":1e-500}}}"#;
+        assert_eq!(
+            find_lossy_json_number_path(secret, 128, Some("/secret")).as_deref(),
+            Some("/secret")
+        );
+        Ok(())
     }
 }
