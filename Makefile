@@ -1,39 +1,67 @@
+include scripts/ci/plan.mk
 include .devkit/runtime/devkit.mk
 
-.PHONY: gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_no_internal_leaks gate_sqlite_hygiene gate_openapi_drift report_loc_stats
-.PHONY: e2e_cli_hub
+# Run the local test images on the Docker host's architecture, as DevKit does.
+unexport DOCKER_DEFAULT_PLATFORM
+
+cargo_gates := gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift
+gates := gate_no_internal_leaks $(cargo_gates) gate_unsafe_and_clippy
+end_to_end := e2e_cli_hub test_ssh_e2e
+.PHONY: $(gates) report_loc_stats $(end_to_end) ci-checks ci-applications test-recovery rerun
+
+# Each group runs in one Make process so shared prerequisites run only once.
+ci-checks: gate_no_internal_leaks ci-plan check $(addprefix test/packages/,$(devkit_packages))
+	@$(devkit_task) snapshot
+
+ci-applications: ci-plan $(call devkit_app_leaves,test,$(devkit_apps)) $(end_to_end) build
 
 ifeq ($(strip $(value app)$(value package)),)
-check: gate_no_internal_leaks gate_crate_dag gate_banned_crates gate_unsafe_and_clippy gate_sqlite_hygiene gate_openapi_drift report_loc_stats
-test: e2e_cli_hub
+check: $(gates) report_loc_stats
+test: $(end_to_end)
 
 SSH_TEST_RECIPE := tests/ssh-image/Dockerfile
 SSH_TEST_IMAGE := efferian-ssh-test:$(shell sha256sum $(SSH_TEST_RECIPE) | cut -d ' ' -f 1)
-.PHONY: setup_ssh_e2e doctor_ssh_e2e test_ssh_e2e
+SSH_TEST_SETUP_HINT := OpenSSH test image is missing. Run make setup with network access.
+.PHONY: setup_ssh_e2e doctor_ssh_e2e
 setup: setup_ssh_e2e
 doctor: doctor_ssh_e2e
-test: test_ssh_e2e
 
 setup_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || docker build --tag $(SSH_TEST_IMAGE) -f $(SSH_TEST_RECIPE) tests/ssh-image
 
 doctor_ssh_e2e:
-	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo 'OpenSSH test image is missing. Run make setup with network access.' >&2; exit 1; }
+	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }
 
 test_ssh_e2e: test-node build-cli build-hub build-node doctor_ssh_e2e
-	@binary=$$(cat target/debug/.ssh_e2e_bin) && test -x "target/debug/$$binary" && \
-	docker run --rm --network none --mount "type=bind,source=$(CURDIR),target=/workspace,readonly" \
-		-e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian \
-		-e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub \
-		-e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node \
-		$(SSH_TEST_IMAGE) "/workspace/target/debug/$$binary" --ignored
+	@bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)
+
+test-recovery: ci-plan test-hub doctor_ssh_e2e
+	@bash scripts/ci/isolated.sh hub_cli $(SSH_TEST_IMAGE)
 endif
 
+# Keep DevKit's admission, manifest check and native test command intact.
+# Bind the Cargo executables reported by that command to this invocation.
+$(call devkit_targets,test): private devkit_loader := scripts/ci/test-component.sh
+# These tests drive required checks. Discovery alone cannot detect a missing driver.
+test/packages/efferian-authz: private export EFFERIAN_REQUIRED_TESTS := $(cargo_gates)
+test/packages/efferian-platform: private export EFFERIAN_REQUIRED_TESTS := \
+	all_members_enforce_the_production_lints platform_has_at_most_ten_unsafe_blocks_across_all_sources \
+	clippy_checks_the_opt_in_library_features production_platform_builds_with_and_without_process_support \
+	default_test_target_runs_the_process_group_suite
+test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := openapi_contracts_pass_with_the_feature_enabled
+
+test_run := $(shell cat /proc/sys/kernel/random/uuid)
+test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN := $(test_run)
+
 e2e_cli_hub: build-hub build-cli build-node
-	+@$(MAKE) exec toolchain=rust command='sh scripts/e2e_cli_hub.sh'
+	@exec sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- sh scripts/e2e_cli_hub.sh
+
+rerun: private export TEST_CASE := $(value case)
+rerun:
+	@bash scripts/ci/rerun.sh
 
 # Workspace gates run in the same offline Cargo container and reuse its target.
-gate_crate_dag gate_banned_crates gate_sqlite_hygiene gate_openapi_drift: test/packages/efferian-authz
+$(cargo_gates): test/packages/efferian-authz
 
 gate_unsafe_and_clippy: $(call devkit_targets,check) test/packages/efferian-platform
 

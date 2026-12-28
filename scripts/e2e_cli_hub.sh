@@ -2,10 +2,17 @@
 set -eu
 umask 077
 
-work=$(mktemp -d)
 hub=./target/debug/efferian-hub
 node=./target/debug/efferian-node
 cli=./target/debug/efferian
+for binary in "$hub" "$node" "$cli"; do
+    if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+        printf 'Missing executable %s. Run make e2e_cli_hub\n' "$binary" >&2
+        exit 127
+    fi
+done
+
+work=$(mktemp -d)
 hub_pid=
 node_pid=
 second_pid=

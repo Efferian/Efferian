@@ -25,24 +25,6 @@ use tokio::time::timeout;
 
 use support::{Fixture, Hub, Mode, Pins, TlsProxy, enroll, enrolled, start_node, stop, wait_for};
 
-#[test]
-fn record_ssh_e2e_binary_path() {
-    let executable = std::env::current_exe().unwrap();
-    let debug = executable.parent().unwrap().parent().unwrap();
-    let marker = debug.join(".ssh_e2e_bin");
-    let temp = marker.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(
-        &temp,
-        executable
-            .strip_prefix(debug)
-            .unwrap()
-            .as_os_str()
-            .as_encoded_bytes(),
-    )
-    .unwrap();
-    fs::rename(temp, marker).unwrap();
-}
-
 #[tokio::test]
 #[ignore = "requires both production binaries in the offline test container"]
 async fn tls_enrollment_and_bridge_check_the_history_before_mutation() {
