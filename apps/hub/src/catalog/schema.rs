@@ -105,7 +105,7 @@ pub(crate) struct RevisionCompileRequest {
 enum CompileJob {
     CheckCandidate {
         candidate: Box<ToolCandidate>,
-        reply: oneshot::Sender<ApiResult<Box<ToolCandidate>>>,
+        reply: oneshot::Sender<ApiResult<(Box<ToolCandidate>, Validator)>>,
     },
     CompileRevision {
         request: Box<RevisionCompileRequest>,
@@ -122,11 +122,13 @@ struct CompilerHandle {
 type CompileHook = Arc<dyn Fn() + Send + Sync>;
 
 /// LRU cache for compiled Draft 2020-12 tool input schemas backed by one
-/// dedicated compiler thread (`efferian-schema`). Warm hits stay fully parallel
-/// without touching the compiler queue; cold compilations and candidate example
-/// checks serialize on a single OS thread so `jsonschema` allocations and LRU
-/// evictions stay in one allocator arena and never park Tokio `spawn_blocking`
-/// threads used by Control/Auth lanes.
+/// dedicated compiler thread (`efferian-schema`). Warm hits and candidate
+/// example validation run concurrently without touching the compiler queue;
+/// cold compilations and LRU evictions serialize on a single OS thread so they
+/// never park Tokio `spawn_blocking` threads used by Control/Auth lanes.
+/// Compiled `regex::Regex` validators keep lazy per-thread `Pool<Cache>`
+/// buffers across concurrent `AppState::run_cpu` workers, accounted for in
+/// `estimate_input_schema_cache_bytes`.
 pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
@@ -238,20 +240,25 @@ impl SchemaCache {
         validate(validator, arguments, "/arguments")
     }
 
-    /// Validates a candidate's source invariants and checks its example against
-    /// the compiled Draft 2020-12 schema on the dedicated compiler thread
-    /// without cloning the schema/example payloads or parking `spawn_blocking`.
+    pub(super) fn validate_example(validator: &Validator, example: &Value) -> ApiResult<()> {
+        validate(validator, example, "/candidate/example")
+    }
+
+    /// Validates a candidate's source invariants and compiles its Draft 2020-12
+    /// schema on the dedicated compiler thread without running example
+    /// validation on the single compiler thread (avoiding HOL-blocking other
+    /// `/plan`, `/put`, and cold `/test` compilations).
     pub(super) async fn check_candidate(
         &self,
         candidate: ToolCandidate,
-    ) -> ApiResult<ToolCandidate> {
+    ) -> ApiResult<(ToolCandidate, Validator)> {
         let (reply, rx) = oneshot::channel();
         self.enqueue(CompileJob::CheckCandidate {
             candidate: Box::new(candidate),
             reply,
         })?;
-        let candidate = rx.await.map_err(|_| ApiError::internal())??;
-        Ok(*candidate)
+        let (candidate, validator) = rx.await.map_err(|_| ApiError::internal())??;
+        Ok((*candidate, validator))
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler
@@ -338,7 +345,9 @@ fn run_compiler(
     }
 }
 
-fn run_check_candidate(mut candidate: Box<ToolCandidate>) -> ApiResult<Box<ToolCandidate>> {
+fn run_check_candidate(
+    candidate: Box<ToolCandidate>,
+) -> ApiResult<(Box<ToolCandidate>, Validator)> {
     let has_account = candidate.definition.spec.account_id().is_some();
     candidate
         .definition
@@ -350,15 +359,7 @@ fn run_check_candidate(mut candidate: Box<ToolCandidate>) -> ApiResult<Box<ToolC
         .as_ref()
         .ok_or_else(ApiError::internal)?;
     let validator = compile(schema)?;
-    let example = Value::Object(std::mem::take(&mut candidate.example));
-    let validation = validate(&validator, &example, "/candidate/example");
-    drop(validator);
-    validation?;
-    let Value::Object(example_map) = example else {
-        return Err(ApiError::internal());
-    };
-    candidate.example = example_map;
-    Ok(candidate)
+    Ok((candidate, validator))
 }
 
 struct RevisionCompileTarget {

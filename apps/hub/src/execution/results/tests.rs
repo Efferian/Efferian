@@ -61,8 +61,8 @@ fn frame(
     }
 }
 
-#[tokio::test]
-async fn json_requires_one_complete_value_before_sealing() -> TestResult {
+#[test]
+fn json_requires_one_complete_value_before_sealing() -> TestResult {
     let output = command(IoMode::Json, 16);
     for bytes in [
         &b""[..],
@@ -74,13 +74,13 @@ async fn json_requires_one_complete_value_before_sealing() -> TestResult {
     ] {
         let receipt = frame(&success(), Some(bytes), None)?;
         assert!(matches!(
-            prepare_result(receipt, Some(output)).await,
+            prepare_result_sync(receipt, Some(output)),
             Err(InvalidPayload)
         ));
     }
     let diagnostic = frame(&success(), Some(b"0"), Some(b"12345"))?;
     assert!(matches!(
-        prepare_result(diagnostic, Some(output)).await,
+        prepare_result_sync(diagnostic, Some(output)),
         Err(InvalidPayload)
     ));
     for (bytes, value) in [
@@ -92,9 +92,7 @@ async fn json_requires_one_complete_value_before_sealing() -> TestResult {
         (b"true        ", json!(true)),
     ] {
         let receipt = frame(&success(), Some(bytes), Some(b"warn"))?;
-        let body = prepare_result(receipt, Some(output))
-            .await?
-            .ok_or("missing value")?;
+        let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing value")?;
         let decoded = decode(&body, output, ExecutionState::Succeeded)?;
         assert_eq!(
             decoded,
@@ -107,8 +105,8 @@ async fn json_requires_one_complete_value_before_sealing() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn failed_json_retains_only_diagnostics_and_lost_json_retains_no_bytes() -> TestResult {
+#[test]
+fn failed_json_retains_only_diagnostics_and_lost_json_retains_no_bytes() -> TestResult {
     let output = command(IoMode::Json, 32);
     let mut error = success();
     error.state = TerminalExecutionState::Failed;
@@ -116,14 +114,12 @@ async fn failed_json_retains_only_diagnostics_and_lost_json_retains_no_bytes() -
     for bytes in [&b"null"[..], b"partial", b""] {
         let receipt = frame(&error, Some(bytes), Some(b"stderr"))?;
         assert!(matches!(
-            prepare_result(receipt, Some(output)).await,
+            prepare_result_sync(receipt, Some(output)),
             Err(InvalidPayload)
         ));
     }
     let receipt = frame(&error, None, Some(b"stderr"))?;
-    let body = prepare_result(receipt, Some(output))
-        .await?
-        .ok_or("missing stderr")?;
+    let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing stderr")?;
     let decoded = decode(&body, output, ExecutionState::Failed)?;
     let wire = serde_json::to_value(decoded)?;
     assert_eq!(
@@ -136,14 +132,14 @@ async fn failed_json_retains_only_diagnostics_and_lost_json_retains_no_bytes() -
     lost.truncated = true;
     lost.loss_reason = Some(OutputLossReason::RamCap);
     let receipt = frame(&lost, None, None)?;
-    assert!(prepare_result(receipt, Some(output)).await?.is_none());
+    assert!(prepare_result_sync(receipt, Some(output))?.is_none());
     lost.exit_code = Some(3);
     assert!(frame(&lost, None, None).is_err());
     Ok(())
 }
 
-#[tokio::test]
-async fn revision_constrains_status_codes_streams_and_loss_reasons() -> TestResult {
+#[test]
+fn revision_constrains_status_codes_streams_and_loss_reasons() -> TestResult {
     let output = OutputSpec {
         format: Format::Http,
         budget: OutputBudget {
@@ -167,27 +163,25 @@ async fn revision_constrains_status_codes_streams_and_loss_reasons() -> TestResu
         result.truncated = true;
         result.body_truncation_reason = Some(BodyTruncationReason::BodyReadFailed);
         let receipt = frame(&result, Some(b"123"), None)?;
-        let body = prepare_result(receipt, Some(output))
-            .await?
-            .ok_or("missing HTTP body")?;
+        let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing HTTP body")?;
         assert_eq!(
             decode(&body, output, result.state.into())?,
             StoredResult::Http { body: "123".into() }
         );
         let receipt = frame(&result, Some(b"123"), None)?;
         assert!(matches!(
-            prepare_result(receipt, Some(command(IoMode::Text, 8))).await,
+            prepare_result_sync(receipt, Some(command(IoMode::Text, 8))),
             Err(InvalidPayload)
         ));
 
         result.body_truncation_reason = Some(BodyTruncationReason::BodyLimit);
         let receipt = frame(&result, Some(b"123"), None)?;
         assert!(matches!(
-            prepare_result(receipt, Some(output)).await,
+            prepare_result_sync(receipt, Some(output)),
             Err(InvalidPayload)
         ));
         let receipt = frame(&result, Some(b"1234"), None)?;
-        assert!(prepare_result(receipt, Some(output)).await?.is_some());
+        assert!(prepare_result_sync(receipt, Some(output))?.is_some());
         result.state = if succeeded {
             TerminalExecutionState::Failed
         } else {
@@ -198,19 +192,17 @@ async fn revision_constrains_status_codes_streams_and_loss_reasons() -> TestResu
     }
     let receipt = frame(&success(), None, None)?;
     assert!(matches!(
-        prepare_result(receipt, Some(output)).await,
+        prepare_result_sync(receipt, Some(output)),
         Err(InvalidPayload)
     ));
     Ok(())
 }
 
-#[tokio::test]
-async fn text_counts_raw_bytes_and_decodes_streams_separately() -> TestResult {
+#[test]
+fn text_counts_raw_bytes_and_decodes_streams_separately() -> TestResult {
     let output = command(IoMode::Text, 6);
     let receipt = frame(&success(), Some(&[0xf0]), Some(&[0x9f, 0x88, 0x80]))?;
-    let body = prepare_result(receipt, Some(output))
-        .await?
-        .ok_or("missing text")?;
+    let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing text")?;
     assert_eq!(
         decode(&body, output, ExecutionState::Succeeded)?,
         StoredResult::TextStreams {
@@ -220,7 +212,7 @@ async fn text_counts_raw_bytes_and_decodes_streams_separately() -> TestResult {
     );
     let receipt = frame(&success(), Some(&[0xf0]), Some(&[0x9f, 0x88, 0x80]))?;
     assert!(matches!(
-        prepare_result(receipt, Some(command(IoMode::Text, 5))).await,
+        prepare_result_sync(receipt, Some(command(IoMode::Text, 5))),
         Err(InvalidPayload)
     ));
     Ok(())
@@ -261,8 +253,8 @@ fn binary_result_requires_exact_discriminators_lengths_and_no_surplus_bytes() ->
     Ok(())
 }
 
-#[tokio::test]
-async fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> TestResult {
+#[test]
+fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> TestResult {
     use crate::vault::VaultKeys;
     use efferian_protocol::HubId;
 
@@ -270,9 +262,7 @@ async fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> Te
     let bytes = vec![0; MAX_OUTPUT_BYTES as usize / 2];
     let metadata = success();
     let receipt = frame(&metadata, Some(&bytes), Some(&bytes))?;
-    let body = prepare_result(receipt, Some(output))
-        .await?
-        .ok_or("missing output")?;
+    let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing output")?;
     assert_eq!(body.len(), MAX_OUTPUT_BYTES as usize + 11);
     let vault = Arc::new(VaultKeys::derive(Zeroizing::new([2; 32]))?.bind_hub(HubId::new()));
     let aad = ExecutionAad {
@@ -281,7 +271,7 @@ async fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> Te
     };
     let sealed = vault.seal_execution(&aad, &body)?;
     let opened = vault.open_execution(&aad, &sealed)?;
-    let result = decode_result_bytes(&opened, output, ExecutionState::Succeeded)?;
+    let result = decode(&opened, output, ExecutionState::Succeeded)?;
     let work = ReceiptWrite {
         execution_id: metadata.execution_id,
         node_id: NodeId::new(),
@@ -299,14 +289,82 @@ async fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> Te
 }
 
 #[tokio::test]
-async fn empty_text_and_http_body_are_valid_but_a_successful_json_value_is_required() -> TestResult
-{
+async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
+    use crate::vault::VaultKeys;
+    use efferian_protocol::HubId;
+
+    let vault = Arc::new(VaultKeys::derive(Zeroizing::new([3; 32]))?.bind_hub(HubId::new()));
+    let cpu_offload = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&cpu_offload).acquire_owned().await?;
+
+    // Below `OFFLOAD_BYTES` (16 KiB) seals inline even when `cpu_offload` is saturated.
+    let small_out = command(IoMode::Text, 256);
+    let small_meta = success();
+    let small_aad = ExecutionAad {
+        execution_id: small_meta.execution_id,
+        caller_principal_id: small_meta.request_key.caller_principal_id,
+    };
+    let small_sealed = prepare_and_seal_result(
+        frame(&small_meta, Some(b"ok"), None)?,
+        Some(small_out),
+        &vault,
+        small_aad,
+        &cpu_offload,
+    )
+    .await?
+    .ok_or("missing small sealed result")?;
+    let small_opened = vault.open_execution(&small_aad, &small_sealed)?;
+    assert_eq!(
+        decode(&small_opened, small_out, ExecutionState::Succeeded)?,
+        StoredResult::TextStreams {
+            stdout: "ok".into(),
+            stderr: String::new(),
+        }
+    );
+
+    // At or above `OFFLOAD_BYTES` (16 KiB encoded) waits for `cpu_offload`.
+    let big_bytes = vec![b'a'; 16 * 1024];
+    let big_out = command(IoMode::Text, 64 * 1024);
+    let big_meta = success();
+    let big_aad = ExecutionAad {
+        execution_id: big_meta.execution_id,
+        caller_principal_id: big_meta.request_key.caller_principal_id,
+    };
+    let big_receipt = frame(&big_meta, Some(&big_bytes), None)?;
+    let vault_task = Arc::clone(&vault);
+    let sem_task = Arc::clone(&cpu_offload);
+    let mut task = tokio::spawn(async move {
+        prepare_and_seal_result(big_receipt, Some(big_out), &vault_task, big_aad, &sem_task).await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut task)
+            .await
+            .is_err(),
+        "large prepare_and_seal_result must wait on cpu_offload"
+    );
+    drop(held);
+    let big_sealed = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+        .await???
+        .ok_or("missing large sealed result")?;
+    let big_opened = vault.open_execution(&big_aad, &big_sealed)?;
+    assert_eq!(
+        decode(&big_opened, big_out, ExecutionState::Succeeded)?,
+        StoredResult::TextStreams {
+            stdout: "a".repeat(16 * 1024),
+            stderr: String::new(),
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_text_and_http_body_are_valid_but_a_successful_json_value_is_required() -> TestResult {
     let output = command(IoMode::Text, 0);
     let receipt = frame(&success(), None, None)?;
-    assert!(prepare_result(receipt, Some(output)).await?.is_none());
+    assert!(prepare_result_sync(receipt, Some(output))?.is_none());
     let receipt = frame(&success(), None, None)?;
     assert!(matches!(
-        prepare_result(receipt, Some(command(IoMode::Json, 1))).await,
+        prepare_result_sync(receipt, Some(command(IoMode::Json, 1))),
         Err(InvalidPayload)
     ));
     let output = OutputSpec {
@@ -317,17 +375,17 @@ async fn empty_text_and_http_body_are_valid_but_a_successful_json_value_is_requi
     result.exit_code = None;
     result.http_status = Some(204);
     let receipt = frame(&result, None, None)?;
-    assert!(prepare_result(receipt, Some(output)).await?.is_none());
+    assert!(prepare_result_sync(receipt, Some(output))?.is_none());
     result.stdout_truncated = true;
     result.truncated = true;
     result.body_truncation_reason = Some(BodyTruncationReason::BodyLimit);
     let receipt = frame(&result, None, None)?;
-    assert!(prepare_result(receipt, Some(output)).await?.is_none());
+    assert!(prepare_result_sync(receipt, Some(output))?.is_none());
     Ok(())
 }
 
-#[tokio::test]
-async fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestResult {
+#[test]
+fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestResult {
     use TerminalExecutionState::{Cancelled, Failed, TimedOut, Unknown};
     let json = command(IoMode::Json, 8);
     let http = OutputSpec {
@@ -438,17 +496,13 @@ async fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestR
         for (output, expected) in [(json, process), (http, web)] {
             let receipt = frame(&metadata, None, None)?;
             assert_eq!(
-                prepare_result(receipt, Some(output)).await.is_ok(),
+                prepare_result_sync(receipt, Some(output)).is_ok(),
                 expected,
                 "{state:?} {code:?}"
             );
         }
         // Already settled executions use only global wire checks.
-        assert!(
-            prepare_result(frame(&metadata, None, None)?, None)
-                .await?
-                .is_none()
-        );
+        assert!(prepare_result_sync(frame(&metadata, None, None)?, None)?.is_none());
     }
     Ok(())
 }

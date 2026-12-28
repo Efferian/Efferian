@@ -472,3 +472,108 @@ async fn wait_clamps_far_future_token_expiry_without_overflow() -> TestResult {
     f.hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
+    let f = Fixture::start(4, 4).await?;
+    let account = f.request.account.ok_or("missing account")?;
+    let node_id = f.request.node_id;
+    let arguments = json!({"sku": "A1"});
+    let (status, tool) = f
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/tools/big-out",
+            Some(json!({
+                "candidate":{
+                    "definition":{
+                        "description":"Large text output",
+                        "input_schema":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
+                        "spec":{
+                            "kind":"command","io":"text","program":"/bin/cat","cwd":"/work","args":[],
+                            "env":{"TOKEN":{"kind":"secret","key":"token"}},
+                            "account_id":account.account_id,
+                            "target_selector":{"kind":"fixed","node_ids":[node_id]},
+                            "runtime_ms":30000,"max_output_bytes":65536
+                        }
+                    },
+                    "account":account,
+                    "example":arguments
+                },
+                "expected":{"kind":"absent"},
+                "pins":{"node_ids":[node_id],"account":account}
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{tool}");
+    let tool: efferian_protocol::ToolPutResponse = serde_json::from_value(tool)?;
+    let big_req = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest,
+        ..f.request.clone()
+    };
+    let (status, accepted) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/big-out/test",
+            Some(serde_json::to_value(&big_req)?),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id: ExecutionId = serde_json::from_value(accepted["execution_id"].clone())?;
+
+    let big_stdout = vec![b'z'; 20 * 1024];
+    let receipt_meta = ExecuteResPayload {
+        execution_id: id,
+        request_key: big_req.request_key(),
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        stdout_b64: None,
+        stderr_b64: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: big_req.request_id.timestamp_ms(),
+    };
+    let raw_frame = encode_execute_res_frame(1, &receipt_meta, Some(&big_stdout), None)?;
+    let BridgeMessage::ExecuteRes(receipt) =
+        decode_bridge_frame(&raw_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    f.finish(receipt).await?;
+
+    // Saturate all `MAX_APP_CPU_OFFLOAD` permits and verify a sensitive read
+    // of the >= 16 KiB sealed blob waits on the bulkhead rather than bypassing it.
+    let held = f
+        .hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let body = {
+        let read_fut = f.lookup(id, "?sensitive=true");
+        tokio::pin!(read_fut);
+        assert!(
+            timeout(Duration::from_millis(30), &mut read_fut)
+                .await
+                .is_err(),
+            "sensitive read >= 16 KiB must wait on AppState::cpu_offload"
+        );
+        drop(held);
+        timeout(SHORT, read_fut).await??
+    };
+    assert_eq!(body["access"], "available");
+    assert_eq!(body["payload"]["stdout"], "z".repeat(20 * 1024));
+    f.hub.shutdown().await;
+    Ok(())
+}

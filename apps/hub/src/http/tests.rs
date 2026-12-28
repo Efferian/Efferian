@@ -1321,16 +1321,16 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
         let all_in = Arc::new(Notify::new());
         let release = Arc::new((Mutex::new(false), Condvar::new()));
 
-        // Fire 64 concurrent app-lane CPU jobs (4x the 16-permit bulkhead and
-        // equal to `HUB_MAX_BLOCKING_THREADS`) and hold the active slots open.
-        let mut tasks = Vec::new();
-        for _ in 0..crate::cli::HUB_MAX_BLOCKING_THREADS {
+        // Phase 1: occupy all `MAX_APP_CPU_OFFLOAD` (16) active blocking slots
+        // and hold them open behind a condvar.
+        let mut active = Vec::new();
+        for _ in 0..super::MAX_APP_CPU_OFFLOAD {
             let state = state.clone();
             let entered = Arc::clone(&entered);
             let all_in = Arc::clone(&all_in);
             let release = Arc::clone(&release);
-            tasks.push(tokio::spawn(async move {
-                state
+            active.push(tokio::spawn(async move {
+                let _ = state
                     .run_cpu(move || {
                         if entered.fetch_add(1, Ordering::SeqCst) + 1 == super::MAX_APP_CPU_OFFLOAD
                         {
@@ -1346,20 +1346,33 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
                             .unwrap(),
                         );
                     })
-                    .await
-                    .unwrap();
+                    .await;
             }));
         }
         tokio::time::timeout(Duration::from_secs(5), all_in.notified())
             .await
             .unwrap();
-        // Cancel 16 queued callers to verify disconnected waiters never spill
-        // extra detached blocking jobs into Tokio's blocking pool.
-        let mut cancelled = Vec::new();
+        assert_eq!(state.cpu_offload.available_permits(), 0);
+        assert_eq!(entered.load(Ordering::SeqCst), super::MAX_APP_CPU_OFFLOAD);
+
+        // Phase 2: enqueue 48 additional waiting callers (total 64 = pool cap),
+        // then deterministically abort BOTH the 16 active mid-flight callers
+        // AND 16 queued callers. Because `OwnedSemaphorePermit` lives inside
+        // the `spawn_blocking` closure, cancelling the 16 active async tasks
+        // must NOT release permits early or let any new task enter until the
+        // blocking closures actually unwind.
+        let queued_started = Arc::new(AtomicUsize::new(0));
+        let all_queued = Arc::new(Notify::new());
+        let mut queued_to_cancel = Vec::new();
         for _ in 0..16 {
             let state = state.clone();
             let entered = Arc::clone(&entered);
-            cancelled.push(tokio::spawn(async move {
+            let queued_started = Arc::clone(&queued_started);
+            let all_queued = Arc::clone(&all_queued);
+            queued_to_cancel.push(tokio::spawn(async move {
+                if queued_started.fetch_add(1, Ordering::SeqCst) + 1 == 16 {
+                    all_queued.notify_one();
+                }
                 let _ = state
                     .run_cpu(move || {
                         entered.fetch_add(1, Ordering::SeqCst);
@@ -1367,14 +1380,38 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
                     .await;
             }));
         }
-        tokio::task::yield_now().await;
-        for task in cancelled {
-            task.abort();
+        tokio::time::timeout(Duration::from_secs(5), all_queued.notified())
+            .await
+            .unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..super::MAX_APP_CPU_OFFLOAD {
+            let state = state.clone();
+            let entered = Arc::clone(&entered);
+            waiters.push(tokio::spawn(async move {
+                state
+                    .run_cpu(move || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+            }));
         }
+        for task in active {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        for task in queued_to_cancel {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        // Give the scheduler a window to prove none of the 16 waiting tasks
+        // can sneak past the still-blocked 16 permits after active cancellation.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(state.cpu_offload.available_permits(), 0);
         assert_eq!(entered.load(Ordering::SeqCst), super::MAX_APP_CPU_OFFLOAD);
 
         // Control and Auth ReadPool snapshots must execute immediately without
-        // waiting on any of the 64 app-lane tasks.
+        // waiting on any of the active or queued app-lane tasks.
         tokio::time::timeout(
             Duration::from_secs(1),
             state.storage.read_control_snapshot(|conn| {
@@ -1398,9 +1435,32 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
 
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
-        for task in tasks {
-            task.await.unwrap();
+        for task in waiters {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
         }
+        // Deterministically wait for every detached active blocking closure to
+        // unwind and return its `OwnedSemaphorePermit` (zero permit leaks).
+        let all_permits = tokio::time::timeout(
+            Duration::from_secs(5),
+            state
+                .cpu_offload
+                .acquire_many(super::MAX_APP_CPU_OFFLOAD as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(all_permits);
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            super::MAX_APP_CPU_OFFLOAD * 2
+        );
+        assert_eq!(
+            state.cpu_offload.available_permits(),
+            super::MAX_APP_CPU_OFFLOAD
+        );
         fixture.finish().await;
     });
 }

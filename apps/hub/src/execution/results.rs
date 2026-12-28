@@ -265,14 +265,6 @@ async fn prepare_and_seal_result(
     }
 }
 
-#[cfg(test)]
-async fn prepare_result(
-    receipt: Receipt,
-    output: Option<OutputSpec>,
-) -> Result<Option<Zeroizing<Vec<u8>>>, NodeReceiptError> {
-    prepare_result_sync(receipt, output)
-}
-
 // A Node can supply diagnostics but only codes tied to the observed outcome
 // belong in the public summary. Wire validation has already checked loss flags.
 fn valid_outcome(output: OutputSpec, result: &ExecuteResPayload, stdout_len: usize) -> bool {
@@ -393,15 +385,7 @@ fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zero
     bytes
 }
 
-pub(super) fn decode_result_bytes(
-    bytes: &[u8],
-    output: OutputSpec,
-    state: ExecutionState,
-) -> Result<StoredResult, NodeReceiptError> {
-    decode(bytes, output, state)
-}
-
-fn decode(
+pub(super) fn decode(
     bytes: &[u8],
     output: OutputSpec,
     state: ExecutionState,

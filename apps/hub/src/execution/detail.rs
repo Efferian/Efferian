@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use super::results::{OutputSpec, decode_result_bytes};
+use super::results::{OutputSpec, decode as decode_result};
 use crate::{
     config::Config,
     http::{ApiError, ApiResult, AppState, SlotMap, refresh_admin},
@@ -259,14 +259,13 @@ async fn read(
         let state_flag = detail.state;
         let payload = if sealed.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
             let plaintext = state.vault.open_execution(&aad, &sealed)?;
-            decode_result_bytes(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?
+            decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?
         } else {
             let vault = Arc::clone(&state.vault);
             state
                 .run_cpu(move || {
                     let plaintext = vault.open_execution(&aad, &sealed)?;
-                    decode_result_bytes(&plaintext, output, state_flag)
-                        .map_err(|_| ApiError::internal())
+                    decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())
                 })
                 .await??
         };

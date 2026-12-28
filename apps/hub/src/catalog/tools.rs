@@ -193,13 +193,22 @@ async fn prepare_tool(
         })
         .await?;
 
-    // Compile and check the candidate schema/example on the dedicated compiler
-    // thread without parking Tokio `spawn_blocking` workers.
-    let candidate = state.schemas.check_candidate(candidate).await?;
+    // Compile the candidate schema on the dedicated compiler thread, then run
+    // example validation and candidate preparation inside the bounded CPU
+    // offload bulkhead so slow examples never HOL-block `efferian-schema`.
+    let (mut candidate, validator) = state.schemas.check_candidate(candidate).await?;
 
     let worker_state = state.clone();
     state
         .run_cpu(move || {
+            let example = serde_json::Value::Object(std::mem::take(&mut candidate.example));
+            let validation = super::SchemaCache::validate_example(&validator, &example);
+            drop(validator);
+            validation?;
+            let serde_json::Value::Object(example_map) = example else {
+                return Err(ApiError::internal());
+            };
+            candidate.example = example_map;
             let (tool, selection) = PreparedTool::finish(
                 &worker_state,
                 slug,
