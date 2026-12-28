@@ -19,6 +19,8 @@ use crate::storage::{
     WriteError, WriteTxError,
 };
 
+pub(crate) const HUB_MAX_BLOCKING_THREADS: usize = 64;
+
 #[derive(Parser)]
 #[command(version, about = "Run and administer an Efferian Hub")]
 struct Cli {
@@ -198,7 +200,7 @@ fn run(command: Command) -> CommandResult {
             )?;
             config.validate_listen()?;
             tokio::runtime::Builder::new_multi_thread()
-                .max_blocking_threads(64)
+                .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
                 .enable_all()
                 .build()?
                 .block_on(serve(config))?;

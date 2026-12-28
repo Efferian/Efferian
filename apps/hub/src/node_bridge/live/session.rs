@@ -437,7 +437,12 @@ impl ActiveSession<'_> {
                 Message::Text(text) => {
                     let epoch = self.epoch;
                     if text.len() >= OFFLOAD_DECODE_BYTES {
+                        let Ok(cpu) = Arc::clone(&self.shared.cpu_offload).acquire_owned().await
+                        else {
+                            return CLOSE_INTERNAL;
+                        };
                         tokio::task::spawn_blocking(move || {
+                            let _cpu = cpu;
                             decode(text.as_bytes(), epoch, history_id)
                         })
                         .await
@@ -449,9 +454,16 @@ impl ActiveSession<'_> {
                 Message::Binary(data) => {
                     let epoch = self.epoch;
                     if data.len() >= OFFLOAD_DECODE_BYTES {
-                        tokio::task::spawn_blocking(move || decode(&data, epoch, history_id))
-                            .await
-                            .unwrap_or(Err(CLOSE_INTERNAL))
+                        let Ok(cpu) = Arc::clone(&self.shared.cpu_offload).acquire_owned().await
+                        else {
+                            return CLOSE_INTERNAL;
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let _cpu = cpu;
+                            decode(&data, epoch, history_id)
+                        })
+                        .await
+                        .unwrap_or(Err(CLOSE_INTERNAL))
                     } else {
                         decode(&data, epoch, history_id)
                     }
@@ -526,6 +538,7 @@ impl ActiveSession<'_> {
                     let result = apply_node_result(
                         &self.shared.storage,
                         &self.shared.vault,
+                        &self.shared.cpu_offload,
                         self.node_id,
                         self.epoch,
                         *receipt,

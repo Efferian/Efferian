@@ -6,6 +6,7 @@ use efferian_protocol::{
     parse_strict_json, validate_strict_json,
 };
 use rusqlite::{Row, params};
+use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::{
@@ -15,7 +16,7 @@ use crate::storage::{
 use crate::vault::{ExecutionAad, Vault};
 
 const RESULT_FORMAT: u8 = 2;
-const OFFLOAD_BYTES: usize = 64 * 1024;
+const OFFLOAD_BYTES: usize = crate::vault::CRYPTO_OFFLOAD_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum NodeReceiptError {
@@ -119,6 +120,7 @@ impl Drop for Receipt {
 pub(crate) async fn apply_node_result(
     storage: &StorageHandle,
     vault: &Arc<Vault>,
+    cpu_offload: &Arc<Semaphore>,
     node_id: NodeId,
     frame_epoch: u64,
     payload: ExecuteResPayload,
@@ -159,21 +161,12 @@ pub(crate) async fn apply_node_result(
         .ok_or(NodeReceiptError::NotOwnedOrNotFound)?;
     let summary = receipt.0.summary(None).map_err(|_| InvalidPayload)?;
     let terminal_state = receipt.0.state;
-    let prepared_result = prepare_result(receipt, output).await?;
-    let sealed_result_blob = if let Some(plaintext) = prepared_result {
-        let aad = ExecutionAad {
-            execution_id,
-            caller_principal_id: request_key.caller_principal_id,
-        };
-        Some(
-            vault
-                .seal_execution_async(aad, plaintext)
-                .await
-                .map_err(|_| Unavailable)?,
-        )
-    } else {
-        None
+    let aad = ExecutionAad {
+        execution_id,
+        caller_principal_id: request_key.caller_principal_id,
     };
+    let sealed_result_blob =
+        prepare_and_seal_result(receipt, output, vault, aad, cpu_offload).await?;
     let outcome = storage
         .apply_receipt(ReceiptWrite {
             execution_id,
@@ -200,52 +193,84 @@ pub(crate) async fn apply_node_result(
     }
 }
 
-async fn prepare_result(
+fn prepare_result_sync(
     receipt: Receipt,
     output: Option<OutputSpec>,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, NodeReceiptError> {
+    let payload = &receipt.0;
+    let limit = output.map_or(MAX_OUTPUT_BYTES, |o| o.max_output_bytes);
+    let decoded = payload
+        .decode_and_validate_output(limit)
+        .map_err(|_| InvalidPayload)?;
+    let Some(output) = output else {
+        return Ok(None);
+    };
+    let stdout = &decoded.stdout;
+    let stderr = &decoded.stderr;
+    if !output.fits(stdout, stderr) || !valid_outcome(output, payload, stdout.len()) {
+        return Err(InvalidPayload);
+    }
+    let has_value =
+        output.format == Format::Json && payload.state == TerminalExecutionState::Succeeded;
+    let lost = payload.loss_reason.is_some();
+    drop(receipt);
+    if lost {
+        return Ok(None);
+    }
+    if has_value {
+        validate_strict_json(stdout).map_err(|_| InvalidPayload)?;
+    }
+    if stdout.is_empty() && stderr.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(encode(output.format, has_value, stdout, stderr)))
+}
+
+async fn prepare_and_seal_result(
+    receipt: Receipt,
+    output: Option<OutputSpec>,
+    vault: &Arc<Vault>,
+    aad: ExecutionAad,
+    cpu_offload: &Arc<Semaphore>,
+) -> Result<Option<Vec<u8>>, NodeReceiptError> {
     let encoded_bytes = receipt
         .0
         .stdout_b64
         .as_ref()
         .map_or(0, String::len)
         .saturating_add(receipt.0.stderr_b64.as_ref().map_or(0, String::len));
-    let prepare = move || {
-        let payload = &receipt.0;
-        let limit = output.map_or(MAX_OUTPUT_BYTES, |o| o.max_output_bytes);
-        let decoded = payload
-            .decode_and_validate_output(limit)
-            .map_err(|_| InvalidPayload)?;
-        let Some(output) = output else {
+    let vault = Arc::clone(vault);
+    let work = move || -> Result<Option<Vec<u8>>, NodeReceiptError> {
+        let Some(plaintext) = prepare_result_sync(receipt, output)? else {
             return Ok(None);
         };
-        let stdout = &decoded.stdout;
-        let stderr = &decoded.stderr;
-        if !output.fits(stdout, stderr) || !valid_outcome(output, payload, stdout.len()) {
-            return Err(InvalidPayload);
-        }
-        let has_value =
-            output.format == Format::Json && payload.state == TerminalExecutionState::Succeeded;
-        let lost = payload.loss_reason.is_some();
-        drop(receipt);
-        if lost {
-            return Ok(None);
-        }
-        if has_value {
-            validate_strict_json(stdout).map_err(|_| InvalidPayload)?;
-        }
-        if stdout.is_empty() && stderr.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(encode(output.format, has_value, stdout, stderr)))
+        let sealed = vault
+            .seal_execution(&aad, &plaintext)
+            .map_err(|_| Unavailable)?;
+        Ok(Some(sealed))
     };
     if encoded_bytes >= OFFLOAD_BYTES {
-        tokio::task::spawn_blocking(prepare)
+        let permit = Arc::clone(cpu_offload)
+            .acquire_owned()
             .await
-            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| Unavailable)?
     } else {
-        prepare()
+        work()
     }
+}
+
+#[cfg(test)]
+async fn prepare_result(
+    receipt: Receipt,
+    output: Option<OutputSpec>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, NodeReceiptError> {
+    prepare_result_sync(receipt, output)
 }
 
 // A Node can supply diagnostics but only codes tied to the observed outcome
@@ -368,17 +393,12 @@ fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zero
     bytes
 }
 
-pub(super) async fn decode_result(
-    bytes: Zeroizing<Vec<u8>>,
+pub(super) fn decode_result_bytes(
+    bytes: &[u8],
     output: OutputSpec,
     state: ExecutionState,
 ) -> Result<StoredResult, NodeReceiptError> {
-    if bytes.len() < OFFLOAD_BYTES {
-        return decode(&bytes, output, state);
-    }
-    tokio::task::spawn_blocking(move || decode(&bytes, output, state))
-        .await
-        .map_err(|_| Unavailable)?
+    decode(bytes, output, state)
 }
 
 fn decode(

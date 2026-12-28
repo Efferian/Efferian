@@ -2,7 +2,7 @@
 
 pub mod auth;
 
-use std::{fmt, num::NonZeroU64, sync::Arc};
+use std::{fmt, num::NonZeroU64};
 
 use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::inout::InOutBuf};
 use efferian_protocol::{
@@ -22,7 +22,7 @@ const NONCE_BYTES: usize = 24;
 const TAG_BYTES: usize = 16;
 const HEADER_BYTES: usize = MAGIC.len() + KEY_ID_BYTES.len() + NONCE_BYTES;
 const OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
-const CRYPTO_OFFLOAD_BYTES: usize = 16 * 1024;
+pub(crate) const CRYPTO_OFFLOAD_BYTES: usize = 16 * 1024;
 
 type SecretBytes = Zeroizing<[u8; 32]>;
 type HmacSha256 = Hmac<Sha256>;
@@ -41,8 +41,6 @@ pub enum VaultError {
     Seal,
     #[error("Vault authentication failed")]
     Open,
-    #[error("Vault background task failed")]
-    Background(#[source] tokio::task::JoinError),
 }
 
 /// Keys derived from a master key before a Hub identity is available.
@@ -240,47 +238,6 @@ impl Vault {
         envelope: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         self.open(&self.execution_aad(aad), envelope)
-    }
-
-    /// Run outside the SQLite actor. Ownership keeps the plaintext zeroizing
-    /// even when a caller cancels while the blocking task is running.
-    pub async fn seal_execution_async(
-        self: &Arc<Self>,
-        aad: ExecutionAad,
-        plaintext: Zeroizing<Vec<u8>>,
-    ) -> Result<Vec<u8>, VaultError> {
-        if plaintext
-            .len()
-            .checked_add(OVERHEAD)
-            .is_none_or(|size| size > MAX_WORK_BYTES)
-        {
-            return Err(VaultError::PayloadTooLarge);
-        }
-        if plaintext.len() < CRYPTO_OFFLOAD_BYTES {
-            return self.seal_execution(&aad, &plaintext);
-        }
-        let vault = Arc::clone(self);
-        tokio::task::spawn_blocking(move || vault.seal_execution(&aad, &plaintext))
-            .await
-            .map_err(VaultError::Background)?
-    }
-
-    /// Run outside the SQLite actor.
-    pub async fn open_execution_async(
-        self: &Arc<Self>,
-        aad: ExecutionAad,
-        envelope: Vec<u8>,
-    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        if envelope.len() > MAX_WORK_BYTES {
-            return Err(VaultError::PayloadTooLarge);
-        }
-        if envelope.len() < CRYPTO_OFFLOAD_BYTES {
-            return self.open_execution(&aad, &envelope);
-        }
-        let vault = Arc::clone(self);
-        tokio::task::spawn_blocking(move || vault.open_execution(&aad, &envelope))
-            .await
-            .map_err(VaultError::Background)?
     }
 
     fn cipher(&self) -> XChaCha20Poly1305 {

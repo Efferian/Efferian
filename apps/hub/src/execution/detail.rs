@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use super::results::{OutputSpec, decode_result};
+use super::results::{OutputSpec, decode_result_bytes};
 use crate::{
     config::Config,
     http::{ApiError, ApiResult, AppState, SlotMap, refresh_admin},
@@ -239,9 +239,12 @@ async fn read(
 
         // This is a separate statement so metadata reads never select the blob.
         let sealed = if detail.access == ResultAccess::Available {
-            Some(conn.prepare_cached(
-                "SELECT sealed_result_blob FROM executions WHERE execution_id = ?1 AND result_bytes <= ?2"
-            )?.query_row(params![key, MAX_WORK_BYTES], |row| row.get(0))?)
+            Some(
+                conn.prepare_cached(
+                    "SELECT sealed_result_blob FROM executions WHERE execution_id = ?1 AND result_bytes <= ?2"
+                )?
+                .query_row(params![key, MAX_WORK_BYTES], |row| row.get::<_, Vec<u8>>(0))?,
+            )
         } else {
             None
         };
@@ -253,10 +256,20 @@ async fn read(
             execution_id,
             caller_principal_id: detail.caller_principal_id,
         };
-        let plaintext = state.vault.open_execution_async(aad, sealed).await?;
-        let payload = decode_result(plaintext, output, detail.state)
-            .await
-            .map_err(|_| ApiError::internal())?;
+        let state_flag = detail.state;
+        let payload = if sealed.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
+            let plaintext = state.vault.open_execution(&aad, &sealed)?;
+            decode_result_bytes(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?
+        } else {
+            let vault = Arc::clone(&state.vault);
+            state
+                .run_cpu(move || {
+                    let plaintext = vault.open_execution(&aad, &sealed)?;
+                    decode_result_bytes(&plaintext, output, state_flag)
+                        .map_err(|_| ApiError::internal())
+                })
+                .await??
+        };
 
         // Opening and parsing can yield. Recheck both the caller and retention
         // before disclosure, including TTL expiry before the next GC pass.

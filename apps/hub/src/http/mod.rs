@@ -16,7 +16,7 @@ use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
 use efferian_protocol::{PrincipalKind, error_codes as code};
 use http::StatusCode;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::{
@@ -39,6 +39,12 @@ pub(crate) use pagination::{
     Page, PagePosition, PageQuery, PageScope, checked_page_limit, cursor_schema,
 };
 
+/// Maximum concurrent Application-lane CPU jobs on Tokio's blocking pool.
+/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), and shutdown (1),
+/// total blocking tasks stay strictly below `HUB_MAX_BLOCKING_THREADS` (64),
+/// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
+pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub storage: StorageHandle,
@@ -48,6 +54,7 @@ pub(crate) struct AppState {
     pub bridge: Arc<dyn NodeDispatcher>,
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
+    pub cpu_offload: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -62,6 +69,7 @@ impl AppState {
         Self {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
+            cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
             storage,
             vault,
             clock,
@@ -69,6 +77,27 @@ impl AppState {
             bridge,
             shutdown: watch::channel(false).0,
         }
+    }
+
+    /// Runs Application-lane CPU work on Tokio's blocking pool behind a bounded
+    /// permit moved into the blocking task so Control/Auth `ReadPool` reads
+    /// never queue behind app bursts and disconnected clients cannot pile up
+    /// detached blocking jobs.
+    pub(crate) async fn run_cpu<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.cpu_offload)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| ApiError::internal())
     }
 
     pub(crate) fn is_accepting(&self) -> bool {

@@ -1074,14 +1074,15 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         .is_err()
     );
 
-    // Flat `enum` exceeding `MAX_INPUT_SCHEMA_NODES` fails upfront.
-    let huge_enum: Vec<Value> = (0..2_050).map(|_| json!({"a": 0})).collect();
-    assert!(
+    // Flat string `enum` exceeding `MAX_INPUT_SCHEMA_NODES` fails upfront on
+    // node count (not masked by the 32-item non-string `enum` cap).
+    let huge_enum: Vec<Value> = (0..4_100).map(|i| json!(format!("s{i}"))).collect();
+    assert_eq!(
         validate_input_schema_structure(&json!({
             "type": "object",
             "properties": {"v": {"enum": huge_enum}}
-        }))
-        .is_err()
+        })),
+        Err(ValidationError::InvalidField("input schema node count"))
     );
 
     // `not` nesting depth > 4 fails upfront while depth 4 passes.
@@ -1263,7 +1264,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     let mut allof_patprops = Vec::new();
     for _ in 0..2 {
         let mut pp = serde_json::Map::new();
-        for i in 0..8 {
+        for i in 0..3 {
             pp.insert(format!("^p{i}$"), json!({"type": "string"}));
         }
         allof_patprops.push(json!({"patternProperties": pp}));
@@ -1447,7 +1448,10 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     );
 
     // Same-instance `unevaluatedProperties` / `unevaluatedItems` composition > 4
-    // (chain depth 5 or branching > 4) fails while depth 4 passes.
+    // Stacked `allOf` + `unevaluatedProperties` / `unevaluatedItems` grows by
+    // Pell numbers (`3, 8, 21, 55` visits under `mark_evaluated_*`): depth 3
+    // (`21 <= 32`) passes while depth 4 (`55 > 32`) fails; branching > 4 also
+    // fails upfront.
     let make_uneval_chain = |kw: &str, depth: usize, root_object: bool| {
         let mut node =
             json!({"type": if kw == "unevaluatedProperties" { "object" } else { "array" }});
@@ -1460,26 +1464,26 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         node
     };
     assert!(
-        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 4, true))
+        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 3, true))
             .is_ok()
     );
-    assert!(
-        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 5, true))
-            .is_err()
+    assert_eq!(
+        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 4, true)),
+        Err(ValidationError::InvalidField("input schema complexity"))
     );
     assert!(
         validate_input_schema_structure(&json!({
             "type": "object",
-            "properties": {"a": make_uneval_chain("unevaluatedItems", 4, false)}
+            "properties": {"a": make_uneval_chain("unevaluatedItems", 3, false)}
         }))
         .is_ok()
     );
-    assert!(
+    assert_eq!(
         validate_input_schema_structure(&json!({
             "type": "object",
-            "properties": {"a": make_uneval_chain("unevaluatedItems", 5, false)}
-        }))
-        .is_err()
+            "properties": {"a": make_uneval_chain("unevaluatedItems", 4, false)}
+        })),
+        Err(ValidationError::InvalidField("input schema complexity"))
     );
     // Binary branching of unevaluatedProperties (1 + 2 + 4 = 7 > 4) is rejected.
     let uneval_leaf = json!({"unevaluatedProperties": false});
@@ -1491,16 +1495,29 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     });
     assert!(validate_input_schema_structure(&uneval_root).is_err());
 
-    // Non-string `enum` cardinality (> 32), weighted costly evals (`enum`,
-    // `multipleOf`, `dependentRequired`, large `required`, `contains`,
-    // `dependentSchemas` propagation), cross-container `unevaluated*`
-    // exponential amplification, and exact-depth fan-out (> 32 at any depth).
+    // Non-string `enum` cardinality (> 32) and >8-item weight (4), `uniqueItems`
+    // scalar/`maxItems <= 64` guard and weight (5), `pattern` weight (2),
+    // weighted costly evals (`multipleOf`, `dependentRequired`, large `required`,
+    // `contains`, `dependentSchemas` propagation), exact `(V, M)` cross-container
+    // and cascading `unevaluated*` amplification, cross-container `unevaluated*`
+    // count (4 OK / 5 ERR), and true depth-15 fan-out (> 32 at depth 15).
+    let int_enum_8: Vec<_> = (0..8).map(|i| json!(i)).collect();
+    let int_enum_9: Vec<_> = (0..9).map(|i| json!(i)).collect();
     let int_enum_32: Vec<_> = (0..32).map(|i| json!(i)).collect();
     let int_enum_33: Vec<_> = (0..33).map(|i| json!(i)).collect();
     let str_enum_100: Vec<_> = (0..100).map(|i| json!(format!("v{i}"))).collect();
     let obj_enum_2 = json!([{"a": 1}, {"a": 2}]);
     let allof_3_obj_enum: Vec<_> = (0..3).map(|_| json!({"enum": obj_enum_2})).collect();
+    let allof_3_int_enum_9: Vec<_> = (0..3).map(|_| json!({"enum": int_enum_9})).collect();
     let allof_9_int_enum: Vec<_> = (0..9).map(|_| json!({"enum": [1, 2]})).collect();
+    let allof_5_pat: Vec<_> = (0..5).map(|_| json!({"pattern": "^a+$"})).collect();
+    let allof_4_pat: Vec<_> = (0..4).map(|_| json!({"pattern": "^a+$"})).collect();
+    let patprops_4: serde_json::Map<String, Value> = (0..4)
+        .map(|i| (format!("^p{i}$"), json!({"type": "string"})))
+        .collect();
+    let patprops_3: serde_json::Map<String, Value> = (0..3)
+        .map(|i| (format!("^p{i}$"), json!({"type": "string"})))
+        .collect();
     let allof_2_frac_mult: Vec<_> = (0..2).map(|_| json!({"multipleOf": 0.3})).collect();
     let allof_3_int_mult: Vec<_> = (0..3).map(|_| json!({"multipleOf": 1})).collect();
     let allof_2_extreme_mult: Vec<_> = (0..2).map(|_| json!({"multipleOf": 1e-323})).collect();
@@ -1524,7 +1541,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "b": {"enum": obj_enum_2}
         }
     });
-    let dep_schemas_9_pat = json!({
+    let dep_schemas_9_small_enum = json!({
         "type": "object",
         "properties": {
             "x": {
@@ -1537,7 +1554,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     });
 
     // `dependentRequired` cardinality (> 128 pairs, empty-array flood,
-    // duplicates, stacked heavy maps) and `required` duplicates / stacking.
+    // duplicates, weight-1 and weight-4 stacking) and `required` duplicates / stacking.
     let mut dep_req_129 = serde_json::Map::new();
     dep_req_129.insert(
         "k0".into(),
@@ -1550,6 +1567,11 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         "k0".into(),
         Value::Array((0..20).map(|i| json!(format!("r{i}"))).collect()),
     );
+    let dep_req_16: serde_json::Map<String, Value> = std::iter::once((
+        "k0".into(),
+        Value::Array((0..16).map(|i| json!(format!("r{i}"))).collect()),
+    ))
+    .collect();
     let dep_req_128: serde_json::Map<String, Value> = std::iter::once((
         "k0".into(),
         Value::Array((0..128).map(|i| json!(format!("r{i}"))).collect()),
@@ -1559,8 +1581,9 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     let allof_9_req_33: Vec<Value> = (0..9).map(|_| json!({"required": req_33})).collect();
 
     // Cross-container `unevaluatedProperties` / `unevaluatedItems` exponential
-    // amplification (2^d via anyOf/oneOf/if/contains, 3^d via nested non-bool
-    // unevaluated* in allOf).
+    // amplification (2^d via anyOf/oneOf/if/contains/non-bool unevaluated*,
+    // 3^d via nested non-bool unevaluated* in allOf, cascading allOf under
+    // unevaluated*, and cross-container unevaluated* count > 4).
     let make_cross_uneval_props = |combinator: &str, depth: usize| {
         let mut node = json!({"type": "object"});
         for _ in 0..depth {
@@ -1587,18 +1610,121 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         node
     };
 
-    // Depth-15 multiplicative fan-out (formerly allowed by `depth_limit = 512`).
-    let mut d15_fanout = json!({
-        "allOf": (0..10).map(|_| json!({"items": {"allOf": allof_31_min}})).collect::<Vec<_>>()
+    // Non-boolean `unevaluatedItems` DAG (zero combinators, 2^d) and dynamic
+    // non-boolean `unevaluatedProperties` DAG (`anyOf:[{}]`, 2^d).
+    let make_nonbool_uneval_items_dag = |depth: usize| {
+        let mut defs = serde_json::Map::new();
+        defs.insert("l0".into(), json!({"type": "string"}));
+        for k in 1..=depth {
+            defs.insert(
+                format!("l{k}"),
+                json!({"type": "array", "unevaluatedItems": {"$ref": format!("#/$defs/l{}", k - 1)}}),
+            );
+        }
+        json!({"type": "object", "properties": {"a": {"$ref": format!("#/$defs/l{depth}")}}, "$defs": defs})
+    };
+    let make_dyn_nonbool_uneval_props_dag = |depth: usize| {
+        let mut defs = serde_json::Map::new();
+        defs.insert("l0".into(), json!({"type": "string"}));
+        for k in 1..=depth {
+            defs.insert(
+                format!("l{k}"),
+                json!({
+                    "type": "object",
+                    "anyOf": [{}],
+                    "unevaluatedProperties": {"$ref": format!("#/$defs/l{}", k - 1)}
+                }),
+            );
+        }
+        json!({"type": "object", "$ref": format!("#/$defs/l{depth}"), "$defs": defs})
+    };
+
+    // Cascading `allOf` chain of length 3 under one `unevaluatedProperties`
+    // stays below `32` fan-out (`15 <= 32`) at depth 0, while executing the
+    // inner weight-4 `enum` 5x (`20 > 8` -> costly evaluation count). A length-10
+    // cascade hits complexity directly (`91 > 32`).
+    let mut cascade_costly = json!({"properties": {"n": {"enum": int_enum_9}}});
+    for _ in 0..3 {
+        cascade_costly = json!({"allOf": [cascade_costly]});
+    }
+    let cascade_costly_schema = json!({
+        "type": "object",
+        "allOf": [cascade_costly],
+        "unevaluatedProperties": false
+    });
+    let mut cascade_deep = json!({"properties": {"n": {"type": "string"}}});
+    for _ in 0..10 {
+        cascade_deep = json!({"allOf": [cascade_deep]});
+    }
+    let cascade_deep_schema = json!({
+        "type": "object",
+        "allOf": [cascade_deep],
+        "unevaluatedProperties": false
+    });
+    // Two-level cascading `allOf` under `unevaluatedProperties` with ZERO
+    // costly keywords (`(6+2)*(6+2) = 64 > 32`).
+    let mut c6_inner = json!({"properties": {"b": {"type": "string"}}});
+    for _ in 0..6 {
+        c6_inner = json!({"allOf": [c6_inner]});
+    }
+    let c6_lvl1 = json!({"allOf": [c6_inner], "unevaluatedProperties": false});
+    let mut c6_outer = json!({"properties": {"a": c6_lvl1}});
+    for _ in 0..6 {
+        c6_outer = json!({"allOf": [c6_outer]});
+    }
+    let cascade_2lvl_nocost = json!({
+        "type": "object",
+        "allOf": [c6_outer],
+        "unevaluatedProperties": false
+    });
+
+    // Cross-container `unevaluatedProperties` / `unevaluatedItems` count
+    // (`allOf[i].properties.payload`): 4 passes, 5 fails.
+    let cross_uneval_props_4 = json!({
+        "type": "object",
+        "allOf": (0..4).map(|_| json!({"properties": {"payload": {"unevaluatedProperties": false}}})).collect::<Vec<_>>()
+    });
+    let cross_uneval_props_5 = json!({
+        "type": "object",
+        "allOf": (0..5).map(|_| json!({"properties": {"payload": {"unevaluatedProperties": false}}})).collect::<Vec<_>>()
+    });
+    let cross_uneval_items_4 = json!({
+        "type": "object",
+        "allOf": (0..4).map(|_| json!({"properties": {"payload": {"unevaluatedItems": false}}})).collect::<Vec<_>>()
+    });
+    let cross_uneval_items_5 = json!({
+        "type": "object",
+        "allOf": (0..5).map(|_| json!({"properties": {"payload": {"unevaluatedItems": false}}})).collect::<Vec<_>>()
+    });
+
+    // True depth-15 multiplicative fan-out: 10-branch `allOf` is OUTSIDE the
+    // 14-level `$defs` chain so depths 0..14 stay <= 32 and 320 > 32 triggers
+    // specifically at depth 15.
+    let mut d15_defs = serde_json::Map::new();
+    d15_defs.insert("l0".into(), json!({"allOf": allof_31_min}));
+    for k in 1..=14 {
+        d15_defs.insert(
+            format!("l{k}"),
+            json!({"type": "array", "items": {"$ref": format!("#/$defs/l{}", k - 1)}}),
+        );
+    }
+    let d15_fanout = json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "array",
+                "allOf": (0..10).map(|_| json!({"items": {"$ref": "#/$defs/l14"}})).collect::<Vec<_>>()
+            }
+        },
+        "$defs": d15_defs
     });
     let mut d15_uneval = json!({
         "allOf": [
-            {"properties": {"a": make_uneval_chain("unevaluatedProperties", 4, true)}},
-            {"properties": {"a": make_uneval_chain("unevaluatedProperties", 4, true)}}
+            {"properties": {"a": make_uneval_chain("unevaluatedProperties", 3, true)}},
+            {"properties": {"a": make_uneval_chain("unevaluatedProperties", 3, true)}}
         ]
     });
     for _ in 0..14 {
-        d15_fanout = json!({"type": "array", "items": d15_fanout});
         d15_uneval = json!({"type": "object", "properties": {"a": d15_uneval}});
     }
     let mut linear_deep = json!({"type": "string"});
@@ -1635,62 +1761,193 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         json!({"type": "object", "$ref": format!("#/$defs/l{depth}"), "$defs": defs})
     };
 
-    for rejected_cost in [
-        json!({"type": "object", "properties": {"n": {"enum": int_enum_33}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_3_obj_enum}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_9_int_enum}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_2_frac_mult}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_3_int_mult}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_2_extreme_mult}}}),
-        json!({"type": "object", "properties": {"a": {"type": "array", "allOf": allof_9_contains}}}),
-        json!({"type": "object", "properties": {"n": {"allOf": allof_32_min}}}),
-        dep_schemas_3_obj_enum,
-        dep_schemas_9_pat,
-        json!({"type": "object", "dependentRequired": dep_req_129}),
-        json!({"type": "object", "dependentRequired": dep_req_129_empty}),
-        json!({"type": "object", "dependentRequired": {"a": ["b", "b"]}}),
-        json!({"type": "object", "allOf": [
-            {"dependentRequired": dep_req_20},
-            {"dependentRequired": dep_req_20},
-            {"dependentRequired": dep_req_20}
-        ]}),
-        json!({"type": "object", "required": ["a", "a"]}),
-        json!({"type": "object", "allOf": allof_9_req_33}),
-        // Cross-container exponential `unevaluatedProperties` / `unevaluatedItems`
-        json!({"type": "object", "anyOf": [{"properties": {"a": {"$ref": "#"}}}, {"type": "string"}], "unevaluatedProperties": false}),
-        json!({"type": "object", "oneOf": [{"properties": {"a": {"$ref": "#"}}}, {"type": "string"}], "unevaluatedProperties": false}),
-        json!({"type": "object", "if": {"properties": {"a": {"$ref": "#"}}}, "unevaluatedProperties": false}),
-        make_cross_uneval_props("anyOf", 5),
-        make_cross_uneval_props("if", 5),
-        make_defs_dag_uneval("anyOf", 22),
-        make_defs_dag_uneval("oneOf", 22),
-        make_defs_dag_uneval("if", 22),
-        make_3x_uneval("unevaluatedProperties", 3, true),
-        json!({"type": "object", "properties": {"a": make_3x_uneval("unevaluatedItems", 3, false)}}),
-        json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/arr"}}, "$defs": {"arr": {"type": "array", "contains": {"$ref": "#/$defs/arr"}, "unevaluatedItems": false}}}),
-        json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/arr"}}, "$defs": {"arr": {"type": "array", "anyOf": [{"items": {"$ref": "#/$defs/arr"}}, {"type": "number"}], "unevaluatedItems": false}}}),
+    for (rejected_cost, expected_field) in [
+        (
+            json!({"type": "object", "properties": {"n": {"enum": int_enum_33}}}),
+            "input schema enum size",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_3_obj_enum}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_3_int_enum_9}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_9_int_enum}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"s": {"allOf": allof_5_pat}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "allOf": [{"patternProperties": patprops_3}, {"patternProperties": patprops_3}]}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_2_frac_mult}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_3_int_mult}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_2_extreme_mult}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"type": "array", "allOf": allof_9_contains}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"n": {"allOf": allof_32_min}}}),
+            "input schema complexity",
+        ),
+        (
+            dep_schemas_3_obj_enum,
+            "input schema costly evaluation count",
+        ),
+        (
+            dep_schemas_9_small_enum,
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "dependentRequired": dep_req_129}),
+            "input schema dependentRequired size",
+        ),
+        (
+            json!({"type": "object", "dependentRequired": dep_req_129_empty}),
+            "input schema dependentRequired size",
+        ),
+        (
+            json!({"type": "object", "dependentRequired": {"a": ["b", "b"]}}),
+            "input schema dependentRequired",
+        ),
+        (
+            json!({"type": "object", "allOf": [
+                {"dependentRequired": dep_req_20},
+                {"dependentRequired": dep_req_20},
+                {"dependentRequired": dep_req_20}
+            ]}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "allOf": (0..9).map(|_| json!({"dependentRequired": dep_req_16})).collect::<Vec<_>>()}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "required": ["a", "a"]}),
+            "input schema required",
+        ),
+        (
+            json!({"type": "object", "allOf": allof_9_req_33}),
+            "input schema costly evaluation count",
+        ),
+        // `uniqueItems: true` hash-collision guard and stacking (weight 5)
+        (
+            json!({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": true}}}),
+            "input schema uniqueItems",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": true, "items": {"type": "object"}}}}),
+            "input schema uniqueItems",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": true, "items": {"type": "object"}, "maxItems": 65}}}),
+            "input schema uniqueItems",
+        ),
+        (
+            json!({"type": "object", "$defs": {"arr": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/arr"}}}, "properties": {"a": {"$ref": "#/$defs/arr"}}}),
+            "input schema uniqueItems",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"type": "array", "allOf": [
+                {"uniqueItems": true, "items": {"type": "string"}},
+                {"uniqueItems": true, "items": {"type": "string"}}
+            ]}}}),
+            "input schema costly evaluation count",
+        ),
+        // Cross-container exponential & cascading `unevaluatedProperties` / `unevaluatedItems`
+        (
+            json!({"type": "object", "anyOf": [{"properties": {"a": {"$ref": "#"}}}, {"type": "string"}], "unevaluatedProperties": false}),
+            "input schema complexity",
+        ),
+        (
+            json!({"type": "object", "oneOf": [{"properties": {"a": {"$ref": "#"}}}, {"type": "string"}], "unevaluatedProperties": false}),
+            "input schema complexity",
+        ),
+        (
+            json!({"type": "object", "if": {"properties": {"a": {"$ref": "#"}}}, "unevaluatedProperties": false}),
+            "input schema complexity",
+        ),
+        (
+            make_cross_uneval_props("anyOf", 5),
+            "input schema complexity",
+        ),
+        (make_cross_uneval_props("if", 5), "input schema complexity"),
+        (make_defs_dag_uneval("anyOf", 22), "input schema complexity"),
+        (make_defs_dag_uneval("oneOf", 22), "input schema complexity"),
+        (make_defs_dag_uneval("if", 22), "input schema complexity"),
+        (
+            make_3x_uneval("unevaluatedProperties", 3, true),
+            "input schema complexity",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": make_3x_uneval("unevaluatedItems", 3, false)}}),
+            "input schema complexity",
+        ),
+        (make_nonbool_uneval_items_dag(6), "input schema complexity"),
+        (
+            make_dyn_nonbool_uneval_props_dag(6),
+            "input schema complexity",
+        ),
+        (
+            cascade_costly_schema,
+            "input schema costly evaluation count",
+        ),
+        (cascade_deep_schema, "input schema complexity"),
+        (cascade_2lvl_nocost, "input schema complexity"),
+        (cross_uneval_props_5, "input schema unevaluated complexity"),
+        (cross_uneval_items_5, "input schema unevaluated complexity"),
+        (
+            json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/arr"}}, "$defs": {"arr": {"type": "array", "contains": {"$ref": "#/$defs/arr"}, "unevaluatedItems": false}}}),
+            "input schema costly evaluation count",
+        ),
+        (
+            json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/arr"}}, "$defs": {"arr": {"type": "array", "anyOf": [{"items": {"$ref": "#/$defs/arr"}}, {"type": "number"}], "unevaluatedItems": false}}}),
+            "input schema complexity",
+        ),
         // Depth-15 multiplicative fan-out
-        json!({"type": "object", "properties": {"a": d15_fanout}}),
-        d15_uneval,
+        (d15_fanout, "input schema complexity"),
+        (d15_uneval, "input schema complexity"),
     ] {
-        assert!(
-            validate_input_schema_structure(&rejected_cost).is_err(),
-            "expected costly schema rejection: {rejected_cost}"
+        assert_eq!(
+            validate_input_schema_structure(&rejected_cost),
+            Err(ValidationError::InvalidField(expected_field)),
+            "expected `{expected_field}` rejection: {rejected_cost}"
         );
     }
 
-    // Valid IPv6 / userinfo root `$id`, recursive `uniqueItems`, string/bounded
-    // enums, `oneOf` mixing `pattern` and `multipleOf`, bounded `allOf`,
-    // `dependentRequired`, recursive `unevaluatedItems` with `items` /
-    // `prefixItems`, deep linear chains, and `allOf` + `unevaluatedProperties`
-    // extending a base definition.
+    // Valid IPv6 / userinfo root `$id`, bounded `uniqueItems` (scalar items or
+    // `maxItems <= 64`), string/bounded enums, `oneOf` mixing `pattern` and
+    // `multipleOf`, bounded `allOf`, `dependentRequired`, recursive
+    // `unevaluatedItems` with `items` / `prefixItems`, static recursive
+    // `unevaluatedProperties`, deep linear chains, and `allOf` +
+    // `unevaluatedProperties` extending a base definition.
     for valid_extra in [
         json!({"$id":"http://[::1]:8080/schema.json","type":"object"}),
         json!({"$id":"https://user:pass@example.com/schema.json","type":"object"}),
         json!({"$id":"https://user%5B1%5D@example.com/schema.json","type":"object"}),
         json!({"$id":"foo/bar:baz","type":"object"}),
         json!({"type":"object","properties":{"n":{"enum": int_enum_32}}}),
+        json!({"type":"object","properties":{"n":{"allOf":[{"enum": int_enum_9},{"enum": int_enum_9}]}}}),
+        json!({"type":"object","properties":{"n":{"allOf": (0..8).map(|_| json!({"enum": int_enum_8})).collect::<Vec<_>>()}}}),
         json!({"type":"object","properties":{"s":{"enum": str_enum_100}}}),
+        json!({"type":"object","properties":{"s":{"allOf": allof_4_pat}}}),
+        json!({"type":"object","patternProperties": patprops_4}),
         json!({
             "type":"object",
             "properties":{
@@ -1702,11 +1959,18 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         json!({"type":"object","properties":{"n":{"allOf": allof_31_min}}}),
         dep_schemas_2_obj_enum,
         json!({"type":"object","dependentRequired": dep_req_128}),
+        json!({"type":"object","allOf": (0..8).map(|_| json!({"dependentRequired": dep_req_16})).collect::<Vec<_>>()}),
         json!({"type":"object","required": req_33}),
         make_cross_uneval_props("anyOf", 4),
         make_3x_uneval("unevaluatedProperties", 2, true),
+        cross_uneval_props_4,
+        cross_uneval_items_4,
         linear_deep,
         linear_deep_dag,
+        json!({
+            "type":"object",
+            "unevaluatedProperties":{"$ref":"#"}
+        }),
         json!({
             "type":"object",
             "$ref":"#/$defs/base",
@@ -1732,8 +1996,12 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         }),
         json!({
             "type":"object",
-            "$defs":{"arr":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/arr"}}},
-            "properties":{"a":{"$ref":"#/$defs/arr"}}
+            "$defs":{"sku":{"type":"string"}},
+            "properties":{"a":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/sku"}}}
+        }),
+        json!({
+            "type":"object",
+            "properties":{"a":{"type":"array","uniqueItems":true,"items":{"type":"object"},"maxItems":64}}
         }),
         json!({
             "type":"object",

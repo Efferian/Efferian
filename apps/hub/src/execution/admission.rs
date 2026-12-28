@@ -93,15 +93,17 @@ pub(crate) async fn admit(
         .transpose()
         .map_err(|_| ApiError::internal())?;
     let arguments = Value::Object(request.arguments);
-    let (prepared_arguments, arguments) = tokio::task::spawn_blocking(move || {
-        let prepared = arguments
-            .as_object()
-            .ok_or_else(ApiError::internal)
-            .and_then(|map| PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments()))?;
-        Ok::<_, ApiError>((prepared, arguments))
-    })
-    .await
-    .map_err(|_| ApiError::internal())??;
+    let (prepared_arguments, arguments) = state
+        .run_cpu(move || {
+            let prepared = arguments
+                .as_object()
+                .ok_or_else(ApiError::internal)
+                .and_then(|map| {
+                    PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments())
+                })?;
+            Ok::<_, ApiError>((prepared, arguments))
+        })
+        .await??;
 
     let test = Test {
         key,
@@ -342,64 +344,73 @@ impl Test {
         let node = self.node;
         let revision_kind = revision.kind;
         let schema_digest = revision.schema_digest;
-        tokio::task::spawn_blocking(move || {
-            #[derive(Deserialize)]
-            struct SpecOnly {
-                spec: ToolSpec,
-            }
+        state
+            .run_cpu(move || {
+                #[derive(Deserialize)]
+                struct SpecOnly {
+                    spec: ToolSpec,
+                }
 
-            // Cryptographic match on canonical bytes plus a validated cache
-            // entry prove the immutable revision's source invariants and schema
-            // digest already passed full validation under this Hub's policy.
-            let SpecOnly { spec } = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-            if spec.kind() != revision_kind
-                || spec.account_id() != account_pin.map(|pin| pin.account_id)
-                || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
-            {
-                return Err(revision_conflict());
-            }
-            SchemaCache::validate_with(&validator, &arguments)?;
-            let definition = ToolDefinition {
-                description: None,
-                input_schema: None,
-                annotations: None,
-                spec,
-            };
-            let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
-            let secret = account_pin
-                .as_ref()
-                .zip(sealed_account?)
-                .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
-                .transpose()?;
-            let account = account_pin
-                .zip(secret.as_ref())
-                .map(|(pin, payload)| ManagedAccount {
-                    account_id: pin.account_id,
-                    upstream_id: None,
-                    payload,
-                });
-            let execution_id = ExecutionId::new();
-            let action = definition
-                .resolve_managed_validated(execution_id, key, arguments, account, maximum, &policy)
-                .map_err(|error| match error {
-                    ValidationError::InvalidAccount
-                    | ValidationError::MissingSecret
-                    | ValidationError::HeaderCollision => revision_conflict(),
-                    _ => invalid_arguments(),
-                })?;
-            let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
-            let frame = ExecuteFrame::new(node, epoch, action).map_err(|_| invalid_arguments())?;
-            Ok(Prepared {
-                execution_id,
-                epoch,
-                runtime_ms: definition.spec.runtime_ms(),
-                kind: definition.kind(),
-                schema_digest,
-                frame,
+                // Cryptographic match on canonical bytes plus a validated cache
+                // entry prove the immutable revision's source invariants and schema
+                // digest already passed full validation under this Hub's policy.
+                let SpecOnly { spec } =
+                    serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+                if spec.kind() != revision_kind
+                    || spec.account_id() != account_pin.map(|pin| pin.account_id)
+                    || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
+                {
+                    return Err(revision_conflict());
+                }
+                SchemaCache::validate_with(&validator, &arguments)?;
+                let definition = ToolDefinition {
+                    description: None,
+                    input_schema: None,
+                    annotations: None,
+                    spec,
+                };
+                let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
+                let secret = account_pin
+                    .as_ref()
+                    .zip(sealed_account?)
+                    .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
+                    .transpose()?;
+                let account = account_pin
+                    .zip(secret.as_ref())
+                    .map(|(pin, payload)| ManagedAccount {
+                        account_id: pin.account_id,
+                        upstream_id: None,
+                        payload,
+                    });
+                let execution_id = ExecutionId::new();
+                let action = definition
+                    .resolve_managed_validated(
+                        execution_id,
+                        key,
+                        arguments,
+                        account,
+                        maximum,
+                        &policy,
+                    )
+                    .map_err(|error| match error {
+                        ValidationError::InvalidAccount
+                        | ValidationError::MissingSecret
+                        | ValidationError::HeaderCollision => revision_conflict(),
+                        _ => invalid_arguments(),
+                    })?;
+                let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
+                let frame =
+                    ExecuteFrame::new(node, epoch, action).map_err(|_| invalid_arguments())?;
+                Ok(Prepared {
+                    execution_id,
+                    epoch,
+                    runtime_ms: definition.spec.runtime_ms(),
+                    kind: definition.kind(),
+                    schema_digest,
+                    frame,
+                })
             })
-        })
-        .await
-        .map_err(|_| ApiError::internal())?
+            .await?
     }
 
     /// The catalog never rewrites a revision. The writer confirms the exact

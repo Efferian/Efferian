@@ -75,6 +75,7 @@ impl Fixture {
         apply_node_result(
             &state.storage,
             &state.vault,
+            &state.cpu_offload,
             self.request.node_id,
             1,
             receipt,

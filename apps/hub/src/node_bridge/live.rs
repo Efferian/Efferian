@@ -43,6 +43,8 @@ const RATE_BURST: Duration = Duration::from_secs(4);
 const RATE_COST: Duration = Duration::from_secs(1);
 const BYTE_UNIT: usize = 1024;
 
+const MAX_BRIDGE_CPU_OFFLOAD: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct LiveNodeBridge {
     shared: Arc<Shared>,
@@ -53,6 +55,7 @@ struct Shared {
     vault: Arc<Vault>,
     hub_cap: usize,
     handshakes: Arc<Semaphore>,
+    cpu_offload: Arc<Semaphore>,
     registry: Mutex<Registry>,
     receipt_count: AtomicUsize,
     activity: Notify,
@@ -278,6 +281,7 @@ impl LiveNodeBridge {
                 vault,
                 hub_cap,
                 handshakes: Arc::new(Semaphore::new(128)),
+                cpu_offload: Arc::new(Semaphore::new(MAX_BRIDGE_CPU_OFFLOAD)),
                 registry: Mutex::new(Registry::default()),
                 receipt_count: AtomicUsize::new(0),
                 activity: Notify::new(),

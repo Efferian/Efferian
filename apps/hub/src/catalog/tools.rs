@@ -197,19 +197,19 @@ async fn prepare_tool(
     // thread without parking Tokio `spawn_blocking` workers.
     let candidate = state.schemas.check_candidate(candidate).await?;
 
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let (tool, selection) = PreparedTool::finish(
-            &state,
-            slug,
-            candidate,
-            snapshot.targets,
-            snapshot.sealed_account,
-        )?;
-        Ok((tool, selection, snapshot.current))
-    })
-    .await
-    .map_err(|_| ApiError::internal())?
+    let worker_state = state.clone();
+    state
+        .run_cpu(move || {
+            let (tool, selection) = PreparedTool::finish(
+                &worker_state,
+                slug,
+                candidate,
+                snapshot.targets,
+                snapshot.sealed_account,
+            )?;
+            Ok((tool, selection, snapshot.current))
+        })
+        .await?
 }
 
 fn load_current_revision(

@@ -279,9 +279,9 @@ async fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> Te
         execution_id: metadata.execution_id,
         caller_principal_id: metadata.request_key.caller_principal_id,
     };
-    let sealed = vault.seal_execution_async(aad, body).await?;
-    let opened = vault.open_execution_async(aad, sealed.clone()).await?;
-    let result = decode_result(opened, output, ExecutionState::Succeeded).await?;
+    let sealed = vault.seal_execution(&aad, &body)?;
+    let opened = vault.open_execution(&aad, &sealed)?;
+    let result = decode_result_bytes(&opened, output, ExecutionState::Succeeded)?;
     let work = ReceiptWrite {
         execution_id: metadata.execution_id,
         node_id: NodeId::new(),

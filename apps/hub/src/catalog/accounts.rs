@@ -211,13 +211,13 @@ pub(crate) async fn put_account(
     // Keep input validation error precedence ahead of 409 revision_conflict
     // while performing all Vault crypto outside the SQLite read pool.
     let vault = state.vault.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        secret.validate().map_err(|_| invalid_input("/secret"))?;
-        let snapshot = snapshot?;
-        PreparedAccount::finish(&vault, slug, secret, snapshot)
-    })
-    .await
-    .map_err(|_| ApiError::internal())??;
+    let prepared = state
+        .run_cpu(move || {
+            secret.validate().map_err(|_| invalid_input("/secret"))?;
+            let snapshot = snapshot?;
+            PreparedAccount::finish(&vault, slug, secret, snapshot)
+        })
+        .await??;
 
     let credential = credential.clone();
     let bytes = size_of::<PreparedAccount>()

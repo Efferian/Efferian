@@ -1306,6 +1306,105 @@ async fn per_principal_slots_enrollment_cap_and_control_read_pool_stay_isolated(
     fixture.finish().await;
 }
 
+#[test]
+fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(crate::cli::HUB_MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new();
+        let state = fixture.state.clone();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let all_in = Arc::new(Notify::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Fire 64 concurrent app-lane CPU jobs (4x the 16-permit bulkhead and
+        // equal to `HUB_MAX_BLOCKING_THREADS`) and hold the active slots open.
+        let mut tasks = Vec::new();
+        for _ in 0..crate::cli::HUB_MAX_BLOCKING_THREADS {
+            let state = state.clone();
+            let entered = Arc::clone(&entered);
+            let all_in = Arc::clone(&all_in);
+            let release = Arc::clone(&release);
+            tasks.push(tokio::spawn(async move {
+                state
+                    .run_cpu(move || {
+                        if entered.fetch_add(1, Ordering::SeqCst) + 1 == super::MAX_APP_CPU_OFFLOAD
+                        {
+                            all_in.notify_one();
+                        }
+                        let (lock, cv) = &*release;
+                        drop(
+                            cv.wait_timeout_while(
+                                lock.lock().unwrap(),
+                                Duration::from_secs(5),
+                                |done| !*done,
+                            )
+                            .unwrap(),
+                        );
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), all_in.notified())
+            .await
+            .unwrap();
+        // Cancel 16 queued callers to verify disconnected waiters never spill
+        // extra detached blocking jobs into Tokio's blocking pool.
+        let mut cancelled = Vec::new();
+        for _ in 0..16 {
+            let state = state.clone();
+            let entered = Arc::clone(&entered);
+            cancelled.push(tokio::spawn(async move {
+                let _ = state
+                    .run_cpu(move || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await;
+            }));
+        }
+        tokio::task::yield_now().await;
+        for task in cancelled {
+            task.abort();
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), super::MAX_APP_CPU_OFFLOAD);
+
+        // Control and Auth ReadPool snapshots must execute immediately without
+        // waiting on any of the 64 app-lane tasks.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.storage.read_control_snapshot(|conn| {
+                conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                    .map_err(StorageError::from)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state.storage.read_auth_snapshot(|conn| {
+                conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                    .map_err(StorageError::from)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        fixture.finish().await;
+    });
+}
+
 #[tokio::test]
 async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
     let doc_value: serde_json::Value = serde_json::to_value(openapi_doc()).unwrap();

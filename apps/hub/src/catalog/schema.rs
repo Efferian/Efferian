@@ -295,24 +295,38 @@ fn run_compiler(
                 if reply.is_closed() {
                     continue;
                 }
-                let key = (
-                    request.tool_id,
-                    request.version,
-                    request.definition_digest.clone(),
-                    request.schema_digest.clone(),
-                );
+                let RevisionCompileRequest {
+                    tool_id,
+                    version,
+                    definition_digest,
+                    schema_digest,
+                    raw,
+                    expected_kind,
+                    expected_account,
+                    expected_node,
+                    max_runtime_ms,
+                    policy,
+                } = *request;
+                let key = (tool_id, version, definition_digest, schema_digest);
                 if let Some(validator) = state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(&key)
                 {
-                    let _ = reply.send(Ok((validator, request.raw)));
+                    let _ = reply.send(Ok((validator, raw)));
                     continue;
                 }
                 let result = run_compile_revision(
                     &state,
                     key,
-                    *request,
+                    raw,
+                    RevisionCompileTarget {
+                        expected_kind,
+                        expected_account,
+                        expected_node,
+                        max_runtime_ms,
+                        policy,
+                    },
                     #[cfg(test)]
                     &compiles,
                     #[cfg(test)]
@@ -347,32 +361,37 @@ fn run_check_candidate(mut candidate: Box<ToolCandidate>) -> ApiResult<Box<ToolC
     Ok(candidate)
 }
 
+struct RevisionCompileTarget {
+    expected_kind: ToolKind,
+    expected_account: Option<AccountId>,
+    expected_node: NodeId,
+    max_runtime_ms: u64,
+    policy: EgressPolicy,
+}
+
 fn run_compile_revision(
     state: &Mutex<CacheState>,
     key: CacheKey,
-    request: RevisionCompileRequest,
+    raw: String,
+    target: RevisionCompileTarget,
     #[cfg(test)] compiles: &AtomicUsize,
     #[cfg(test)] before_compile: Option<&CompileHook>,
 ) -> ApiResult<(Arc<Validator>, String)> {
     let definition: ToolDefinition =
-        serde_json::from_str(&request.raw).map_err(|_| ApiError::internal())?;
+        serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
     let schema = definition.input_schema.as_ref().ok_or_else(conflict)?;
-    if definition.kind() != request.expected_kind
-        || definition.spec.account_id() != request.expected_account
+    if definition.kind() != target.expected_kind
+        || definition.spec.account_id() != target.expected_account
         || !matches!(
             definition.spec.target_selector(),
-            Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&request.expected_node)
+            Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&target.expected_node)
         )
         || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())? != key.3
     {
         return Err(conflict());
     }
     definition
-        .validate(
-            request.max_runtime_ms,
-            request.max_runtime_ms,
-            &request.policy,
-        )
+        .validate(target.max_runtime_ms, target.max_runtime_ms, &target.policy)
         .map_err(|_| conflict())?;
     #[cfg(test)]
     if let Some(hook) = before_compile {
@@ -389,7 +408,7 @@ fn run_compile_revision(
     );
     drop(evicted);
     drop(definition);
-    Ok((validator, request.raw))
+    Ok((validator, raw))
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -516,28 +535,37 @@ mod tests {
         let second = first.checked_add(1).ok_or("invalid version")?;
         let schema = json!({"type":"object","required":["sku"]});
         let arguments = json!({"sku":"A1"});
-        let invalid = json!({"type":"object","required":42});
+        // Structurally valid schema that fails specifically in `compile(schema)`
+        // so the test exercises `compile(schema).map_err(|_| conflict())?`.
+        let invalid = json!({
+            "type": "object",
+            "properties": {"sku": {"type": "string", "pattern": "["}}
+        });
 
         let def_digest = "a".repeat(64);
         let other_def = "b".repeat(64);
         let (req_first, digest) =
             make_compile_request(id, first, &def_digest, node, schema.clone())?;
         let (req_second, _) = make_compile_request(id, second, &def_digest, node, schema.clone())?;
-        let (req_invalid, _) = make_compile_request(id, first, &other_def, node, invalid)?;
+        let (req_invalid, invalid_digest) =
+            make_compile_request(id, first, &other_def, node, invalid)?;
         let (req_empty_args, _) =
             make_compile_request(id, first, &def_digest, node, schema.clone())?;
         let (req_other, _) = make_compile_request(other_id, first, &def_digest, node, schema)?;
 
         compile_and_validate(&cache, req_first, &arguments).await?;
         compile_and_validate(&cache, req_second, &arguments).await?;
+        let compiles_before_invalid = cache.compile_count();
         let invalid_err = compile_and_validate(&cache, req_invalid, &arguments)
             .await
             .err()
             .ok_or("expected invalid schema to fail")?;
+        assert_eq!(cache.compile_count(), compiles_before_invalid + 1);
         assert_eq!(
             axum::response::IntoResponse::into_response(invalid_err).status(),
             StatusCode::CONFLICT
         );
+        assert!(cache.get(id, first, &other_def, &invalid_digest).is_none());
         assert!(
             compile_and_validate(&cache, req_empty_args, &json!({}))
                 .await
@@ -643,6 +671,20 @@ mod tests {
         let def_digest = "d".repeat(64);
         let args = Arc::new(json!({"sku": "A1"}));
 
+        struct BarrierGuard(Option<Arc<std::sync::Barrier>>);
+        impl BarrierGuard {
+            fn release(&mut self) {
+                if let Some(barrier) = self.0.take() {
+                    barrier.wait();
+                }
+            }
+        }
+        impl Drop for BarrierGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
         // Start one cold miss through production `compile_revision` and pause
         // the compiler thread before compilation so seven concurrent misses
         // deterministically enqueue behind the in-flight compile.
@@ -655,6 +697,7 @@ mod tests {
             SchemaCache::validate_with(&validator, &first_args)
         });
         first_started.notified().await;
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release_first)));
         assert!(
             cache
                 .get(id, NonZeroU64::MIN, &def_digest, &schema_digest)
@@ -676,7 +719,7 @@ mod tests {
             all_enqueued.notified().await;
         }
         assert_eq!(enqueued.load(Ordering::Acquire), 8);
-        release_first.wait();
+        release_guard.release();
 
         for task in tasks {
             let result = task.await.map_err(|_| "worker panicked")?;
