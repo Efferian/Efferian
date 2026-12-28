@@ -623,6 +623,19 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.success()?;
 
+    // Zero representations (`0`, `-0`, `0.0`, `-0.0`) canonicalize identically across YAML and JSON.
+    let mut zero_digests = Vec::new();
+    for zero in ["0", "-0", "0.0", "-0.0"] {
+        f.operation(&format!(
+            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      data: [{zero}]"
+        ))?;
+        zero_digests.push(f.success()?);
+    }
+    assert!(
+        zero_digests.windows(2).all(|w| w[0] == w[1]),
+        "expected identical check output for all zero spellings: {zero_digests:?}"
+    );
+
     // RejectTagMap unknown tag & unknown field paths in CLI YAML.
     f.deployment("echo: echo\n  work: /absent")?;
     f.operation("command:\n  program: echo\n  cwd: work\n  io: text\n  args: [{kind: bogus}]")?;
@@ -636,7 +649,8 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.error("/env/FOO/extra")?;
 
-    // Referenced definitions bad regex and x-ext invalid meta-schema fail CLI check.
+    // Referenced definitions bad regex (pointer & anchor), legacy `dependencies`,
+    // and x-ext invalid meta-schema fail CLI check.
     f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
     f.file(
         "ops/input.json",
@@ -645,10 +659,34 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     f.error("/candidate/definition/input_schema/then/$ref:")?;
     f.file(
         "ops/input.json",
+        r##"{"type":"object","definitions":{"bad":{"$anchor":"item","type":"string","pattern":"["}},"then":{"$ref":"#item"}}"##,
+    )?;
+    f.error("/candidate/definition/input_schema/then/$ref:")?;
+    f.file(
+        "ops/input.json",
+        r##"{"type":"object","dependencies":{"a":{"type":"object"}}}"##,
+    )?;
+    f.error("/candidate/definition/input_schema/dependencies:")?;
+    f.file(
+        "ops/input.json",
         r##"{"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}"##,
     )?;
     f.error("/candidate/definition/input_schema/$defs/u/$ref:")?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
+
+    // Oversized YAML template keys are truncated at the 128-byte segment limit.
+    f.deployment("api: https://example.com")?;
+    let huge_yaml_key = "~".repeat(200);
+    f.operation(&format!(
+        "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      \"{huge_yaml_key}\": \"${{BAD}}\""
+    ))?;
+    let tpl_out = f.error("templates are not supported")?;
+    assert!(
+        tpl_out.len() < 300,
+        "expected truncated template error path, got: {tpl_out}"
+    );
+    f.deployment("echo: echo\n  work: /absent")?;
+    f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
 
     // Trailing slash and /. on file paths are rejected.
     f.file(

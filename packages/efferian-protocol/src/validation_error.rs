@@ -55,17 +55,17 @@ pub const MAX_ERROR_PATH_SEGMENT_BYTES: usize = 128;
 impl ToolValidationError {
     pub(crate) fn new(path: impl Into<String>, error: ValidationError) -> Self {
         Self {
-            path: path.into(),
+            path: truncate_json_pointer(&path.into()),
             error,
         }
     }
 
     pub(crate) fn under(self, key: &str) -> Self {
-        let escaped = pointer_key(key);
-        if escaped.len() > MAX_ERROR_PATH_SEGMENT_BYTES {
+        let escaped_len = key.len() + key.bytes().filter(|&b| b == b'~' || b == b'/').count();
+        if escaped_len > MAX_ERROR_PATH_SEGMENT_BYTES {
             return Self::new("", self.error);
         }
-        Self::new(format!("/{escaped}{}", self.path), self.error)
+        Self::new(format!("/{}{}", pointer_key(key), self.path), self.error)
     }
 }
 

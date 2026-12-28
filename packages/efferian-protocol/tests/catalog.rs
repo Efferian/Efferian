@@ -1186,41 +1186,50 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
     }
 
-    // 4. Bottom-up refs into nested `x/*` invoke `on_nonstandard_subschema`
-    //    only once (top-down deduplication) and error pointer truncation bounds
-    //    oversized keys to `MAX_ERROR_PATH_SEGMENT_BYTES`.
+    // 4. Both forward and reversed bottom-up refs into nested `x/*` invoke
+    //    `on_nonstandard_subschema` only once (top-down deduplication) and
+    //    error pointer truncation bounds oversized keys to
+    //    `MAX_ERROR_PATH_SEGMENT_BYTES`.
     let mut deep_x = json!({"type": "object", "properties": {"leaf": {"type": "string"}}});
     for _ in 0..8 {
         deep_x = json!({"type": "object", "properties": {"n": deep_x}});
     }
-    let mut bottom_up_defs = serde_json::Map::new();
     let mut ptr = String::from("#/x/root");
-    let mut ptrs = Vec::new();
+    let mut base_ptrs = Vec::new();
     for _ in 0..9 {
-        ptrs.push(ptr.clone());
+        base_ptrs.push(ptr.clone());
         ptr.push_str("/properties/n");
     }
-    ptrs.reverse();
-    for (idx, target) in ptrs.into_iter().enumerate() {
-        bottom_up_defs.insert(format!("r{idx:02}"), json!({"$ref": target}));
+    for reversed in [false, true] {
+        let mut ptrs = base_ptrs.clone();
+        if reversed {
+            ptrs.reverse();
+        }
+        let mut defs = serde_json::Map::new();
+        for (idx, target) in ptrs.into_iter().enumerate() {
+            defs.insert(format!("r{idx:02}"), json!({"$ref": target}));
+        }
+        let schema = json!({
+            "type": "object",
+            "x": {"root": deep_x},
+            "$defs": defs
+        });
+        let mut meta_calls = 0usize;
+        efferian_protocol::inspect_input_schema(
+            &schema,
+            |_| {
+                meta_calls += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+            |path| path,
+        )
+        .map_err(|path| format!("bottom-up inspect (reversed={reversed}) failed at {path}"))?;
+        assert_eq!(
+            meta_calls, 1,
+            "expected single meta call for reversed={reversed}"
+        );
     }
-    let bottom_up_schema = json!({
-        "type": "object",
-        "x": {"root": deep_x},
-        "$defs": bottom_up_defs
-    });
-    let mut meta_calls = 0usize;
-    efferian_protocol::inspect_input_schema(
-        &bottom_up_schema,
-        |_| {
-            meta_calls += 1;
-            Ok(())
-        },
-        |_| Ok(()),
-        |path| path,
-    )
-    .map_err(|path| format!("bottom-up inspect failed at {path}"))?;
-    assert_eq!(meta_calls, 1);
 
     assert_eq!(
         efferian_protocol::truncate_json_pointer(&format!(
@@ -1240,6 +1249,228 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             }))
             .is_err(),
             "expected {signed} to be rejected"
+        );
+    }
+
+    // 6. Legacy Draft-07 keywords (`dependencies`, `additionalItems`), `not`
+    //    depth > 4 across `$ref` / `$dynamicRef` / `x/*` (in both key orders) /
+    //    container nesting, regex amplification via `allOf`, non-string
+    //    `$anchor`, invalid `dependentRequired`, invalid root `$id`, and
+    //    `dependentRequired` array element location overflow are all rejected.
+    let mut allof_patprops = Vec::new();
+    for _ in 0..2 {
+        let mut pp = serde_json::Map::new();
+        for i in 0..8 {
+            pp.insert(format!("^p{i}$"), json!({"type": "string"}));
+        }
+        allof_patprops.push(json!({"patternProperties": pp}));
+    }
+    let allof_str_patterns: Vec<_> = (0..9)
+        .map(|_| json!({"not": {"type": "string", "pattern": "^a+$"}}))
+        .collect();
+    let allof_items_patterns: Vec<_> = (0..9)
+        .map(|_| json!({"items": {"type": "string", "pattern": "^a+$"}}))
+        .collect();
+    let allof_propnames_patterns: Vec<_> = (0..9)
+        .map(|_| json!({"propertyNames": {"pattern": "^a+$"}}))
+        .collect();
+    let mut x_not5 = json!(false);
+    for _ in 0..5 {
+        x_not5 = json!({"not": x_not5});
+    }
+    let long_dep_key = "~".repeat(40_000);
+    let many_dep_items: Vec<_> = (0..20).map(|i| json!(format!("p{i}"))).collect();
+
+    for rejected in [
+        // Legacy Draft-07 `dependencies` & `additionalItems`
+        json!({"type":"object","dependencies":{"a":{"properties":{"a":{"$ref":"#"}}}}}),
+        json!({"type":"object","properties":{"a":{"type":"array","additionalItems":false}}}),
+        // `not` depth > 4 via `$ref` and `$dynamicRef`
+        json!({
+            "type":"object",
+            "$defs":{"n":{"not":{"not":{"not":{"not":false}}}}},
+            "not":{"$ref":"#/$defs/n"}
+        }),
+        json!({
+            "type":"object",
+            "$defs":{"n":{"$dynamicAnchor":"n","not":{"not":{"not":{"not":false}}}}},
+            "not":{"$dynamicRef":"#n"}
+        }),
+        // `not` depth > 4 inside `x/*` with bottom-up refs
+        json!({
+            "type":"object",
+            "x":{"root": x_not5},
+            "$defs":{
+                "r0":{"$ref":"#/x/root/not/not/not/not/not"},
+                "r1":{"$ref":"#/x/root"}
+            }
+        }),
+        // `not` depth > 4 nested across `properties`
+        json!({
+            "type":"object",
+            "not":{"properties":{"a":{"not":{"properties":{"b":{"not":{"properties":{"c":{"not":{"properties":{"d":{"not":false}}}}}}}}}}}}
+        }),
+        // Regex evaluation amplification via `allOf`
+        json!({"type":"object","allOf": allof_patprops}),
+        json!({"type":"object","properties":{"a":{"type":"array","items":{"allOf": allof_str_patterns}}}}),
+        json!({"type":"object","properties":{"a":{"type":"array","allOf": allof_items_patterns}}}),
+        json!({"type":"object","allOf": allof_propnames_patterns}),
+        // Non-string / empty `$anchor` and non-array `dependentRequired`
+        json!({"type":"object","$defs":{"a":{"$anchor":[0,1,2]}}}),
+        json!({"type":"object","$defs":{"a":{"$anchor":""}}}),
+        json!({
+            "type":"object",
+            "dependentRequired":{"a":{"$id":"urn:evil","type":"string"}},
+            "properties":{"x":{"$ref":"#/dependentRequired/a"}}
+        }),
+        json!({"type":"object","dependentRequired":{"a":[123]}}),
+        // Invalid root `$id` syntax
+        json!({"$id":"not a valid uri","type":"object"}),
+        json!({"$id":"http://[::1","type":"object"}),
+        json!({"$id":"%","type":"object"}),
+        // `dependentRequired` array element location budget (> 1 MiB)
+        json!({"type":"object","dependentRequired":{long_dep_key: many_dep_items}}),
+    ] {
+        assert!(
+            validate_input_schema_structure(&rejected).is_err(),
+            "expected schema rejection: {rejected}"
+        );
+    }
+
+    // 7. `inspect_input_schema` catches `$anchor`/`$dynamicAnchor` in
+    //    `definitions` (preserving pinned `$ref` paths), transitive `x-ext`
+    //    meta-validation via `definitions` anchors, and unreferenced
+    //    `definitions` regexes.
+    for (schema, expected_path) in [
+        (
+            json!({
+                "type":"object",
+                "definitions":{"s":{"$anchor":"item","pattern":"["}},
+                "then":{"$ref":"#item"}
+            }),
+            "/then/$ref",
+        ),
+        (
+            json!({
+                "type":"object",
+                "definitions":{"s":{"$dynamicAnchor":"item","pattern":"["}},
+                "then":{"$dynamicRef":"#item"}
+            }),
+            "/then/$dynamicRef",
+        ),
+        (
+            json!({
+                "type":"object",
+                "definitions":{"unused":{"type":"string","pattern":"["}}
+            }),
+            "/definitions/unused/pattern",
+        ),
+    ] {
+        let err = efferian_protocol::inspect_input_schema(
+            &schema,
+            |_| Ok(()),
+            |pat| if pat == "[" { Err(()) } else { Ok(()) },
+            |path| path,
+        );
+        assert_eq!(err, Err(expected_path.to_owned()), "schema: {schema}");
+    }
+    let mut saw_x_ext_via_defs_anchor = false;
+    efferian_protocol::inspect_input_schema(
+        &json!({
+            "type":"object",
+            "x-ext":{"bad":{"required":42}},
+            "definitions":{"bridge":{"$anchor":"anc","$ref":"#/x-ext/bad"}},
+            "properties":{"x":{"$ref":"#anc"}}
+        }),
+        |target| {
+            if target == &json!({"required": 42}) {
+                saw_x_ext_via_defs_anchor = true;
+            }
+            Ok(())
+        },
+        |_| Ok(()),
+        |path| path,
+    )
+    .map_err(|path| format!("unexpected inspect error at {path}"))?;
+    assert!(saw_x_ext_via_defs_anchor);
+
+    // 8. Cache weight estimate reflects literal byte amplification under `not`
+    //    and per-pattern regex cache overhead.
+    let big_const = "A".repeat(100_000);
+    let not4_const = json!({
+        "type": "object",
+        "not": {"not": {"not": {"not": {"const": big_const}}}}
+    });
+    assert!(
+        efferian_protocol::estimate_input_schema_cache_bytes(&not4_const) >= 900_000,
+        "expected not=4 const estimate to reflect literal cloning"
+    );
+
+    // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate
+    //    `ToolValidationError::path` segments to `MAX_ERROR_PATH_SEGMENT_BYTES`.
+    let huge_key = "~".repeat(200);
+    let bad_env = ToolDefinition {
+        description: Some("Env test".into()),
+        input_schema: Some(json!({"type":"object"})),
+        annotations: None,
+        spec: ToolSpec::Command {
+            program: "/bin/echo".into(),
+            io: IoMode::Text,
+            args: Vec::new(),
+            cwd: "/tmp".into(),
+            env: BTreeMap::from([(huge_key.clone(), EnvBinding::Literal { value: "x".into() })]),
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: vec![NodeId::new()],
+            },
+            runtime_ms: 1_000,
+            max_output_bytes: 1_024,
+        },
+    };
+    let Err(env_err) = bad_env.validate_source(false) else {
+        return Err("expected oversized env key error".into());
+    };
+    assert_eq!(env_err.path, "/spec/env");
+
+    let bad_header_key = "~".repeat(128);
+    let bad_http_header = ToolDefinition {
+        description: Some("Header test".into()),
+        input_schema: Some(json!({
+            "type":"object",
+            "properties":{"v":{"type":"string"}},
+            "required":["v"]
+        })),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url: "https://example.com".into(),
+            path_segments: Vec::new(),
+            headers: BTreeMap::from([(bad_header_key, ArgBinding::Arg { name: "v".into() })]),
+            query: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: vec![NodeId::new()],
+            },
+            runtime_ms: 1_000,
+            max_output_bytes: 1_024,
+        },
+    };
+    bad_http_header.validate_source(false)?;
+    let Err(header_err) = bad_http_header.validate_example(&serde_json::Map::from_iter([(
+        "v".into(),
+        json!("bad\nval"),
+    )])) else {
+        return Err("expected invalid header value error".into());
+    };
+    assert_eq!(header_err.path, "/spec/headers");
+
+    // 10. `validate_ssh_path` rejects directory-like trailing `/` and `/.`.
+    assert!(efferian_protocol::validate_ssh_path("/etc/ssh/known_hosts").is_ok());
+    for dir_path in ["/etc/ssh/", "/etc/ssh/.", "/."] {
+        assert!(
+            efferian_protocol::validate_ssh_path(dir_path).is_err(),
+            "expected SSH path rejection for {dir_path}"
         );
     }
     Ok(())

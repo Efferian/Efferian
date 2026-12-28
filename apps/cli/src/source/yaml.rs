@@ -59,6 +59,7 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
         return Err(invalid(path, "expected a YAML object"));
     }
     if let Some(at) = template_path(&value) {
+        let at = efferian_protocol::truncate_json_pointer(&at);
         return Err(invalid(
             &format!("{path}{at}"),
             "templates are not supported",
@@ -219,6 +220,7 @@ pub(super) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Resul
             path.push('/');
             path.push_str(field);
         }
+        let path = efferian_protocol::truncate_json_pointer(&path);
         invalid(&path, format!("invalid {context} field"))
     })
 }

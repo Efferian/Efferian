@@ -373,8 +373,12 @@ fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> String {
             for part in data.path() {
                 let key = match part {
                     Segment::Seq { index } => index.to_string(),
-                    Segment::Map { key } if key.len() <= 128 => {
-                        key.replace('~', "~0").replace('/', "~1")
+                    Segment::Map { key } => {
+                        let escaped = key.replace('~', "~0").replace('/', "~1");
+                        if escaped.len() > efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES {
+                            break;
+                        }
+                        escaped
                     }
                     _ => break,
                 };

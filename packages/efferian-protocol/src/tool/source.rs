@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::{ToolDefinition, ToolSpec, validate_definition_size};
-use crate::validation_error::{ToolValidationError, at, pointer_key};
+use crate::validation_error::{ToolValidationError, at};
 use crate::{
     ArgBinding, EnvBinding, HttpBodyBinding, IoMode, ValidationError,
     action::validate_runtime_structure, validate::*, validate_egress_url_syntax,
@@ -275,7 +275,10 @@ impl<'a> SchemaFields<'a> {
                     EnvBinding::Secret { .. } => Err(ValidationError::InvalidAccount),
                 })
                 .map_err(|error| {
-                    ToolValidationError::new(format!("/spec/env/{}", pointer_key(name)), error)
+                    ToolValidationError::new("", error)
+                        .under(name)
+                        .under("env")
+                        .under("spec")
                 })?;
         }
         // A process only consumes credentials through explicitly bound keys.

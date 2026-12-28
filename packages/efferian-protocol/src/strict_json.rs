@@ -170,7 +170,9 @@ impl<'de, const KEEP: bool> Visitor<'de> for Json<KEEP> {
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
-        let value = if value == 0.0 { 0.0 } else { value };
+        if value == 0.0 {
+            return Ok(0u64.into());
+        }
         serde_json::Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite number"))
@@ -447,9 +449,13 @@ fn pointer_at_offset(
                 path.push('/');
                 path.push_str(&index.to_string());
             }
-            Frame::Object { key: Some(key), .. } if key.len() <= max_key_len => {
+            Frame::Object { key: Some(key), .. } => {
+                let escaped = crate::validation_error::pointer_key(key);
+                if escaped.len() > max_key_len {
+                    break;
+                }
                 path.push('/');
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                path.push_str(&escaped);
             }
             Frame::Object { .. } => break,
         }
@@ -543,12 +549,25 @@ mod tests {
             );
             assert!(validate_strict_json(lossy.as_bytes()).is_err());
         }
-        let neg_zero = parse_strict_json(b"{\"z\":-0.0}")?;
-        assert_eq!(crate::canonical_json_bytes(&neg_zero)?, b"{\"z\":0.0}");
+        for zero_input in [
+            b"{\"z\":0}".as_slice(),
+            b"{\"z\":-0}",
+            b"{\"z\":0.0}",
+            b"{\"z\":-0.0}",
+        ] {
+            let parsed = parse_strict_json(zero_input)?;
+            assert_eq!(crate::canonical_json_bytes(&parsed)?, b"{\"z\":0}");
+        }
         let raw = br#"{"arguments":{"a/b~c":[1,18446744073709551617]}}"#;
         assert_eq!(
             find_lossy_json_number_path(raw, 128, Some("/secret")).as_deref(),
             Some("/arguments/a~1b~0c/1")
+        );
+        let escaped_overflow = format!("{{\"arguments\":{{\"{}\":1e-500}}}}", "~".repeat(65));
+        assert_eq!(
+            find_lossy_json_number_path(escaped_overflow.as_bytes(), 128, Some("/secret"))
+                .as_deref(),
+            Some("/arguments")
         );
         let secret = br#"{"secret":{"entries":{"MY_KEY":1e-500}}}"#;
         assert_eq!(

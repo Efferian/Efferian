@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use super::{ManagedAccount, ToolDefinition, ToolSpec};
-use crate::validation_error::{ToolValidationError, at, pointer_key};
+use crate::validation_error::{ToolValidationError, at};
 use crate::{
     AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding, ExecuteReqPayload, ExecutionId,
     IoMode, MAX_RESOLVED_ACTION_BYTES, ProcessInput, RequestKey, ResolvedAction, SecretString,
@@ -100,10 +100,10 @@ impl ToolDefinition {
                     for (name, binding) in env {
                         if let EnvBinding::Secret { key } = binding {
                             let item = |error| {
-                                ToolValidationError::new(
-                                    format!("/spec/env/{}", pointer_key(name)),
-                                    error,
-                                )
+                                ToolValidationError::new("", error)
+                                    .under(name)
+                                    .under("env")
+                                    .under("spec")
                             };
                             let value = entries
                                 .get(key)
@@ -343,7 +343,7 @@ impl ToolDefinition {
                     "/spec/path_segments",
                     validate_http_path_segment,
                 )?;
-                let query = url_values.map(query, "/spec/query", |_| Ok(()))?;
+                let query = url_values.map(query, "query", |_| Ok(()))?;
                 let url = resolve_http_url(&base, &parts, &query).map_err(at("/spec/base_url"))?;
                 spend_action_bytes(&mut values.remaining, url.as_str().len())
                     .map_err(at("/spec/base_url"))?;
@@ -351,7 +351,7 @@ impl ToolDefinition {
                 ResolvedAction::Http {
                     method: *method,
                     url: url.into(),
-                    headers: values.map(headers, "/spec/headers", validate_http_header_value)?,
+                    headers: values.map(headers, "headers", validate_http_header_value)?,
                     body: body
                         .as_ref()
                         .map(|body| body.resolve(arguments, &mut values.remaining))
@@ -464,14 +464,17 @@ impl Substitutions<'_> {
     fn map(
         &mut self,
         bindings: &BTreeMap<String, ArgBinding>,
-        path: &str,
+        section: &str,
         validate: impl Fn(&str) -> Result<(), ValidationError>,
     ) -> Result<BTreeMap<String, String>, ToolValidationError> {
         bindings
             .iter()
             .map(|(name, binding)| {
                 let item = |error| {
-                    ToolValidationError::new(format!("{path}/{}", pointer_key(name)), error)
+                    ToolValidationError::new("", error)
+                        .under(name)
+                        .under(section)
+                        .under("spec")
                 };
                 let name = copy_text(name, &mut self.remaining).map_err(item)?;
                 Ok((name, self.text(binding, &validate).map_err(item)?))
@@ -487,8 +490,12 @@ impl Substitutions<'_> {
     ) -> Result<BTreeMap<String, String>, ToolValidationError> {
         let mut literals = BTreeMap::new();
         for (name, binding) in env {
-            let item =
-                |error| ToolValidationError::new(format!("/spec/env/{}", pointer_key(name)), error);
+            let item = |error| {
+                ToolValidationError::new("", error)
+                    .under(name)
+                    .under("env")
+                    .under("spec")
+            };
             let name = copy_text(name, &mut self.remaining).map_err(item)?;
             match binding {
                 EnvBinding::Literal { value } => {

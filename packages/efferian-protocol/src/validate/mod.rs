@@ -392,7 +392,7 @@ pub fn validate_script_interpreter(interpreter: &str) -> Result<(), ValidationEr
 
 fn validate_executable_path(path: &str) -> Result<(), ValidationError> {
     validate_absolute_path_syntax(path)?;
-    if path.ends_with('/') {
+    if path.ends_with('/') || path.ends_with("/.") {
         return Err(ValidationError::InvalidField("executable path"));
     }
     Ok(())
@@ -453,13 +453,16 @@ pub fn validate_ssh_user(user: &str) -> Result<(), ValidationError> {
 
 pub fn validate_ssh_path(path: &str) -> Result<(), ValidationError> {
     validate_absolute_path_syntax(path)?;
-    if path.chars().any(|ch| {
-        if ch.is_ascii() {
-            !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
-        } else {
-            ch.is_whitespace() || ch.is_control()
-        }
-    }) {
+    if path.ends_with('/')
+        || path.ends_with("/.")
+        || path.chars().any(|ch| {
+            if ch.is_ascii() {
+                !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
+            } else {
+                ch.is_whitespace() || ch.is_control()
+            }
+        })
+    {
         return Err(ValidationError::InvalidField("SSH path"));
     }
     Ok(())

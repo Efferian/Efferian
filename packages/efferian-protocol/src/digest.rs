@@ -78,12 +78,8 @@ impl Serialize for SortedJson<'_> {
         match self.0 {
             Value::Object(object) => SortedObject(object).serialize(serializer),
             Value::Array(array) => serializer.collect_seq(array.iter().map(Self)),
-            Value::Number(number)
-                if number
-                    .as_f64()
-                    .is_some_and(|value| value == 0.0 && value.is_sign_negative()) =>
-            {
-                serializer.serialize_f64(0.0)
+            Value::Number(number) if number.as_f64().is_some_and(|value| value == 0.0) => {
+                serializer.serialize_u64(0)
             }
             primitive => primitive.serialize(serializer),
         }
