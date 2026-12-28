@@ -623,8 +623,8 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.success()?;
 
-    // Float zeros are rejected on integer operation fields (`max_output_bytes`),
-    // while all zero spellings in `literal_json` pass and canonicalize identically.
+    // Float zeros are rejected on integer operation fields (`max_output_bytes`);
+    // `literal_json` zero canonicalization is asserted directly in `source::yaml`.
     for float_zero in ["0.0", "-0.0"] {
         f.file(
             "ops/tool.yaml",

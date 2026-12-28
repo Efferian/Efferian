@@ -8,11 +8,10 @@ use efferian_protocol::{
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
 
 use super::{
     Credential, check_account, check_slug, conflict, decrypt_account, invalid_input, next_version,
-    read_sealed_account, schema, targets::Selection,
+    read_sealed_account, targets::Selection,
 };
 use crate::{
     http::{ApiError, ApiResult, AppState, refresh_admin},
@@ -194,6 +193,10 @@ async fn prepare_tool(
         })
         .await?;
 
+    // Compile and check the candidate schema/example on the dedicated compiler
+    // thread without parking Tokio `spawn_blocking` workers.
+    let candidate = state.schemas.check_candidate(candidate).await?;
+
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
         let (tool, selection) = PreparedTool::finish(
@@ -253,17 +256,11 @@ impl PreparedTool {
             account,
             ..
         } = candidate;
-        definition
-            .validate_source(definition.spec.account_id().is_some())
-            .map_err(definition_issue)?;
         let schema = definition
             .input_schema
             .as_ref()
             .ok_or_else(ApiError::internal)?;
-        let example = Value::Object(example);
-        schema::check_example(schema, &example)?;
-        let arguments = example.as_object().ok_or_else(ApiError::internal)?;
-        let checked = definition.check_example(arguments).map_err(|issue| {
+        let checked = definition.check_example(&example).map_err(|issue| {
             ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS).with_extension(
                 "path",
                 format!("/candidate/definition{}", issue.path).into(),

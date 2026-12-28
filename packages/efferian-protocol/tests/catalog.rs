@@ -1391,7 +1391,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "properties":{"x":{"$ref":"#/dependentRequired/a"}}
         }),
         json!({"type":"object","dependentRequired":{"a":[123]}}),
-        // Invalid RFC 3986 root `$id` syntax
+        // Invalid RFC 3986 root `$id` syntax (including `userinfo` `[`, `]`, `@`)
         json!({"$id":"not a valid uri","type":"object"}),
         json!({"$id":"http://[::1","type":"object"}),
         json!({"$id":"%","type":"object"}),
@@ -1401,6 +1401,11 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         json!({"$id":"a[b]","type":"object"}),
         json!({"$id":"https://example.com/a[b]","type":"object"}),
         json!({"$id":"https://example.com/a?b=[1]","type":"object"}),
+        json!({"$id":"https://u[1]@example.com/s.json","type":"object"}),
+        json!({"$id":"https://u]@example.com/s.json","type":"object"}),
+        json!({"$id":"https://a@b@example.com/s.json","type":"object"}),
+        json!({"$id":"//u[1]@example.com/s.json","type":"object"}),
+        json!({"$id":"foo://a@b@host/x","type":"object"}),
         // `dependentRequired` array element location budget (> 1 MiB)
         json!({"type":"object","dependentRequired":{long_dep_key: many_dep_items}}),
     ] {
@@ -1410,10 +1415,125 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
     }
 
-    // Valid IPv6 root `$id`, recursive `uniqueItems`, and properties literally named `"not"`.
+    // Dual-ref `not` bypass through `x-*/const|default|examples/0|enum/0` must
+    // fail while unreferenced literals containing >4 nested `"not"` keys pass.
+    let mut not5_items = json!({"type": "string"});
+    for _ in 0..5 {
+        not5_items = json!({"not": {"items": not5_items}});
+    }
+    for (wrapper, target_ptr) in [
+        (json!({"const": not5_items}), "#/x-ext/const"),
+        (json!({"default": not5_items}), "#/x-ext/default"),
+        (json!({"examples": [not5_items]}), "#/x-ext/examples/0"),
+        (json!({"enum": [not5_items]}), "#/x-ext/enum/0"),
+    ] {
+        let dual_ref = json!({
+            "type": "object",
+            "x-ext": wrapper,
+            "allOf": [{"$ref": "#/x-ext"}, {"$ref": target_ptr}]
+        });
+        assert_eq!(
+            validate_input_schema_structure(&dual_ref),
+            Err(ValidationError::InvalidField("input schema negation depth")),
+            "expected dual-ref literal bypass rejection for {target_ptr}"
+        );
+    }
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "const": {"not": {"not": {"not": {"not": {"not": {"not": 1}}}}}}
+        }))
+        .is_ok()
+    );
+
+    // Same-instance `unevaluatedProperties` / `unevaluatedItems` composition > 4
+    // (chain depth 5 or branching > 4) fails while depth 4 passes.
+    let make_uneval_chain = |kw: &str, depth: usize, root_object: bool| {
+        let mut node =
+            json!({"type": if kw == "unevaluatedProperties" { "object" } else { "array" }});
+        for _ in 0..depth {
+            node = json!({"allOf": [node], kw: false});
+        }
+        if root_object && let Some(map) = node.as_object_mut() {
+            map.insert("type".into(), json!("object"));
+        }
+        node
+    };
+    assert!(
+        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 4, true))
+            .is_ok()
+    );
+    assert!(
+        validate_input_schema_structure(&make_uneval_chain("unevaluatedProperties", 5, true))
+            .is_err()
+    );
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {"a": make_uneval_chain("unevaluatedItems", 4, false)}
+        }))
+        .is_ok()
+    );
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {"a": make_uneval_chain("unevaluatedItems", 5, false)}
+        }))
+        .is_err()
+    );
+    // Binary branching of unevaluatedProperties (1 + 2 + 4 = 7 > 4) is rejected.
+    let uneval_leaf = json!({"unevaluatedProperties": false});
+    let uneval_mid = json!({"unevaluatedProperties": false, "allOf": [uneval_leaf, uneval_leaf]});
+    let uneval_root = json!({
+        "type": "object",
+        "unevaluatedProperties": false,
+        "allOf": [uneval_mid, uneval_mid]
+    });
+    assert!(validate_input_schema_structure(&uneval_root).is_err());
+
+    // Non-string `enum` cardinality (> 32), weighted costly evals (`enum`,
+    // fractional `multipleOf`, `contains`), and same-instance fan-out (> 32).
+    let int_enum_32: Vec<_> = (0..32).map(|i| json!(i)).collect();
+    let int_enum_33: Vec<_> = (0..33).map(|i| json!(i)).collect();
+    let str_enum_100: Vec<_> = (0..100).map(|i| json!(format!("v{i}"))).collect();
+    let obj_enum_2 = json!([{"a": 1}, {"a": 2}]);
+    let allof_3_obj_enum: Vec<_> = (0..3).map(|_| json!({"enum": obj_enum_2})).collect();
+    let allof_9_int_enum: Vec<_> = (0..9).map(|_| json!({"enum": [1, 2]})).collect();
+    let allof_3_frac_mult: Vec<_> = (0..3).map(|_| json!({"multipleOf": 0.3})).collect();
+    let allof_9_contains: Vec<_> = (0..9).map(|_| json!({"contains": {"const": 1}})).collect();
+    let allof_32_min: Vec<_> = (0..32).map(|_| json!({"minimum": 0})).collect();
+    let allof_31_min: Vec<_> = (0..31).map(|_| json!({"minimum": 0})).collect();
+    for rejected_cost in [
+        json!({"type": "object", "properties": {"n": {"enum": int_enum_33}}}),
+        json!({"type": "object", "properties": {"n": {"allOf": allof_3_obj_enum}}}),
+        json!({"type": "object", "properties": {"n": {"allOf": allof_9_int_enum}}}),
+        json!({"type": "object", "properties": {"n": {"allOf": allof_3_frac_mult}}}),
+        json!({"type": "object", "properties": {"a": {"type": "array", "allOf": allof_9_contains}}}),
+        json!({"type": "object", "properties": {"n": {"allOf": allof_32_min}}}),
+    ] {
+        assert!(
+            validate_input_schema_structure(&rejected_cost).is_err(),
+            "expected costly schema rejection: {rejected_cost}"
+        );
+    }
+
+    // Valid IPv6 / userinfo root `$id`, recursive `uniqueItems`, string/bounded
+    // enums, `oneOf` mixing `pattern` and fractional `multipleOf`, bounded
+    // `allOf`, and properties literally named `"not"`.
     for valid_extra in [
         json!({"$id":"http://[::1]:8080/schema.json","type":"object"}),
+        json!({"$id":"https://user:pass@example.com/schema.json","type":"object"}),
+        json!({"$id":"https://user%5B1%5D@example.com/schema.json","type":"object"}),
         json!({"$id":"foo/bar:baz","type":"object"}),
+        json!({"type":"object","properties":{"n":{"enum": int_enum_32}}}),
+        json!({"type":"object","properties":{"s":{"enum": str_enum_100}}}),
+        json!({
+            "type":"object",
+            "properties":{
+                "v":{"oneOf":[{"type":"string","pattern":"^[a-z]+$"},{"type":"number","multipleOf":0.01}]}
+            }
+        }),
+        json!({"type":"object","properties":{"n":{"allOf": allof_31_min}}}),
         json!({
             "type":"object",
             "$defs":{"arr":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/arr"}}},

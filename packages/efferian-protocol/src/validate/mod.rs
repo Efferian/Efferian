@@ -17,9 +17,8 @@ use crate::{
 pub(crate) use schema::check_input_schema;
 pub use schema::{
     INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
-    MAX_INPUT_SCHEMA_LOCATION_BYTES, MAX_INPUT_SCHEMA_NODES, MAX_INPUT_SCHEMA_PATTERN_PROPERTIES,
-    MAX_INPUT_SCHEMA_PATTERNS, estimate_input_schema_cache_bytes, inspect_input_schema,
-    validate_input_schema_structure,
+    MAX_INPUT_SCHEMA_PATTERN_PROPERTIES, MAX_INPUT_SCHEMA_PATTERNS,
+    estimate_input_schema_cache_bytes, inspect_input_schema, validate_input_schema_structure,
 };
 
 /// Parse the origin and optional path prefix of a pinned Hub. A caller allowing

@@ -36,7 +36,7 @@ fn parse<const KEEP: bool>(bytes: &[u8]) -> Result<Value, ValidationError> {
 
 /// Verify every number token in valid RFC 8259 JSON preserves its exact value
 /// in `serde_json::Value` (`i64`, `u64`, or shortest-roundtrip `f64`).
-pub fn validate_json_numbers(bytes: &[u8]) -> Result<(), ValidationError> {
+fn validate_json_numbers(bytes: &[u8]) -> Result<(), ValidationError> {
     match first_lossy_number_offset(bytes) {
         None => Ok(()),
         Some(_) => Err(ValidationError::InvalidJson),
@@ -90,10 +90,6 @@ pub fn is_exact_json_number(token: &str) -> bool {
     DecimalRepr::parse(token)
         .zip(DecimalRepr::parse(rendered))
         .is_some_and(|(a, b)| a == b)
-}
-
-pub fn deserialize_strict_json<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
-    deserialize_value(d)
 }
 
 pub fn deserialize_strict_json_with_depth<'de, D: Deserializer<'de>>(

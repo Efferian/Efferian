@@ -8,7 +8,7 @@ use efferian_protocol::{
     InvokeKind, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, ManagedAccount, NodeId,
     PreparedArgumentsDigest, RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId,
     ToolDefinition, ToolId, ToolKind, ToolSpec, ToolTestRequest, ValidationError,
-    compute_input_schema_sha256, error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
+    error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -139,13 +139,8 @@ pub(crate) async fn admit(
     };
     let (test, decision) = match preflight {
         Ok(preflight) => {
-            let prep_state = state.clone();
-            tokio::task::spawn_blocking(move || {
-                let result = test.prepare(&prep_state, preflight, &arguments);
-                (test, result)
-            })
-            .await
-            .map_err(|_| ApiError::internal())?
+            let result = test.prepare_async(state, preflight, arguments).await;
+            (test, result)
         }
         Err(error) => (test, Err(error)),
     };
@@ -249,13 +244,13 @@ impl Test {
         .ok_or_else(revision_conflict)
     }
 
-    fn check_ready(&self, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
+    fn check_ready_for(node: NodeId, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
         if !state.is_accepting() {
             return Err(ApiError::admission_closed());
         }
         state
             .bridge
-            .ready_node(self.node)
+            .ready_node(node)
             .filter(|ready| ready.epoch == epoch && epoch > 0)
             .ok_or_else(|| {
                 if !state.is_accepting() {
@@ -264,6 +259,10 @@ impl Test {
                     node_offline()
                 }
             })
+    }
+
+    fn check_ready(&self, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
+        Self::check_ready_for(self.node, epoch, state)
     }
 
     fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
@@ -287,17 +286,12 @@ impl Test {
         })
     }
 
-    fn prepare(
+    async fn prepare_async(
         &self,
         state: &AppState,
         preflight: Preflight,
-        arguments: &Value,
+        arguments: Value,
     ) -> ApiResult<Prepared> {
-        #[derive(Deserialize)]
-        struct SpecOnly {
-            spec: ToolSpec,
-        }
-
         let Preflight {
             revision,
             sealed_account,
@@ -312,91 +306,100 @@ impl Test {
             return Err(revision_conflict());
         }
 
-        let definition = if let Some(validator) = state.schemas.get(
+        // Warm hits stay fully parallel without touching the compiler thread;
+        // cold misses run JSON parsing, revision validation, schema compilation
+        // and LRU eviction on the dedicated compiler thread without parking
+        // Tokio `spawn_blocking` workers.
+        let (validator, raw) = match state.schemas.get(
             self.tool_id,
             self.version,
             &self.definition_digest,
             &revision.schema_digest,
         ) {
-            // Cryptographic match on canonical bytes plus a cache hit prove the
-            // immutable revision's source invariants and schema digest already
-            // passed full validation under this Hub's policy.
+            Some(validator) => (validator, raw),
+            None => {
+                state
+                    .schemas
+                    .compile_revision(
+                        self.tool_id,
+                        self.version,
+                        self.definition_digest.clone(),
+                        revision.schema_digest.clone(),
+                        raw,
+                        revision.kind,
+                        self.account.map(|pin| pin.account_id),
+                        self.node,
+                        maximum,
+                        policy.clone(),
+                    )
+                    .await?
+            }
+        };
+
+        let prep_state = state.clone();
+        let key = self.key;
+        let account_pin = self.account;
+        let node = self.node;
+        let revision_kind = revision.kind;
+        let schema_digest = revision.schema_digest;
+        tokio::task::spawn_blocking(move || {
+            #[derive(Deserialize)]
+            struct SpecOnly {
+                spec: ToolSpec,
+            }
+
+            // Cryptographic match on canonical bytes plus a validated cache
+            // entry prove the immutable revision's source invariants and schema
+            // digest already passed full validation under this Hub's policy.
             let SpecOnly { spec } = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-            if spec.kind() != revision.kind
-                || spec.account_id() != self.account.map(|pin| pin.account_id)
-                || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
+            if spec.kind() != revision_kind
+                || spec.account_id() != account_pin.map(|pin| pin.account_id)
+                || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
             {
                 return Err(revision_conflict());
             }
-            SchemaCache::validate_with(&validator, arguments)?;
-            ToolDefinition {
+            SchemaCache::validate_with(&validator, &arguments)?;
+            let definition = ToolDefinition {
                 description: None,
                 input_schema: None,
                 annotations: None,
                 spec,
-            }
-        } else {
-            let definition: ToolDefinition =
-                serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-            let schema = definition
-                .input_schema
+            };
+            let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
+            let secret = account_pin
                 .as_ref()
-                .ok_or_else(revision_conflict)?;
-            if definition.kind() != revision.kind
-                || definition.spec.account_id() != self.account.map(|pin| pin.account_id)
-                || !matches!(definition.spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
-                || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?
-                    != revision.schema_digest
-            {
-                return Err(revision_conflict());
-            }
-            definition
-                .validate(maximum, maximum, &policy)
-                .map_err(|_| revision_conflict())?;
-            state.schemas.validate(
-                self.tool_id,
-                self.version,
-                &self.definition_digest,
-                &revision.schema_digest,
-                schema,
-                arguments,
-            )?;
-            definition
-        };
-        let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
-        let secret = self
-            .account
-            .as_ref()
-            .zip(sealed_account?)
-            .map(|(pin, sealed)| catalog::decrypt_account(&state.vault, pin, &sealed))
-            .transpose()?;
-        let account = self
-            .account
-            .zip(secret.as_ref())
-            .map(|(pin, payload)| ManagedAccount {
-                account_id: pin.account_id,
-                upstream_id: None,
-                payload,
-            });
-        let execution_id = ExecutionId::new();
-        let action = definition
-            .resolve_managed_validated(execution_id, self.key, arguments, account, maximum, &policy)
-            .map_err(|error| match error {
-                ValidationError::InvalidAccount
-                | ValidationError::MissingSecret
-                | ValidationError::HeaderCollision => revision_conflict(),
-                _ => invalid_arguments(),
-            })?;
-        let epoch = self.check_ready(node_epoch?, state)?.epoch;
-        let frame = ExecuteFrame::new(self.node, epoch, action).map_err(|_| invalid_arguments())?;
-        Ok(Prepared {
-            execution_id,
-            epoch,
-            runtime_ms: definition.spec.runtime_ms(),
-            kind: definition.kind(),
-            schema_digest: revision.schema_digest,
-            frame,
+                .zip(sealed_account?)
+                .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
+                .transpose()?;
+            let account = account_pin
+                .zip(secret.as_ref())
+                .map(|(pin, payload)| ManagedAccount {
+                    account_id: pin.account_id,
+                    upstream_id: None,
+                    payload,
+                });
+            let execution_id = ExecutionId::new();
+            let action = definition
+                .resolve_managed_validated(execution_id, key, arguments, account, maximum, &policy)
+                .map_err(|error| match error {
+                    ValidationError::InvalidAccount
+                    | ValidationError::MissingSecret
+                    | ValidationError::HeaderCollision => revision_conflict(),
+                    _ => invalid_arguments(),
+                })?;
+            let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
+            let frame = ExecuteFrame::new(node, epoch, action).map_err(|_| invalid_arguments())?;
+            Ok(Prepared {
+                execution_id,
+                epoch,
+                runtime_ms: definition.spec.runtime_ms(),
+                kind: definition.kind(),
+                schema_digest,
+                frame,
+            })
         })
+        .await
+        .map_err(|_| ApiError::internal())?
     }
 
     /// The catalog never rewrites a revision. The writer confirms the exact

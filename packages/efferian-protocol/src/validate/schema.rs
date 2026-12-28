@@ -14,16 +14,19 @@ use super::hex_digit;
 use crate::{ToolValidationError, ValidationError, validation_error::MAX_ERROR_PATH_SEGMENT_BYTES};
 
 const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
-const MAX_SCHEMA_EXPANSIONS: usize = 1_024;
+const MAX_SCHEMA_EXPANSIONS: usize = 512;
+const MAX_INPUT_SCHEMA_SAME_INSTANCE_EXPANSIONS: usize = 32;
 const MAX_INPUT_SCHEMA_NOT_DEPTH: usize = 4;
-const MAX_INPUT_SCHEMA_REGEX_EVALS: usize = 8;
+const MAX_INPUT_SCHEMA_UNEVALUATED_EVALS: usize = 4;
+const MAX_INPUT_SCHEMA_COSTLY_EVALS: usize = 8;
+const MAX_INPUT_SCHEMA_NON_STRING_ENUM_ITEMS: usize = 32;
+const MAX_INPUT_SCHEMA_LOCATION_BYTES: usize = 1024 * 1024;
+const MAX_INPUT_SCHEMA_NODES: usize = 4_096;
 
 pub const MAX_INPUT_SCHEMA_PATTERNS: usize = 32;
 pub const MAX_INPUT_SCHEMA_PATTERN_PROPERTIES: usize = 8;
 pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES: usize = 16 * 1024;
-pub const MAX_INPUT_SCHEMA_LOCATION_BYTES: usize = 1024 * 1024;
-pub const MAX_INPUT_SCHEMA_NODES: usize = 4_096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaKeyword {
@@ -828,6 +831,21 @@ fn check_schema_node<'a>(
                 }
                 None => Err(schema_issue("input subschema map")),
             },
+            // Non-string/mixed `enum` lists may fall back to linear scanning in
+            // `jsonschema`; keep their cardinality bounded while allowing larger
+            // O(1) string-only (plus null) enums up to `MAX_INPUT_SCHEMA_NODES`.
+            "enum" if schema => {
+                if let Some(items) = child.as_array()
+                    && !items
+                        .iter()
+                        .all(|item| matches!(item, Value::String(_) | Value::Null))
+                    && items.len() > MAX_INPUT_SCHEMA_NON_STRING_ENUM_ITEMS
+                {
+                    Err(schema_issue("input schema enum size"))
+                } else {
+                    check_literal_value(child, depth + 1, charge_tree, walk)
+                }
+            }
             // Treat legacy `definitions` structurally like `$defs` so property
             // names (`properties.$ref`) and literals (`const`) work identically
             // while patterns, nested `$id`, and refs stay checked.
@@ -1023,7 +1041,7 @@ fn check_schema_complexity(
         items: Option<Option<usize>>,
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
-        has_pattern: bool,
+        costly_val: usize,
         has_unique_items: bool,
     }
 
@@ -1048,7 +1066,28 @@ fn check_schema_complexity(
     for &node in &walk.schema_nodes {
         let mut e = NodeEdges::default();
         if let Some(map) = node.as_object() {
-            e.has_pattern = map.get("pattern").and_then(Value::as_str).is_some();
+            if map.get("pattern").and_then(Value::as_str).is_some() {
+                e.costly_val = e.costly_val.saturating_add(1);
+            }
+            if let Some(number) = map.get("multipleOf").and_then(Value::as_number)
+                && (number.as_f64().is_some_and(|value| value.fract() != 0.0)
+                    || (!number.is_i64() && !number.is_u64()))
+            {
+                e.costly_val = e.costly_val.saturating_add(4);
+            }
+            if let Some(items) = map.get("enum").and_then(Value::as_array)
+                && items.len() > 1
+                && !items
+                    .iter()
+                    .all(|item| matches!(item, Value::String(_) | Value::Null))
+            {
+                let weight = if items.iter().any(|item| item.is_object() || item.is_array()) {
+                    4
+                } else {
+                    1
+                };
+                e.costly_val = e.costly_val.saturating_add(weight);
+            }
             e.has_unique_items = map.get("uniqueItems").and_then(Value::as_bool) == Some(true);
             for key in ["$ref", "$dynamicRef"] {
                 if let Some(reference) = map.get(key).and_then(Value::as_str)
@@ -1185,19 +1224,36 @@ fn check_schema_complexity(
         max_not_depth = max_not_depth.max(depth);
     }
 
+    // Bound same-instance `unevaluatedProperties` / `unevaluatedItems`
+    // composition so recursive annotation-collection re-walks cannot amplify
+    // validation CPU exponentially.
+    let mut same_uneval = vec![0usize; node_count];
+    for &u in &topo {
+        let e = &edges[u];
+        let mut count =
+            usize::from(e.unevaluated_properties.is_some() || e.unevaluated_items.is_some());
+        for v in e.all_same_any().chain(e.same_obj.iter().copied()).flatten() {
+            count = count.saturating_add(same_uneval[v]);
+        }
+        if count > MAX_INPUT_SCHEMA_UNEVALUATED_EVALS {
+            return Err(schema_issue("input schema unevaluated complexity"));
+        }
+        same_uneval[u] = count;
+    }
+
     // Check AST negation nesting across the entire JSON document (including
-    // `$defs`, `definitions`, arrays, and Pass-2 `x-*` subschemas) so
-    // `NotValidator::original` subschema cloning in `jsonschema::build` cannot
-    // bypass `MAX_INPUT_SCHEMA_NOT_DEPTH`.
+    // `$defs`, `definitions`, arrays, and Pass-2 `x-*` subschemas, even when a
+    // second `$ref` enters a literal keyword under a referenced `x-*` parent)
+    // so `NotValidator::original` subschema cloning in `jsonschema::build`
+    // cannot bypass `MAX_INPUT_SCHEMA_NOT_DEPTH`. Unreferenced literals are not
+    // in `walk.checked_schemas` (`is_schema == false`), so they never increment
+    // `anc_nots`.
     let mut ast_stack: Vec<(&Value, usize)> = vec![(root, 0)];
     while let Some((value, anc_nots)) = ast_stack.pop() {
         match value {
             Value::Object(map) => {
                 let is_schema = walk.checked_schemas.contains(&(value as *const Value));
                 for (key, child) in map {
-                    if is_schema && matches!(classify_keyword(key), SchemaKeyword::Literal) {
-                        continue;
-                    }
                     let next_nots = if is_schema && key == "not" {
                         let next = anc_nots.saturating_add(1);
                         if next > MAX_INPUT_SCHEMA_NOT_DEPTH {
@@ -1221,37 +1277,41 @@ fn check_schema_complexity(
     }
 
     // Step 3: Depth-bounded DP over `0..=MAX_JSON_DEPTH` for both subschema
-    // expansions and per-key/per-value regex evaluations.
-    let mut r_str = vec![0usize; node_count];
+    // expansions and per-key/per-value costly evaluations (regex, fractional
+    // `multipleOf`, non-string `enum`, `uniqueItems`, `contains`).
+    let mut r_val = vec![0usize; node_count];
     for &u in &topo {
         let e = &edges[u];
-        let mut count = usize::from(e.has_pattern);
+        let mut count = e.costly_val;
         for v in e.all_same_any().flatten() {
-            count = count.saturating_add(r_str[v]);
+            count = count.saturating_add(r_val[v]);
         }
-        if count > MAX_INPUT_SCHEMA_REGEX_EVALS {
+        if count > MAX_INPUT_SCHEMA_COSTLY_EVALS {
             return Err(schema_issue("input schema regex evaluation count"));
         }
-        r_str[u] = count;
+        r_val[u] = count;
     }
 
     let mut prev_any = vec![1usize; node_count];
     let mut base_scalar = vec![1usize; node_count];
     let mut curr_obj = vec![1usize; node_count];
     let mut curr_arr = vec![1usize; node_count];
-    let mut prev_r_any = r_str.clone();
+    let mut prev_r_any = r_val.clone();
     let mut curr_r_obj_key = vec![0usize; node_count];
     let mut curr_r_obj_val = vec![0usize; node_count];
     let mut curr_r_arr = vec![0usize; node_count];
 
     for depth in 0..=crate::MAX_JSON_DEPTH {
+        let depth_limit = MAX_INPUT_SCHEMA_SAME_INSTANCE_EXPANSIONS
+            .saturating_mul(depth + 1)
+            .min(MAX_SCHEMA_EXPANSIONS);
         for &u in &topo {
             let e = &edges[u];
             let mut obj: usize = 1;
             let mut arr: usize = 1;
             let mut r_obj_key: usize = e.pattern_properties.len();
             if let Some(Some(v)) = e.property_names {
-                r_obj_key = r_obj_key.saturating_add(r_str[v]);
+                r_obj_key = r_obj_key.saturating_add(r_val[v]);
             }
             let mut r_obj_val: usize = 0;
             let mut r_arr: usize = 0;
@@ -1354,14 +1414,16 @@ fn check_schema_complexity(
                     .max(uneval_items_r)
                     .saturating_add(contains_r);
             }
-            r_arr = r_arr.saturating_add(arr_child_r.max(usize::from(e.has_unique_items)));
+            let own_arr =
+                usize::from(e.has_unique_items).saturating_add(usize::from(e.contains.is_some()));
+            r_arr = r_arr.saturating_add(arr_child_r.max(own_arr));
 
-            if obj > MAX_SCHEMA_EXPANSIONS || arr > MAX_SCHEMA_EXPANSIONS {
+            if obj > depth_limit || arr > depth_limit {
                 return Err(schema_issue("input schema complexity"));
             }
-            if r_obj_key > MAX_INPUT_SCHEMA_REGEX_EVALS
-                || r_obj_val > MAX_INPUT_SCHEMA_REGEX_EVALS
-                || r_arr > MAX_INPUT_SCHEMA_REGEX_EVALS
+            if r_obj_key > MAX_INPUT_SCHEMA_COSTLY_EVALS
+                || r_obj_val > MAX_INPUT_SCHEMA_COSTLY_EVALS
+                || r_arr > MAX_INPUT_SCHEMA_COSTLY_EVALS
             {
                 return Err(schema_issue("input schema regex evaluation count"));
             }
@@ -1376,7 +1438,7 @@ fn check_schema_complexity(
         }
         for i in 0..node_count {
             prev_any[i] = curr_obj[i].max(curr_arr[i]);
-            prev_r_any[i] = r_str[i]
+            prev_r_any[i] = r_val[i]
                 .max(curr_r_obj_key[i])
                 .max(curr_r_obj_val[i])
                 .max(curr_r_arr[i]);
@@ -1443,7 +1505,15 @@ fn is_valid_root_schema_id(id: &str) -> bool {
         if tail.contains(['[', ']']) {
             return false;
         }
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host_port = match authority.split_once('@') {
+            Some((userinfo, hp)) => {
+                if userinfo.contains(['[', ']']) || hp.contains('@') {
+                    return false;
+                }
+                hp
+            }
+            None => authority,
+        };
         if host_port.contains(['[', ']']) {
             let Some(after_open) = host_port.strip_prefix('[') else {
                 return false;
