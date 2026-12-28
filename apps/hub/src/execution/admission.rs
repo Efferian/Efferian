@@ -320,18 +320,18 @@ impl Test {
             None => {
                 state
                     .schemas
-                    .compile_revision(
-                        self.tool_id,
-                        self.version,
-                        self.definition_digest.clone(),
-                        revision.schema_digest.clone(),
+                    .compile_revision(catalog::RevisionCompileRequest {
+                        tool_id: self.tool_id,
+                        version: self.version,
+                        definition_digest: self.definition_digest.clone(),
+                        schema_digest: revision.schema_digest.clone(),
                         raw,
-                        revision.kind,
-                        self.account.map(|pin| pin.account_id),
-                        self.node,
-                        maximum,
-                        policy.clone(),
-                    )
+                        expected_kind: revision.kind,
+                        expected_account: self.account.map(|pin| pin.account_id),
+                        expected_node: self.node,
+                        max_runtime_ms: maximum,
+                        policy: policy.clone(),
+                    })
                     .await?
             }
         };

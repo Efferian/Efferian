@@ -14,12 +14,12 @@ use super::hex_digit;
 use crate::{ToolValidationError, ValidationError, validation_error::MAX_ERROR_PATH_SEGMENT_BYTES};
 
 const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
-const MAX_SCHEMA_EXPANSIONS: usize = 512;
-const MAX_INPUT_SCHEMA_SAME_INSTANCE_EXPANSIONS: usize = 32;
+const MAX_INPUT_SCHEMA_EVAL_FANOUT: usize = 32;
 const MAX_INPUT_SCHEMA_NOT_DEPTH: usize = 4;
 const MAX_INPUT_SCHEMA_UNEVALUATED_EVALS: usize = 4;
 const MAX_INPUT_SCHEMA_COSTLY_EVALS: usize = 8;
 const MAX_INPUT_SCHEMA_NON_STRING_ENUM_ITEMS: usize = 32;
+const MAX_INPUT_SCHEMA_DEPENDENT_REQUIRED_PAIRS: usize = 128;
 const MAX_INPUT_SCHEMA_LOCATION_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_SCHEMA_NODES: usize = 4_096;
 
@@ -782,6 +782,41 @@ fn check_schema_node<'a>(
             "dependencies" | "additionalItems" if schema => {
                 Err(schema_issue("legacy input schema keyword"))
             }
+            "required" if schema => match child.as_array() {
+                Some(items) => {
+                    if charge_tree {
+                        walk.charge_node()?;
+                    }
+                    if depth + 1 >= crate::MAX_JSON_DEPTH {
+                        Err(schema_issue("input schema depth"))
+                    } else {
+                        let mut seen = HashSet::with_capacity(items.len());
+                        items.iter().enumerate().try_for_each(|(idx, item)| {
+                            let Some(name) = item.as_str() else {
+                                return Err(
+                                    schema_issue("input schema required").under(&idx.to_string())
+                                );
+                            };
+                            if !seen.insert(name) {
+                                return Err(
+                                    schema_issue("input schema required").under(&idx.to_string())
+                                );
+                            }
+                            if charge_tree {
+                                walk.charge_node()
+                                    .map_err(|issue| issue.under(&idx.to_string()))?;
+                                walk.charge_location_bytes(
+                                    key_path.saturating_add(pointer_index_bytes(idx)),
+                                )
+                                .map_err(|issue| issue.under(&idx.to_string()))?;
+                                walk.string_bytes = walk.string_bytes.saturating_add(name.len());
+                            }
+                            Ok(())
+                        })
+                    }
+                }
+                None => Err(schema_issue("input schema required")),
+            },
             "dependentRequired" if schema => match child.as_object() {
                 Some(entries) => {
                     if charge_tree {
@@ -790,6 +825,7 @@ fn check_schema_node<'a>(
                     if depth + 1 >= crate::MAX_JSON_DEPTH {
                         Err(schema_issue("input schema depth"))
                     } else {
+                        let mut total_pairs = 0usize;
                         entries.iter().try_for_each(|(name, entry)| {
                             let entry_path = key_path.saturating_add(pointer_segment_bytes(name));
                             if charge_tree {
@@ -802,18 +838,30 @@ fn check_schema_node<'a>(
                                     schema_issue("input schema dependentRequired").under(name)
                                 );
                             };
+                            total_pairs = total_pairs.saturating_add(items.len().max(1));
+                            if total_pairs > MAX_INPUT_SCHEMA_DEPENDENT_REQUIRED_PAIRS {
+                                return Err(
+                                    schema_issue("input schema dependentRequired size").under(name)
+                                );
+                            }
                             if charge_tree {
                                 walk.charge_node().map_err(|issue| issue.under(name))?;
                             }
                             if depth + 2 >= crate::MAX_JSON_DEPTH {
                                 return Err(schema_issue("input schema depth").under(name));
                             }
+                            let mut seen = HashSet::with_capacity(items.len());
                             items.iter().enumerate().try_for_each(|(idx, item)| {
                                 let Some(dep) = item.as_str() else {
                                     return Err(schema_issue("input schema dependentRequired")
                                         .under(&idx.to_string())
                                         .under(name));
                                 };
+                                if !seen.insert(dep) {
+                                    return Err(schema_issue("input schema dependentRequired")
+                                        .under(&idx.to_string())
+                                        .under(name));
+                                }
                                 if charge_tree {
                                     walk.charge_node().map_err(|issue| {
                                         issue.under(&idx.to_string()).under(name)
@@ -1041,6 +1089,7 @@ fn check_schema_complexity(
         items: Option<Option<usize>>,
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
+        has_dynamic_ref: bool,
         costly_val: usize,
         has_unique_items: bool,
     }
@@ -1069,11 +1118,32 @@ fn check_schema_complexity(
             if map.get("pattern").and_then(Value::as_str).is_some() {
                 e.costly_val = e.costly_val.saturating_add(1);
             }
-            if let Some(number) = map.get("multipleOf").and_then(Value::as_number)
-                && (number.as_f64().is_some_and(|value| value.fract() != 0.0)
-                    || (!number.is_i64() && !number.is_u64()))
+            if let Some(number) = map.get("multipleOf").and_then(Value::as_number) {
+                let weight = if number.as_f64().is_some_and(|value| value.fract() == 0.0) {
+                    4
+                } else {
+                    5
+                };
+                e.costly_val = e.costly_val.saturating_add(weight);
+            }
+            if let Some(entries) = map.get("dependentRequired").and_then(Value::as_object) {
+                let pairs: usize = entries
+                    .values()
+                    .filter_map(Value::as_array)
+                    .map(|items| items.len().max(1))
+                    .sum();
+                if pairs > 16 {
+                    e.costly_val = e.costly_val.saturating_add(4);
+                } else if pairs > 0 {
+                    e.costly_val = e.costly_val.saturating_add(1);
+                }
+            }
+            if map
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.len() > 32)
             {
-                e.costly_val = e.costly_val.saturating_add(4);
+                e.costly_val = e.costly_val.saturating_add(1);
             }
             if let Some(items) = map.get("enum").and_then(Value::as_array)
                 && items.len() > 1
@@ -1089,6 +1159,7 @@ fn check_schema_complexity(
                 e.costly_val = e.costly_val.saturating_add(weight);
             }
             e.has_unique_items = map.get("uniqueItems").and_then(Value::as_bool) == Some(true);
+            e.has_dynamic_ref = map.get("$dynamicRef").and_then(Value::as_str).is_some();
             for key in ["$ref", "$dynamicRef"] {
                 if let Some(reference) = map.get(key).and_then(Value::as_str)
                     && let Some(fragment) = reference.strip_prefix('#')
@@ -1276,24 +1347,112 @@ fn check_schema_complexity(
         }
     }
 
-    // Step 3: Depth-bounded DP over `0..=MAX_JSON_DEPTH` for both subschema
-    // expansions and per-key/per-value costly evaluations (regex, fractional
-    // `multipleOf`, non-string `enum`, `uniqueItems`, `contains`).
+    // Precompute whether `unevaluatedProperties` / `unevaluatedItems` on a node
+    // triggers dynamic annotation re-walking in `jsonschema` (`mark_evaluated_*`),
+    // and whether a branch contains a non-boolean `unevaluated*` or `contains`
+    // subschema (causing an extra validation pass during annotation marking).
+    let mut has_nonbool_uneval_props = vec![false; node_count];
+    let mut descendant_nonstatic_props = vec![false; node_count];
+    let mut reval_props = vec![false; node_count];
+    let mut has_nonbool_uneval_items = vec![false; node_count];
+    let mut descendant_dynamic_items = vec![false; node_count];
+    let mut reval_items = vec![false; node_count];
+    for &u in &topo {
+        let e = &edges[u];
+        let mut prop_children = e
+            .direct_same_any
+            .iter()
+            .copied()
+            .chain(e.ref_same_any.iter().copied())
+            .chain(e.same_obj.iter().copied())
+            .flatten();
+        let own_nonstatic_props =
+            !e.direct_same_any.is_empty() || !e.same_obj.is_empty() || e.has_dynamic_ref;
+        has_nonbool_uneval_props[u] = matches!(e.unevaluated_properties, Some(Some(_)))
+            || prop_children.clone().any(|v| has_nonbool_uneval_props[v]);
+        descendant_nonstatic_props[u] = own_nonstatic_props
+            || e.unevaluated_properties.is_some()
+            || prop_children.any(|v| descendant_nonstatic_props[v]);
+        reval_props[u] = e.unevaluated_properties.is_some()
+            && (own_nonstatic_props
+                || e.ref_same_any
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .any(|v| descendant_nonstatic_props[v]));
+
+        // `ItemsValidators` short-circuits immediately when `items` is present
+        // directly on the node.
+        if e.items.is_none() {
+            let mut item_children = e
+                .direct_same_any
+                .iter()
+                .copied()
+                .chain(e.ref_same_any.iter().copied())
+                .flatten();
+            let own_dynamic_items =
+                !e.direct_same_any.is_empty() || e.has_dynamic_ref || e.contains.is_some();
+            has_nonbool_uneval_items[u] = matches!(e.unevaluated_items, Some(Some(_)))
+                || e.contains.is_some()
+                || item_children.clone().any(|v| has_nonbool_uneval_items[v]);
+            descendant_dynamic_items[u] = own_dynamic_items
+                || e.unevaluated_items.is_some()
+                || item_children.any(|v| descendant_dynamic_items[v]);
+            reval_items[u] = e.unevaluated_items.is_some()
+                && (own_dynamic_items
+                    || e.ref_same_any
+                        .iter()
+                        .copied()
+                        .flatten()
+                        .any(|v| descendant_dynamic_items[v]));
+        }
+    }
+
+    // Step 3: Exact-depth DP over `0..=MAX_JSON_DEPTH` for both leaf-visit
+    // fan-out (capped at `MAX_INPUT_SCHEMA_EVAL_FANOUT` at every depth so
+    // linear recursive trees stay O(1) while exponential/deep-branching schemas
+    // fail upfront) and per-key/per-value costly evaluations (`pattern`,
+    // `patternProperties`, `multipleOf`, `dependentRequired`, large `required`,
+    // non-string `enum`, `uniqueItems`, `contains`).
     let mut r_val = vec![0usize; node_count];
+    let mut base_scalar = vec![1usize; node_count];
     for &u in &topo {
         let e = &edges[u];
         let mut count = e.costly_val;
-        for v in e.all_same_any().flatten() {
+        let same_mult = if reval_props[u] || reval_items[u] {
+            2
+        } else {
+            1
+        };
+        for v in e
+            .direct_same_any
+            .iter()
+            .copied()
+            .chain(e.ref_same_any.iter().copied())
+            .chain(e.same_obj.iter().copied())
+            .flatten()
+        {
+            count = count.saturating_add(r_val[v].saturating_mul(same_mult));
+        }
+        if let Some(Some(v)) = e.not_child {
             count = count.saturating_add(r_val[v]);
         }
         if count > MAX_INPUT_SCHEMA_COSTLY_EVALS {
-            return Err(schema_issue("input schema regex evaluation count"));
+            return Err(schema_issue("input schema costly evaluation count"));
         }
         r_val[u] = count;
+
+        let mut scalar = 1usize;
+        for child in e.all_same_any() {
+            scalar = scalar.saturating_add(child.map_or(1, |v| base_scalar[v]));
+        }
+        if scalar > MAX_INPUT_SCHEMA_EVAL_FANOUT {
+            return Err(schema_issue("input schema complexity"));
+        }
+        base_scalar[u] = scalar;
     }
 
     let mut prev_any = vec![1usize; node_count];
-    let mut base_scalar = vec![1usize; node_count];
     let mut curr_obj = vec![1usize; node_count];
     let mut curr_arr = vec![1usize; node_count];
     let mut prev_r_any = r_val.clone();
@@ -1302,13 +1461,10 @@ fn check_schema_complexity(
     let mut curr_r_arr = vec![0usize; node_count];
 
     for depth in 0..=crate::MAX_JSON_DEPTH {
-        let depth_limit = MAX_INPUT_SCHEMA_SAME_INSTANCE_EXPANSIONS
-            .saturating_mul(depth + 1)
-            .min(MAX_SCHEMA_EXPANSIONS);
         for &u in &topo {
             let e = &edges[u];
-            let mut obj: usize = 1;
-            let mut arr: usize = 1;
+            let mut obj: usize = usize::from(depth == 0);
+            let mut arr: usize = usize::from(depth == 0);
             let mut r_obj_key: usize = e.pattern_properties.len();
             if let Some(Some(v)) = e.property_names {
                 r_obj_key = r_obj_key.saturating_add(r_val[v]);
@@ -1316,7 +1472,51 @@ fn check_schema_complexity(
             let mut r_obj_val: usize = 0;
             let mut r_arr: usize = 0;
 
-            for child in e.all_same_any() {
+            for child in e
+                .direct_same_any
+                .iter()
+                .copied()
+                .chain(e.ref_same_any.iter().copied())
+            {
+                let (co, ca) = match child {
+                    Some(v) => {
+                        let om = if reval_props[u] {
+                            if depth > 0 && has_nonbool_uneval_props[v] {
+                                3
+                            } else {
+                                2
+                            }
+                        } else {
+                            1
+                        };
+                        let am = if reval_items[u] {
+                            if depth > 0 && has_nonbool_uneval_items[v] {
+                                3
+                            } else {
+                                2
+                            }
+                        } else {
+                            1
+                        };
+                        r_obj_key = r_obj_key.saturating_add(curr_r_obj_key[v].saturating_mul(om));
+                        r_obj_val = r_obj_val.saturating_add(curr_r_obj_val[v].saturating_mul(om));
+                        r_arr = r_arr.saturating_add(curr_r_arr[v].saturating_mul(am));
+                        (
+                            curr_obj[v].saturating_mul(om),
+                            curr_arr[v].saturating_mul(am),
+                        )
+                    }
+                    None => {
+                        let base = usize::from(depth == 0);
+                        let om = if reval_props[u] { 2 } else { 1 };
+                        let am = if reval_items[u] { 2 } else { 1 };
+                        (base.saturating_mul(om), base.saturating_mul(am))
+                    }
+                };
+                obj = obj.saturating_add(co);
+                arr = arr.saturating_add(ca);
+            }
+            if let Some(child) = e.not_child {
                 let (co, ca) = match child {
                     Some(v) => {
                         r_obj_key = r_obj_key.saturating_add(curr_r_obj_key[v]);
@@ -1324,7 +1524,7 @@ fn check_schema_complexity(
                         r_arr = r_arr.saturating_add(curr_r_arr[v]);
                         (curr_obj[v], curr_arr[v])
                     }
-                    None => (1, 1),
+                    None => (usize::from(depth == 0), usize::from(depth == 0)),
                 };
                 obj = obj.saturating_add(co);
                 arr = arr.saturating_add(ca);
@@ -1332,18 +1532,37 @@ fn check_schema_complexity(
             for &child in &e.same_obj {
                 let co = match child {
                     Some(v) => {
-                        r_obj_key = r_obj_key.saturating_add(curr_r_obj_key[v]);
-                        r_obj_val = r_obj_val.saturating_add(curr_r_obj_val[v]);
-                        curr_obj[v]
+                        let om = if reval_props[u] {
+                            if depth > 0 && has_nonbool_uneval_props[v] {
+                                3
+                            } else {
+                                2
+                            }
+                        } else {
+                            1
+                        };
+                        r_obj_key = r_obj_key.saturating_add(curr_r_obj_key[v].saturating_mul(om));
+                        r_obj_val = r_obj_val.saturating_add(curr_r_obj_val[v].saturating_mul(om));
+                        curr_obj[v].saturating_mul(om)
                     }
-                    None => 1,
+                    None => {
+                        let base = usize::from(depth == 0);
+                        let om = if reval_props[u] { 2 } else { 1 };
+                        base.saturating_mul(om)
+                    }
                 };
                 obj = obj.saturating_add(co);
             }
 
+            let contains_mult = if e.unevaluated_items.is_some() && e.items.is_none() {
+                2
+            } else {
+                1
+            };
             let mut arr_child_r = 0usize;
             if depth > 0 {
-                let prev_cost = |child: Option<usize>| child.map_or(1, |v| prev_any[v]);
+                let prev_cost =
+                    |child: Option<usize>| child.map_or(usize::from(depth == 1), |v| prev_any[v]);
                 let prev_r = |child: Option<usize>| child.map_or(0, |v| prev_r_any[v]);
 
                 let max_prop = e
@@ -1359,9 +1578,12 @@ fn check_schema_complexity(
                 }
                 let addl_props = e.additional_properties.map_or(0, prev_cost);
                 let uneval_props = e.unevaluated_properties.map_or(0, prev_cost);
-                let prop_names = e
-                    .property_names
-                    .map_or(0, |child| child.map_or(1, |v| base_scalar[v]));
+                let prop_names = if depth == 1 {
+                    e.property_names
+                        .map_or(0, |child| child.map_or(1, |v| base_scalar[v]))
+                } else {
+                    0
+                };
                 let obj_child = max_prop
                     .saturating_add(sum_pat)
                     .max(addl_props)
@@ -1392,7 +1614,10 @@ fn check_schema_complexity(
                     .unwrap_or(0);
                 let items = e.items.map_or(0, prev_cost);
                 let uneval_items = e.unevaluated_items.map_or(0, prev_cost);
-                let contains = e.contains.map_or(0, prev_cost);
+                let contains = e
+                    .contains
+                    .map_or(0, prev_cost)
+                    .saturating_mul(contains_mult);
                 let arr_child = max_prefix
                     .max(items)
                     .max(uneval_items)
@@ -1408,33 +1633,30 @@ fn check_schema_complexity(
                     .unwrap_or(0);
                 let items_r = e.items.map_or(0, prev_r);
                 let uneval_items_r = e.unevaluated_items.map_or(0, prev_r);
-                let contains_r = e.contains.map_or(0, prev_r);
+                let contains_r = e.contains.map_or(0, prev_r).saturating_mul(contains_mult);
                 arr_child_r = max_r_prefix
                     .max(items_r)
                     .max(uneval_items_r)
                     .saturating_add(contains_r);
             }
-            let own_arr =
-                usize::from(e.has_unique_items).saturating_add(usize::from(e.contains.is_some()));
+            let own_arr = usize::from(e.has_unique_items)
+                .saturating_add(usize::from(e.contains.is_some()).saturating_mul(contains_mult));
             r_arr = r_arr.saturating_add(arr_child_r.max(own_arr));
 
-            if obj > depth_limit || arr > depth_limit {
+            if obj > MAX_INPUT_SCHEMA_EVAL_FANOUT || arr > MAX_INPUT_SCHEMA_EVAL_FANOUT {
                 return Err(schema_issue("input schema complexity"));
             }
             if r_obj_key > MAX_INPUT_SCHEMA_COSTLY_EVALS
                 || r_obj_val > MAX_INPUT_SCHEMA_COSTLY_EVALS
                 || r_arr > MAX_INPUT_SCHEMA_COSTLY_EVALS
             {
-                return Err(schema_issue("input schema regex evaluation count"));
+                return Err(schema_issue("input schema costly evaluation count"));
             }
             curr_obj[u] = obj;
             curr_arr[u] = arr;
             curr_r_obj_key[u] = r_obj_key;
             curr_r_obj_val[u] = r_obj_val;
             curr_r_arr[u] = r_arr;
-        }
-        if depth == 0 {
-            base_scalar.copy_from_slice(&curr_arr);
         }
         for i in 0..node_count {
             prev_any[i] = curr_obj[i].max(curr_arr[i]);

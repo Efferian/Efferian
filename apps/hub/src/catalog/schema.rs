@@ -89,42 +89,37 @@ impl CacheState {
     }
 }
 
+pub(crate) struct RevisionCompileRequest {
+    pub(crate) tool_id: ToolId,
+    pub(crate) version: NonZeroU64,
+    pub(crate) definition_digest: String,
+    pub(crate) schema_digest: String,
+    pub(crate) raw: String,
+    pub(crate) expected_kind: ToolKind,
+    pub(crate) expected_account: Option<AccountId>,
+    pub(crate) expected_node: NodeId,
+    pub(crate) max_runtime_ms: u64,
+    pub(crate) policy: EgressPolicy,
+}
+
 enum CompileJob {
     CheckCandidate {
         candidate: Box<ToolCandidate>,
         reply: oneshot::Sender<ApiResult<Box<ToolCandidate>>>,
     },
     CompileRevision {
-        key: CacheKey,
-        raw: String,
-        expected_kind: ToolKind,
-        expected_account: Option<AccountId>,
-        expected_node: NodeId,
-        max_runtime_ms: u64,
-        policy: EgressPolicy,
+        request: Box<RevisionCompileRequest>,
         reply: oneshot::Sender<ApiResult<(Arc<Validator>, String)>>,
-    },
-    #[cfg(test)]
-    PopulateSchema {
-        key: CacheKey,
-        schema: Value,
-        reply: oneshot::Sender<ApiResult<Arc<Validator>>>,
     },
 }
 
 struct CompilerHandle {
-    tx: Option<mpsc::SyncSender<CompileJob>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    tx: mpsc::SyncSender<CompileJob>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 #[cfg(test)]
 type CompileHook = Arc<dyn Fn() + Send + Sync>;
-
-#[cfg(test)]
-enum PendingPopulate {
-    Ready(Arc<Validator>),
-    Queued(oneshot::Receiver<ApiResult<Arc<Validator>>>),
-}
 
 /// LRU cache for compiled Draft 2020-12 tool input schemas backed by one
 /// dedicated compiler thread (`efferian-schema`). Warm hits stay fully parallel
@@ -139,6 +134,8 @@ pub(crate) struct SchemaCache {
     compiles: Arc<AtomicUsize>,
     #[cfg(test)]
     before_compile: Option<CompileHook>,
+    #[cfg(test)]
+    after_enqueue: Option<CompileHook>,
 }
 
 impl Default for SchemaCache {
@@ -149,16 +146,14 @@ impl Default for SchemaCache {
 
 impl Drop for SchemaCache {
     fn drop(&mut self) {
-        if let Some(mut handle) = self
+        if let Some(CompilerHandle { tx, thread }) = self
             .compiler
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            handle.tx.take();
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
-            }
+            drop(tx);
+            let _ = thread.join();
         }
     }
 }
@@ -172,15 +167,15 @@ impl SchemaCache {
             compiles: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             before_compile: None,
+            #[cfg(test)]
+            after_enqueue: None,
         }
     }
 
     fn sender(&self) -> ApiResult<mpsc::SyncSender<CompileJob>> {
         let mut guard = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref()
-            && let Some(tx) = handle.tx.as_ref()
-        {
-            return Ok(tx.clone());
+        if let Some(handle) = guard.as_ref() {
+            return Ok(handle.tx.clone());
         }
         let (tx, rx) = mpsc::sync_channel::<CompileJob>(MAX_PENDING_COMPILES);
         let state = Arc::clone(&self.state);
@@ -202,8 +197,8 @@ impl SchemaCache {
             })
             .map_err(|_| ApiError::internal())?;
         *guard = Some(CompilerHandle {
-            tx: Some(tx.clone()),
-            thread: Some(thread),
+            tx: tx.clone(),
+            thread,
         });
         Ok(tx)
     }
@@ -212,7 +207,12 @@ impl SchemaCache {
         self.sender()?.try_send(job).map_err(|error| match error {
             mpsc::TrySendError::Full(_) => ApiError::overloaded(),
             mpsc::TrySendError::Disconnected(_) => ApiError::internal(),
-        })
+        })?;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_enqueue {
+            hook();
+        }
+        Ok(())
     }
 
     pub(crate) fn get(
@@ -258,30 +258,13 @@ impl SchemaCache {
     /// thread after re-checking the LRU cache (avoiding duplicate JSON parses
     /// and compilations under concurrent cold misses). Returns `(validator, raw)`
     /// without cloning `raw`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn compile_revision(
         &self,
-        id: ToolId,
-        version: NonZeroU64,
-        definition_digest: String,
-        schema_digest: String,
-        raw: String,
-        expected_kind: ToolKind,
-        expected_account: Option<AccountId>,
-        expected_node: NodeId,
-        max_runtime_ms: u64,
-        policy: EgressPolicy,
+        request: RevisionCompileRequest,
     ) -> ApiResult<(Arc<Validator>, String)> {
-        let key = (id, version, definition_digest, schema_digest);
         let (reply, rx) = oneshot::channel();
         self.enqueue(CompileJob::CompileRevision {
-            key,
-            raw,
-            expected_kind,
-            expected_account,
-            expected_node,
-            max_runtime_ms,
-            policy,
+            request: Box::new(request),
             reply,
         })?;
         rx.await.map_err(|_| ApiError::internal())?
@@ -290,58 +273,6 @@ impl SchemaCache {
     #[cfg(test)]
     fn compile_count(&self) -> usize {
         self.compiles.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn start_populate(
-        &self,
-        id: ToolId,
-        version: NonZeroU64,
-        definition_digest: &str,
-        schema_digest: &str,
-        schema: &Value,
-    ) -> ApiResult<PendingPopulate> {
-        let key = (
-            id,
-            version,
-            definition_digest.to_owned(),
-            schema_digest.to_owned(),
-        );
-        if let Some(validator) = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-        {
-            return Ok(PendingPopulate::Ready(validator));
-        }
-        let (reply, rx) = oneshot::channel();
-        self.enqueue(CompileJob::PopulateSchema {
-            key,
-            schema: schema.clone(),
-            reply,
-        })?;
-        Ok(PendingPopulate::Queued(rx))
-    }
-
-    #[cfg(test)]
-    fn validate(
-        &self,
-        id: ToolId,
-        version: NonZeroU64,
-        definition_digest: &str,
-        schema_digest: &str,
-        schema: &Value,
-        arguments: &Value,
-    ) -> ApiResult<()> {
-        let validator =
-            match self.start_populate(id, version, definition_digest, schema_digest, schema)? {
-                PendingPopulate::Ready(validator) => validator,
-                PendingPopulate::Queued(rx) => {
-                    rx.blocking_recv().map_err(|_| ApiError::internal())??
-                }
-            };
-        validate(&validator, arguments, "/arguments")
     }
 }
 
@@ -360,70 +291,33 @@ fn run_compiler(
                 let result = run_check_candidate(candidate);
                 let _ = reply.send(result);
             }
-            CompileJob::CompileRevision {
-                key,
-                raw,
-                expected_kind,
-                expected_account,
-                expected_node,
-                max_runtime_ms,
-                policy,
-                reply,
-            } => {
+            CompileJob::CompileRevision { request, reply } => {
                 if reply.is_closed() {
                     continue;
                 }
+                let key = (
+                    request.tool_id,
+                    request.version,
+                    request.definition_digest.clone(),
+                    request.schema_digest.clone(),
+                );
                 if let Some(validator) = state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(&key)
                 {
-                    let _ = reply.send(Ok((validator, raw)));
+                    let _ = reply.send(Ok((validator, request.raw)));
                     continue;
                 }
                 let result = run_compile_revision(
                     &state,
                     key,
-                    raw,
-                    expected_kind,
-                    expected_account,
-                    expected_node,
-                    max_runtime_ms,
-                    &policy,
+                    *request,
                     #[cfg(test)]
                     &compiles,
+                    #[cfg(test)]
+                    before_compile.as_ref(),
                 );
-                let _ = reply.send(result);
-            }
-            #[cfg(test)]
-            CompileJob::PopulateSchema { key, schema, reply } => {
-                if reply.is_closed() {
-                    continue;
-                }
-                if let Some(validator) = state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&key)
-                {
-                    let _ = reply.send(Ok(validator));
-                    continue;
-                }
-                if let Some(hook) = &before_compile {
-                    hook();
-                }
-                compiles.fetch_add(1, Ordering::AcqRel);
-                let result = compile(&schema).map(|compiled| {
-                    let validator = Arc::new(compiled);
-                    let weight_bytes =
-                        efferian_protocol::estimate_input_schema_cache_bytes(&schema);
-                    let evicted = state.lock().unwrap_or_else(PoisonError::into_inner).insert(
-                        key,
-                        validator.clone(),
-                        weight_bytes,
-                    );
-                    drop(evicted);
-                    validator
-                });
                 let _ = reply.send(result);
             }
         }
@@ -453,37 +347,40 @@ fn run_check_candidate(mut candidate: Box<ToolCandidate>) -> ApiResult<Box<ToolC
     Ok(candidate)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_compile_revision(
     state: &Mutex<CacheState>,
     key: CacheKey,
-    raw: String,
-    expected_kind: ToolKind,
-    expected_account: Option<AccountId>,
-    expected_node: NodeId,
-    max_runtime_ms: u64,
-    policy: &EgressPolicy,
+    request: RevisionCompileRequest,
     #[cfg(test)] compiles: &AtomicUsize,
+    #[cfg(test)] before_compile: Option<&CompileHook>,
 ) -> ApiResult<(Arc<Validator>, String)> {
     let definition: ToolDefinition =
-        serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+        serde_json::from_str(&request.raw).map_err(|_| ApiError::internal())?;
     let schema = definition.input_schema.as_ref().ok_or_else(conflict)?;
-    if definition.kind() != expected_kind
-        || definition.spec.account_id() != expected_account
+    if definition.kind() != request.expected_kind
+        || definition.spec.account_id() != request.expected_account
         || !matches!(
             definition.spec.target_selector(),
-            Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&expected_node)
+            Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&request.expected_node)
         )
         || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())? != key.3
     {
         return Err(conflict());
     }
     definition
-        .validate(max_runtime_ms, max_runtime_ms, policy)
+        .validate(
+            request.max_runtime_ms,
+            request.max_runtime_ms,
+            &request.policy,
+        )
         .map_err(|_| conflict())?;
     #[cfg(test)]
+    if let Some(hook) = before_compile {
+        hook();
+    }
+    #[cfg(test)]
     compiles.fetch_add(1, Ordering::AcqRel);
-    let validator = Arc::new(compile(schema)?);
+    let validator = Arc::new(compile(schema).map_err(|_| conflict())?);
     let weight_bytes = efferian_protocol::estimate_input_schema_cache_bytes(schema);
     let evicted = state.lock().unwrap_or_else(PoisonError::into_inner).insert(
         key,
@@ -492,7 +389,7 @@ fn run_compile_revision(
     );
     drop(evicted);
     drop(definition);
-    Ok((validator, raw))
+    Ok((validator, request.raw))
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -547,36 +444,106 @@ mod tests {
 
     use super::*;
     use crate::test_support::TestResult;
+    use efferian_protocol::{IoMode, ToolSpec};
     use serde_json::json;
 
-    #[test]
-    fn only_valid_schemas_are_cached_by_exact_revision_and_digest() -> TestResult {
+    fn make_compile_request(
+        tool_id: ToolId,
+        version: NonZeroU64,
+        definition_digest: &str,
+        node_id: NodeId,
+        schema: Value,
+    ) -> Result<(RevisionCompileRequest, String), Box<dyn std::error::Error + Send + Sync>> {
+        let schema_digest = compute_input_schema_sha256(&schema)?;
+        let definition = ToolDefinition {
+            description: Some("schema cache test tool".into()),
+            input_schema: Some(schema),
+            annotations: None,
+            spec: ToolSpec::Command {
+                program: "echo".into(),
+                io: IoMode::Json,
+                args: Vec::new(),
+                cwd: "/tmp".into(),
+                env: std::collections::BTreeMap::new(),
+                account_id: None,
+                target_selector: TargetSelector::Fixed {
+                    node_ids: vec![node_id],
+                },
+                runtime_ms: 5_000,
+                max_output_bytes: 1_024,
+            },
+        };
+        let raw = serde_json::to_string(&definition)?;
+        let request = RevisionCompileRequest {
+            tool_id,
+            version,
+            definition_digest: definition_digest.to_owned(),
+            schema_digest: schema_digest.clone(),
+            raw,
+            expected_kind: ToolKind::Command,
+            expected_account: None,
+            expected_node: node_id,
+            max_runtime_ms: 60_000,
+            policy: EgressPolicy::default(),
+        };
+        Ok((request, schema_digest))
+    }
+
+    async fn compile_and_validate(
+        cache: &SchemaCache,
+        request: RevisionCompileRequest,
+        arguments: &Value,
+    ) -> ApiResult<()> {
+        let validator = match cache.get(
+            request.tool_id,
+            request.version,
+            &request.definition_digest,
+            &request.schema_digest,
+        ) {
+            Some(validator) => validator,
+            None => cache.compile_revision(request).await?.0,
+        };
+        SchemaCache::validate_with(&validator, arguments)
+    }
+
+    #[tokio::test]
+    async fn only_valid_schemas_are_cached_by_exact_revision_and_digest() -> TestResult {
         let cache = SchemaCache::with_limits(2, MAX_CACHE_BYTES);
         let id = ToolId::new();
         let other_id = ToolId::new();
+        let node = NodeId::new();
         let first = NonZeroU64::MIN;
         let second = first.checked_add(1).ok_or("invalid version")?;
         let schema = json!({"type":"object","required":["sku"]});
-        let digest = efferian_protocol::compute_input_schema_sha256(&schema)?;
         let arguments = json!({"sku":"A1"});
         let invalid = json!({"type":"object","required":42});
-        let bad_digest = efferian_protocol::compute_input_schema_sha256(&invalid)?;
 
         let def_digest = "a".repeat(64);
         let other_def = "b".repeat(64);
-        cache.validate(id, first, &def_digest, &digest, &schema, &arguments)?;
-        cache.validate(id, second, &def_digest, &digest, &schema, &arguments)?;
-        assert!(
-            cache
-                .validate(id, first, &other_def, &bad_digest, &invalid, &arguments)
-                .is_err()
+        let (req_first, digest) =
+            make_compile_request(id, first, &def_digest, node, schema.clone())?;
+        let (req_second, _) = make_compile_request(id, second, &def_digest, node, schema.clone())?;
+        let (req_invalid, _) = make_compile_request(id, first, &other_def, node, invalid)?;
+        let (req_empty_args, _) =
+            make_compile_request(id, first, &def_digest, node, schema.clone())?;
+        let (req_other, _) = make_compile_request(other_id, first, &def_digest, node, schema)?;
+
+        compile_and_validate(&cache, req_first, &arguments).await?;
+        compile_and_validate(&cache, req_second, &arguments).await?;
+        let invalid_err = compile_and_validate(&cache, req_invalid, &arguments)
+            .await
+            .err()
+            .ok_or("expected invalid schema to fail")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(invalid_err).status(),
+            StatusCode::CONFLICT
         );
         assert!(
-            cache
-                .validate(id, first, &def_digest, &digest, &schema, &json!({}))
+            compile_and_validate(&cache, req_empty_args, &json!({}))
+                .await
                 .is_err()
         );
-        cache.validate(other_id, first, &def_digest, &digest, &schema, &arguments)?;
+        compile_and_validate(&cache, req_other, &arguments).await?;
 
         assert!(cache.get(id, first, &def_digest, &digest).is_some());
         assert!(cache.get(id, first, &other_def, &digest).is_none());
@@ -600,19 +567,23 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn schema_cache_evicts_lru_entries_when_byte_budget_is_reached() -> TestResult {
+    #[tokio::test]
+    async fn schema_cache_evicts_lru_entries_when_byte_budget_is_reached() -> TestResult {
         let schema =
             json!({"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z0-9]+$"}}});
         let weight = efferian_protocol::estimate_input_schema_cache_bytes(&schema);
         // Budget fits two entries comfortably, but inserting a third must evict the LRU entry.
         let cache = SchemaCache::with_limits(16, weight * 2 + 1);
-        let digest = efferian_protocol::compute_input_schema_sha256(&schema)?;
+        let node = NodeId::new();
         let def_digest = "c".repeat(64);
         let args = json!({"sku":"A1"});
         let ids = [ToolId::new(), ToolId::new(), ToolId::new()];
+        let mut digest = String::new();
         for id in ids {
-            cache.validate(id, NonZeroU64::MIN, &def_digest, &digest, &schema, &args)?;
+            let (req, schema_digest) =
+                make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+            digest = schema_digest;
+            compile_and_validate(&cache, req, &args).await?;
         }
         assert!(
             cache
@@ -635,79 +606,80 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn schema_cache_singleflight_populates_once_under_concurrent_misses() -> TestResult {
-        let first_started = Arc::new(std::sync::Barrier::new(2));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schema_cache_singleflight_populates_once_under_concurrent_misses() -> TestResult {
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let all_enqueued = Arc::new(tokio::sync::Notify::new());
+        let enqueued = Arc::new(AtomicUsize::new(0));
         let release_first = Arc::new(std::sync::Barrier::new(2));
         let hooked = Arc::new(AtomicBool::new(false));
+
         let hook_started = Arc::clone(&first_started);
         let hook_release = Arc::clone(&release_first);
         let hook_once = Arc::clone(&hooked);
+        let hook_enqueued = Arc::clone(&enqueued);
+        let hook_all_enqueued = Arc::clone(&all_enqueued);
+
         let mut cache = SchemaCache::default();
         cache.before_compile = Some(Arc::new(move || {
             if !hook_once.swap(true, Ordering::AcqRel) {
-                hook_started.wait();
+                hook_started.notify_one();
                 hook_release.wait();
+            }
+        }));
+        cache.after_enqueue = Some(Arc::new(move || {
+            if hook_enqueued.fetch_add(1, Ordering::AcqRel) + 1 == 8 {
+                hook_all_enqueued.notify_one();
             }
         }));
         let cache = Arc::new(cache);
 
         let id = ToolId::new();
-        let schema = Arc::new(json!({
+        let node = NodeId::new();
+        let schema = json!({
             "type": "object",
             "properties": {"sku": {"type": "string", "pattern": "^[A-Z0-9]+$"}}
-        }));
-        let digest = Arc::new(efferian_protocol::compute_input_schema_sha256(&schema)?);
-        let def_digest = Arc::new("d".repeat(64));
+        });
+        let def_digest = "d".repeat(64);
         let args = Arc::new(json!({"sku": "A1"}));
 
-        // Start one cold miss and pause the compiler thread before compilation so
-        // seven concurrent misses deterministically observe an empty cache and
-        // queue behind the in-flight compile.
+        // Start one cold miss through production `compile_revision` and pause
+        // the compiler thread before compilation so seven concurrent misses
+        // deterministically enqueue behind the in-flight compile.
+        let (first_req, schema_digest) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let first_cache = Arc::clone(&cache);
-        let first_schema = Arc::clone(&schema);
-        let first_digest = Arc::clone(&digest);
-        let first_def = Arc::clone(&def_digest);
         let first_args = Arc::clone(&args);
-        let first_handle = std::thread::spawn(move || {
-            first_cache.validate(
-                id,
-                NonZeroU64::MIN,
-                &first_def,
-                &first_digest,
-                &first_schema,
-                &first_args,
-            )
+        let first_task = tokio::spawn(async move {
+            let (validator, _) = first_cache.compile_revision(first_req).await?;
+            SchemaCache::validate_with(&validator, &first_args)
         });
-        first_started.wait();
+        first_started.notified().await;
+        assert!(
+            cache
+                .get(id, NonZeroU64::MIN, &def_digest, &schema_digest)
+                .is_none()
+        );
 
-        let all_queued = Arc::new(std::sync::Barrier::new(8));
-        let mut handles = vec![first_handle];
+        let mut tasks = vec![first_task];
         for _ in 0..7 {
+            let (req, _) =
+                make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
             let cache = Arc::clone(&cache);
-            let schema = Arc::clone(&schema);
-            let digest = Arc::clone(&digest);
-            let def_digest = Arc::clone(&def_digest);
             let args = Arc::clone(&args);
-            let all_queued = Arc::clone(&all_queued);
-            handles.push(std::thread::spawn(move || {
-                let pending =
-                    cache.start_populate(id, NonZeroU64::MIN, &def_digest, &digest, &schema)?;
-                all_queued.wait();
-                let validator = match pending {
-                    PendingPopulate::Ready(validator) => validator,
-                    PendingPopulate::Queued(rx) => {
-                        rx.blocking_recv().map_err(|_| ApiError::internal())??
-                    }
-                };
+            tasks.push(tokio::spawn(async move {
+                let (validator, _) = cache.compile_revision(req).await?;
                 SchemaCache::validate_with(&validator, &args)
             }));
         }
-        all_queued.wait();
+        if enqueued.load(Ordering::Acquire) < 8 {
+            all_enqueued.notified().await;
+        }
+        assert_eq!(enqueued.load(Ordering::Acquire), 8);
         release_first.wait();
 
-        for handle in handles {
-            let result = handle.join().map_err(|_| "worker panicked")?;
+        for task in tasks {
+            let result = task.await.map_err(|_| "worker panicked")?;
             result?;
         }
         assert_eq!(cache.compile_count(), 1);

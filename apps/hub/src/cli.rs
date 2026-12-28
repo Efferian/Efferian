@@ -198,6 +198,7 @@ fn run(command: Command) -> CommandResult {
             )?;
             config.validate_listen()?;
             tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(64)
                 .enable_all()
                 .build()?
                 .block_on(serve(config))?;
