@@ -190,12 +190,6 @@ impl WriteTx<'_> {
             .saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES)
     }
 
-    pub(super) fn observe_storage_pressure(&mut self) -> Result<StoragePressure, StorageError> {
-        let current = storage_pressure(self.conn(), self.config.max_page_count)?;
-        self.note_pressure_observation(current);
-        Ok(current)
-    }
-
     /// Check whether current page usage, settlement reserve for other active
     /// executions, or writing `extra_bytes` of overflow payload would reach the
     /// 85% hard reserve threshold.

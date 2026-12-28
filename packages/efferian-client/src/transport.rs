@@ -722,7 +722,28 @@ pub(crate) fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, Clien
     let mut decoder = serde_json::Deserializer::from_slice(body);
     let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
     decoder.end().map_err(ClientError::invalid_json)?;
+    if let Some(offset) = efferian_protocol::first_lossy_json_number_offset(body) {
+        let (line, column) = byte_offset_line_column(body, offset);
+        return Err(ClientError::InvalidJson { line, column });
+    }
     Ok(value)
+}
+
+fn byte_offset_line_column(bytes: &[u8], offset: usize) -> (usize, usize) {
+    let prefix = &bytes[..offset.min(bytes.len())];
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    for (idx, &byte) in prefix.iter().enumerate() {
+        if byte == b'\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let column = String::from_utf8_lossy(&prefix[line_start..])
+        .chars()
+        .count()
+        + 1;
+    (line, column)
 }
 
 pub(crate) async fn bounded_body(

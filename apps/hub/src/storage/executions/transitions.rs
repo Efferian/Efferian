@@ -509,7 +509,7 @@ impl WriteTx<'_> {
                     next_rev,
                     late_at,
                 )?;
-                let stored = insert_event(
+                insert_event(
                     self.conn(),
                     hub_id,
                     history_id,
@@ -517,9 +517,7 @@ impl WriteTx<'_> {
                     event_ttl_ms,
                     actor,
                     build_event(&summary),
-                )?;
-                let _ = self.observe_storage_pressure()?;
-                stored
+                )?
             } else {
                 sp.commit()?;
                 self.note_pressure_observation(actual);

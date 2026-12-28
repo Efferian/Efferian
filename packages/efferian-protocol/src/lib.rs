@@ -69,11 +69,13 @@ pub use ssh_key::*;
 pub use ssrf::*;
 pub use strict_json::{
     MAX_JSON_DEPTH, deserialize_strict_json, deserialize_strict_json_with_depth,
-    find_lossy_json_number_path, is_exact_json_number, parse_strict_json, validate_json_numbers,
-    validate_strict_json,
+    find_lossy_json_number_path, first_lossy_json_number_offset, is_exact_json_number,
+    parse_strict_json, validate_json_numbers, validate_strict_json,
 };
 pub use tool::*;
 pub use tools_api::*;
 pub use validate::*;
-pub use validation_error::{ToolValidationError, ValidationError};
+pub use validation_error::{
+    MAX_ERROR_PATH_SEGMENT_BYTES, ToolValidationError, ValidationError, truncate_json_pointer,
+};
 pub use wire::{KindFirstValue, deserialize_object, deserialize_version, json_fits_byte_limit};

@@ -177,7 +177,7 @@ fn check_agrees_with_the_hub_on_binding_schema_and_example_paths() -> TestResult
         f.file("ops/input.json", serde_json::to_vec(&case["schema"])?)?;
         f.file("ops/example.json", serde_json::to_vec(&case["example"])?)?;
         if let Some(path) = case["error"].as_str() {
-            assert!(f.error(path)?.contains(slug));
+            assert!(f.error(&format!("{path}:"))?.contains(slug));
         } else {
             assert_eq!(f.success()?["operations"][0]["slug"], slug);
         }
@@ -642,12 +642,12 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         "ops/input.json",
         r##"{"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}}"##,
     )?;
-    f.error("/candidate/definition/input_schema/then/$ref")?;
+    f.error("/candidate/definition/input_schema/then/$ref:")?;
     f.file(
         "ops/input.json",
         r##"{"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}"##,
     )?;
-    f.error("/candidate/definition/input_schema/$defs/u/$ref")?;
+    f.error("/candidate/definition/input_schema/$defs/u/$ref:")?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
 
     // Trailing slash and /. on file paths are rejected.

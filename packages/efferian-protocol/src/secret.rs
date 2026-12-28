@@ -326,7 +326,6 @@ strict_enum! {
             private_key_pem: SecretString,
         },
         SecretKv {
-            #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
             entries: BTreeMap<String, SecretString>,
         },
     }

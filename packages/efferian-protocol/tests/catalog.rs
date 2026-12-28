@@ -731,15 +731,30 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
         .is_err()
     );
 
-    // > MAX_INPUT_SCHEMA_PATTERNS unique regexes fail validation.
-    let mut too_many = serde_json::Map::new();
+    // > MAX_INPUT_SCHEMA_PATTERNS unique regexes fail validation, and
+    // > MAX_INPUT_SCHEMA_PATTERN_PROPERTIES entries in one patternProperties map fail.
+    let mut too_many_props = serde_json::Map::new();
     for i in 0..=efferian_protocol::MAX_INPUT_SCHEMA_PATTERNS {
-        too_many.insert(format!("^p{i}$"), json!({"type":"string"}));
+        too_many_props.insert(
+            format!("p{i}"),
+            json!({"type":"string","pattern":format!("^p{i}$")}),
+        );
     }
     assert!(
         validate_input_schema_structure(&json!({
             "type": "object",
-            "patternProperties": too_many,
+            "properties": too_many_props,
+        }))
+        .is_err()
+    );
+    let mut too_many_pat_props = serde_json::Map::new();
+    for i in 0..=efferian_protocol::MAX_INPUT_SCHEMA_PATTERN_PROPERTIES {
+        too_many_pat_props.insert(format!("^p{i}$"), json!({"type":"string"}));
+    }
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "patternProperties": too_many_pat_props,
         }))
         .is_err()
     );
@@ -1027,8 +1042,9 @@ fn valid_target_names_and_fixed_node_limits() -> Result {
 
 #[test]
 fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers() -> Result {
-    // 1. Quadratic JSON Pointer location amplification (20 x 6 KiB keys + 100 leaf
-    //    properties) exceeds `MAX_INPUT_SCHEMA_LOCATION_BYTES` and is rejected upfront.
+    // 1. Quadratic JSON Pointer location amplification in `properties` AND
+    //    `dependentRequired`, excessive JSON node counts (`enum`), and deep
+    //    `not` nesting (`> 4`) are all rejected upfront.
     let mut leaf_props = serde_json::Map::new();
     for i in 0..100 {
         leaf_props.insert(format!("p{i}"), json!({}));
@@ -1040,7 +1056,42 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     }
     assert!(validate_input_schema_structure(&nested).is_err());
 
-    // 2. Exponential container-stepping schemas are rejected upfront.
+    // `dependentRequired` under a 100 KiB key must charge `location_bytes`.
+    let mut dep_req = serde_json::Map::new();
+    for i in 0..20 {
+        dep_req.insert(format!("d{i}"), json!(["a"]));
+    }
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {
+                "k".repeat(100 * 1024): {
+                    "type": "object",
+                    "dependentRequired": dep_req
+                }
+            }
+        }))
+        .is_err()
+    );
+
+    // Flat `enum` exceeding `MAX_INPUT_SCHEMA_NODES` fails upfront.
+    let huge_enum: Vec<Value> = (0..2_050).map(|_| json!({"a": 0})).collect();
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {"v": {"enum": huge_enum}}
+        }))
+        .is_err()
+    );
+
+    // `not` nesting depth > 4 fails upfront while depth 4 passes.
+    let not4 = json!({"type":"object","not":{"not":{"not":{"not":{"type":"string"}}}}});
+    let not5 = json!({"type":"object","not":{"not":{"not":{"not":{"not":{"type":"string"}}}}}});
+    assert!(validate_input_schema_structure(&not4).is_ok());
+    assert!(validate_input_schema_structure(&not5).is_err());
+
+    // 2. Exponential container-stepping schemas, duplicate anchors, and any
+    //    embedded nested `$id` or invalid root `$id` are rejected upfront.
     for bomb in [
         // properties -> allOf branching
         json!({"type":"object","properties":{"a":{"allOf":[{"$ref":"#"},{"$ref":"#"}]}}}),
@@ -1052,22 +1103,15 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         json!({"type":"object","properties":{"a":{"$ref":"#/$defs/arr"}},"$defs":{"arr":{"type":"array","items":{"$ref":"#/$defs/arr"},"contains":{"$ref":"#/$defs/arr"}}}}),
         // anyOf failing branch + unevaluatedProperties doubling
         json!({"type":"object","anyOf":[{"properties":{"a":{"$ref":"#"}},"required":["never"]},true],"unevaluatedProperties":{"$ref":"#"}}),
-        // cross-$id $dynamicRef + $dynamicAnchor exponential override
-        json!({
-            "$id":"urn:outer",
-            "$dynamicAnchor":"node",
-            "type":"object",
-            "allOf":[{"$ref":"#/$defs/inner"},{"$ref":"#/$defs/inner"}],
-            "$defs":{
-                "inner":{
-                    "$id":"urn:inner",
-                    "$dynamicAnchor":"node",
-                    "type":"object",
-                    "properties":{"a":{"$dynamicRef":"#node"}}
-                }
-            }
-        }),
-        // duplicate $anchor / $dynamicAnchor in the same resource
+        // embedded nested `$id` in `$defs`, `definitions`, `x-ext`, or empty/relative `$id`
+        json!({"type":"object","$defs":{"a":{"$id":"","type":"string"}}}),
+        json!({"type":"object","$defs":{"a":{"$id":"urn:sub","type":"string"}}}),
+        json!({"type":"object","definitions":{"a":{"$id":"urn:sub","type":"string"}}}),
+        json!({"type":"object","x-ext":{"a":{"$id":"urn:sub","type":"string"}}}),
+        // invalid root `$id` (empty or contains `#`)
+        json!({"$id":"","type":"object"}),
+        json!({"$id":"urn:root#frag","type":"object"}),
+        // duplicate $anchor / $dynamicAnchor in the schema
         json!({
             "type":"object",
             "$defs":{
@@ -1089,8 +1133,17 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
     }
 
-    // 3. Legitimate recursive schemas stay linear and pass validation.
+    // 3. Legitimate single-resource schemas (including root `$id`, recursive
+    //    trees, and `$ref`/`$id` property names or `const` inside `definitions`)
+    //    pass validation.
     for valid in [
+        // optional root `$id`
+        json!({
+            "$id":"https://example.com/tool.json",
+            "type":"object",
+            "properties":{"a":{"$ref":"#/$defs/s"}},
+            "$defs":{"s":{"type":"string"}}
+        }),
         // recursive binary tree with strict unevaluatedProperties
         json!({
             "type":"object",
@@ -1111,33 +1164,17 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
                 }
             }
         }),
-        // Draft 2020-12 extensible tree using $dynamicRef / $dynamicAnchor
-        json!({
-            "$id":"urn:strict-tree",
-            "$dynamicAnchor":"node",
-            "type":"object",
-            "$ref":"#/$defs/tree",
-            "unevaluatedProperties":false,
-            "$defs":{
-                "tree":{
-                    "$id":"urn:tree",
-                    "$dynamicAnchor":"node",
-                    "type":"object",
-                    "properties":{
-                        "data":true,
-                        "children":{"type":"array","items":{"$dynamicRef":"#node"}}
-                    }
-                }
-            }
-        }),
-        // embedded $id inside referenced `definitions` resolves against itself
+        // property literally named `$ref` / `$id` and literal `const` inside `definitions`
         json!({
             "type":"object",
             "definitions":{
                 "sub":{
-                    "$id":"urn:sub",
-                    "$defs":{"s":{"type":"string"}},
-                    "properties":{"a":{"$ref":"#/$defs/s"}}
+                    "type":"object",
+                    "properties":{
+                        "$ref":{"type":"string"},
+                        "$id":{"type":"string"},
+                        "c":{"const":{"$ref":"https://example.com","$id":"urn:lit"}}
+                    }
                 }
             },
             "properties":{"x":{"$ref":"#/definitions/sub"}}
@@ -1149,7 +1186,51 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         );
     }
 
-    // 4. RFC 6901 §4 rejects signed array indices like `+0` / `+00`.
+    // 4. Bottom-up refs into nested `x/*` invoke `on_nonstandard_subschema`
+    //    only once (top-down deduplication) and error pointer truncation bounds
+    //    oversized keys to `MAX_ERROR_PATH_SEGMENT_BYTES`.
+    let mut deep_x = json!({"type": "object", "properties": {"leaf": {"type": "string"}}});
+    for _ in 0..8 {
+        deep_x = json!({"type": "object", "properties": {"n": deep_x}});
+    }
+    let mut bottom_up_defs = serde_json::Map::new();
+    let mut ptr = String::from("#/x/root");
+    let mut ptrs = Vec::new();
+    for _ in 0..9 {
+        ptrs.push(ptr.clone());
+        ptr.push_str("/properties/n");
+    }
+    ptrs.reverse();
+    for (idx, target) in ptrs.into_iter().enumerate() {
+        bottom_up_defs.insert(format!("r{idx:02}"), json!({"$ref": target}));
+    }
+    let bottom_up_schema = json!({
+        "type": "object",
+        "x": {"root": deep_x},
+        "$defs": bottom_up_defs
+    });
+    let mut meta_calls = 0usize;
+    efferian_protocol::inspect_input_schema(
+        &bottom_up_schema,
+        |_| {
+            meta_calls += 1;
+            Ok(())
+        },
+        |_| Ok(()),
+        |path| path,
+    )
+    .map_err(|path| format!("bottom-up inspect failed at {path}"))?;
+    assert_eq!(meta_calls, 1);
+
+    assert_eq!(
+        efferian_protocol::truncate_json_pointer(&format!(
+            "/candidate/definition/input_schema/properties/{}/pattern",
+            "~0".repeat(1_000)
+        )),
+        "/candidate/definition/input_schema/properties"
+    );
+
+    // 5. RFC 6901 §4 rejects signed array indices like `+0` / `+00`.
     for signed in ["#/$defs/a/allOf/+0", "#/$defs/a/allOf/+00"] {
         assert!(
             validate_input_schema_structure(&json!({

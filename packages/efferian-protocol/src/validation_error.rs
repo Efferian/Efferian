@@ -50,6 +50,8 @@ pub struct ToolValidationError {
     pub error: ValidationError,
 }
 
+pub const MAX_ERROR_PATH_SEGMENT_BYTES: usize = 128;
+
 impl ToolValidationError {
     pub(crate) fn new(path: impl Into<String>, error: ValidationError) -> Self {
         Self {
@@ -59,8 +61,29 @@ impl ToolValidationError {
     }
 
     pub(crate) fn under(self, key: &str) -> Self {
-        Self::new(format!("/{}{}", pointer_key(key), self.path), self.error)
+        let escaped = pointer_key(key);
+        if escaped.len() > MAX_ERROR_PATH_SEGMENT_BYTES {
+            return Self::new("", self.error);
+        }
+        Self::new(format!("/{escaped}{}", self.path), self.error)
     }
+}
+
+/// Truncate an RFC 6901 JSON Pointer before the first segment whose escaped
+/// byte length exceeds [`MAX_ERROR_PATH_SEGMENT_BYTES`].
+pub fn truncate_json_pointer(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        if segment.len() > MAX_ERROR_PATH_SEGMENT_BYTES {
+            break;
+        }
+        out.push('/');
+        out.push_str(segment);
+    }
+    out
 }
 
 pub(crate) fn at(path: &'static str) -> impl FnOnce(ValidationError) -> ToolValidationError {

@@ -903,27 +903,37 @@ fn plan_and_prepared_artifacts_reject_versions_exceeding_int64_offline() -> Test
     f.plan()?;
     let over_i64 = (i64::MAX as u64) + 1;
 
-    // 1. Corrupt proposed_version > i64::MAX in plan.json -> `stage` fails before any HTTP call.
-    let mut bad_plan = f.read("review/plan.json")?;
-    bad_plan["entries"][0]["proposed_version"] = json!(over_i64);
-    f.write("review/bad-plan.json", &bad_plan)?;
-    let (output, requests) = f.run(
-        &[
-            "stage",
-            "-f",
-            &f.path("inputs/deploy.yaml"),
-            "--plan",
-            &f.path("review/bad-plan.json"),
-            "--out",
-            &f.path("staged/ready.json"),
-        ],
-        |_| Err("unexpected request".into()),
-    )?;
-    assert!(!output.status.success());
-    assert!(requests.is_empty());
+    // 1. Corrupt proposed_version > i64::MAX in either entry of plan.json ->
+    //    `stage` fails offline before any HTTP call.
+    for entry_idx in [0usize, 1usize] {
+        let mut bad_plan = f.read("review/plan.json")?;
+        bad_plan["entries"][entry_idx]["proposed_version"] = json!(over_i64);
+        let rel = format!("review/bad-plan-{entry_idx}.json");
+        f.write(&rel, &bad_plan)?;
+        let (output, requests) = f.run(
+            &[
+                "stage",
+                "-f",
+                &f.path("inputs/deploy.yaml"),
+                "--plan",
+                &f.path(&rel),
+                "--out",
+                &f.path("staged/ready.json"),
+            ],
+            |_| Err("unexpected request".into()),
+        )?;
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("invalid plan or prepared file"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(requests.is_empty());
+    }
 
     // 2. Stage cleanly, then corrupt tool_version > i64::MAX in selected and
-    //    non-selected entries of prepared.json -> `test` fails before any HTTP call.
+    //    non-selected entries of prepared.json -> `test` fails offline before
+    //    any HTTP call.
     let node = f.node;
     let (output, _) = f.stage(move |request| {
         if request.method == "PUT" {
@@ -934,6 +944,7 @@ fn plan_and_prepared_artifacts_reject_versions_exceeding_int64_offline() -> Test
     })?;
     require_success(&output)?;
 
+    let node_arg = node.to_string();
     for entry_idx in [0usize, 1usize] {
         let mut bad_prepared = f.read("staged/ready.json")?;
         bad_prepared["entries"][entry_idx]["tool_version"] = json!(over_i64);
@@ -943,15 +954,20 @@ fn plan_and_prepared_artifacts_reject_versions_exceeding_int64_offline() -> Test
             &[
                 "test",
                 "-f",
-                &f.path("inputs/deploy.yaml"),
-                "--prepared",
                 &f.path(&rel),
-                "--operation",
+                "--tool",
                 "first",
+                "--node",
+                &node_arg,
             ],
             |_| Err("unexpected request".into()),
         )?;
         assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("invalid plan or prepared file"),
+            "{}",
+            stderr(&output)
+        );
         assert!(requests.is_empty());
     }
     Ok(())

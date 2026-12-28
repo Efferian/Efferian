@@ -43,6 +43,12 @@ pub fn validate_json_numbers(bytes: &[u8]) -> Result<(), ValidationError> {
     }
 }
 
+/// Return the byte offset of the first number token in valid RFC 8259 JSON that
+/// loses precision when represented as `i64`, `u64`, or shortest-roundtrip `f64`.
+pub fn first_lossy_json_number_offset(bytes: &[u8]) -> Option<usize> {
+    first_lossy_number_offset(bytes)
+}
+
 /// Find the RFC 6901 JSON Pointer of the first lossy number in valid RFC 8259
 /// JSON, truncating overly long keys and stopping at `redact_root` if given.
 pub fn find_lossy_json_number_path(

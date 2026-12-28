@@ -537,13 +537,9 @@ macro_rules! strict_enum {
         }
 
         const _: () = {
-            #[derive(serde::Deserialize)]
-            #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-            #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
-            #[allow(dead_code, clippy::large_enum_variant)]
-            enum Wire {
+            $crate::wire::strict_enum!(@wire $decode $tag {
                 $($variant { $($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),* }),+
-            }
+            });
 
             $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($(#[$field_attr])* $field: $type),* }),+ });
 
@@ -561,6 +557,26 @@ macro_rules! strict_enum {
                 }
             }
         };
+    };
+
+    (@wire custom $tag:tt { $($body:tt)* }) => {
+        #[cfg(feature = "openapi")]
+        #[derive(serde::Serialize, utoipa::ToSchema)]
+        #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
+        #[allow(dead_code, clippy::large_enum_variant)]
+        enum Wire {
+            $($body)*
+        }
+    };
+
+    (@wire object $tag:tt { $($body:tt)* }) => {
+        #[derive(serde::Deserialize)]
+        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+        #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
+        #[allow(dead_code, clippy::large_enum_variant)]
+        enum Wire {
+            $($body)*
+        }
     };
 
     (@decode custom $tag:tt $name:ident { $($fields:tt)* }) => {};

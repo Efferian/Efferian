@@ -267,15 +267,15 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
             .with_pattern_options(
                 jsonschema::PatternOptions::regex()
                     .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)
-                    .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES),
+                    .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES),
             )
     };
     let validator = schema_options().build(schema).map_err(|error| {
         invalid(
-            &format!(
+            &efferian_protocol::truncate_json_pointer(&format!(
                 "/candidate/definition/input_schema{}",
                 error.instance_path()
-            ),
+            )),
             "invalid JSON schema",
         )
     })?;
@@ -288,14 +288,19 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
         },
         |path| {
             invalid(
-                &format!("/candidate/definition/input_schema{path}"),
+                &efferian_protocol::truncate_json_pointer(&format!(
+                    "/candidate/definition/input_schema{path}"
+                )),
                 "invalid JSON schema",
             )
         },
     )?;
     validator.validate(example).map_err(|error| {
         invalid(
-            &format!("/candidate/example{}", error.instance_path()),
+            &efferian_protocol::truncate_json_pointer(&format!(
+                "/candidate/example{}",
+                error.instance_path()
+            )),
             "example violates the input schema",
         )
     })?;

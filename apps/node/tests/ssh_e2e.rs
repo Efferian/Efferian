@@ -25,6 +25,14 @@ use tokio::time::timeout;
 
 use support::{Fixture, Hub, Mode, Pins, TlsProxy, enroll, enrolled, start_node, stop, wait_for};
 
+pub(crate) fn pid_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\"", "sh", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 #[tokio::test]
 #[ignore = "requires both production binaries in the offline test container"]
 async fn tls_enrollment_and_bridge_check_the_history_before_mutation() {

@@ -1,4 +1,4 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use efferian_protocol::{
@@ -333,7 +333,7 @@ time.sleep(30)
         );
         assert!(receipt.effect_may_have_occurred && receipt.stdout_b64.is_none());
         let alive_pid = fs::read_to_string(peer.work.join("alive.pid")).unwrap();
-        assert!(!Path::new("/proc").join(alive_pid).exists());
+        assert!(!crate::pid_alive(&alive_pid));
     }
 
     // A valid prefix from the leader is insufficient without EOF on stdout.
@@ -464,7 +464,7 @@ time.sleep(30)
         session.ack(&req).await;
         assert!(stop(&mut node, "TERM").await.success());
     }
-    assert!(!Path::new("/proc").join(pid).exists());
+    assert!(!crate::pid_alive(&pid));
 }
 
 #[tokio::test]

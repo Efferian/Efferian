@@ -86,6 +86,55 @@ async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> Tes
 }
 
 #[tokio::test]
+async fn execution_detail_rejects_lossy_json_numbers_without_leaking_values() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let body = sample_test(pins);
+    let id = ExecutionId::new();
+    let template = serde_json::to_string(&sample_result(&body, id))?;
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    for lossy in [
+        "9007199254740993.0",
+        "1e-500",
+        "18446744073709551617",
+        "-9223372036854775809",
+    ] {
+        let raw = template.replacen("\"value\":null", &format!("\"value\":{lossy}"), 1);
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let request = read_request(&mut socket).await?;
+            assert!(request.starts_with(&format!(
+                "GET /v1/executions/{id}?wait_ms=0&sensitive=true "
+            )));
+            reply(
+                &mut socket,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                raw.as_bytes(),
+            )
+            .await?;
+            Ok(())
+        };
+        let error = exchange(
+            serve,
+            client.get_execution(
+                id,
+                &ExecutionQuery {
+                    sensitive: true,
+                    wait_ms: 0,
+                },
+            ),
+        )
+        .await?
+        .err()
+        .ok_or("accepted lossy JSON number in execution payload")?;
+        assert!(matches!(error, ClientError::InvalidJson { .. }), "{error}");
+        assert!(!format!("{error} {error:?}").contains(lossy));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_test_parameters_fail_before_contacting_the_hub() -> TestResult {
     let pins = Pins::new();
     let (listener, client) = setup(pins).await?;
