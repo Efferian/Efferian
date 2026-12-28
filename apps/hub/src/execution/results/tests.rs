@@ -138,11 +138,7 @@ async fn failed_json_retains_only_diagnostics_and_lost_json_retains_no_bytes() -
     let receipt = frame(&lost, None, None)?;
     assert!(prepare_result(receipt, Some(output)).await?.is_none());
     lost.exit_code = Some(3);
-    let receipt = frame(&lost, None, None)?;
-    assert!(matches!(
-        prepare_result(receipt, Some(output)).await,
-        Err(InvalidPayload)
-    ));
+    assert!(frame(&lost, None, None).is_err());
     Ok(())
 }
 
@@ -198,11 +194,7 @@ async fn revision_constrains_status_codes_streams_and_loss_reasons() -> TestResu
             TerminalExecutionState::Succeeded
         };
         result.error_code = succeeded.then(|| code::HTTP_STATUS.to_owned());
-        let receipt = frame(&result, Some(b"1234"), None)?;
-        assert!(matches!(
-            prepare_result(receipt, Some(output)).await,
-            Err(InvalidPayload)
-        ));
+        assert!(frame(&result, Some(b"1234"), None).is_err());
     }
     let receipt = frame(&success(), None, None)?;
     assert!(matches!(

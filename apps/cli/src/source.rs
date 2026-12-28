@@ -6,8 +6,8 @@ mod yaml;
 
 use std::{
     collections::BTreeSet,
-    fmt,
-    path::{Path, PathBuf},
+    fmt, fs, io,
+    path::{Component, Path, PathBuf},
 };
 
 use efferian_protocol::{
@@ -41,6 +41,21 @@ pub(crate) struct Operation {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Source> {
+    let mut operations = Vec::new();
+    let fingerprint = visit_operations(path, |operation| {
+        operations.push(operation);
+        Ok(())
+    })?;
+    Ok(Source {
+        fingerprint,
+        operations,
+    })
+}
+
+pub(crate) fn visit_operations(
+    path: &Path,
+    mut on_operation: impl FnMut(Operation) -> Result<()>,
+) -> Result<String> {
     let mut inputs = Inputs {
         remaining: MAX_DEPLOYMENT_BYTES as u64,
     };
@@ -49,7 +64,6 @@ pub(crate) fn load(path: &Path) -> Result<Source> {
     let mut deployment: Deployment = yaml::decode(&document, "deployment")?;
     deployment.validate()?;
     let mut names = BTreeSet::new();
-    let mut operations = Vec::new();
     let mut hasher = CanonicalHasher::new();
     hasher.update_raw(br#"{"deployment":"#);
     hasher
@@ -115,25 +129,44 @@ pub(crate) fn load(path: &Path) -> Result<Source> {
             .update_value(&raw)
             .map_err(|_| CliError::message("could not hash deployment inputs"))?;
         hasher.update_raw(b"}");
-        operations.push(operation);
+        on_operation(operation)?;
     }
     hasher.update_raw(b"]}");
-    let fingerprint = hasher.finish();
-    Ok(Source {
-        fingerprint,
-        operations,
-    })
+    Ok(hasher.finish())
 }
 
-pub(super) fn resolve_relative(base: &Path, relative: &Path, pointer: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_relative(base: &Path, relative: &Path, pointer: &str) -> Result<PathBuf> {
     if relative.as_os_str().is_empty() || !relative.is_relative() {
         return Err(invalid(pointer, "expected a relative file path"));
     }
-    Ok(base.join(relative))
+    let mut current = base.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => current.push(".."),
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(invalid(pointer, "expected a regular file"));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(invalid(pointer, "expected a regular file")),
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid(pointer, "expected a relative file path"));
+            }
+        }
+    }
+    Ok(current)
 }
 
 fn directory(path: &Path) -> &Path {
-    path.parent().unwrap_or_else(|| Path::new("."))
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 struct Inputs {

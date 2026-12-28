@@ -89,7 +89,7 @@ pub fn validate_terminal_summary(
     summary: &ExecutionSummary,
     has_result: bool,
 ) -> Result<(), ValidationError> {
-    use TerminalExecutionState::{Cancelled, Failed, Succeeded, TimedOut, Unknown};
+    use TerminalExecutionState::{Failed, Succeeded, Unknown};
     use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
 
     let Some(effect_may_have_occurred) = summary.effect_may_have_occurred else {
@@ -100,16 +100,31 @@ pub fn validate_terminal_summary(
         error_code,
         Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
     );
-    if (matches!(state, Succeeded | Unknown | Cancelled | TimedOut) && !effect_may_have_occurred)
-        || (rejected && (state != Failed || effect_may_have_occurred))
+    if !effect_may_have_occurred
+        && (state != Failed
+            || summary.exit_code.is_some()
+            || summary.http_status.is_some()
+            || has_result
+            || summary.truncated)
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    if (rejected && (state != Failed || effect_may_have_occurred))
+        || (state == Succeeded
+            && (error_code.is_some() || summary.exit_code.is_some_and(|code| code != 0)))
         || (summary.exit_code.is_some() && summary.http_status.is_some())
     {
         return Err(ValidationError::InvalidReceipt);
     }
-    if let Some(status) = summary.http_status
-        && (!(200..=999).contains(&status) || summary.stderr_truncated)
-    {
-        return Err(ValidationError::InvalidReceipt);
+    if let Some(status) = summary.http_status {
+        let http_matches = match status {
+            200..=299 => state == Succeeded && error_code.is_none(),
+            300..=999 => state == Failed && error_code == Some(error_codes::HTTP_STATUS),
+            _ => false,
+        };
+        if !http_matches || summary.stderr_truncated {
+            return Err(ValidationError::InvalidReceipt);
+        }
     }
     if (summary.loss_reason.is_some() && has_result)
         || summary.truncated

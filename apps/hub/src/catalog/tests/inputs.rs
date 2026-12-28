@@ -194,3 +194,80 @@ async fn api_body_limit_includes_the_request_envelope() -> TestResult {
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -> TestResult {
+    use efferian_protocol::{AccountId, NodeId};
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let other = NodeId::new();
+
+    // 1. PUT /v1/tools/{slug} validates pins.node_ids bounds and uniqueness as 400.
+    let mut candidate = script("print(1)");
+    candidate["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+    for bad_pins in [json!([]), json!([node, node])] {
+        let (status, body) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/tools/pin-check",
+                Some(json!({
+                    "candidate": candidate,
+                    "expected": {"kind": "absent"},
+                    "pins": {"node_ids": bad_pins},
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(body["extensions"]["path"], "/pins/node_ids");
+    }
+
+    // 2. Duplicate pinned_node_ids fails 400 even when outside a Fixed selector.
+    let mut dup_pinned = candidate.clone();
+    dup_pinned["pinned_node_ids"] = json!([other, other]);
+    let (status, body) = hub
+        .request_admin(Method::POST, PLAN, Some(json!({"candidate": dup_pinned})))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "/candidate/pinned_node_ids");
+
+    // 3. Incompatible candidate.account.kind returns 400 even with stale/absent account.
+    let bogus_account = AccountId::new();
+    let http_wrong_kind = json!({
+        "definition": {
+            "description": "HTTP",
+            "input_schema": {"type": "object"},
+            "spec": {
+                "kind": "http",
+                "method": "GET",
+                "base_url": "https://example.invalid",
+                "path_segments": [],
+                "query": {},
+                "headers": {},
+                "account_id": bogus_account,
+                "target_selector": {"kind": "fixed", "node_ids": [node]},
+                "runtime_ms": 1000,
+                "max_output_bytes": 100
+            }
+        },
+        "example": {},
+        "account": {"kind": "secret_kv", "account_id": bogus_account, "secret_version": 99}
+    });
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({"candidate": http_wrong_kind})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(
+        body["extensions"]["path"],
+        "/candidate/definition/spec/account_id"
+    );
+
+    hub.shutdown().await;
+    Ok(())
+}

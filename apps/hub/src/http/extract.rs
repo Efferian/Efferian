@@ -147,8 +147,8 @@ fn check_json_content_type(headers: &HeaderMap) -> ApiResult<()> {
     Ok(())
 }
 
-// Axum wraps the Serde path in its rejection. Keep only the location and
-// never return the offending value, a validator message or secret key names.
+// Extract the Serde path. Keep only the location and never return the
+// offending value, a validator message or secret key names.
 fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
     use serde_path_to_error::Segment;
     let mut current = Some(error);

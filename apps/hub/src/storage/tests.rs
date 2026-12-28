@@ -182,6 +182,11 @@ impl Fixture {
         request_id: RequestId,
         state: TerminalExecutionState,
     ) -> ReceiptWrite {
+        let (exit_code, error_code) = if state == TerminalExecutionState::Succeeded {
+            (Some(0), None)
+        } else {
+            (Some(42), Some("receipt_code".to_owned()))
+        };
         ReceiptWrite {
             execution_id,
             request_key: self.key(request_id),
@@ -190,9 +195,9 @@ impl Fixture {
             frame_epoch: 1,
             sealed_result_blob: Some(vec![1, 2, 3]),
             summary: ExecutionSummary {
-                exit_code: Some(42),
+                exit_code,
                 duration_ms: Some(5),
-                error_code: Some("receipt_code".to_owned()),
+                error_code,
                 effect_may_have_occurred: Some(true),
                 ..ExecutionSummary::default()
             },
@@ -749,7 +754,7 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)
     );
-    assert_eq!(summary.exit_code, Some(42));
+    assert_eq!(summary.exit_code, Some(0));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
     let (handle, runtime) = f.start()?;

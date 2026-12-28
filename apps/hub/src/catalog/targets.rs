@@ -29,7 +29,7 @@ impl Selection {
         selector: &TargetSelector,
         pinned: Option<Vec<NodeId>>,
     ) -> ApiResult<(Vec<NodeId>, Self)> {
-        let mut ids = match (selector, pinned) {
+        let ids = match (selector, pinned) {
             (TargetSelector::Tag { tag }, None) => {
                 let ids = expand(conn, tag)?;
                 return Ok((
@@ -40,9 +40,17 @@ impl Selection {
                     },
                 ));
             }
-            (TargetSelector::Fixed { node_ids }, None) => node_ids.clone(),
-            (_, Some(ids)) => {
+            (TargetSelector::Fixed { node_ids }, None) => {
+                let mut ids = node_ids.clone();
+                ids.sort_unstable();
+                ids
+            }
+            (_, Some(mut ids)) => {
                 if !(1..=MAX_FIXED_TARGET_NODES).contains(&ids.len()) {
+                    return Err(invalid_input("/candidate/pinned_node_ids"));
+                }
+                ids.sort_unstable();
+                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
                     return Err(invalid_input("/candidate/pinned_node_ids"));
                 }
                 if let TargetSelector::Fixed { node_ids } = selector
@@ -53,10 +61,6 @@ impl Selection {
                 ids
             }
         };
-        ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(invalid_input("/candidate/pinned_node_ids"));
-        }
         let tag = match selector {
             TargetSelector::Tag { tag } => Some(tag.clone()),
             TargetSelector::Fixed { .. } => None,

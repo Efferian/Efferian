@@ -1,6 +1,8 @@
 mod resolve;
 mod source;
 
+pub use resolve::CheckedExample;
+
 use crate::wire::strict_enum;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::{
-    AccountId, AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding, HttpBodyBinding,
-    HttpMethod, IoMode, NodeId, OutputBudget, ToolKind, UpstreamAccountMode, UpstreamId,
-    ValidationError,
+    AccountId, AccountKind, AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding,
+    HttpBodyBinding, HttpMethod, IoMode, NodeId, OutputBudget, ToolKind, UpstreamAccountMode,
+    UpstreamId, ValidationError,
     action::validate_runtime_structure,
     compute_input_schema_sha256,
     validate::*,
@@ -155,6 +157,15 @@ impl ToolSpec {
         match self {
             Self::Command { io, .. } | Self::Script { io, .. } => Some(*io),
             Self::Http { .. } | Self::Ssh { .. } | Self::UpstreamRef { .. } => None,
+        }
+    }
+
+    pub const fn expected_account_kind(&self) -> Option<AccountKind> {
+        match self {
+            Self::Command { .. } | Self::Script { .. } => Some(AccountKind::SecretKv),
+            Self::Http { .. } => Some(AccountKind::HttpAuth),
+            Self::Ssh { .. } => Some(AccountKind::SshKey),
+            Self::UpstreamRef { .. } => None,
         }
     }
 

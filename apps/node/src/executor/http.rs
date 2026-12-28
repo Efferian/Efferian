@@ -267,6 +267,8 @@ mod tests {
         };
         use tokio::sync::{oneshot, watch};
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         for (stop_state, expected_code) in [
             (Stop::Cancel, error_codes::CANCELLED),
             (Stop::Revoked, error_codes::NODE_REVOKED),

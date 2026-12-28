@@ -5,14 +5,22 @@ use serde_json::{Map, Value};
 use super::{ManagedAccount, ToolDefinition, ToolSpec};
 use crate::validation_error::{ToolValidationError, at, pointer_key};
 use crate::{
-    AccountKind, AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding, ExecuteReqPayload,
-    ExecutionId, IoMode, MAX_RESOLVED_ACTION_BYTES, ProcessInput, RequestKey, ResolvedAction,
-    SecretString, ValidationError,
+    AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding, ExecuteReqPayload, ExecutionId,
+    IoMode, MAX_RESOLVED_ACTION_BYTES, ProcessInput, RequestKey, ResolvedAction, SecretString,
+    ValidationError,
     binding::{copy_text, resolve_json},
     digest::SortedObject,
     validate::*,
     validate_egress_url, validate_egress_url_syntax,
 };
+
+/// Remaining resolved-action budget and HTTP URL captured by
+/// [`ToolDefinition::check_example`] so the Hub can apply account and egress
+/// checks without re-running field substitution.
+pub struct CheckedExample {
+    remaining: usize,
+    http_url: Option<String>,
+}
 
 /// An action can be fully checked during planning, before execution IDs exist.
 struct ResolvedTool {
@@ -20,16 +28,34 @@ struct ResolvedTool {
     env_secrets: BTreeMap<String, SecretString>,
     http_auth_headers: Vec<(String, SecretString)>,
     ssh_key_pem: Option<SecretString>,
+    remaining: usize,
 }
 
 impl ToolDefinition {
+    /// After source and schema validation, check the concrete substitutions and
+    /// return the remaining action budget and resolved HTTP URL.
+    pub fn check_example(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<CheckedExample, ToolValidationError> {
+        let resolved = self.resolve_fields(arguments, None)?;
+        let http_url = match resolved.action {
+            ResolvedAction::Http { url, .. } => Some(url),
+            _ => None,
+        };
+        Ok(CheckedExample {
+            remaining: resolved.remaining,
+            http_url,
+        })
+    }
+
     /// After source and schema validation, check the concrete substitutions.
     /// No Node access, installation policy or account material is needed here.
     pub fn validate_example(
         &self,
         arguments: &Map<String, Value>,
     ) -> Result<(), ToolValidationError> {
-        self.resolve_fields(arguments, None).map(drop)
+        self.check_example(arguments).map(drop)
     }
 
     /// Check a managed example against the Hub's policy and authorized account.
@@ -44,16 +70,15 @@ impl ToolDefinition {
             .map(drop)
     }
 
-    /// Recheck size, selector, runtime, account, substitutions and egress after
-    /// `validate_source` has already verified the schema and field bindings.
+    /// Apply selector, runtime, account-budget and egress checks after
+    /// `validate_source` and [`ToolDefinition::check_example`] have already run.
     pub fn validate_managed_example_after_source(
         &self,
-        arguments: &Map<String, Value>,
+        checked: CheckedExample,
         account: Option<ManagedAccount<'_>>,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<(), ToolValidationError> {
-        super::validate_definition_size(self).map_err(at(""))?;
         let selector = self.spec.target_selector().ok_or_else(|| {
             ToolValidationError::new(
                 "/spec/kind",
@@ -61,8 +86,64 @@ impl ToolDefinition {
             )
         })?;
         selector.validate().map_err(at("/spec/target_selector"))?;
-        self.resolve_bound(arguments, account, max_runtime_ms, policy, false)
-            .map(drop)
+        if self.spec.runtime_ms() > max_runtime_ms {
+            return Err(ToolValidationError::new(
+                "/spec/runtime_ms",
+                ValidationError::RuntimeLimit,
+            ));
+        }
+        let payload = self.validate_managed_account(account)?;
+        let mut remaining = checked.remaining;
+        match &self.spec {
+            ToolSpec::Command { env, .. } | ToolSpec::Script { env, .. } => {
+                if let Some(AccountSecretPayload::SecretKv { entries }) = payload {
+                    for (name, binding) in env {
+                        if let EnvBinding::Secret { key } = binding {
+                            let item = |error| {
+                                ToolValidationError::new(
+                                    format!("/spec/env/{}", pointer_key(name)),
+                                    error,
+                                )
+                            };
+                            let value = entries
+                                .get(key)
+                                .ok_or_else(|| item(ValidationError::MissingSecret))?;
+                            spend_action_bytes(&mut remaining, value.len()).map_err(item)?;
+                        }
+                    }
+                }
+            }
+            ToolSpec::Http { headers, .. } => {
+                if let Some(AccountSecretPayload::HttpAuth { auth }) = payload {
+                    validate_http_headers_no_auth_collision(headers, Some(auth.header_name()))
+                        .map_err(at("/spec/headers"))?;
+                    auth.resolve_header(&mut remaining)
+                        .map_err(at("/spec/account_id"))?;
+                }
+                let url = checked.http_url.as_deref().ok_or_else(|| {
+                    ToolValidationError::new(
+                        "/spec/base_url",
+                        ValidationError::InvalidField("HTTP URL"),
+                    )
+                })?;
+                validate_egress_url(url, policy, http_egress_mode(payload.is_some()))
+                    .map_err(ValidationError::from)
+                    .map_err(at("/spec/base_url"))?;
+            }
+            ToolSpec::Ssh { .. } => {
+                if let Some(AccountSecretPayload::SshKey { private_key_pem }) = payload {
+                    spend_action_bytes(&mut remaining, private_key_pem.len())
+                        .map_err(at("/spec/account_id"))?;
+                }
+            }
+            ToolSpec::UpstreamRef { .. } => {
+                return Err(ToolValidationError::new(
+                    "/spec/kind",
+                    ValidationError::InvalidField("managed tool kind"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a managed definition against user arguments and the authorized account.
@@ -137,6 +218,27 @@ impl ToolDefinition {
         })
     }
 
+    fn validate_managed_account<'a>(
+        &self,
+        account: Option<ManagedAccount<'a>>,
+    ) -> Result<Option<&'a AccountSecretPayload>, ToolValidationError> {
+        match (self.spec.account_id(), account) {
+            (None, None) => Ok(None),
+            (Some(id), Some(account))
+                if account.account_id == id
+                    && account.upstream_id.is_none()
+                    && self.spec.expected_account_kind() == Some(account.payload.kind()) =>
+            {
+                account.payload.validate().map_err(at("/spec/account_id"))?;
+                Ok(Some(account.payload))
+            }
+            _ => Err(ToolValidationError::new(
+                "/spec/account_id",
+                ValidationError::InvalidAccount,
+            )),
+        }
+    }
+
     fn resolve_bound(
         &self,
         arguments: &Map<String, Value>,
@@ -155,30 +257,7 @@ impl ToolDefinition {
                 ValidationError::RuntimeLimit,
             ));
         }
-        let payload = match (expected, account) {
-            (None, None) => None,
-            (Some(id), Some(account))
-                if account.account_id == id
-                    && account.upstream_id.is_none()
-                    && matches!(
-                        (&self.spec, account.payload.kind()),
-                        (
-                            ToolSpec::Command { .. } | ToolSpec::Script { .. },
-                            AccountKind::SecretKv
-                        ) | (ToolSpec::Ssh { .. }, AccountKind::SshKey)
-                            | (ToolSpec::Http { .. }, AccountKind::HttpAuth)
-                    ) =>
-            {
-                account.payload.validate().map_err(at("/spec/account_id"))?;
-                Some(account.payload)
-            }
-            _ => {
-                return Err(ToolValidationError::new(
-                    "/spec/account_id",
-                    ValidationError::InvalidAccount,
-                ));
-            }
-        };
+        let payload = self.validate_managed_account(account)?;
         let resolved = self.resolve_fields(arguments, payload)?;
         if let ResolvedAction::Http { url, .. } = &resolved.action {
             validate_egress_url(url, policy, http_egress_mode(payload.is_some()))
@@ -322,6 +401,7 @@ impl ToolDefinition {
             env_secrets,
             http_auth_headers,
             ssh_key_pem,
+            remaining: values.remaining,
         })
     }
 }

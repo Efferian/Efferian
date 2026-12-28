@@ -4,7 +4,7 @@ use efferian_protocol::{HttpMethod, IoMode, NodeId, TargetSelector, ToolSpec, de
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{digest, invalid, load};
+use super::{digest, invalid, visit_operations};
 use crate::{Output, Result, support::present};
 
 /// An allowlist of authoring metadata that may appear in check, plan and stage.
@@ -111,37 +111,38 @@ impl SourceSummary {
 }
 
 #[derive(Serialize)]
-struct Checked<'a> {
-    slug: &'a str,
+struct Checked {
+    slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    account: Option<&'a str>,
-    selector: Option<&'a TargetSelector>,
+    account: Option<String>,
+    selector: Option<TargetSelector>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pinned_node_ids: Option<&'a [NodeId]>,
-    summary: &'a SourceSummary,
+    pinned_node_ids: Option<Vec<NodeId>>,
+    summary: SourceSummary,
 }
 
 #[derive(Serialize)]
-struct Report<'a> {
-    operations: Vec<Checked<'a>>,
+struct Report {
+    operations: Vec<Checked>,
     deferred_checks: Vec<&'static str>,
 }
 
 pub(crate) fn check(path: &Path, output: Output) -> Result<()> {
-    let source = load(path)?;
-    let operations = source
-        .operations
-        .iter()
-        .map(|op| Checked {
-            slug: &op.slug,
-            account: op.account.as_deref(),
-            selector: op.definition.spec.target_selector(),
-            pinned_node_ids: op.pinned_node_ids.as_deref(),
-            summary: &op.summary,
-        })
-        .collect();
+    let mut operations = Vec::new();
+    let mut has_account = false;
+    visit_operations(path, |op| {
+        has_account |= op.account.is_some();
+        operations.push(Checked {
+            slug: op.slug,
+            account: op.account,
+            selector: op.definition.spec.target_selector().cloned(),
+            pinned_node_ids: op.pinned_node_ids,
+            summary: op.summary,
+        });
+        Ok(())
+    })?;
     let mut deferred_checks = vec!["target_registration", "hub_policy", "node_environment"];
-    if source.operations.iter().any(|op| op.account.is_some()) {
+    if has_account {
         deferred_checks.push("shared_account");
     }
     output.print(&Report {

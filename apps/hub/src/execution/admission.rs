@@ -5,17 +5,19 @@ use std::num::NonZeroU64;
 
 use efferian_protocol::{
     AccountPin, DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, ExecutionId,
-    InvokeKind, MAX_WAIT_MS, ManagedAccount, NodeId, PreparedArgumentsDigest,
-    RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId, ToolDefinition, ToolId,
-    ToolKind, ToolTestRequest, ValidationError, canonical_json_sha256, compute_input_schema_sha256,
-    error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
+    InvokeKind, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, ManagedAccount, NodeId,
+    PreparedArgumentsDigest, RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId,
+    ToolDefinition, ToolId, ToolKind, ToolSpec, ToolTestRequest, ValidationError,
+    canonical_json_sha256, compute_input_schema_sha256, error_codes as code, is_sha256_hex,
+    sha256_hex, validate_slug,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    catalog,
+    catalog::{self, SchemaCache},
     http::{ApiError, ApiResult, AppState, refresh_admin},
     node_bridge::{ExecuteFrame, ReadyNode},
     storage::{
@@ -292,46 +294,82 @@ impl Test {
         preflight: Preflight,
         arguments: &Value,
     ) -> ApiResult<Prepared> {
+        #[derive(Deserialize)]
+        struct SpecOnly {
+            spec: ToolSpec,
+        }
+
         let Preflight {
             revision,
             sealed_account,
             node_epoch,
         } = preflight;
         let raw = revision.body.ok_or_else(ApiError::internal)?;
-        let definition: ToolDefinition =
-            serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-        let digest_matches = sha256_hex(raw.as_bytes()) == self.definition_digest
-            || serde_json::to_value(&definition)
-                .ok()
-                .and_then(|value| canonical_json_sha256(&value).ok())
-                .is_some_and(|digest| digest == self.definition_digest);
-        if !digest_matches {
-            return Err(revision_conflict());
-        }
-        let schema = definition
-            .input_schema
-            .as_ref()
-            .ok_or_else(revision_conflict)?;
-        if definition.kind() != revision.kind
-            || definition.spec.account_id() != self.account.map(|pin| pin.account_id)
-            || !matches!(definition.spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
-            || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?
-                != revision.schema_digest
-        {
-            return Err(revision_conflict());
-        }
         let policy = state.config.egress_policy();
         let maximum = state.config.max_runtime_ms;
-        definition
-            .validate(maximum, maximum, &policy)
-            .map_err(|_| revision_conflict())?;
-        state.schemas.validate(
-            self.tool_id,
-            self.version,
-            &revision.schema_digest,
-            schema,
-            arguments,
-        )?;
+        let raw_digest_matches = raw.len() <= MAX_TOOL_DEFINITION_BYTES
+            && sha256_hex(raw.as_bytes()) == self.definition_digest;
+
+        let definition = if raw_digest_matches
+            && let Some(validator) = state.schemas.get(
+                self.tool_id,
+                self.version,
+                &self.definition_digest,
+                &revision.schema_digest,
+            ) {
+            // Cryptographic match on canonical bytes plus a cache hit prove the
+            // immutable revision's source invariants and schema digest already
+            // passed full validation under this Hub's policy.
+            let SpecOnly { spec } = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+            if spec.kind() != revision.kind
+                || spec.account_id() != self.account.map(|pin| pin.account_id)
+                || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
+            {
+                return Err(revision_conflict());
+            }
+            SchemaCache::validate_with(&validator, arguments)?;
+            ToolDefinition {
+                description: None,
+                input_schema: None,
+                annotations: None,
+                spec,
+            }
+        } else {
+            let definition: ToolDefinition =
+                serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+            let digest_matches = raw_digest_matches
+                || serde_json::to_value(&definition)
+                    .ok()
+                    .and_then(|value| canonical_json_sha256(&value).ok())
+                    .is_some_and(|digest| digest == self.definition_digest);
+            if !digest_matches {
+                return Err(revision_conflict());
+            }
+            let schema = definition
+                .input_schema
+                .as_ref()
+                .ok_or_else(revision_conflict)?;
+            if definition.kind() != revision.kind
+                || definition.spec.account_id() != self.account.map(|pin| pin.account_id)
+                || !matches!(definition.spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&self.node))
+                || compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?
+                    != revision.schema_digest
+            {
+                return Err(revision_conflict());
+            }
+            definition
+                .validate(maximum, maximum, &policy)
+                .map_err(|_| revision_conflict())?;
+            state.schemas.validate(
+                self.tool_id,
+                self.version,
+                &self.definition_digest,
+                &revision.schema_digest,
+                schema,
+                arguments,
+            )?;
+            definition
+        };
         let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
         let secret = self
             .account

@@ -352,6 +352,7 @@ fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
     assert_eq!(receipt.summary(None)?.effect_may_have_occurred, Some(true));
     receipt.state = TerminalExecutionState::Failed;
     receipt.effect_may_have_occurred = false;
+    receipt.exit_code = None;
     for code in [
         error_codes::NODE_BUSY,
         error_codes::NODE_STORAGE_PRESSURE,
@@ -366,6 +367,7 @@ fn receipts_keep_unknown_pre_start_empty_and_discarded_distinct() -> Result {
         assert_eq!(receipt.summary(None), Err(ValidationError::InvalidReceipt));
         receipt.state = TerminalExecutionState::Failed;
     }
+    receipt.effect_may_have_occurred = true;
     receipt.error_code = Some("process_failed".into());
     receipt.exit_code = Some(97);
     receipt.loss_reason = Some(OutputLossReason::RamCap);
@@ -445,6 +447,7 @@ fn receipt_checks_canonical_base64_and_combined_limits_before_lossy_decoding() -
     let max_code = "a".repeat(MAX_EXECUTION_ERROR_CODE_BYTES);
     assert!(validate_error_code(Some(&max_code)).is_ok());
     assert!(validate_error_code(None).is_ok());
+    receipt.state = TerminalExecutionState::Failed;
     receipt.error_code = Some(max_code.clone());
     assert!(receipt.decode_and_validate_output(4).is_ok());
     let summary = receipt.summary(Some(5))?;
@@ -1416,6 +1419,55 @@ fn contradictory_execute_res_summaries_are_rejected_at_the_bridge_codec() -> Res
             stdout_truncated: true,
             body_truncation_reason: Some(BodyTruncationReason::BodyLimit),
             truncated: true,
+            ..base.clone()
+        },
+        // Succeeded with non-2xx HTTP status
+        ExecuteResPayload {
+            http_status: Some(500),
+            ..base.clone()
+        },
+        // Failed with 2xx HTTP status
+        ExecuteResPayload {
+            state: TerminalExecutionState::Failed,
+            http_status: Some(200),
+            error_code: Some(error_codes::HTTP_STATUS.into()),
+            ..base.clone()
+        },
+        // Unknown with 2xx HTTP status
+        ExecuteResPayload {
+            state: TerminalExecutionState::Unknown,
+            http_status: Some(200),
+            error_code: Some(error_codes::NODE_HTTP_REQUEST_FAILED.into()),
+            ..base.clone()
+        },
+        // Succeeded with non-zero exit_code
+        ExecuteResPayload {
+            exit_code: Some(99),
+            ..base.clone()
+        },
+        // Succeeded with error_code
+        ExecuteResPayload {
+            error_code: Some(error_codes::HTTP_STATUS.into()),
+            ..base.clone()
+        },
+        // Failed with effect=false carrying execution evidence
+        ExecuteResPayload {
+            state: TerminalExecutionState::Failed,
+            effect_may_have_occurred: false,
+            http_status: Some(500),
+            error_code: Some(error_codes::NODE_BUSY.into()),
+            stdout_b64: Some(STANDARD.encode(b"impossible")),
+            stdout_truncated: true,
+            truncated: true,
+            body_truncation_reason: Some(BodyTruncationReason::BodyLimit),
+            ..base.clone()
+        },
+        // Failed with effect=false and exit_code
+        ExecuteResPayload {
+            state: TerminalExecutionState::Failed,
+            effect_may_have_occurred: false,
+            exit_code: Some(1),
+            error_code: Some(error_codes::NODE_POLICY_DENIED.into()),
             ..base.clone()
         },
     ];

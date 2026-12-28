@@ -147,7 +147,8 @@ impl<T: Entry> Document<T> {
                 "file kind, contract, Hub, history or deployment path mismatch",
             ));
         }
-        let deployment = parent(path).join(&document.deployment);
+        let deployment =
+            crate::source::resolve_relative(parent(path), &document.deployment, "/deployment")?;
         if let Some(requested) = requested
             && absolute_name(requested)? != absolute_name(&deployment)?
         {

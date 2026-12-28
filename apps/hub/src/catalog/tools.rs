@@ -1,10 +1,10 @@
-use std::{num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    AccountId, ManagedAccount, NodeId, Outcome, OutputBudget, PrincipalId, TargetSelector,
-    ToolCandidate, ToolExpected, ToolId, ToolKind, ToolPins, ToolPlan, ToolPlanRequest,
-    ToolPutRequest, ToolPutResponse, ToolValidationError, canonical_json_bytes,
-    compute_input_schema_sha256, error_codes, sha256_hex,
+    AccountId, MAX_FIXED_TARGET_NODES, MAX_TOOL_DEFINITION_BYTES, ManagedAccount, NodeId, Outcome,
+    OutputBudget, PrincipalId, TargetSelector, ToolCandidate, ToolExpected, ToolId, ToolKind,
+    ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolValidationError,
+    canonical_json_bytes, compute_input_schema_sha256, error_codes, sha256_hex,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -57,6 +57,7 @@ pub(crate) async fn put_tool(
         expected,
         pins,
     } = request;
+    check_node_ids(&pins.node_ids, "/pins/node_ids")?;
     let (tool, mut selection, _) = prepare_tool(state, credential, slug, candidate, false).await?;
     if tool.pins != pins {
         return Err(conflict());
@@ -125,6 +126,15 @@ fn definition_issue(issue: ToolValidationError) -> ApiError {
     invalid_input(format!("/candidate/definition{}", issue.path))
 }
 
+fn check_node_ids(node_ids: &[NodeId], path: &'static str) -> ApiResult<()> {
+    if !(1..=MAX_FIXED_TARGET_NODES).contains(&node_ids.len())
+        || node_ids.iter().collect::<BTreeSet<_>>().len() != node_ids.len()
+    {
+        return Err(invalid_input(path));
+    }
+    Ok(())
+}
+
 struct CurrentRevision {
     tool_id: ToolId,
     last_version: NonZeroU64,
@@ -152,7 +162,10 @@ async fn prepare_tool(
 ) -> ApiResult<(PreparedTool, Selection, Option<CurrentRevision>)> {
     let selector = candidate.definition.spec.target_selector().cloned();
     let pinned_node_ids = candidate.pinned_node_ids.clone();
-    let account = candidate.account;
+    let read_account = candidate
+        .account
+        .filter(|pin| candidate.definition.spec.account_id() == Some(pin.account_id))
+        .filter(|pin| candidate.definition.spec.expected_account_kind() == Some(pin.kind));
     let clock = state.clock.clone();
     let proof = credential.clone();
     let lookup_slug = slug.clone();
@@ -165,7 +178,9 @@ async fn prepare_tool(
             let targets = selector
                 .filter(|selector| selector.validate().is_ok())
                 .map(|selector| Selection::resolve(conn, &selector, pinned_node_ids));
-            let sealed_account = account.as_ref().map(|pin| read_sealed_account(conn, pin));
+            let sealed_account = read_account
+                .as_ref()
+                .map(|pin| read_sealed_account(conn, pin));
             let current = if load_current {
                 load_current_revision(conn, &lookup_slug)?
             } else {
@@ -248,7 +263,7 @@ impl PreparedTool {
         let example = Value::Object(example);
         schema::check_example(schema, &example)?;
         let arguments = example.as_object().ok_or_else(ApiError::internal)?;
-        definition.validate_example(arguments).map_err(|issue| {
+        let checked = definition.check_example(arguments).map_err(|issue| {
             ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS).with_extension(
                 "path",
                 format!("/candidate/definition{}", issue.path).into(),
@@ -258,6 +273,11 @@ impl PreparedTool {
             compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?;
         if definition.spec.account_id() != account.map(|p| p.account_id) {
             return Err(invalid_input("/candidate/account"));
+        }
+        if let Some(pin) = account
+            && definition.spec.expected_account_kind() != Some(pin.kind)
+        {
+            return Err(invalid_input("/candidate/definition/spec/account_id"));
         }
 
         let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
@@ -279,11 +299,11 @@ impl PreparedTool {
                 upstream_id: None,
                 payload,
             });
-        // Recheck the expanded definition and the actual action, including
-        // credential bytes, header collisions and installation egress policy.
+        // Apply selector, runtime, credential-budget, header-collision and
+        // installation egress checks using the budget captured above.
         definition
             .validate_managed_example_after_source(
-                arguments,
+                checked,
                 managed,
                 state.config.max_runtime_ms,
                 &state.config.egress_policy(),
@@ -291,6 +311,9 @@ impl PreparedTool {
             .map_err(definition_issue)?;
         let value = serde_json::to_value(&definition).map_err(|_| ApiError::internal())?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
+        if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
+            return Err(invalid_input("/candidate/definition"));
+        }
         let digest = sha256_hex(&bytes);
         let definition_json = String::from_utf8(bytes).map_err(|_| ApiError::internal())?;
         Ok((

@@ -472,10 +472,37 @@ fn relative_regular_files_reject_symlinks_absolute_paths_and_keep_parent_reuse()
     ))?;
     f.error("relative file path")?;
 
-    // Symlinks are rejected for script, schema, example, operation and deployment.
+    // Symlinks are rejected for script, schema, example, operation, deployment
+    // and intermediate directory components in relative bundle paths.
     symlink(&outside, f.dir.join("ops/sym.py"))?;
     f.operation("script:\n  file: ./sym.py\n  interpreter: py\n  cwd: work\n  io: json")?;
     f.error("regular file")?;
+
+    let outside_dir = f.dir.join("outside_dir");
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.py"), "print('hi')\n")?;
+    fs::write(
+        outside_dir.join("ext.yaml"),
+        "name: ext\ndescription: Ext\ninput: ./schema.json\nexample: ./example.json\ncommand:\n  program: echo\n  cwd: work\n  io: text\nruntime_ms: 1000\nmax_output_bytes: 1024\n",
+    )?;
+    fs::write(outside_dir.join("schema.json"), r#"{"type":"object"}"#)?;
+    fs::write(outside_dir.join("example.json"), "{}")?;
+    symlink(&outside_dir, f.dir.join("ops/link_dir"))?;
+    f.operation(
+        "script:\n  file: ./link_dir/secret.py\n  interpreter: py\n  cwd: work\n  io: json",
+    )?;
+    f.error("regular file")?;
+
+    f.file(
+        "deploy.yaml",
+        format!(
+            "operations: [./ops/link_dir/ext.yaml]\nnode_ids: [{}]\nbindings:\n  echo: echo\n  work: /srv\n",
+            f.node
+        ),
+    )?;
+    f.error("regular file")?;
+    f.deployment("echo: echo\n  py: /usr/bin/python3\n  work: /absent")?;
+    f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
 
     let sym_deploy = f.dir.join("sym-deploy.yaml");
     symlink(f.dir.join("deploy.yaml"), &sym_deploy)?;

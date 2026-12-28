@@ -271,10 +271,27 @@ fn is_object_schema(schema: &Value) -> bool {
         || schema["type"]
             .as_array()
             .is_some_and(|types| types.iter().any(|t| t == "object"))
+        || schema.get("properties").is_some()
+        || schema.get("additionalProperties").is_some()
 }
 
-fn is_empty_schema(schema: &Value) -> bool {
-    schema.as_object().is_some_and(serde_json::Map::is_empty)
+fn is_array_schema(schema: &Value) -> bool {
+    schema["type"] == "array"
+        || schema["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|t| t == "array"))
+}
+
+fn is_unconstrained_schema(schema: &Value) -> bool {
+    if *schema == Value::Bool(true) {
+        return true;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    !["type", "$ref", "oneOf", "anyOf", "allOf", "enum", "const"]
+        .iter()
+        .any(|key| map.contains_key(*key))
 }
 
 fn is_arbitrary_json_object_field(component: Option<&str>, field: Option<&str>) -> bool {
@@ -297,7 +314,10 @@ fn closed_input(
     component: Option<&str>,
     field: Option<&str>,
 ) -> bool {
-    if is_empty_schema(schema) {
+    if is_unconstrained_schema(schema) {
+        if is_object_schema(schema) || schema.get("items").is_some() {
+            return false;
+        }
         return is_arbitrary_json_value_field(component, field);
     }
     if let Some(reference) = schema["$ref"].as_str() {
@@ -322,7 +342,14 @@ fn closed_input(
             return false;
         }
     }
-    if let Some(items) = schema.get("items")
+    if is_array_schema(schema) {
+        let Some(items) = schema.get("items") else {
+            return false;
+        };
+        if !closed_input(items, doc, visited, component, None) {
+            return false;
+        }
+    } else if let Some(items) = schema.get("items")
         && !closed_input(items, doc, visited, component, None)
     {
         return false;
@@ -331,8 +358,8 @@ fn closed_input(
         let additional = &schema["additionalProperties"];
         let is_closed = *additional == false;
         let is_allowed_arbitrary_object =
-            is_empty_schema(additional) && is_arbitrary_json_object_field(component, field);
-        let is_typed_map = additional.is_object() && !is_empty_schema(additional);
+            is_unconstrained_schema(additional) && is_arbitrary_json_object_field(component, field);
+        let is_typed_map = additional.is_object() && !is_unconstrained_schema(additional);
         if !is_closed && !is_allowed_arbitrary_object && !is_typed_map {
             return false;
         }
@@ -760,6 +787,48 @@ fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes()
         &mut BTreeSet::new(),
         Some("PutPrincipal"),
         None
+    ));
+    for bad in [
+        // Documented serde_json::Value generates {"description": "..."} under utoipa 5.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "any_value": { "description": "Any JSON value" } }
+        }),
+        // Annotated unconstrained additionalProperties must not pass as a typed map.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "leak": {
+                    "type": "object",
+                    "additionalProperties": { "description": "Any map value" }
+                }
+            }
+        }),
+        // Array without items or object without type must be rejected.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "list": { "type": "array" } }
+        }),
+        json!({
+            "properties": { "x": { "type": "string" } },
+            "additionalProperties": false
+        }),
+    ] {
+        assert!(
+            !closed_input(&bad, &doc, &mut BTreeSet::new(), Some("PutPrincipal"), None),
+            "expected rejection for {bad}"
+        );
+    }
+    // Allowlisted documented arbitrary value field remains accepted.
+    assert!(closed_input(
+        &json!({ "description": "Any JSON value" }),
+        &doc,
+        &mut BTreeSet::new(),
+        Some("HttpBodyBinding"),
+        Some("value")
     ));
     Ok(())
 }

@@ -19,12 +19,6 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
-/// Streams compact canonical JSON into `writer` without allocating an intermediate buffer.
-pub fn write_canonical_json(writer: &mut impl io::Write, value: &Value) -> Result<(), DigestError> {
-    serde_json::to_writer(writer, &SortedJson(value))?;
-    Ok(())
-}
-
 /// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.
 #[derive(Default)]
 pub struct CanonicalHasher(Sha256);

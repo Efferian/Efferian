@@ -616,3 +616,57 @@ async fn admission_validates_digest_isolates_history_slots_and_reports_shutdown(
     f.hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn warm_schema_cache_fast_path_preserves_node_argument_and_tamper_checks() -> TestResult {
+    let f = Fixture::start(4, 4).await?;
+
+    // Cold call populates SchemaCache for (tool_id, version, definition_digest, schema_digest).
+    let (status, first) = f.post(&f.request).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    // Warm call with wrong node must fail 409 before 400 invalid_arguments.
+    let mut wrong_node = f.request.clone();
+    wrong_node.request_id = RequestId::new();
+    wrong_node.node_id = NodeId::new();
+    wrong_node.arguments = json!({"wrong": 1}).as_object().cloned().unwrap_or_default();
+    let (status, err) = f.post(&wrong_node).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], code::REVISION_CONFLICT);
+
+    // Warm call with right node and bad arguments must fail 400 invalid_arguments.
+    let mut bad_args = f.request.clone();
+    bad_args.request_id = RequestId::new();
+    bad_args.arguments = json!({"sku": 123}).as_object().cloned().unwrap_or_default();
+    let (status, err) = f.post(&bad_args).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], code::INVALID_ARGUMENTS);
+
+    // Warm call with valid inputs succeeds via fast path.
+    let mut warm_ok = f.request.clone();
+    warm_ok.request_id = RequestId::new();
+    let (status, second) = f.post(&warm_ok).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{second}");
+
+    // Tampering with definition_json in SQLite breaks the raw SHA-256 match and
+    // must be rejected as 409 revision_conflict rather than hitting the cache.
+    let tool_id = f.request.tool_id;
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = replace(definition_json, 'sku', 'alt')
+                 WHERE tool_id = ?1 AND version = 1",
+                [tool_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let mut after_tamper = f.request.clone();
+    after_tamper.request_id = RequestId::new();
+    let (status, err) = f.post(&after_tamper).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], code::REVISION_CONFLICT);
+
+    f.hub.shutdown().await;
+    Ok(())
+}

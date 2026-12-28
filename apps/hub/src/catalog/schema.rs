@@ -16,7 +16,7 @@ use crate::http::{ApiError, ApiResult};
 
 const MAX_SCHEMAS: usize = 2048;
 
-type CacheKey = (ToolId, NonZeroU64, String);
+type CacheKey = (ToolId, NonZeroU64, String, String);
 
 pub(crate) struct SchemaCache(Mutex<LruCache<CacheKey, Arc<Validator>>>);
 
@@ -27,16 +27,47 @@ impl Default for SchemaCache {
 }
 
 impl SchemaCache {
-    /// The caller verifies the exact revision and its schema digest on the same snapshot.
+    pub(crate) fn get(
+        &self,
+        id: ToolId,
+        version: NonZeroU64,
+        definition_digest: &str,
+        schema_digest: &str,
+    ) -> Option<Arc<Validator>> {
+        let key = (
+            id,
+            version,
+            definition_digest.to_owned(),
+            schema_digest.to_owned(),
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    pub(crate) fn validate_with(validator: &Validator, arguments: &Value) -> ApiResult<()> {
+        validate(validator, arguments, "/arguments")
+    }
+
+    /// The caller verifies the exact revision, definition digest and schema
+    /// digest on the same snapshot before populating the cache.
     pub(crate) fn validate(
         &self,
         id: ToolId,
         version: NonZeroU64,
+        definition_digest: &str,
         schema_digest: &str,
         schema: &Value,
         arguments: &Value,
     ) -> ApiResult<()> {
-        let key = (id, version, schema_digest.to_owned());
+        let key = (
+            id,
+            version,
+            definition_digest.to_owned(),
+            schema_digest.to_owned(),
+        );
         let cached = self
             .0
             .lock()
@@ -104,24 +135,28 @@ mod tests {
         let invalid = json!({"type":"object","required":42});
         let bad_digest = efferian_protocol::compute_input_schema_sha256(&invalid)?;
 
-        cache.validate(id, first, &digest, &schema, &arguments)?;
-        cache.validate(id, second, &digest, &schema, &arguments)?;
+        let def_digest = "a".repeat(64);
+        let other_def = "b".repeat(64);
+        cache.validate(id, first, &def_digest, &digest, &schema, &arguments)?;
+        cache.validate(id, second, &def_digest, &digest, &schema, &arguments)?;
         assert!(
             cache
-                .validate(id, first, &bad_digest, &invalid, &arguments)
+                .validate(id, first, &other_def, &bad_digest, &invalid, &arguments)
                 .is_err()
         );
         assert!(
             cache
-                .validate(id, first, &digest, &schema, &json!({}))
+                .validate(id, first, &def_digest, &digest, &schema, &json!({}))
                 .is_err()
         );
-        cache.validate(other_id, first, &digest, &schema, &arguments)?;
+        cache.validate(other_id, first, &def_digest, &digest, &schema, &arguments)?;
 
+        assert!(cache.get(id, first, &def_digest, &digest).is_some());
+        assert!(cache.get(id, first, &other_def, &digest).is_none());
         let cached = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(cached.contains_key(&(id, first, digest.clone())));
-        assert!(cached.contains_key(&(other_id, first, digest.clone())));
-        assert!(!cached.contains_key(&(id, second, digest)));
+        assert!(cached.contains_key(&(id, first, def_digest.clone(), digest.clone())));
+        assert!(cached.contains_key(&(other_id, first, def_digest.clone(), digest.clone())));
+        assert!(!cached.contains_key(&(id, second, def_digest, digest)));
         Ok(())
     }
 }
