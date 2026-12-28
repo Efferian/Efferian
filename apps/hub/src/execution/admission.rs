@@ -80,9 +80,6 @@ pub(crate) async fn admit(
     if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
         return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
     }
-    if i64::try_from(request.tool_version.get()).is_err() {
-        return Err(ApiError::bad_input().with_extension("path", "/tool_version".into()));
-    }
     validate_slug(&slug)
         .map_err(|_| ApiError::bad_input().with_extension("path", "/slug".into()))?;
     if !is_sha256_hex(&request.definition_digest) {
@@ -512,7 +509,6 @@ impl Test {
             )
             .map_err(write_error)?;
         if !outcome.replayed {
-            tx.check_hard_storage_pressure()?;
             prepared.frame.stage(tx, state, credential);
         }
         Ok(outcome)

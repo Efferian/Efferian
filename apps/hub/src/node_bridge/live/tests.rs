@@ -1065,3 +1065,84 @@ async fn bridge_register_respects_hard_storage_pressure_and_preserves_revocation
     assert_eq!(status, StatusCode::NO_CONTENT);
     Ok(())
 }
+
+#[tokio::test]
+async fn active_node_can_reconnect_under_admission_reserve_while_idle_node_is_rejected()
+-> TestResult {
+    let mut config: Config = toml::from_str("max_page_count = 160")?;
+    config.max_node_concurrent_executions = 64;
+    let mut hub = TestHub::start(
+        "live-bridge-active-reconnect",
+        config,
+        RequestId::new().timestamp_ms(),
+    )
+    .await?;
+    let (live, url, server) = Fixture::bind(&mut hub, 64).await?;
+    let fixture = Fixture {
+        hub,
+        live,
+        url,
+        server,
+    };
+    let (active_node, active_token) = fixture.enrollment("active").await?;
+    let (idle_node, idle_token) = fixture.enrollment("idle").await?;
+    let tool = fixture.tool(active_node).await?;
+
+    // Connect active_node with capacity 32 and dispatch 24 active executions so
+    // actual usage stays below 85% while used + active >= 85%.
+    let mut socket = fixture.connect(&active_token).await?;
+    let epoch = hello(&mut socket).await?.session_epoch;
+    roster_with_cap(&mut socket, epoch, vec![], 32, 0).await?;
+    complete(&mut socket, epoch).await?;
+    fixture.ready(active_node, epoch).await?;
+    let mut jobs = Vec::new();
+    for _ in 0..24 {
+        let job = fixture.dispatch(&tool, epoch).await?;
+        job.dispatched(&mut socket, epoch).await?;
+        jobs.push(job);
+    }
+    assert!(!jobs.is_empty());
+    // Push actual page usage so that used + active >= 85% while actual < 85%
+    // and used + active/2 < 90% (matching post-ExecuteAck/NodeDisconnected growth).
+    let active_count = jobs.len() as u32;
+    fixture
+        .hub
+        .write(move |conn| {
+            for id in 0..160u32 {
+                let count: u32 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+                let free: u32 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+                let used = count - free;
+                if (used + active_count) * 100 >= 85 * 160 {
+                    break;
+                }
+                conn.execute(
+                    "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_tools_json, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?1, 'https://example.test', 'explicit', hex(zeroblob(2048)), 0, 0)",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    let status = fixture.hub.state.storage.status_snapshot().await?;
+    assert!(status.used_percent < 85, "status={status:?}");
+
+    // Drop the active node's socket and wait until Hub marks it offline.
+    drop(socket);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.live.live_status(active_node) != NodeLiveStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    // Idle node without active work is rejected with 1013 because used + active >= 85%.
+    let mut idle_socket = fixture.connect(&idle_token).await?;
+    assert_eq!(close_code(&mut idle_socket).await?, CLOSE_OVERLOAD);
+    assert_eq!(fixture.epoch(idle_node).await?, 0);
+
+    // Active node owning in-flight executions CAN reconnect and settle them.
+    let (_reconnected, new_epoch) = fixture.ready_socket(active_node, &active_token).await?;
+    assert_eq!(new_epoch, epoch + 1);
+    Ok(())
+}

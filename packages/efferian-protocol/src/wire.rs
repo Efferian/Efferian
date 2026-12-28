@@ -306,11 +306,29 @@ where
             &mut self,
             seed: K,
         ) -> Result<Option<K::Value>, Self::Error> {
-            let Some(WireString(key)) = self.map.next_key()? else {
-                return Ok(None);
-            };
-            self.reading_tag = key == self.tag;
-            seed.deserialize(key.into_deserializer()).map(Some)
+            self.reading_tag = false;
+            struct KeySeed<'a, K> {
+                tag: &'static str,
+                reading_tag: &'a mut bool,
+                inner: K,
+            }
+            impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySeed<'_, K> {
+                type Value = K::Value;
+
+                fn deserialize<D: Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<Self::Value, D::Error> {
+                    let WireString(key) = WireString::deserialize(deserializer)?;
+                    *self.reading_tag = key == self.tag;
+                    self.inner.deserialize(key.into_deserializer())
+                }
+            }
+            self.map.next_key_seed(KeySeed {
+                tag: self.tag,
+                reading_tag: &mut self.reading_tag,
+                inner: seed,
+            })
         }
 
         fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -318,12 +336,13 @@ where
             seed: V,
         ) -> Result<V::Value, Self::Error> {
             if self.reading_tag {
-                struct ForbidTagSeed {
+                struct ForbidTagSeed<V> {
                     forbidden: &'static str,
                     message: &'static str,
+                    inner: V,
                 }
-                impl<'de> DeserializeSeed<'de> for ForbidTagSeed {
-                    type Value = Cow<'de, str>;
+                impl<'de, V: DeserializeSeed<'de>> DeserializeSeed<'de> for ForbidTagSeed<V> {
+                    type Value = V::Value;
 
                     fn deserialize<D: Deserializer<'de>>(
                         self,
@@ -333,14 +352,14 @@ where
                         if value == self.forbidden {
                             return Err(serde::de::Error::custom(self.message));
                         }
-                        Ok(value)
+                        self.inner.deserialize(value.into_deserializer())
                     }
                 }
-                let value = self.map.next_value_seed(ForbidTagSeed {
+                self.map.next_value_seed(ForbidTagSeed {
                     forbidden: self.forbidden,
                     message: self.message,
-                })?;
-                seed.deserialize(value.into_deserializer())
+                    inner: seed,
+                })
             } else {
                 self.map.next_value_seed(seed)
             }
@@ -399,6 +418,17 @@ macro_rules! string_enum {
 }
 
 pub(crate) use string_enum;
+
+pub(crate) fn deserialize_version<'de, D>(deserializer: D) -> Result<std::num::NonZeroU64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = std::num::NonZeroU64::deserialize(deserializer)?;
+    if value.get() > i64::MAX as u64 {
+        return Err(serde::de::Error::custom("version exceeds maximum int64"));
+    }
+    Ok(value)
+}
 
 pub(crate) fn deserialize_unique_map<'de, V, D>(
     deserializer: D,

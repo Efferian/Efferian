@@ -576,7 +576,10 @@ def scenario(inventory):
         assert rows(HUB_DB, "SELECT * FROM profile_editions") == []
         check_private(json.dumps(hub.api("GET", "events?limit=100")).encode(), "events")
     check_disk()
-    print("Portable revisions passed on two Nodes with four executions and six inventory requests")
+    print(
+        "Portable revisions passed on two Nodes with four executions and six inventory requests",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":

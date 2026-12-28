@@ -387,6 +387,21 @@ impl PreparedTool {
             return Err(conflict());
         }
         if identical {
+            let allowed = match expected {
+                None => true,
+                Some(ToolExpected::Absent {}) => current.last_version == NonZeroU64::MIN,
+                Some(ToolExpected::Existing {
+                    tool_id,
+                    last_version,
+                }) => {
+                    tool_id == current.tool_id
+                        && (last_version == current.last_version
+                            || last_version.checked_add(1) == Some(current.last_version))
+                }
+            };
+            if !allowed {
+                return Err(conflict());
+            }
             return Ok(Decision {
                 base,
                 outcome: Outcome::Unchanged,

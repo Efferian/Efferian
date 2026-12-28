@@ -680,25 +680,33 @@ mod tests {
         let mut settings = settings(&state, &state.join("ephemeral"), &fixture.0);
         settings.allowed_cwd_roots.push(work.clone());
         let executor = Executor::new(settings, &state)?;
-        let code = "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; sleep 30 & wait $!";
-        let request = ExecuteReqPayload {
-            execution_id: ExecutionId::new(),
-            request_key: crate::executor::fixture_key(HistoryId::new()),
-            action: ResolvedAction::Script {
-                interpreter: "/bin/sh".into(),
-                code: code.into(),
-                io: ProcessInput::Json {
-                    stdin_json: SecretString::new("{}"),
+        let make_req = |code: String,
+                        runtime_ms: u64|
+         -> Result<ExecuteReqPayload, Box<dyn std::error::Error>> {
+            Ok(ExecuteReqPayload {
+                execution_id: ExecutionId::new(),
+                request_key: crate::executor::fixture_key(HistoryId::new()),
+                action: ResolvedAction::Script {
+                    interpreter: "/bin/sh".into(),
+                    code,
+                    io: ProcessInput::Json {
+                        stdin_json: SecretString::new("{}"),
+                    },
+                    cwd: work.to_str().ok_or("invalid fixture path")?.into(),
+                    env: BTreeMap::new(),
                 },
-                cwd: work.to_str().ok_or("invalid fixture path")?.into(),
-                env: BTreeMap::new(),
-            },
-            env_secrets: BTreeMap::new(),
-            http_auth_headers: vec![],
-            ssh_key_pem: None,
-            runtime_ms: 250,
-            max_output_bytes: 4096,
+                env_secrets: BTreeMap::new(),
+                http_auth_headers: vec![],
+                ssh_key_pem: None,
+                runtime_ms,
+                max_output_bytes: 4096,
+            })
         };
+
+        // 1. Timeout path preserves pre-signal and SIGTERM-trap stderr while
+        //    withholding partial JSON stdout.
+        let timeout_code = "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; sleep 30 & wait $!".into();
+        let request = make_req(timeout_code, 1000)?;
         executor.validate(&request)?;
         let prepared = executor.prepare(request)?;
         let (_stop, stop) = watch::channel(Stop::Running);
@@ -714,6 +722,42 @@ mod tests {
             Some(error_codes::DEADLINE_EXCEEDED)
         );
         let frame = decode_bridge_frame(&result.encode_frame(1)?, BridgeReceiver::Hub)?;
+        let BridgeMessage::ExecuteRes(receipt) = frame.message else {
+            return Err("expected ExecuteRes".into());
+        };
+        assert!(receipt.stdout_b64.is_none());
+        let stderr = receipt.decode_and_validate_output(4096)?.stderr;
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        assert!(stderr_text.contains("started"), "{stderr_text}");
+        assert!(stderr_text.contains("shutting-down"), "{stderr_text}");
+
+        // 2. Cancel path synchronized via marker file preserves both stderr
+        //    messages and withholds JSON stdout.
+        let marker = work.join("ready.marker");
+        let cancel_code = format!(
+            "trap 'echo shutting-down >&2; exit 0' TERM; printf 'null'; echo started >&2; : > '{}'; sleep 30 & wait $!",
+            marker.to_str().ok_or("invalid marker path")?
+        );
+        let request = make_req(cancel_code, 10_000)?;
+        executor.validate(&request)?;
+        let prepared = executor.prepare(request)?;
+        let (cancel_tx, cancel_rx) = watch::channel(Stop::Running);
+        let (_control_tx, control_rx) = watch::channel(Stop::Running);
+        let (started, _) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(prepared.run(cancel_rx, control_rx, started));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancel script did not reach ready marker"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = cancel_tx.send(Stop::Cancel);
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await??;
+        assert_eq!(result.metadata.state, TerminalExecutionState::Cancelled);
+        assert!(result.metadata.error_code.is_none());
+        let frame = decode_bridge_frame(&result.encode_frame(2)?, BridgeReceiver::Hub)?;
         let BridgeMessage::ExecuteRes(receipt) = frame.message else {
             return Err("expected ExecuteRes".into());
         };

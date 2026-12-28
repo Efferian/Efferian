@@ -953,5 +953,91 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
         );
     }
 
+    // Unknown string tag and unknown field inside RejectTagMap report exact paths;
+    // version fields > i64::MAX fail 400 invalid_input with exact paths;
+    // 64-deep valid payload does not overwrite sibling error path in StrictDoc.
+    let overflow = (i64::MAX as u64) + 1;
+    // `arguments` object is container level 1, so 63 nested arrays reach exact depth 64.
+    let deep63 = format!("{}{}", "[".repeat(63), "]".repeat(63));
+    for (method, path, raw, expected_loc) in [
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            r#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"bogus"}},"example":{}}}"#.to_owned(),
+            "/candidate/definition/spec/kind",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            format!(
+                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"bogus"}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                efferian_protocol::NodeId::new(),
+            ),
+            "/candidate/definition/spec/args/0/kind",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            format!(
+                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"literal","value":"a","extra":1}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                efferian_protocol::NodeId::new(),
+            ),
+            "/candidate/definition/spec/args/0/extra",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            format!(
+                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[],"env":{{"FOO":{{"kind":"literal","value":"a","extra":1}}}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                efferian_protocol::NodeId::new(),
+            ),
+            "/candidate/definition/spec/env/FOO/extra",
+        ),
+        (
+            Method::PUT,
+            "/v1/accounts/acct-ovf?visibility=shared",
+            format!(
+                r#"{{"expected":{{"kind":"existing","account_id":"{}","secret_version":{overflow}}},"secret":{{"kind":"secret_kv","entries":{{"k":"v"}}}}}}"#,
+                efferian_protocol::AccountId::new(),
+            ),
+            "/expected/secret_version",
+        ),
+        (
+            Method::PUT,
+            "/v1/accounts/acct-out-of-order?visibility=shared",
+            r#"{"expected":{"account_id":"bad","kind":"existing","secret_version":1},"secret":{"kind":"secret_kv","entries":{"TOP_SECRET_KEY":"TOP_SECRET_VALUE"}}}"#.to_owned(),
+            "/expected/account_id",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/test",
+            format!(
+                r#"{{"hub_id":"{}","history_id":"{}","caller_principal_id":"{}","request_id":"{}","tool_id":"{}","tool_version":1,"definition_digest":"{}","node_id":"{}","arguments":{{"x":{deep63}}},"wait_ms":"bad"}}"#,
+                fixture.state.storage.hub_id(),
+                fixture.state.storage.history_id(),
+                fixture.admin_id,
+                efferian_protocol::RequestId::new(),
+                efferian_protocol::ToolId::new(),
+                "a".repeat(64),
+                efferian_protocol::NodeId::new(),
+            ),
+            "/wait_ms",
+        ),
+    ] {
+        let mut req = fixture.request(method, path, Some(&fixture.api), Body::from(raw));
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        let error = problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+        assert_eq!(error.extensions["path"], expected_loc, "path={path}");
+        let encoded = serde_json::to_string(&error).unwrap();
+        assert!(!encoded.contains("TOP_SECRET_KEY"));
+        assert!(!encoded.contains("TOP_SECRET_VALUE"));
+    }
+
     fixture.finish().await;
 }

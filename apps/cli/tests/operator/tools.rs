@@ -508,10 +508,18 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| r.method == "GET"));
     }
-    // Tampering with a non-selected entry's pins.account.kind must fail offline before any request.
+    // Tampering with a non-selected entry's pins.account.kind or mixing
+    // secret_version across entries sharing the same account slug fails offline.
     let mut bad_kind = doc.clone();
     bad_kind["entries"][1]["pins"]["account"]["kind"] = json!("http_auth");
     f.write("staged/ready.json", &bad_kind)?;
+    let (output, requests) = f.test(node, |_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+
+    let mut mixed_version = doc;
+    mixed_version["entries"][1]["pins"]["account"]["secret_version"] = json!(2);
+    f.write("staged/ready.json", &mixed_version)?;
     let (output, requests) = f.test(node, |_| Err("unexpected route".into()))?;
     assert!(!output.status.success());
     assert!(requests.is_empty());
@@ -812,6 +820,46 @@ fn publication_does_not_replace_an_output_created_during_the_last_put() -> TestR
         "other file"
     );
     assert_eq!(fs::read_dir(f.path("staged"))?.count(), 1);
+
+    // Trailing slash on --out and unreadable (0o300) parent directory must fail
+    // during reservation before contacting or mutating the Hub.
+    let bad_out = format!("{}/", f.path("staged/trailing.json"));
+    let (output, requests) = f.run(
+        &[
+            "stage",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--plan",
+            &f.path("review/plan.json"),
+            "--out",
+            &bad_out,
+        ],
+        |_| Err("unexpected request".into()),
+    )?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+
+    let dropbox = f.hub.directory.join("dropbox");
+    fs::create_dir(&dropbox)?;
+    fs::set_permissions(&dropbox, fs::Permissions::from_mode(0o300))?;
+    let dropbox_out = dropbox.join("ready.json").display().to_string();
+    let stage_res = f.run(
+        &[
+            "stage",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--plan",
+            &f.path("review/plan.json"),
+            "--out",
+            &dropbox_out,
+        ],
+        |_| Err("unexpected request".into()),
+    );
+    let _ = fs::set_permissions(&dropbox, fs::Permissions::from_mode(0o700));
+    let (output, requests) = stage_res?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert_eq!(fs::read_dir(&dropbox)?.count(), 0);
     Ok(())
 }
 

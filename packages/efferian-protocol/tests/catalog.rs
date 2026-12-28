@@ -695,12 +695,152 @@ fn schema_references_are_validated_only_in_schema_positions() -> Result {
         json!({"type":"object","then":{"$ref":"#/$defs/missing"}}),
         json!({"type":"object","else":{"$ref":"#/$defs/missing"}}),
         json!({"type":"object","properties":{"s":{"type":"string","contentSchema":{"$ref":"#/$defs/missing"}}}}),
+        // $dynamicAnchor in another $id resource must not satisfy a lexical $dynamicRef.
+        json!({"type":"object","$defs":{"sub":{"$id":"https://example.invalid/sub","$dynamicAnchor":"dyn","type":"string"},"u":{"$dynamicRef":"#dyn"}}}),
+        // Non-RFC-3986 fragment characters (like `^`) must be rejected even in unused $defs.
+        json!({"type":"object","patternProperties":{"^a/b":{"type":"string"}},"$defs":{"u":{"$ref":"#/patternProperties/^a~1b"}}}),
+        // Direct same-instance cycle must be rejected.
+        json!({"type":"object","$defs":{"loop":{"$ref":"#/$defs/loop"}}}),
     ] {
         command.input_schema = Some(smuggled_or_broken.clone());
         assert!(
             command.validate(100, 1, &policy).is_err(),
             "expected rejection: {smuggled_or_broken}"
         );
+    }
+    // Legitimate property-recursive schema is accepted.
+    command.input_schema = Some(json!({"type":"object","properties":{"child":{"$ref":"#"}}}));
+    command.validate(100, 1, &policy)?;
+
+    // Diamond DAG via allOf/anyOf/oneOf fails complexity budget in O(V+E).
+    let mut diamond_defs = serde_json::Map::new();
+    for i in 0..20 {
+        let next = format!("#/$defs/d{}", i + 1);
+        diamond_defs.insert(
+            format!("d{i}"),
+            json!({"allOf":[{"$ref":next},{"$ref":next}]}),
+        );
+    }
+    diamond_defs.insert("d20".into(), json!({"type":"object"}));
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "$defs": diamond_defs,
+            "$ref": "#/$defs/d0",
+        }))
+        .is_err()
+    );
+
+    // > MAX_INPUT_SCHEMA_PATTERNS unique regexes fail validation.
+    let mut too_many = serde_json::Map::new();
+    for i in 0..=efferian_protocol::MAX_INPUT_SCHEMA_PATTERNS {
+        too_many.insert(format!("^p{i}$"), json!({"type":"string"}));
+    }
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "patternProperties": too_many,
+        }))
+        .is_err()
+    );
+
+    // inspect_input_schema visits referenced `definitions` without poisoning
+    // `visited`, deduplicates identical patterns, yields non-standard `x-ext`
+    // targets, and stays iterative across an 800-node flat $ref chain.
+    let mut seen_patterns = Vec::new();
+    let mut seen_nonstandard = Vec::new();
+    let defs_and_ext = json!({
+        "type": "object",
+        "definitions": {"bad": {"type": "string", "pattern": "["}},
+        "x-ext": {"bad": {"required": 42}},
+        "$defs": {
+            "a": {"type": "string", "pattern": "^dup$"},
+            "b": {"type": "string", "pattern": "^dup$"},
+            "ext": {"$ref": "#/x-ext/bad"}
+        },
+        "then": {"$ref": "#/definitions/bad"}
+    });
+    efferian_protocol::inspect_input_schema(
+        &defs_and_ext,
+        |path, target| {
+            seen_nonstandard.push((path.to_owned(), target.clone()));
+            Ok::<_, ()>(())
+        },
+        |_path, pat| {
+            seen_patterns.push(pat.to_owned());
+            Ok::<_, ()>(())
+        },
+    )
+    .map_err(|()| "inspect failed")?;
+    assert!(seen_patterns.contains(&"[".to_owned()));
+    assert_eq!(
+        seen_patterns
+            .iter()
+            .filter(|p| p.as_str() == "^dup$")
+            .count(),
+        1
+    );
+    assert!(
+        seen_nonstandard
+            .iter()
+            .any(|(_, t)| t == &json!({"required": 42}))
+    );
+
+    let mut chain = serde_json::Map::new();
+    for i in 0..800 {
+        chain.insert(i.to_string(), json!({"$ref": format!("#/x/{}", i + 1)}));
+    }
+    chain.insert("800".into(), json!({"type": "string", "pattern": "^end$"}));
+    let chain_schema = json!({"type": "object", "x": chain, "$defs": {"e": {"$ref": "#/x/0"}}});
+    let mut chain_pats = Vec::new();
+    efferian_protocol::inspect_input_schema(
+        &chain_schema,
+        |_, _| Ok::<_, ()>(()),
+        |_, pat| {
+            chain_pats.push(pat.to_owned());
+            Ok::<_, ()>(())
+        },
+    )
+    .map_err(|()| "chain inspect failed")?;
+    assert_eq!(chain_pats, vec!["^end$".to_owned()]);
+
+    // RejectTagMap rejects unknown string tags and unknown fields for
+    // ArgBinding, EnvBinding, and ToolSpec (exact JSON Pointer paths are
+    // verified in Hub contract and CLI check tests).
+    for (raw, kind) in [
+        (r#"{"kind":"bogus"}"#, "arg"),
+        (r#"{"kind":"literal","value":"a","extra":1}"#, "arg"),
+        (r#"{"kind":"bogus"}"#, "env"),
+        (r#"{"kind":"literal","value":"a","extra":1}"#, "env"),
+        (r#"{"kind":"bogus"}"#, "spec"),
+    ] {
+        let failed = match kind {
+            "arg" => serde_json::from_str::<ArgBinding>(raw).is_err(),
+            "env" => serde_json::from_str::<EnvBinding>(raw).is_err(),
+            _ => serde_json::from_str::<ToolSpec>(raw).is_err(),
+        };
+        assert!(failed, "expected rejection for raw={raw} kind={kind}");
+    }
+
+    // All version fields reject values above i64::MAX during deserialization.
+    let overflow = (i64::MAX as u64) + 1;
+    let account_id = AccountId::new();
+    let tool_id = ToolId::new();
+    for raw in [
+        format!(r#"{{"kind":"existing","account_id":"{account_id}","secret_version":{overflow}}}"#),
+        format!(
+            r#"{{"account_id":"{account_id}","kind":"secret_kv","secret_version":{overflow}}}"#
+        ),
+        format!(r#"{{"kind":"existing","tool_id":"{tool_id}","last_version":{overflow}}}"#),
+    ] {
+        let failed = if raw.contains("last_version") {
+            serde_json::from_str::<ToolExpected>(&raw).is_err()
+        } else if raw.contains("secret_kv") {
+            serde_json::from_str::<AccountPin>(&raw).is_err()
+        } else {
+            serde_json::from_str::<AccountExpected>(&raw).is_err()
+        };
+        assert!(failed, "expected overflow rejection for {raw}");
     }
     // Depth 65 empty container in properties/allOf or nested default must fail.
     let mut deep_prop = json!({"properties": {}});

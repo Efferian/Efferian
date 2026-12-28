@@ -40,6 +40,8 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
         merge_keys: serde_saphyr::MergeKeyPolicy::Error,
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
         reject_unsupported_tags: true,
+        leading_zero_numbers_as_strings: true,
+        underscored_numbers_as_strings: true,
         strict_indentation: true,
         strict_booleans: true,
         with_snippet: false,
@@ -68,43 +70,39 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
 fn check_yaml_number_precision(text: &str, path: &str) -> Result<()> {
     use serde_saphyr::granit_parser::{ScalarStyle, Scanner, StrInput, TokenType};
 
-    let mut pending_tag: Option<(String, String)> = None;
     for item in Scanner::new(StrInput::new(text)) {
-        let Ok(token) = item else {
-            return Ok(());
-        };
+        let token = item.map_err(|_| invalid(path, "invalid YAML"))?;
         let (span, kind) = token.into_parts();
         match kind {
-            TokenType::Tag(handle, suffix) => {
-                pending_tag = Some((handle.into_owned(), suffix.into_owned()));
+            // Portable YAML sources forbid all YAML tags and %TAG directives
+            // (including !!float/!!int and verbatim core tags) so scalar
+            // types cannot bypass JSON precision checks.
+            TokenType::Tag(..) | TokenType::TagDirective(..) => {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "invalid YAML at line {}, column {}",
+                        span.start.line(),
+                        span.start.col() + 1
+                    ),
+                ));
             }
-            TokenType::Scalar(style, raw) => {
-                let tag = pending_tag.take();
-                let forced_str = tag
-                    .as_ref()
-                    .is_some_and(|(h, s)| (h == "!" && s.is_empty()) || (h == "!!" && s == "str"));
-                let explicit_num = tag
-                    .as_ref()
-                    .is_some_and(|(h, s)| h == "!!" && matches!(s.as_str(), "int" | "float"));
-                if !forced_str && (style == ScalarStyle::Plain || explicit_num) {
-                    let trimmed = raw.trim_matches([' ', '\t']);
-                    if let Some(normalized) = yaml_decimal_number(trimmed)
-                        && !is_exact_json_number(&normalized)
-                    {
-                        return Err(invalid(
-                            path,
-                            format!(
-                                "invalid YAML at line {}, column {}",
-                                span.start.line(),
-                                span.start.col() + 1
-                            ),
-                        ));
-                    }
+            TokenType::Scalar(ScalarStyle::Plain, raw) => {
+                let trimmed = raw.trim();
+                if let Some(normalized) = yaml_decimal_number(trimmed)
+                    && !is_exact_json_number(&normalized)
+                {
+                    return Err(invalid(
+                        path,
+                        format!(
+                            "invalid YAML at line {}, column {}",
+                            span.start.line(),
+                            span.start.col() + 1
+                        ),
+                    ));
                 }
             }
-            _ => {
-                pending_tag = None;
-            }
+            _ => {}
         }
     }
     Ok(())
@@ -146,20 +144,20 @@ fn yaml_decimal_number(raw: &str) -> Option<String> {
     if int_part.is_empty() && frac_part.is_none_or(str::is_empty) {
         return None;
     }
-    // Plain leading-zero integers like `0123` are preserved as strings by serde-saphyr
-    // when `leading_zero_numbers_as_strings` is enabled; avoid flagging octal/ID-like strings
-    // unless they contain a decimal point or exponent.
+    // Plain leading-zero integers like `0123` are preserved as strings because
+    // `leading_zero_numbers_as_strings: true` is enabled above.
     if frac_part.is_none() && exp.is_none() && int_part.len() > 1 && int_part.starts_with('0') {
         return None;
     }
+    let int_trimmed = int_part.trim_start_matches('0');
     let mut normalized = String::with_capacity(raw.len() + 2);
     if negative {
         normalized.push('-');
     }
-    if int_part.is_empty() {
+    if int_trimmed.is_empty() {
         normalized.push('0');
     } else {
-        normalized.push_str(int_part);
+        normalized.push_str(int_trimmed);
     }
     if let Some(frac) = frac_part {
         normalized.push('.');

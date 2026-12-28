@@ -79,6 +79,7 @@ strict_enum! {
         Absent {},
         Existing {
             account_id: AccountId,
+            #[serde(deserialize_with = "crate::wire::deserialize_version")]
             secret_version: NonZeroU64 => (value_type = u64, minimum = 1),
         },
     }
@@ -98,6 +99,7 @@ strict_struct! {
         pub slug: String,
         pub account_id: AccountId,
         pub kind: AccountKind,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub secret_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub available: bool,
     }
@@ -116,6 +118,7 @@ strict_struct! {
     pub struct AccountPin {
         pub account_id: AccountId,
         pub kind: AccountKind,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub secret_version: NonZeroU64 => (value_type = u64, minimum = 1),
     }
 }
@@ -141,6 +144,7 @@ strict_enum! {
         Absent {},
         Existing {
             tool_id: ToolId,
+            #[serde(deserialize_with = "crate::wire::deserialize_version")]
             last_version: NonZeroU64 => (value_type = u64, minimum = 1),
         },
     }
@@ -168,6 +172,7 @@ strict_struct! {
         pub slug: String,
         pub expected: ToolExpected,
         pub pins: ToolPins,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub proposed_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub change: Outcome,
         pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
@@ -192,6 +197,7 @@ strict_struct! {
         pub outcome: Outcome,
         pub slug: String,
         pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
         pub pins: ToolPins,
@@ -206,6 +212,7 @@ strict_struct! {
         pub caller_principal_id: PrincipalId,
         pub request_id: RequestId,
         pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
         pub node_id: NodeId,

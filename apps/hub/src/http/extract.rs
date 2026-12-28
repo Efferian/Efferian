@@ -253,11 +253,67 @@ fn valid_media_parameters(raw: &str) -> bool {
     }
 }
 
+// Account for up to 5 fixed wrapper containers around 64-deep user payloads
+// (`candidate -> definition -> spec -> body -> value`), and stream any
+// top-level `"secret"` field via `IgnoredAny` so plaintext secrets are never
+// copied into a non-zeroized `serde_json::Value`.
+const MAX_ENVELOPE_DEPTH: usize = efferian_protocol::MAX_JSON_DEPTH + 6;
+
 struct StrictDoc(serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictDoc {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        efferian_protocol::deserialize_strict_json(deserializer).map(Self)
+        struct RootVisitor;
+
+        struct NestedValue;
+
+        impl<'de> serde::de::DeserializeSeed<'de> for NestedValue {
+            type Value = serde_json::Value;
+
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                efferian_protocol::deserialize_strict_json_with_depth(
+                    deserializer,
+                    MAX_ENVELOPE_DEPTH,
+                )
+            }
+        }
+
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = StrictDoc;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = serde_json::Map::new();
+                let mut saw_secret = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "secret" {
+                        if saw_secret {
+                            return Err(serde::de::Error::custom("duplicate object key"));
+                        }
+                        saw_secret = true;
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    } else {
+                        if entries.contains_key(&key) {
+                            return Err(serde::de::Error::custom("duplicate object key"));
+                        }
+                        let value = map.next_value_seed(NestedValue)?;
+                        entries.insert(key, value);
+                    }
+                }
+                Ok(StrictDoc(serde_json::Value::Object(entries)))
+            }
+        }
+
+        deserializer.deserialize_map(RootVisitor)
     }
 }
 
@@ -266,7 +322,7 @@ fn refine_json_rejection<T: DeserializeOwned>(
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
     let primary_path = extract_json_path(primary);
-    if primary_path == "/secret" {
+    if primary_path == "/secret" || primary.inner().is_syntax() || primary.inner().is_eof() {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);

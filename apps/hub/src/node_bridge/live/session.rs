@@ -220,7 +220,19 @@ async fn register(
             params![node_id.to_string(), tx.history_id.to_string(), tx.hub_id.to_string()],
             |row| row.get(0),
         ).optional()?.ok_or(WriteTxError::Domain(CredentialError::HistoryChanged))?;
-        tx.check_hard_storage_pressure()?;
+        let has_active: bool = tx.conn().query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM executions
+                WHERE node_id=?1 AND state IN ('accepted','running') AND origin_history_id=?2
+            )",
+            params![node_id.to_string(), tx.history_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if has_active {
+            tx.check_active_node_reconnect_pressure()?;
+        } else {
+            tx.check_hard_storage_pressure()?;
+        }
         let epoch = epoch.checked_add(1).filter(|&epoch| epoch > 0)
             .ok_or(WriteTxError::InvalidDatabase("node session epoch overflow"))?;
         tx.conn().execute(

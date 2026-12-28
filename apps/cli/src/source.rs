@@ -135,8 +135,18 @@ pub(crate) fn visit_operations(
     Ok(hasher.finish())
 }
 
+pub(crate) fn is_file_path_syntax(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !(bytes.is_empty()
+        || bytes.ends_with(b"/")
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/.."))
+}
+
 pub(crate) fn resolve_relative(base: &Path, relative: &Path, pointer: &str) -> Result<PathBuf> {
-    if relative.as_os_str().is_empty() || !relative.is_relative() {
+    if !is_file_path_syntax(relative) || !relative.is_relative() {
         return Err(invalid(pointer, "expected a relative file path"));
     }
     let mut current = base.to_path_buf();
@@ -249,35 +259,47 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
         .input_schema
         .as_ref()
         .ok_or_else(|| invalid("/candidate/definition/input_schema", "missing schema"))?;
-    let validator = jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .offline()
-        .should_validate_formats(false)
-        .build(schema)
-        .map_err(|error| {
-            invalid(
-                &format!(
-                    "/candidate/definition/input_schema{}",
-                    error.instance_path()
-                ),
-                "invalid JSON schema",
-            )
-        })?;
-    efferian_protocol::visit_input_schema_patterns(schema, |path, pattern| {
-        let probe = serde_json::json!({ "pattern": pattern });
+    let schema_options = || {
         jsonschema::options()
             .with_draft(jsonschema::Draft::Draft202012)
             .offline()
             .should_validate_formats(false)
-            .build(&probe)
-            .map(drop)
-            .map_err(|_| {
+            .with_pattern_options(
+                jsonschema::PatternOptions::fancy_regex()
+                    .size_limit(1024 * 1024)
+                    .dfa_size_limit(1024 * 1024)
+                    .backtrack_limit(100_000),
+            )
+    };
+    let validator = schema_options().build(schema).map_err(|error| {
+        invalid(
+            &format!(
+                "/candidate/definition/input_schema{}",
+                error.instance_path()
+            ),
+            "invalid JSON schema",
+        )
+    })?;
+    efferian_protocol::inspect_input_schema(
+        schema,
+        |path, target| {
+            jsonschema::meta::validate(target).map_err(|_| {
                 invalid(
                     &format!("/candidate/definition/input_schema{path}"),
                     "invalid JSON schema",
                 )
             })
-    })?;
+        },
+        |path, pattern| {
+            let probe = serde_json::json!({ "pattern": pattern });
+            schema_options().build(&probe).map(drop).map_err(|_| {
+                invalid(
+                    &format!("/candidate/definition/input_schema{path}"),
+                    "invalid JSON schema",
+                )
+            })
+        },
+    )?;
     validator.validate(example).map_err(|error| {
         invalid(
             &format!("/candidate/example{}", error.instance_path()),

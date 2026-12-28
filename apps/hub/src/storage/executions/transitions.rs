@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, insert_event, json_write_error, opt_id, scalar, scalar_text};
 use super::super::maintenance::storage_pressure_with_reserve;
-use super::super::{StorageError, StoragePressure, WriteError, next_revision, storage_pressure};
+use super::super::{StorageError, StoragePressure, WriteError, next_revision};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
 pub(crate) struct ReceiptTarget {
@@ -487,7 +487,7 @@ impl WriteTx<'_> {
                 actor,
                 build_event(&summary),
             )?;
-            let projected = storage_pressure_with_reserve(&sp, cap, remaining_reserve)?;
+            let (actual, projected) = storage_pressure_with_reserve(&sp, cap, remaining_reserve)?;
             if projected == StoragePressure::Hard {
                 // B-tree leaf, ptrmap, or events splits pushed actual or
                 // reserved usage into the 85% hard reserve; roll back both
@@ -519,7 +519,6 @@ impl WriteTx<'_> {
                 let _ = self.observe_storage_pressure()?;
                 stored
             } else {
-                let actual = storage_pressure(&sp, cap)?;
                 sp.commit()?;
                 self.note_pressure_observation(actual);
                 stored

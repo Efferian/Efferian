@@ -1,7 +1,7 @@
 //! Pure validators used on both sides of the Hub–Node bridge.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::IpAddr,
 };
 
@@ -558,142 +558,211 @@ pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
 }
 
 const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
+const MAX_SAME_INSTANCE_EXPANSIONS: usize = 1_024;
+pub const MAX_INPUT_SCHEMA_PATTERNS: usize = 256;
 
-/// Check Draft 2020-12 schema positions and forbid non-local references.
-/// Consumers compile the schema separately with external resolution disabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaKeyword {
+    Literal,
+    SchemaMap,
+    SchemaArray,
+    Subschema,
+    Other,
+}
+
+fn classify_keyword(key: &str) -> SchemaKeyword {
+    match key {
+        "const" | "default" | "examples" | "enum" => SchemaKeyword::Literal,
+        "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
+            SchemaKeyword::SchemaMap
+        }
+        "allOf" | "anyOf" | "oneOf" | "prefixItems" => SchemaKeyword::SchemaArray,
+        "not"
+        | "if"
+        | "then"
+        | "else"
+        | "items"
+        | "contains"
+        | "additionalProperties"
+        | "propertyNames"
+        | "unevaluatedItems"
+        | "unevaluatedProperties"
+        | "contentSchema" => SchemaKeyword::Subschema,
+        _ => SchemaKeyword::Other,
+    }
+}
+
+/// Check Draft 2020-12 schema positions, local references, regex count, and
+/// same-instance combinator complexity. Consumers compile the schema separately
+/// with external resolution disabled.
 pub fn validate_input_schema_structure(schema: &Value) -> Result<(), ValidationError> {
     check_input_schema(schema).map_err(|issue| issue.error)
 }
 
-/// Visit every regex in `pattern` and `patternProperties` across all Draft
-/// 2020-12 subschema positions (including unused `$defs`, `then`, `else`, and
-/// `contentSchema`), yielding `(rfc6901_pointer, regex_pattern)`.
-pub fn visit_input_schema_patterns<E>(
+/// Iteratively inspect Draft 2020-12 subschemas that `jsonschema::build` may
+/// skip or defer:
+/// - invokes `on_nonstandard_subschema` for `$ref`/`$dynamicRef` targets living
+///   outside standard Draft 2020-12 subschema positions (e.g. `definitions`,
+///   `x-*`),
+/// - invokes `on_pattern` at most once per unique regex string in `pattern` and
+///   `patternProperties` across all schema positions (including unused `$defs`,
+///   standalone `then`/`else`, `contentSchema`, and referenced targets).
+pub fn inspect_input_schema<E>(
     schema: &Value,
-    mut visit: impl FnMut(&str, &str) -> Result<(), E>,
+    mut on_nonstandard_subschema: impl FnMut(&str, &Value) -> Result<(), E>,
+    mut on_pattern: impl FnMut(&str, &str) -> Result<(), E>,
 ) -> Result<(), E> {
-    let mut visited = HashSet::new();
-    let mut path = String::new();
-    visit_patterns_node(schema, schema, true, &mut path, &mut visited, &mut visit)
-}
-
-fn visit_patterns_node<'a, E>(
-    value: &'a Value,
-    resource: &'a Value,
-    schema: bool,
-    path: &mut String,
-    visited: &mut HashSet<*const Value>,
-    visit: &mut impl FnMut(&str, &str) -> Result<(), E>,
-) -> Result<(), E> {
-    let Some(node) = value.as_object() else {
-        return Ok(());
-    };
-    if !visited.insert(value as *const Value) {
-        return Ok(());
+    let mut standard_schemas = HashSet::new();
+    let mut anchors: HashMap<(*const Value, &str), (&Value, &Value)> = HashMap::new();
+    let mut collect_stack = vec![(schema, schema)];
+    while let Some((value, resource)) = collect_stack.pop() {
+        let ptr = value as *const Value;
+        if !standard_schemas.insert(ptr) {
+            continue;
+        }
+        let Some(node) = value.as_object() else {
+            continue;
+        };
+        let resource = if node.get("$id").and_then(Value::as_str).is_some() {
+            value
+        } else {
+            resource
+        };
+        for anchor_key in ["$anchor", "$dynamicAnchor"] {
+            if let Some(anchor) = node.get(anchor_key).and_then(Value::as_str) {
+                anchors.insert((resource as *const Value, anchor), (value, resource));
+            }
+        }
+        for (key, child) in node {
+            match classify_keyword(key) {
+                SchemaKeyword::SchemaMap => {
+                    if let Some(entries) = child.as_object() {
+                        for entry in entries.values() {
+                            collect_stack.push((entry, resource));
+                        }
+                    }
+                }
+                SchemaKeyword::SchemaArray => {
+                    if let Some(items) = child.as_array() {
+                        for item in items {
+                            collect_stack.push((item, resource));
+                        }
+                    }
+                }
+                SchemaKeyword::Subschema => {
+                    collect_stack.push((child, resource));
+                }
+                SchemaKeyword::Literal | SchemaKeyword::Other => {}
+            }
+        }
     }
-    let resource = if schema && node.get("$id").and_then(Value::as_str).is_some() {
-        value
-    } else {
-        resource
-    };
 
-    if schema {
-        if let Some(pattern) = node.get("pattern").and_then(Value::as_str) {
-            let saved = path.len();
-            push_pointer_segment(path, "pattern");
-            let result = visit(path, pattern);
-            path.truncate(saved);
-            result?;
+    let mut arena = PathArena::default();
+    let mut visited = HashSet::new();
+    let mut seen_patterns = HashSet::new();
+    let mut worklist: Vec<(&Value, &Value, Option<usize>, bool)> =
+        vec![(schema, schema, None, false)];
+    let mut pending_anchor_refs: Vec<(&Value, &str, Option<usize>)> = Vec::new();
+
+    while let Some((value, resource, path_node, from_ref)) = worklist.pop() {
+        let ptr = value as *const Value;
+        if !visited.insert(ptr) {
+            continue;
+        }
+        if from_ref && !standard_schemas.contains(&ptr) {
+            on_nonstandard_subschema(&arena.format(path_node), value)?;
+        }
+        let Some(node) = value.as_object() else {
+            continue;
+        };
+        let resource = if node.get("$id").and_then(Value::as_str).is_some() {
+            value
+        } else {
+            resource
+        };
+        if from_ref {
+            for anchor_key in ["$anchor", "$dynamicAnchor"] {
+                if let Some(anchor) = node.get(anchor_key).and_then(Value::as_str) {
+                    anchors.insert((resource as *const Value, anchor), (value, resource));
+                }
+            }
+        }
+        if let Some(pattern) = node.get("pattern").and_then(Value::as_str)
+            && seen_patterns.insert(pattern)
+        {
+            let pat_node = arena.child(path_node, PathSeg::Key("pattern"));
+            on_pattern(&arena.format(Some(pat_node)), pattern)?;
         }
         if let Some(patterns) = node.get("patternProperties").and_then(Value::as_object) {
-            let saved_kw = path.len();
-            push_pointer_segment(path, "patternProperties");
+            let kw_node = arena.child(path_node, PathSeg::Key("patternProperties"));
             for (regex, subschema) in patterns {
-                let saved_key = path.len();
-                push_pointer_segment(path, regex);
-                let result = visit(path, regex);
-                if result.is_ok() {
-                    let sub_res =
-                        visit_patterns_node(subschema, resource, true, path, visited, visit);
-                    path.truncate(saved_key);
-                    sub_res?;
-                } else {
-                    path.truncate(saved_key);
-                    path.truncate(saved_kw);
-                    return result;
+                let entry_node = arena.child(Some(kw_node), PathSeg::Key(regex));
+                if seen_patterns.insert(regex.as_str()) {
+                    on_pattern(&arena.format(Some(entry_node)), regex)?;
                 }
+                worklist.push((subschema, resource, Some(entry_node), false));
             }
-            path.truncate(saved_kw);
         }
-    }
-
-    for (key, child) in node {
-        match key.as_str() {
-            "const" | "default" | "examples" | "enum" | "dependentRequired"
-            | "patternProperties"
-                if schema => {}
-            "$defs" | "properties" | "dependentSchemas" | "definitions" => {
-                let schema_map = schema && key != "definitions";
-                if let Some(entries) = child.as_object() {
-                    let saved_kw = path.len();
-                    push_pointer_segment(path, key);
-                    for (name, entry) in entries {
-                        let saved_name = path.len();
-                        push_pointer_segment(path, name);
-                        let res =
-                            visit_patterns_node(entry, resource, schema_map, path, visited, visit);
-                        path.truncate(saved_name);
-                        res?;
+        for (key, child) in node {
+            match key.as_str() {
+                "patternProperties" => {}
+                "$ref" | "$dynamicRef" => {
+                    let Some(reference) = child.as_str() else {
+                        continue;
+                    };
+                    let ref_node = arena.child(path_node, PathSeg::Key(key));
+                    let Some(fragment) = reference.strip_prefix('#') else {
+                        continue;
+                    };
+                    if fragment.is_empty() || fragment.starts_with('/') {
+                        if let Ok((target, target_resource)) =
+                            resolve_pointer_target(resource, reference)
+                        {
+                            worklist.push((target, target_resource, Some(ref_node), true));
+                        }
+                    } else if let Some(&(target, target_resource)) =
+                        anchors.get(&(resource as *const Value, fragment))
+                    {
+                        worklist.push((target, target_resource, Some(ref_node), true));
+                    } else {
+                        pending_anchor_refs.push((resource, fragment, Some(ref_node)));
                     }
-                    path.truncate(saved_kw);
                 }
-            }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" if schema => {
-                if let Some(items) = child.as_array() {
-                    let saved_kw = path.len();
-                    push_pointer_segment(path, key);
-                    for (idx, item) in items.iter().enumerate() {
-                        let saved_idx = path.len();
-                        path.push('/');
-                        path.push_str(&idx.to_string());
-                        let res = visit_patterns_node(item, resource, true, path, visited, visit);
-                        path.truncate(saved_idx);
-                        res?;
+                _ => match classify_keyword(key) {
+                    SchemaKeyword::SchemaMap => {
+                        if let Some(entries) = child.as_object() {
+                            let kw_node = arena.child(path_node, PathSeg::Key(key));
+                            for (name, entry) in entries {
+                                let entry_node = arena.child(Some(kw_node), PathSeg::Key(name));
+                                worklist.push((entry, resource, Some(entry_node), false));
+                            }
+                        }
                     }
-                    path.truncate(saved_kw);
-                }
+                    SchemaKeyword::SchemaArray => {
+                        if let Some(items) = child.as_array() {
+                            let kw_node = arena.child(path_node, PathSeg::Key(key));
+                            for (idx, item) in items.iter().enumerate() {
+                                let item_node = arena.child(Some(kw_node), PathSeg::Index(idx));
+                                worklist.push((item, resource, Some(item_node), false));
+                            }
+                        }
+                    }
+                    SchemaKeyword::Subschema => {
+                        let child_node = arena.child(path_node, PathSeg::Key(key));
+                        worklist.push((child, resource, Some(child_node), false));
+                    }
+                    SchemaKeyword::Literal | SchemaKeyword::Other => {}
+                },
             }
-            "not"
-            | "if"
-            | "then"
-            | "else"
-            | "items"
-            | "contains"
-            | "additionalProperties"
-            | "propertyNames"
-            | "unevaluatedItems"
-            | "unevaluatedProperties"
-            | "contentSchema" => {
-                let saved_kw = path.len();
-                push_pointer_segment(path, key);
-                let res = visit_patterns_node(child, resource, schema, path, visited, visit);
-                path.truncate(saved_kw);
-                res?;
-            }
-            "$ref" | "$dynamicRef" if schema => {
-                if let Some(reference) = child.as_str()
-                    && let Ok((target, target_resource)) =
-                        resolve_pointer_target(resource, reference)
+        }
+        if worklist.is_empty() && !pending_anchor_refs.is_empty() {
+            for (res, fragment, ref_node) in std::mem::take(&mut pending_anchor_refs) {
+                if let Some(&(target, target_resource)) =
+                    anchors.get(&(res as *const Value, fragment))
                 {
-                    let saved_kw = path.len();
-                    push_pointer_segment(path, key);
-                    let res =
-                        visit_patterns_node(target, target_resource, true, path, visited, visit);
-                    path.truncate(saved_kw);
-                    res?;
+                    worklist.push((target, target_resource, ref_node, true));
                 }
             }
-            _ => {}
         }
     }
     Ok(())
@@ -704,78 +773,146 @@ pub(crate) fn check_input_schema(schema: &Value) -> Result<(), ToolValidationErr
         return Err(schema_issue("object input schema").under("type"));
     }
     let mut walk = SchemaWalk::default();
-    let mut path = String::new();
-    check_schema_node(schema, true, 0, schema, &mut path, &mut walk)?;
+    check_schema_node(schema, true, 0, schema, None, &mut walk)?;
 
     let mut cursor = 0;
     while cursor < walk.refs.len() {
-        let entry = walk.refs[cursor].clone();
+        let entry = walk.refs[cursor];
         cursor += 1;
         let Some(fragment) = entry.target.strip_prefix('#') else {
             return Err(ToolValidationError::new(
-                entry.path,
+                walk.arena.format(entry.path_node),
                 ValidationError::InvalidField("non-local input schema reference"),
             ));
         };
-        if fragment.is_empty() || fragment.starts_with('/') {
+        if !is_valid_rfc3986_fragment(fragment) {
+            return Err(ToolValidationError::new(
+                walk.arena.format(entry.path_node),
+                ValidationError::InvalidField("input schema reference"),
+            ));
+        }
+        let (target, target_resource) = if fragment.is_empty() || fragment.starts_with('/') {
             let (target, target_resource) = resolve_pointer_target(entry.resource, entry.target)
                 .map_err(|_| {
                     ToolValidationError::new(
-                        entry.path.clone(),
+                        walk.arena.format(entry.path_node),
                         ValidationError::InvalidField("input schema reference"),
                     )
                 })?;
             if !(target.is_object() || target.is_boolean()) {
                 return Err(ToolValidationError::new(
-                    entry.path,
+                    walk.arena.format(entry.path_node),
                     ValidationError::InvalidField("input schema reference"),
                 ));
             }
-            if !walk.checked_schemas.contains(&(target as *const Value)) {
-                let mut target_path = String::new();
-                check_schema_node(
-                    target,
-                    true,
-                    0,
-                    target_resource,
-                    &mut target_path,
-                    &mut walk,
-                )
-                .map_err(|issue| ToolValidationError::new(entry.path.clone(), issue.error))?;
-            }
+            (target, target_resource)
         } else {
             let resource_key = entry.resource as *const Value;
-            let resolved = if entry.is_dynamic {
-                walk.dynamic_anchors.contains(fragment)
-                    || walk.anchors.contains(&(resource_key, fragment))
-            } else {
-                walk.anchors.contains(&(resource_key, fragment))
-            };
-            if !resolved {
+            let Some(&(target, target_resource)) = walk.anchors.get(&(resource_key, fragment))
+            else {
                 return Err(ToolValidationError::new(
-                    entry.path,
+                    walk.arena.format(entry.path_node),
                     ValidationError::InvalidField("input schema reference"),
                 ));
-            }
+            };
+            (target, target_resource)
+        };
+        if !walk.checked_schemas.contains(&(target as *const Value)) {
+            check_schema_node(target, true, 0, target_resource, entry.path_node, &mut walk)
+                .map_err(|issue| {
+                    ToolValidationError::new(walk.arena.format(entry.path_node), issue.error)
+                })?;
         }
     }
-    Ok(())
+
+    check_same_instance_complexity(&walk)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+struct PathNode<'a> {
+    parent: Option<usize>,
+    seg: PathSeg<'a>,
+}
+
+#[derive(Default)]
+struct PathArena<'a> {
+    stack: Vec<(PathSeg<'a>, Option<usize>)>,
+    nodes: Vec<PathNode<'a>>,
+}
+
+impl<'a> PathArena<'a> {
+    fn push(&mut self, seg: PathSeg<'a>) {
+        self.stack.push((seg, None));
+    }
+
+    fn pop(&mut self) {
+        self.stack.pop();
+    }
+
+    fn intern_stack(&mut self) -> Option<usize> {
+        let mut parent = None;
+        for (seg, cached) in &mut self.stack {
+            if let Some(id) = *cached {
+                parent = Some(id);
+            } else {
+                let id = self.nodes.len();
+                self.nodes.push(PathNode { parent, seg: *seg });
+                *cached = Some(id);
+                parent = Some(id);
+            }
+        }
+        parent
+    }
+
+    fn child(&mut self, parent: Option<usize>, seg: PathSeg<'a>) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(PathNode { parent, seg });
+        id
+    }
+
+    fn format(&self, mut node: Option<usize>) -> String {
+        let mut segments = Vec::new();
+        while let Some(id) = node {
+            let entry = &self.nodes[id];
+            segments.push(entry.seg);
+            node = entry.parent;
+        }
+        segments.reverse();
+        let mut path = String::new();
+        for seg in segments {
+            match seg {
+                PathSeg::Key(key) => push_pointer_segment(&mut path, key),
+                PathSeg::Index(idx) => {
+                    path.push('/');
+                    path.push_str(&idx.to_string());
+                }
+            }
+        }
+        path
+    }
+}
+
+#[derive(Clone, Copy)]
 struct SchemaRef<'a> {
     target: &'a str,
-    is_dynamic: bool,
-    path: String,
+    path_node: Option<usize>,
     resource: &'a Value,
 }
 
 #[derive(Default)]
 struct SchemaWalk<'a> {
-    anchors: HashSet<(*const Value, &'a str)>,
-    dynamic_anchors: HashSet<&'a str>,
+    arena: PathArena<'a>,
+    anchors: HashMap<(*const Value, &'a str), (&'a Value, &'a Value)>,
     refs: Vec<SchemaRef<'a>>,
     checked_schemas: HashSet<*const Value>,
+    checked_non_schemas: HashSet<*const Value>,
+    schema_nodes: Vec<(&'a Value, &'a Value)>,
+    patterns: HashSet<&'a str>,
 }
 
 fn schema_issue(field: &'static str) -> ToolValidationError {
@@ -825,7 +962,7 @@ fn check_schema_node<'a>(
     schema: bool,
     depth: usize,
     resource: &'a Value,
-    path: &mut String,
+    override_path: Option<usize>,
     walk: &mut SchemaWalk<'a>,
 ) -> Result<(), ToolValidationError> {
     if depth >= crate::MAX_JSON_DEPTH && (value.is_array() || value.is_object()) {
@@ -836,10 +973,19 @@ fn check_schema_node<'a>(
             return Err(schema_issue("input subschema"));
         }
         if let Some(items) = value.as_array() {
-            check_schema_array(items, false, depth + 1, resource, path, walk)?;
+            check_schema_array(items, false, depth + 1, resource, override_path, walk)?;
         }
         return Ok(());
     };
+
+    let ptr = value as *const Value;
+    if schema {
+        if !walk.checked_schemas.insert(ptr) {
+            return Ok(());
+        }
+    } else if walk.checked_schemas.contains(&ptr) || !walk.checked_non_schemas.insert(ptr) {
+        return Ok(());
+    }
 
     let resource = if schema && node.get("$id").and_then(Value::as_str).is_some() {
         value
@@ -847,41 +993,39 @@ fn check_schema_node<'a>(
         resource
     };
     if schema {
-        walk.checked_schemas.insert(value as *const Value);
+        walk.schema_nodes.push((value, resource));
+        if let Some(pattern) = node.get("pattern").and_then(Value::as_str) {
+            walk.patterns.insert(pattern);
+            if walk.patterns.len() > MAX_INPUT_SCHEMA_PATTERNS {
+                return Err(schema_issue("input schema pattern count").under("pattern"));
+            }
+        }
     }
 
     for (key, child) in node {
-        let saved = path.len();
-        push_pointer_segment(path, key);
+        if override_path.is_none() {
+            walk.arena.push(PathSeg::Key(key));
+        }
         let result = match key.as_str() {
-            "const" | "default" | "examples" | "enum" if schema => {
-                check_json_depth(child, depth + 1)
-            }
             "$schema" if child.as_str() != Some(DRAFT_2020_12_SCHEMA_URI) => {
                 Err(schema_issue("input schema draft"))
             }
             "$ref" | "$dynamicRef" => match child.as_str() {
                 Some(target) if target.starts_with('#') => {
+                    let path_node = override_path.or_else(|| walk.arena.intern_stack());
                     walk.refs.push(SchemaRef {
                         target,
-                        is_dynamic: key == "$dynamicRef",
-                        path: path.clone(),
+                        path_node,
                         resource,
                     });
                     Ok(())
                 }
                 _ => Err(schema_issue("non-local input schema reference")),
             },
-            "$anchor" if schema => {
+            "$anchor" | "$dynamicAnchor" if schema => {
                 if let Some(anchor) = child.as_str() {
-                    walk.anchors.insert((resource as *const Value, anchor));
-                }
-                Ok(())
-            }
-            "$dynamicAnchor" if schema => {
-                if let Some(anchor) = child.as_str() {
-                    walk.anchors.insert((resource as *const Value, anchor));
-                    walk.dynamic_anchors.insert(anchor);
+                    walk.anchors
+                        .insert((resource as *const Value, anchor), (value, resource));
                 }
                 Ok(())
             }
@@ -897,57 +1041,69 @@ fn check_schema_node<'a>(
                 }
                 None => Err(schema_issue("input subschema map")),
             },
-            "$defs" | "properties" | "patternProperties" | "dependentSchemas" | "definitions" => {
-                let schema_map = schema && key != "definitions";
-                match child.as_object() {
+            _ => match classify_keyword(key) {
+                SchemaKeyword::Literal if schema => check_json_depth(child, depth + 1),
+                SchemaKeyword::SchemaMap if schema => match child.as_object() {
                     Some(entries) => {
                         if depth + 1 >= crate::MAX_JSON_DEPTH {
                             Err(schema_issue("input schema depth"))
                         } else {
+                            let is_pattern_props = key == "patternProperties";
                             entries.iter().try_for_each(|(name, entry)| {
-                                let saved_name = path.len();
-                                push_pointer_segment(path, name);
+                                if is_pattern_props {
+                                    walk.patterns.insert(name.as_str());
+                                    if walk.patterns.len() > MAX_INPUT_SCHEMA_PATTERNS {
+                                        return Err(
+                                            schema_issue("input schema pattern count").under(name)
+                                        );
+                                    }
+                                }
+                                if override_path.is_none() {
+                                    walk.arena.push(PathSeg::Key(name));
+                                }
                                 let res = check_schema_node(
                                     entry,
-                                    schema_map,
+                                    true,
                                     depth + 2,
                                     resource,
-                                    path,
+                                    override_path,
                                     walk,
                                 );
-                                path.truncate(saved_name);
+                                if override_path.is_none() {
+                                    walk.arena.pop();
+                                }
                                 res.map_err(|issue| issue.under(name))
                             })
                         }
                     }
-                    None if schema_map => Err(schema_issue("input subschema map")),
-                    None => check_schema_node(child, false, depth + 1, resource, path, walk),
-                }
-            }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" if schema => match child.as_array() {
-                Some(items) => {
-                    if depth + 1 >= crate::MAX_JSON_DEPTH {
-                        Err(schema_issue("input schema depth"))
-                    } else {
-                        check_schema_array(items, true, depth + 2, resource, path, walk)
+                    None => Err(schema_issue("input subschema map")),
+                },
+                SchemaKeyword::SchemaArray if schema => match child.as_array() {
+                    Some(items) => {
+                        if depth + 1 >= crate::MAX_JSON_DEPTH {
+                            Err(schema_issue("input schema depth"))
+                        } else {
+                            check_schema_array(
+                                items,
+                                true,
+                                depth + 2,
+                                resource,
+                                override_path,
+                                walk,
+                            )
+                        }
                     }
+                    None => Err(schema_issue("input subschema array")),
+                },
+                SchemaKeyword::Subschema if schema => {
+                    check_schema_node(child, true, depth + 1, resource, override_path, walk)
                 }
-                None => Err(schema_issue("input subschema array")),
+                _ => check_schema_node(child, false, depth + 1, resource, override_path, walk),
             },
-            "not"
-            | "if"
-            | "then"
-            | "else"
-            | "items"
-            | "contains"
-            | "additionalProperties"
-            | "propertyNames"
-            | "unevaluatedItems"
-            | "unevaluatedProperties"
-            | "contentSchema" => check_schema_node(child, schema, depth + 1, resource, path, walk),
-            _ => check_schema_node(child, false, depth + 1, resource, path, walk),
         };
-        path.truncate(saved);
+        if override_path.is_none() {
+            walk.arena.pop();
+        }
         result.map_err(|issue| issue.under(key))?;
     }
     Ok(())
@@ -958,18 +1114,182 @@ fn check_schema_array<'a>(
     schema: bool,
     depth: usize,
     resource: &'a Value,
-    path: &mut String,
+    override_path: Option<usize>,
     walk: &mut SchemaWalk<'a>,
 ) -> Result<(), ToolValidationError> {
     items.iter().enumerate().try_for_each(|(index, item)| {
-        let saved = path.len();
-        path.push('/');
-        let index_str = index.to_string();
-        path.push_str(&index_str);
-        let res = check_schema_node(item, schema, depth, resource, path, walk);
-        path.truncate(saved);
-        res.map_err(|issue| issue.under(&index_str))
+        if override_path.is_none() {
+            walk.arena.push(PathSeg::Index(index));
+        }
+        let res = check_schema_node(item, schema, depth, resource, override_path, walk);
+        if override_path.is_none() {
+            walk.arena.pop();
+        }
+        res.map_err(|issue| issue.under(&index.to_string()))
     })
+}
+
+// Bound same-instance combinator/reference expansions (`$ref`, `$dynamicRef`,
+// `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else`, `dependentSchemas`)
+// in O(V+E) using an iterative DFS so diamond DAGs and non-progressing cycles
+// fail upfront instead of exploding during Draft 2020-12 evaluation.
+fn check_same_instance_complexity(walk: &SchemaWalk<'_>) -> Result<(), ToolValidationError> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Visiting,
+        Done(usize),
+    }
+
+    enum Frame<'a> {
+        Enter(&'a Value, &'a Value),
+        Exit(&'a Value, &'a Value),
+    }
+
+    fn same_instance_neighbors<'a>(
+        node: &'a Value,
+        resource: &'a Value,
+        anchors: &HashMap<(*const Value, &'a str), (&'a Value, &'a Value)>,
+        out: &mut Vec<(&'a Value, &'a Value)>,
+    ) {
+        let Some(map) = node.as_object() else {
+            return;
+        };
+        let resource = if map.get("$id").and_then(Value::as_str).is_some() {
+            node
+        } else {
+            resource
+        };
+        for key in ["$ref", "$dynamicRef"] {
+            if let Some(reference) = map.get(key).and_then(Value::as_str)
+                && let Some(fragment) = reference.strip_prefix('#')
+            {
+                if fragment.is_empty() || fragment.starts_with('/') {
+                    if let Ok((target, target_resource)) =
+                        resolve_pointer_target(resource, reference)
+                    {
+                        out.push((target, target_resource));
+                    }
+                } else if let Some(&(target, target_resource)) =
+                    anchors.get(&(resource as *const Value, fragment))
+                {
+                    out.push((target, target_resource));
+                }
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(items) = map.get(key).and_then(Value::as_array) {
+                for item in items {
+                    out.push((item, resource));
+                }
+            }
+        }
+        for key in ["not", "if", "then", "else"] {
+            if let Some(child) = map.get(key) {
+                out.push((child, resource));
+            }
+        }
+        if let Some(entries) = map.get("dependentSchemas").and_then(Value::as_object) {
+            for entry in entries.values() {
+                out.push((entry, resource));
+            }
+        }
+    }
+
+    let mut states: HashMap<*const Value, State> = HashMap::with_capacity(walk.schema_nodes.len());
+    let mut stack = Vec::new();
+    let mut neighbors = Vec::new();
+
+    for &(root, resource) in &walk.schema_nodes {
+        if states.contains_key(&(root as *const Value)) {
+            continue;
+        }
+        stack.push(Frame::Enter(root, resource));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(node, res) => {
+                    let ptr = node as *const Value;
+                    match states.get(&ptr).copied() {
+                        Some(State::Done(_)) => continue,
+                        Some(State::Visiting) => {
+                            return Err(schema_issue("input schema complexity"));
+                        }
+                        None => {}
+                    }
+                    states.insert(ptr, State::Visiting);
+                    stack.push(Frame::Exit(node, res));
+                    neighbors.clear();
+                    same_instance_neighbors(node, res, &walk.anchors, &mut neighbors);
+                    for &(child, child_res) in neighbors.iter().rev() {
+                        match states.get(&(child as *const Value)).copied() {
+                            Some(State::Visiting) => {
+                                return Err(schema_issue("input schema complexity"));
+                            }
+                            Some(State::Done(_)) => {}
+                            None => stack.push(Frame::Enter(child, child_res)),
+                        }
+                    }
+                }
+                Frame::Exit(node, res) => {
+                    neighbors.clear();
+                    same_instance_neighbors(node, res, &walk.anchors, &mut neighbors);
+                    let mut total: usize = 1;
+                    for &(child, _) in &neighbors {
+                        let Some(State::Done(cost)) = states.get(&(child as *const Value)).copied()
+                        else {
+                            return Err(schema_issue("input schema complexity"));
+                        };
+                        total = total.saturating_add(cost);
+                        if total > MAX_SAME_INSTANCE_EXPANSIONS {
+                            return Err(schema_issue("input schema complexity"));
+                        }
+                    }
+                    states.insert(node as *const Value, State::Done(total));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_rfc3986_fragment(fragment: &str) -> bool {
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'@'
+            | b'/'
+            | b'?' => i += 1,
+            b'%' => {
+                if bytes.get(i + 1).is_none_or(|b| hex_nibble(*b).is_err())
+                    || bytes.get(i + 2).is_none_or(|b| hex_nibble(*b).is_err())
+                {
+                    return false;
+                }
+                i += 3;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn resolve_pointer_target<'a>(
@@ -985,6 +1305,9 @@ fn resolve_pointer_target<'a>(
     }
 
     let fragment = reference.strip_prefix('#').ok_or(())?;
+    if !is_valid_rfc3986_fragment(fragment) {
+        return Err(());
+    }
     if fragment.is_empty() {
         return Ok((resource, resource));
     }
@@ -997,30 +1320,24 @@ fn resolve_pointer_target<'a>(
     let mut pos = Pos::Schema;
     for raw in decoded.split('/') {
         let token = unescape_pointer_segment(raw)?;
-        if pos == Pos::Schema && matches!(token.as_str(), "const" | "default" | "examples" | "enum")
-        {
+        if pos == Pos::Schema && matches!(classify_keyword(&token), SchemaKeyword::Literal) {
             return Err(());
         }
         match current {
             Value::Object(map) => {
                 let next = map.get(&token).ok_or(())?;
                 pos = match pos {
-                    Pos::Schema => match token.as_str() {
-                        "$defs" | "properties" | "patternProperties" | "dependentSchemas"
-                        | "definitions" => Pos::SchemaMap,
-                        "allOf" | "anyOf" | "oneOf" | "prefixItems" => Pos::SchemaArray,
-                        "not"
-                        | "if"
-                        | "then"
-                        | "else"
-                        | "items"
-                        | "contains"
-                        | "additionalProperties"
-                        | "propertyNames"
-                        | "unevaluatedItems"
-                        | "unevaluatedProperties"
-                        | "contentSchema" => Pos::Schema,
-                        _ => Pos::NonSchema,
+                    Pos::Schema => match classify_keyword(&token) {
+                        SchemaKeyword::SchemaMap => Pos::SchemaMap,
+                        SchemaKeyword::SchemaArray => Pos::SchemaArray,
+                        SchemaKeyword::Subschema => Pos::Schema,
+                        SchemaKeyword::Literal | SchemaKeyword::Other => {
+                            if token == "definitions" {
+                                Pos::SchemaMap
+                            } else {
+                                Pos::NonSchema
+                            }
+                        }
                     },
                     Pos::SchemaMap => Pos::Schema,
                     Pos::SchemaArray | Pos::NonSchema => Pos::NonSchema,

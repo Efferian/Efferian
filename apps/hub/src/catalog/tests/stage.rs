@@ -322,3 +322,72 @@ async fn revocation_after_read_validation_prevents_the_catalog_write() -> TestRe
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subschemas() -> TestResult
+{
+    let (hub, _) = fixture(Config::default()).await?;
+
+    // Referenced `definitions` with bad regex and `x-ext` with invalid meta-schema fail plan & PUT.
+    for bad_schema in [
+        json!({"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}}),
+        json!({"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}),
+    ] {
+        let mut candidate = script("first");
+        candidate["definition"]["input_schema"] = bad_schema;
+        let (status, error) = hub
+            .request_admin(Method::POST, PLAN, Some(json!({"candidate": candidate})))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["code"], error_codes::INVALID_INPUT);
+    }
+
+    // Stage v1(A) -> v2(B) -> v3(A), verifying identical replay checks expected version.
+    let cand_a = script("body-a");
+    let plan_v1 = plan(&hub, &cand_a).await?;
+    let (status, v1) = put(&hub, &stage_request(&cand_a, &plan_v1)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let tool_id = v1["tool_id"].clone();
+
+    // Future version must conflict even when the candidate is identical to v1.
+    let future_req = json!({
+        "candidate": cand_a,
+        "expected": {"kind":"existing","tool_id": tool_id, "last_version": 999_999},
+        "pins": plan_v1["pins"],
+    });
+    assert_conflict(put(&hub, &future_req).await?);
+
+    // Lost-create retry with Absent at v1 is still idempotent.
+    let (status, replay_v1) = put(&hub, &stage_request(&cand_a, &plan_v1)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay_v1["outcome"], "unchanged");
+
+    // Advance v1(A) -> v2(B) -> v3(A).
+    let cand_b = script("body-b");
+    let plan_v2 = plan(&hub, &cand_b).await?;
+    assert_eq!(
+        put(&hub, &stage_request(&cand_b, &plan_v2)).await?.0,
+        StatusCode::OK
+    );
+    let plan_v3 = plan(&hub, &cand_a).await?;
+    assert_eq!(
+        put(&hub, &stage_request(&cand_a, &plan_v3)).await?.0,
+        StatusCode::OK
+    );
+
+    // Stale Absent or last_version=1 must conflict at v3(A); lost update from v2 and v3 succeed.
+    assert_conflict(put(&hub, &stage_request(&cand_a, &plan_v1)).await?);
+    let stale_v1 = json!({
+        "candidate": cand_a,
+        "expected": {"kind":"existing","tool_id": tool_id, "last_version": 1},
+        "pins": plan_v3["pins"],
+    });
+    assert_conflict(put(&hub, &stale_v1).await?);
+    let (status, replay_v2_to_v3) = put(&hub, &stage_request(&cand_a, &plan_v3)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay_v2_to_v3["outcome"], "unchanged");
+    assert_eq!(replay_v2_to_v3["tool_version"], 3);
+
+    hub.shutdown().await;
+    Ok(())
+}

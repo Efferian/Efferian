@@ -598,15 +598,66 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     let err = f.error("/candidate/example/book's key")?;
     assert!(!err.contains(r"book\'s key"), "{err}");
 
-    // Lossy YAML numbers in literal_json must fail offline check.
+    // Lossy YAML numbers and all YAML tags/%TAG directives in literal_json must fail offline check.
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
     f.file("ops/example.json", "{}")?;
     f.deployment("api: https://example.com")?;
-    for bad_num in ["18446744073709551617", "1e-500", "9007199254740993.0"] {
+    for bad_yaml in [
+        "n: 18446744073709551617",
+        "n: 1e-500",
+        "n: 9007199254740993.0",
+        "n: 009007199254740993.0",
+        "n: !!float 9007199254740993",
+        "n: !!float |\n        1e-500",
+        "n: !!float # c\n        \"1e-500\"",
+        "n: !<tag:yaml.org,2002:float> \"1e-500\"",
+    ] {
         f.operation(&format!(
-            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      n: {bad_num}"
+            "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      {bad_yaml}"
         ))?;
         f.error("YAML")?;
     }
+    // Leading-zero and underscored plain scalars are preserved as strings without rounding.
+    f.operation(
+        "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      lead: 09007199254740993\n      under: 9007_199254740993.0",
+    )?;
+    f.success()?;
+
+    // RejectTagMap unknown tag & unknown field paths in CLI YAML.
+    f.deployment("echo: echo\n  work: /absent")?;
+    f.operation("command:\n  program: echo\n  cwd: work\n  io: text\n  args: [{kind: bogus}]")?;
+    f.error("/command/args/0/kind")?;
+    f.operation(
+        "command:\n  program: echo\n  cwd: work\n  io: text\n  args: [{kind: literal, value: a, extra: 1}]",
+    )?;
+    f.error("/command/args/0/extra")?;
+    f.operation(
+        "env:\n  FOO: {kind: literal, value: a, extra: 1}\ncommand:\n  program: echo\n  cwd: work\n  io: text",
+    )?;
+    f.error("/env/FOO/extra")?;
+
+    // Referenced definitions bad regex and x-ext invalid meta-schema fail CLI check.
+    f.operation("command:\n  program: echo\n  cwd: work\n  io: text")?;
+    f.file(
+        "ops/input.json",
+        r##"{"type":"object","definitions":{"bad":{"type":"string","pattern":"["}},"then":{"$ref":"#/definitions/bad"}}"##,
+    )?;
+    f.error("/candidate/definition/input_schema")?;
+    f.file(
+        "ops/input.json",
+        r##"{"type":"object","x-ext":{"bad":{"required":42}},"$defs":{"u":{"$ref":"#/x-ext/bad"}}}"##,
+    )?;
+    f.error("/candidate/definition/input_schema")?;
+    f.file("ops/input.json", r#"{"type":"object"}"#)?;
+
+    // Trailing slash and /. on file paths are rejected.
+    f.file(
+        "deploy.yaml",
+        format!(
+            "operations: [./ops/tool.yaml/]\nnode_ids: [{}]\nbindings:\n  echo: echo\n  work: /absent\n",
+            f.node
+        ),
+    )?;
+    f.error("relative file path")?;
     Ok(())
 }

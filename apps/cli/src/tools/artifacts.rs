@@ -186,6 +186,9 @@ fn parent(path: &Path) -> &Path {
 
 // Resolve the parent directory so relative paths compare the same deployment file.
 fn absolute_name(path: &Path) -> Result<PathBuf> {
+    if !crate::source::is_file_path_syntax(path) {
+        return Err(CliError::message("expected a file name"));
+    }
     let name = path
         .file_name()
         .ok_or_else(|| CliError::message("expected a file name"))?;
@@ -194,6 +197,7 @@ fn absolute_name(path: &Path) -> Result<PathBuf> {
 
 pub(super) struct Destination {
     dir: PathBuf,
+    dir_file: Option<File>,
     target: PathBuf,
     temp: PathBuf,
     file: File,
@@ -214,6 +218,7 @@ impl Destination {
             }
         }
         let dir = parent(&target).to_path_buf();
+        let dir_file = File::open(&dir)?;
         let temp = dir.join(format!(".efferian-{}.tmp", Uuid::now_v7()));
         let file = OpenOptions::new()
             .create_new(true)
@@ -222,6 +227,7 @@ impl Destination {
             .open(&temp)?;
         let output = Self {
             dir,
+            dir_file: Some(dir_file),
             target,
             temp,
             file,
@@ -239,9 +245,11 @@ impl Destination {
         }
         self.file.sync_all()?;
         fs::hard_link(&self.temp, &self.target)?;
-        let dir = File::open(&self.dir)?;
+        let dir = self.dir_file.take();
         drop(self);
-        dir.sync_all()?;
+        if let Some(dir) = dir {
+            dir.sync_all()?;
+        }
         Ok(())
     }
 }

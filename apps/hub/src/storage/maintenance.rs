@@ -101,9 +101,11 @@ pub(super) fn storage_pressure_with_reserve(
     conn: &Connection,
     cap: u32,
     reserve_pages: u64,
-) -> rusqlite::Result<StoragePressure> {
-    Ok(pressure(
-        Pages::read(conn)?.projected_percent(cap, reserve_pages),
+) -> rusqlite::Result<(StoragePressure, StoragePressure)> {
+    let pages = Pages::read(conn)?;
+    Ok((
+        pressure(pages.percent(cap)),
+        pressure(pages.projected_percent(cap, reserve_pages)),
     ))
 }
 
@@ -223,6 +225,28 @@ impl WriteTx<'_> {
         if pressure(pages.projected_percent(cap, projected)) != StoragePressure::Normal {
             self.note_catalog_pressure();
             return Err(StorageError::StoragePressure);
+        }
+        Ok(())
+    }
+
+    /// Allow a Node that owns active executions to reconnect and deliver
+    /// receipts even after `ExecuteAck`/`NodeDisconnected` pushed the full
+    /// admission reserve past 85%, while still enforcing the 85% actual floor
+    /// and a 90% flapping cap over half the active-execution reserve.
+    pub(crate) fn check_active_node_reconnect_pressure<E>(
+        &mut self,
+    ) -> Result<(), WriteTxError<E>> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        let actual = pressure(pages.percent(cap));
+        self.note_pressure_observation(actual);
+        let reconnect_reserve = self.active_execution_count().div_ceil(2) as u64;
+        if actual == StoragePressure::Hard || pages.projected_percent(cap, reconnect_reserve) >= 90
+        {
+            if actual != StoragePressure::Hard {
+                self.note_catalog_pressure();
+            }
+            return Err(WriteTxError::StoragePressure);
         }
         Ok(())
     }

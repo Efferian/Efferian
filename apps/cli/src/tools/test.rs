@@ -1,10 +1,13 @@
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use clap::{Args, Subcommand};
 use efferian_client::ExecutionQuery;
 use efferian_protocol::{
-    DEFAULT_INLINE_WAIT_MS, ExecutionDetail, ExecutionId, ExecutionState, IoMode, NodeId,
-    RequestId, ResultAccess, StoredResult, ToolKind, ToolSpec, ToolTestRequest,
+    AccountId, AccountPin, DEFAULT_INLINE_WAIT_MS, ExecutionDetail, ExecutionId, ExecutionState,
+    IoMode, NodeId, RequestId, ResultAccess, StoredResult, ToolKind, ToolSpec, ToolTestRequest,
 };
 
 use super::{
@@ -111,13 +114,27 @@ fn select(
     slug: &str,
 ) -> Result<(Prepared, Operation)> {
     let mut ids = BTreeSet::new();
+    let mut accounts_by_slug: BTreeMap<String, AccountPin> = BTreeMap::new();
+    let mut slugs_by_account: BTreeMap<AccountId, String> = BTreeMap::new();
     let mut selected = None;
     for (entry, operation) in prepared.entries.into_iter().zip(source.operations) {
+        let account_consistent = match (&entry.account, entry.pins.account) {
+            (Some(name), Some(pin)) => {
+                accounts_by_slug
+                    .insert(name.clone(), pin)
+                    .is_none_or(|prev| prev == pin)
+                    && slugs_by_account
+                        .insert(pin.account_id, name.clone())
+                        .is_none_or(|prev| prev == *name)
+            }
+            (None, None) => true,
+            _ => false,
+        };
         if entry.slug != operation.slug
             || entry.account != operation.account
             || entry.example_digest != operation.example_digest
             || entry.summary != operation.summary
-            || entry.pins.account.is_some() != operation.account.is_some()
+            || !account_consistent
             || entry.pins.account.map(|pin| pin.kind)
                 != operation
                     .account
