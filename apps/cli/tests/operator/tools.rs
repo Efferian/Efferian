@@ -1143,5 +1143,96 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             "status={status_code} code={error_code}: {err}"
         );
     }
+
+    // 5. Successful `200`/`202` responses whose `hub_id`, `history_id`, or
+    //    execution limits disagree with the pinned request must also preserve
+    //    the request ID and the unknown-outcome retry warning.
+    let prepared = f.read("staged/ready.json")?;
+    let entry = &prepared["entries"][0];
+    let tool_id = entry["tool_id"]
+        .as_str()
+        .ok_or("missing tool_id")?
+        .to_owned();
+    let digest = entry["definition_digest"]
+        .as_str()
+        .ok_or("missing definition_digest")?
+        .to_owned();
+    let hub_id = f.hub.hub_id;
+    let history_id = f.hub.history_id;
+    let caller_id = f.hub.principal_id;
+    let base_detail = move |state: &str, h: HubId, hist: HistoryId, runtime_ms: u64| {
+        json!({
+            "execution_id": ExecutionId::new(),
+            "hub_id": h,
+            "history_id": hist,
+            "caller_principal_id": caller_id,
+            "request_id": RequestId::new(),
+            "invoke_kind": "tool_test",
+            "tool_id": tool_id,
+            "tool_version": 1,
+            "public_name": "first",
+            "definition_digest": digest,
+            "executor_kind": "node",
+            "node_id": node,
+            "runtime_ms": runtime_ms,
+            "max_output_bytes": 4096,
+            "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+            "state": state,
+            "revision": 1,
+            "created_at_ms": 1,
+            "deadline_at_ms": 5001,
+            "summary": {
+                "truncated": false,
+                "stdout_truncated": false,
+                "stderr_truncated": false
+            },
+            "access": "none"
+        })
+    };
+    for (status_line, body) in [
+        (
+            "202 Accepted",
+            base_detail("running", HubId::new(), history_id, 5000),
+        ),
+        (
+            "200 OK",
+            base_detail("succeeded", hub_id, HistoryId::new(), 5000),
+        ),
+        (
+            "202 Accepted",
+            base_detail("running", hub_id, history_id, 9999),
+        ),
+    ] {
+        let (output, requests) = f.run(
+            &[
+                "test",
+                "-f",
+                &ready_file,
+                "--tool",
+                "first",
+                "--node",
+                &node_str,
+            ],
+            move |request| {
+                let mut reply_body = body.clone();
+                let req: Value = serde_json::from_slice(&request.body)?;
+                reply_body["request_id"] = req["request_id"].clone();
+                Reply::json(status_line, &reply_body)
+            },
+        )?;
+        assert!(!output.status.success());
+        let post_req = requests
+            .iter()
+            .find(|r| r.method == "POST")
+            .ok_or("missing POST test request")?;
+        let sent: Value = serde_json::from_slice(&post_req.body)?;
+        let req_id = sent["request_id"].as_str().ok_or("missing request_id")?;
+        let err = stderr(&output);
+        assert!(err.contains(req_id), "{err}");
+        assert!(
+            err.contains("The outcome may be unknown. Do not retry automatically."),
+            "{err}"
+        );
+    }
     Ok(())
 }

@@ -18,8 +18,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
     ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageScope, RouteGroups, TokenMintCaller, checked_page_limit, point_missing,
-    require_unrestricted_operator,
+    Page, PageScope, RouteGroups, SubjectOperatorCaller, TokenMintCaller, checked_page_limit,
+    point_missing, require_unrestricted_operator,
 };
 use crate::operations::{active_token_count, normalize_token_label};
 use crate::storage::{
@@ -238,14 +238,14 @@ async fn mint_token(
 )]
 async fn revoke_token(
     State(app): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(token_id): ApiPath<TokenId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     app.storage
         .execute_priority::<_, ApiError, _>(PriorityKind::RevokeToken, move |tx| {
             let conn = tx.conn();
-            let ctx = refresh_api(conn, &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(conn, &credential, tx.now_ms())?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let principal_id = conn
                 .prepare_cached(

@@ -189,14 +189,18 @@ pub(crate) async fn put_account(
     credential: &Credential,
     slug: String,
     request: AccountPutRequest,
+    body_bytes: usize,
 ) -> ApiResult<AccountPutResponse> {
-    check_slug(&slug)?;
+    if let Err(error) = check_slug(&slug) {
+        state.drop_cpu(request, body_bytes).await;
+        return Err(error);
+    }
     let AccountPutRequest { expected, secret } = request;
     let kind = secret.kind();
     let clock = state.clock.clone();
     let proof = credential.clone();
     let lookup_slug = slug.clone();
-    let snapshot = state
+    let snapshot = match state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
@@ -207,7 +211,14 @@ pub(crate) async fn put_account(
                 kind,
             ))
         })
-        .await?;
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            state.drop_cpu(secret, body_bytes).await;
+            return Err(error);
+        }
+    };
     // Keep input validation error precedence ahead of 409 revision_conflict
     // while performing all Vault crypto outside the SQLite read pool.
     let vault = state.vault.clone();

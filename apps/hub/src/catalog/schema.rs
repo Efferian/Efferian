@@ -244,18 +244,6 @@ impl SchemaCache {
         Ok(tx)
     }
 
-    fn enqueue(&self, job: CompileJob) -> ApiResult<()> {
-        self.sender()?.try_send(job).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => ApiError::overloaded(),
-            mpsc::TrySendError::Disconnected(_) => ApiError::internal(),
-        })?;
-        #[cfg(test)]
-        if let Some(hook) = &self.after_enqueue {
-            hook();
-        }
-        Ok(())
-    }
-
     pub(crate) fn get(
         &self,
         id: ToolId,
@@ -296,17 +284,39 @@ impl SchemaCache {
     /// Validates a candidate's source invariants and compiles its Draft 2020-12
     /// schema on the dedicated compiler thread without running example
     /// validation on the single compiler thread (avoiding HOL-blocking other
-    /// `/plan`, `/put`, and cold `/test` compilations).
+    /// `/plan`, `/put`, and cold `/test` compilations). Returns the unsubmitted
+    /// candidate on enqueue failure so the caller can offload dropping large
+    /// JSON ASTs off Tokio workers.
     pub(super) async fn check_candidate(
         &self,
         candidate: ToolCandidate,
-    ) -> ApiResult<(ToolCandidate, CompiledSchema)> {
+    ) -> Result<(ToolCandidate, CompiledSchema), (ApiError, Option<Box<ToolCandidate>>)> {
+        let candidate = Box::new(candidate);
+        let tx = match self.sender() {
+            Ok(tx) => tx,
+            Err(error) => return Err((error, Some(candidate))),
+        };
         let (reply, rx) = oneshot::channel();
-        self.enqueue(CompileJob::CheckCandidate {
-            candidate: Box::new(candidate),
-            reply,
-        })?;
-        let (candidate, compiled) = rx.await.map_err(|_| ApiError::internal())??;
+        if let Err(error) = tx.try_send(CompileJob::CheckCandidate { candidate, reply }) {
+            let (api_error, job) = match error {
+                mpsc::TrySendError::Full(job) => (ApiError::overloaded(), job),
+                mpsc::TrySendError::Disconnected(job) => (ApiError::internal(), job),
+            };
+            let rejected = match job {
+                CompileJob::CheckCandidate { candidate, .. } => Some(candidate),
+                CompileJob::CompileRevision { .. } => None,
+            };
+            return Err((api_error, rejected));
+        }
+        drop(tx);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_enqueue {
+            hook();
+        }
+        let (candidate, compiled) = rx
+            .await
+            .map_err(|_| (ApiError::internal(), None))?
+            .map_err(|error| (error, None))?;
         Ok((*candidate, compiled))
     }
 
@@ -368,6 +378,7 @@ impl SchemaCache {
                 RevisionWait::Leader(rx)
             }
         };
+        drop(tx);
         #[cfg(test)]
         if let Some(hook) = &self.after_enqueue {
             hook();
@@ -1584,6 +1595,114 @@ mod tests {
                 "properties": {"s": {"type": "string", "pattern": good_pattern}}
             });
             compile(&schema)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_candidate_returns_rejected_candidate_when_queue_is_full() -> TestResult {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let armed = Arc::new(AtomicBool::new(true));
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let mut cache = SchemaCache::default();
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let armed_hook = Arc::clone(&armed);
+        cache.before_compile = Some(Arc::new(move || {
+            if armed_hook.swap(false, Ordering::SeqCst) {
+                entered_hook.wait();
+                release_hook.wait();
+            }
+        }));
+        let enqueued_hook = Arc::clone(&enqueued);
+        cache.after_enqueue = Some(Arc::new(move || {
+            enqueued_hook.fetch_add(1, Ordering::SeqCst);
+        }));
+        let cache = Arc::new(cache);
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
+
+        let make_candidate = |desc: &str| -> TestResult<ToolCandidate> {
+            Ok(serde_json::from_value(json!({
+                "definition": {
+                    "description": desc,
+                    "input_schema": {"type": "object", "properties": {}},
+                    "spec": {
+                        "kind": "command",
+                        "program": "echo",
+                        "io": "json",
+                        "args": [],
+                        "cwd": "/tmp",
+                        "env": {},
+                        "target_selector": {"kind": "fixed", "node_ids": [NodeId::new()]},
+                        "runtime_ms": 1000,
+                        "max_output_bytes": 4096
+                    }
+                },
+                "example": {}
+            }))?)
+        };
+
+        // Block the single compiler worker on a revision compile job (which fires `before_compile`).
+        let (blocking_req, _) = make_compile_request(
+            ToolId::new(),
+            NonZeroU64::MIN,
+            "sha256:blocking",
+            NodeId::new(),
+            json!({"type": "object", "properties": {}}),
+        )?;
+        let blocking = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.compile_revision(blocking_req).await })
+        };
+        tokio::task::spawn_blocking(move || entered.wait()).await?;
+
+        // Fill all `MAX_PENDING_COMPILES` channel slots so the next enqueue fails with Full.
+        let mut queued = Vec::with_capacity(MAX_PENDING_COMPILES);
+        for idx in 0..MAX_PENDING_COMPILES {
+            let cache = Arc::clone(&cache);
+            let candidate = make_candidate(&format!("queued-{idx}"))?;
+            queued.push(tokio::spawn(async move {
+                cache.check_candidate(candidate).await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while enqueued.load(Ordering::SeqCst) < 1 + MAX_PENDING_COMPILES {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        let overflow = make_candidate("overflow-candidate")?;
+        let (error, returned) = cache
+            .check_candidate(overflow)
+            .await
+            .err()
+            .ok_or("expected Full queue rejection")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(error).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let returned = returned.ok_or("expected rejected candidate back on Full queue")?;
+        assert_eq!(
+            returned.definition.description.as_deref(),
+            Some("overflow-candidate")
+        );
+
+        release_guard.release();
+        blocking.await?.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        for handle in queued {
+            handle.await?.map_err(|(err, _)| {
+                format!(
+                    "{:?}",
+                    axum::response::IntoResponse::into_response(err).status()
+                )
+            })?;
         }
         Ok(())
     }

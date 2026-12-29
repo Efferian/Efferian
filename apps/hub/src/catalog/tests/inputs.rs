@@ -321,7 +321,8 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
             Duration::from_secs(1),
             hub.state.schemas.check_candidate(compiler_candidate),
         )
-        .await??;
+        .await?
+        .map_err(|(error, _)| error)?;
         drop(held);
         tokio::time::timeout(Duration::from_secs(3), plan_fut).await??
     };
@@ -329,6 +330,107 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
     assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
     assert_eq!(body["extensions"]["path"], "/candidate/example/sku");
     assert_eq!(body["detail"], "example violates the input schema");
+
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
+    use crate::storage::StorageClock;
+    use axum::response::IntoResponse;
+    use efferian_protocol::{AccountPutRequest, ToolPlanRequest};
+    use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+    use std::time::Duration;
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", hub.admin_token))?,
+    );
+    let bearer = crate::vault::auth::ParsedBearer::from_headers(&headers)?;
+    let vault = hub.state.vault.clone();
+    let now_ms = hub.clock.wall_now_ms();
+    let credential = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            crate::vault::auth::authenticate_api(&vault, conn, bearer, now_ms)
+        })
+        .await?
+        .credential;
+
+    // 1. `put_account` with a large body hint offloads dropping `AccountPutRequest`
+    //    on `cpu_offload` when slug validation fails before touching storage.
+    let account_req: AccountPutRequest = serde_json::from_value(json!({
+        "expected": {"kind": "absent"},
+        "secret": {"kind": "secret_kv", "entries": {"k": "v"}}
+    }))?;
+    let held = hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let account_err = {
+        let fut = crate::catalog::put_account(
+            &hub.state,
+            &credential,
+            "BAD_SLUG".to_owned(),
+            account_req,
+            crate::vault::CRYPTO_OFFLOAD_BYTES,
+        );
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "large rejected put_account must wait on AppState::cpu_offload to drop payload"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), fut)
+            .await?
+            .err()
+            .ok_or("invalid slug must fail")?
+    };
+    assert_eq!(
+        account_err.into_response().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. `plan_tool` with a large body hint offloads dropping `ToolPlanRequest`
+    //    on `cpu_offload` on early slug rejection.
+    let mut candidate = script("print(1)");
+    candidate["definition"]["spec"]["target_selector"] =
+        json!({"kind": "fixed", "node_ids": [node]});
+    let plan_req: ToolPlanRequest = serde_json::from_value(json!({"candidate": candidate}))?;
+    let held = hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let plan_err = {
+        let fut = crate::catalog::plan_tool(
+            &hub.state,
+            &credential,
+            "BAD_SLUG".to_owned(),
+            plan_req,
+            crate::vault::CRYPTO_OFFLOAD_BYTES,
+        );
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "large rejected plan_tool must wait on AppState::cpu_offload to drop payload"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), fut)
+            .await?
+            .err()
+            .ok_or("invalid slug must fail")?
+    };
+    assert_eq!(plan_err.into_response().status(), StatusCode::BAD_REQUEST);
 
     hub.shutdown().await;
     Ok(())

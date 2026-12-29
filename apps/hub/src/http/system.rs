@@ -33,7 +33,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::storage::StorageStatus;
 use crate::vault::auth::refresh_api;
 
-use super::{ApiCaller, ApiResult, AppState, RouteGroups, admission, cursor_schema, headers};
+use super::{Admin, ApiResult, AppState, RouteGroups, admission, cursor_schema, headers};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -351,13 +351,13 @@ struct AdminStatus {
 )]
 async fn admin_status(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    Admin(credential): Admin,
 ) -> ApiResult<Json<AdminStatus>> {
     let clock = state.clock;
     let (storage, active_upstream_executions) = state
         .storage
         .status_snapshot_with(move |conn| -> ApiResult<usize> {
-            let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
+            let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
             authorize_admin(&ctx)?;
             Ok(conn.query_row(
                 "SELECT count(*) FROM executions

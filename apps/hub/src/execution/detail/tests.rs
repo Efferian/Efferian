@@ -697,13 +697,87 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(bumped_body.1["revision"], 3);
     assert_eq!(bumped_body.1["payload"]["stdout"], "z".repeat(20 * 1024));
 
-    // 2. Revoking the caller while the offload waits on `cpu_offload` rejects
-    //    disclosure with 401 and no sensitive payload bytes.
-    let held = f
-        .hub
-        .state
-        .cpu_offload
-        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+    // 2. Two consecutive revision bumps (one during offload #1 and one while
+    //    offload #2 waits on `cpu_offload`) exhaust the single retry budget and
+    //    return a retryable 503 overloaded error with no payload.
+    let mut held = Arc::clone(&f.hub.state.cpu_offload)
+        .acquire_many_owned(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let overloaded_resp = {
+        let path = format!("/v1/executions/{id}?sensitive=true");
+        let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
+        tokio::pin!(read_fut);
+        assert!(
+            timeout(Duration::from_millis(30), &mut read_fut)
+                .await
+                .is_err()
+        );
+        f.hub
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE executions SET revision = revision + 1 WHERE execution_id = ?1",
+                    [id.to_string()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let reacquire = Arc::clone(&f.hub.state.cpu_offload).acquire_owned();
+        tokio::pin!(reacquire);
+        assert!(
+            timeout(Duration::from_millis(5), &mut reacquire)
+                .await
+                .is_err()
+        );
+        drop(held.split(1).ok_or("missing held permit")?);
+        let regained = timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                permit = &mut reacquire => permit.map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before retry offload: {res:?}").into()),
+            }
+        })
+        .await??;
+        held.merge(regained);
+        assert!(
+            timeout(Duration::from_millis(50), &mut read_fut)
+                .await
+                .is_err(),
+            "retry offload #2 must wait on AppState::cpu_offload"
+        );
+        f.hub
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE executions SET revision = revision + 1 WHERE execution_id = ?1",
+                    [id.to_string()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        drop(held);
+        timeout(SHORT, read_fut).await??
+    };
+    assert_eq!(
+        overloaded_resp.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        overloaded_resp.1
+    );
+    assert_eq!(
+        overloaded_resp.1["code"],
+        efferian_protocol::error_codes::OVERLOADED
+    );
+    assert_eq!(overloaded_resp.1["retryable"], true);
+    assert!(
+        overloaded_resp.1.get("payload").is_none(),
+        "{}",
+        overloaded_resp.1
+    );
+
+    // 3. Revision bump during offload #1 followed by caller revocation while
+    //    retry offload #2 waits on `cpu_offload` forces the post-2nd-offload
+    //    recheck to reject disclosure with 401 and no sensitive payload bytes.
+    let mut held = Arc::clone(&f.hub.state.cpu_offload)
+        .acquire_many_owned(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
     let revoked_resp = {
         let path = format!("/v1/executions/{id}?sensitive=true");
@@ -713,6 +787,38 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
             timeout(Duration::from_millis(30), &mut read_fut)
                 .await
                 .is_err()
+        );
+        f.hub
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE executions SET revision = revision + 1 WHERE execution_id = ?1",
+                    [id.to_string()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let reacquire = Arc::clone(&f.hub.state.cpu_offload).acquire_owned();
+        tokio::pin!(reacquire);
+        assert!(
+            timeout(Duration::from_millis(5), &mut reacquire)
+                .await
+                .is_err()
+        );
+        drop(held.split(1).ok_or("missing held permit")?);
+        let regained = timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                permit = &mut reacquire => permit.map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before retry offload: {res:?}").into()),
+            }
+        })
+        .await??;
+        held.merge(regained);
+        assert!(
+            timeout(Duration::from_millis(50), &mut read_fut)
+                .await
+                .is_err(),
+            "retry offload #2 must wait on AppState::cpu_offload"
         );
         let (revoke_status, _) = f
             .hub

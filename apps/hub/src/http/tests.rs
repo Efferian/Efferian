@@ -1790,11 +1790,12 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     assert_eq!(large_resp.status(), StatusCode::NO_CONTENT);
     drop(large_resp);
 
-    // 2. Production `POST /v1/tokens`, `PUT /v1/principals/{ref}`,
-    //    `POST /v1/nodes/{id}/reenroll-tokens`, and `POST /v1/enrollment/tokens`
-    //    reject ineligible callers BEFORE polling the body (0 body polls, 403
-    //    ahead of 413/415/400) and enforce `ENROLLMENT_LIMIT` (16 KiB) for
-    //    eligible callers.
+    // 2. Pre-body operator/admin extractors on JSON routes, bodyless mutation
+    //    routes, and `GET /v1/admin/status` reject ineligible callers BEFORE
+    //    polling the body (0 body polls, 403 ahead of 413/415/400).
+    //    The 3 `small_application` routes enforce `ENROLLMENT_LIMIT` (16 KiB)
+    //    for eligible callers, while `POST /v1/tokens` remains on `API_LIMIT`
+    //    (256 KiB) so 256-item token limits payloads fit.
     let prod = router(fixture.state.clone(), 8101).unwrap();
     let member_id = PrincipalId::new_for_kind(PrincipalKind::Member);
     let agent_id = PrincipalId::new_for_kind(PrincipalKind::Agent);
@@ -1843,7 +1844,11 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         .unwrap();
     let member_bearer = value(&format!("Bearer {}", member_issued.secret.expose_secret()));
     let agent_bearer = value(&format!("Bearer {}", agent_issued.secret.expose_secret()));
-    let reenroll_path = format!("/v1/nodes/{}/reenroll-tokens", NodeId::new());
+    let target_node = NodeId::new();
+    let reenroll_path = format!("/v1/nodes/{target_node}/reenroll-tokens");
+    let revoke_token_path = format!("/v1/tokens/{member_token}/revoke");
+    let revoke_node_path = format!("/v1/nodes/{target_node}/revoke");
+    let delete_node_path = format!("/v1/nodes/{target_node}");
 
     for (method, path, bearer, expected_code) in [
         (Method::POST, "/v1/tokens", &agent_bearer, code::FORBIDDEN),
@@ -1862,6 +1867,48 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         (
             Method::POST,
             reenroll_path.as_str(),
+            &member_bearer,
+            code::ADMIN_HUMAN_REQUIRED,
+        ),
+        (
+            Method::POST,
+            revoke_token_path.as_str(),
+            &agent_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            "/v1/principals/prebody-check/disable",
+            &agent_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            "/v1/principals/prebody-check/enable",
+            &agent_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::DELETE,
+            "/v1/principals/prebody-check",
+            &agent_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            revoke_node_path.as_str(),
+            &member_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::DELETE,
+            delete_node_path.as_str(),
+            &member_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            "/v1/admin/status",
             &member_bearer,
             code::ADMIN_HUMAN_REQUIRED,
         ),
@@ -1895,6 +1942,43 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         )
         .await;
     }
+
+    // `POST /v1/tokens` stays on `API_LIMIT` (256 KiB): payloads above
+    // `ENROLLMENT_LIMIT` reach schema validation (400) rather than 413, while
+    // `API_LIMIT + 1` is rejected with 413.
+    let mut medium_tokens_req = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&fixture.api),
+        json_body(ENROLLMENT_LIMIT + 1, false),
+    );
+    medium_tokens_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let medium_tokens_resp = send(prod.clone(), medium_tokens_req).await;
+    problem(
+        medium_tokens_resp,
+        StatusCode::BAD_REQUEST,
+        code::INVALID_INPUT,
+    )
+    .await;
+
+    let mut oversized_tokens_req = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&fixture.api),
+        json_body(API_LIMIT + 1, false),
+    );
+    oversized_tokens_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let oversized_tokens_resp = send(prod, oversized_tokens_req).await;
+    problem(
+        oversized_tokens_resp,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        code::BODY_TOO_LARGE,
+    )
+    .await;
 
     fixture.finish().await;
 }

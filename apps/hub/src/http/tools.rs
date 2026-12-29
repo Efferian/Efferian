@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
-    Admin, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, RouteGroups, SizedApiJson,
+    Admin, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, RouteGroups, SizedApiJson,
     outcome_status,
 };
 use crate::{
@@ -239,9 +239,9 @@ async fn put_account(
     Admin(credential): Admin,
     ApiPath(slug): ApiPath<String>,
     _: ApiQuery<AccountQuery>,
-    ApiJson(request): ApiJson<AccountPutRequest>,
+    SizedApiJson(request, body_bytes): SizedApiJson<AccountPutRequest>,
 ) -> ApiResult<(StatusCode, Json<AccountPutResponse>)> {
-    let result = catalog::put_account(&state, &credential, slug, request).await?;
+    let result = catalog::put_account(&state, &credential, slug, request, body_bytes).await?;
     Ok((outcome_status(result.outcome), Json(result)))
 }
 

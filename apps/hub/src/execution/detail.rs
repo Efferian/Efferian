@@ -345,19 +345,18 @@ async fn read(
         };
         let mut metadata = detail.clone();
         let mut candidate = detail;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let expected_revision = candidate.revision;
-            let mut pre_serialized = serialize_offload(candidate, Arc::clone(&sealed)).await??;
+            let pre_serialized = serialize_offload(candidate, Arc::clone(&sealed)).await??;
 
             // Opening and parsing can yield. Recheck both the caller and
             // retention after every offload before disclosure, including TTL
             // expiry before the next GC pass.
             let (revision, summary, current) = recheck().await?;
             if current == ResultAccess::Available && revision == expected_revision {
-                let body = Bytes::from(std::mem::take(&mut *pre_serialized));
                 return Ok(DetailResponse {
                     state: state_flag,
-                    body,
+                    body: Bytes::from_owner(pre_serialized),
                 });
             }
             drop(pre_serialized);
@@ -371,7 +370,11 @@ async fn read(
                     body: Bytes::from(body),
                 });
             }
-            candidate = metadata.clone();
+            if attempt == 0 {
+                candidate = metadata.clone();
+            } else {
+                break;
+            }
         }
         return Err(ApiError::overloaded());
     }

@@ -88,7 +88,8 @@ impl TestArgs {
             || Some(detail.output_budget) != spec.output_budget()
         {
             return Err(CliError::message(format!(
-                "execution {id} returned inconsistent limits"
+                "test request {}: execution {id} returned inconsistent limits. The outcome may be unknown. Do not retry automatically.",
+                request.request_id
             )));
         }
         runtime.output.print(&detail).map_err(|error| {
@@ -121,8 +122,6 @@ fn definitely_not_admitted(error: &efferian_client::ClientError) -> bool {
             | efferian_client::ClientError::InvalidRequest(_)
             | efferian_client::ClientError::MissingApiToken
             | efferian_client::ClientError::MissingHistoryPin
-            | efferian_client::ClientError::HubIdentityMismatch
-            | efferian_client::ClientError::HistoryChanged
             | efferian_client::ClientError::IncompatibleContract { .. }
     ) {
         return true;

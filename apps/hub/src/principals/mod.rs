@@ -144,7 +144,7 @@ async fn put(
 )]
 async fn disable(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
@@ -152,7 +152,7 @@ async fn disable(
     state
         .storage
         .execute_priority(PriorityKind::DisablePrincipal, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
@@ -187,14 +187,14 @@ async fn disable(
 )]
 async fn enable(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     state
         .storage
         .execute_work(0, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
@@ -220,14 +220,14 @@ async fn enable(
 )]
 async fn delete(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     state
         .storage
         .execute_work(0, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =

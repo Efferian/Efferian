@@ -218,7 +218,15 @@ async fn prepare_tool(
     // Compile the candidate schema on the dedicated compiler thread, then run
     // example validation and candidate preparation inside the bounded CPU
     // offload bulkhead so slow examples never HOL-block `efferian-schema`.
-    let (mut candidate, validator) = state.schemas.check_candidate(candidate).await?;
+    let (mut candidate, validator) = match state.schemas.check_candidate(candidate).await {
+        Ok(pair) => pair,
+        Err((error, rejected)) => {
+            if let Some(candidate) = rejected {
+                state.drop_cpu(candidate, body_bytes).await;
+            }
+            return Err(error);
+        }
+    };
 
     let worker_state = state.clone();
     state

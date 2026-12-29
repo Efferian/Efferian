@@ -19,8 +19,9 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
-    ApiCaller, ApiError, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope, Page,
-    PageQuery, PageScope, RouteGroups, point_missing, require_live, require_unrestricted_operator,
+    ApiCaller, ApiError, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, NodeOperatorCaller,
+    OperatorScope, Page, PageQuery, PageScope, RouteGroups, point_missing, require_live,
+    require_unrestricted_operator,
 };
 use crate::node_bridge::{BridgeCloseReason, NodeLiveStatus};
 use crate::storage::{PriorityKind, WriteTxError, id, json, opt_id, optional_scalar};
@@ -240,7 +241,7 @@ async fn get_node(
 )]
 async fn revoke_node(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    NodeOperatorCaller(credential): NodeOperatorCaller,
     ApiPath(node_id): ApiPath<NodeId>,
     _body: EmptyBody,
 ) -> ApiResult<StatusCode> {
@@ -248,7 +249,7 @@ async fn revoke_node(
         .storage
         .execute_priority(PriorityKind::RevokeNode, move |tx| -> NodeWriteResult<()> {
             require_live(tx)?;
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
             let stored =
                 stored_node(tx.conn(), node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
@@ -280,13 +281,13 @@ async fn revoke_node(
 )]
 async fn delete_node(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    NodeOperatorCaller(caller_credential): NodeOperatorCaller,
     ApiPath(node_id): ApiPath<NodeId>,
     _body: EmptyBody,
 ) -> ApiResult<StatusCode> {
     let history_id = *state.storage.history_id();
     for _ in 0..=MAX_DELETE_RECHECKS {
-        let credential = caller.credential.clone();
+        let credential = caller_credential.clone();
         let clock = Arc::clone(&state.clock);
         let bridge = Arc::clone(&state.bridge);
         let (proof, credential) = state
