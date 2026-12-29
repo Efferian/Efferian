@@ -38,10 +38,14 @@ impl PlanArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
         let source = source::load(&self.file)?;
         let out = Destination::reserve(&self.out)?;
+        runtime.client.verify_identity().await?;
         let mut entries = Vec::with_capacity(source.operations.len());
         let mut accounts = SharedAccounts::default();
         for operation in source.operations {
-            let (entry, _) = inspect(runtime, &mut accounts, operation).await?;
+            let slug = operation.slug.clone();
+            let (entry, _) = inspect(runtime, &mut accounts, operation)
+                .await
+                .map_err(|error| format_inspect_error(&slug, error, false))?;
             entries.push(entry);
         }
         let plan = Document::new(
@@ -53,6 +57,34 @@ impl PlanArgs {
         )?;
         out.publish(&plan)?;
         runtime.output.print(&plan)
+    }
+}
+
+fn is_revision_conflict(error: &CliError) -> bool {
+    matches!(
+        error,
+        CliError::Client(client_error)
+            if client_error.status().is_some_and(|status| status.as_u16() == 409)
+                && client_error.diagnostic_code()
+                    == Some(efferian_protocol::error_codes::REVISION_CONFLICT)
+    )
+}
+
+fn format_cli_detail(error: &CliError) -> String {
+    match error {
+        CliError::Client(client_error) => crate::support::format_client_error(client_error),
+        other => other.to_string(),
+    }
+}
+
+fn format_inspect_error(slug: &str, error: CliError, suggest_replan_on_conflict: bool) -> CliError {
+    let detail = format_cli_detail(&error);
+    if suggest_replan_on_conflict && is_revision_conflict(&error) {
+        CliError::message(format!(
+            "{slug}: Run plan again and review the changes. {detail}"
+        ))
+    } else {
+        CliError::message(format!("{slug}: {detail}"))
     }
 }
 
@@ -73,16 +105,15 @@ async fn inspect(
     let pin = match &account {
         Some(name) => Some(
             accounts
-                .resolve(runtime, name, definition.kind())
-                .await
-                .map_err(|error| CliError::message(format!("{slug}: {error}")))?,
+                .resolve(runtime, name, definition.spec.expected_account_kind())
+                .await?,
         ),
         None => None,
     };
     definition
         .spec
         .set_account_id(pin.map(|account| account.account_id))
-        .map_err(|_| CliError::message(format!("{slug}: invalid account reference")))?;
+        .map_err(|_| CliError::message("invalid account reference"))?;
     let request = ToolPlanRequest {
         candidate: ToolCandidate {
             definition,
@@ -91,33 +122,21 @@ async fn inspect(
             account: pin,
         },
     };
-    let plan = runtime
-        .client
-        .plan_tool(&slug, &request)
-        .await
-        .map_err(|error| {
-            CliError::message(format!(
-                "{slug}: {}",
-                crate::support::format_client_error(&error)
-            ))
-        })?;
+    let plan = runtime.client.plan_tool(&slug, &request).await?;
     let candidate = request.candidate;
     let spec = &candidate.definition.spec;
     let digest = fixed_digest(
         &candidate.definition,
         candidate.pinned_node_ids.as_deref(),
         &plan.pins,
-    )
-    .map_err(|error| CliError::message(format!("{slug}: {error}")))?;
+    )?;
     if plan.definition_digest != digest
         || plan.runtime_ms != spec.runtime_ms()
         || Some(plan.max_output_bytes) != spec.max_output_bytes()
         || Some(plan.output_budget) != spec.output_budget()
         || !valid_change(plan.expected, plan.change, plan.proposed_version)
     {
-        return Err(CliError::message(format!(
-            "{slug}: inconsistent plan response"
-        )));
+        return Err(CliError::message("inconsistent plan response"));
     }
     Ok((
         Planned {
@@ -216,10 +235,14 @@ impl StageArgs {
         let (plan, source) =
             Document::<Planned>::load(&self.plan, &runtime.context, Some(&self.input.file))?;
         let out = Destination::reserve(&self.input.out)?;
+        runtime.client.verify_identity().await?;
         let mut writes = Vec::with_capacity(source.operations.len());
         let mut accounts = SharedAccounts::default();
         for (reviewed, operation) in plan.entries.into_iter().zip(source.operations) {
-            let (observed, candidate) = inspect(runtime, &mut accounts, operation).await?;
+            let slug = operation.slug.clone();
+            let (observed, candidate) = inspect(runtime, &mut accounts, operation)
+                .await
+                .map_err(|error| format_inspect_error(&slug, error, true))?;
             if !reviewed.allows(&observed) {
                 return Err(CliError::message(format!(
                     "{}: the deployment or its dependencies changed. Review a new plan",
@@ -247,19 +270,8 @@ impl StageArgs {
                 Ok(entry) => prepared.entries.push(entry),
                 Err(error) => {
                     report_saved(&prepared.entries);
-                    let conflict = matches!(
-                        &error,
-                        CliError::Client(client_error)
-                            if client_error.diagnostic_code()
-                                == Some(efferian_protocol::error_codes::REVISION_CONFLICT)
-                    );
-                    let detail = match &error {
-                        CliError::Client(client_error) => {
-                            crate::support::format_client_error(client_error)
-                        }
-                        other => other.to_string(),
-                    };
-                    let guidance = if conflict {
+                    let detail = format_cli_detail(&error);
+                    let guidance = if is_revision_conflict(&error) {
                         "Run plan again and review the changes."
                     } else {
                         "Retry with the original plan."

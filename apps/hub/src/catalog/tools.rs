@@ -282,12 +282,14 @@ impl PreparedTool {
         let schema_digest =
             compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?;
         if definition.spec.account_id() != account.map(|p| p.account_id) {
-            return Err(invalid_input("/candidate/account"));
+            return Err(invalid_input("/candidate/account")
+                .with_validation_error(efferian_protocol::ValidationError::InvalidAccount));
         }
         if let Some(pin) = account
             && definition.spec.expected_account_kind() != Some(pin.kind)
         {
-            return Err(invalid_input("/candidate/definition/spec/account_id"));
+            return Err(invalid_input("/candidate/definition/spec/account_id")
+                .with_validation_error(efferian_protocol::ValidationError::InvalidAccount));
         }
 
         let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
@@ -332,7 +334,8 @@ impl PreparedTool {
         let value = serde_json::to_value(&definition).map_err(|_| ApiError::internal())?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
-            return Err(invalid_input("/candidate/definition"));
+            return Err(invalid_input("/candidate/definition")
+                .with_validation_error(efferian_protocol::ValidationError::DefinitionLimit));
         }
         let digest = sha256_hex(&bytes);
         let definition_json = String::from_utf8(bytes).map_err(|_| ApiError::internal())?;

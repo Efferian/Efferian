@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, env, num::NonZeroU64, path::Path};
 use clap::Subcommand;
 use efferian_protocol::{
     AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest, AccountSecretPayload,
-    MAX_API_BODY_BYTES, ToolKind, validate_slug,
+    MAX_API_BODY_BYTES, validate_slug,
 };
 use zeroize::Zeroizing;
 
@@ -65,6 +65,7 @@ impl AccountCommand {
                     expected,
                     secret: read_secret(&secret_from)?,
                 };
+                runtime.client.verify_identity().await?;
                 let response = runtime
                     .client
                     .put_shared_account(&slug, &request)
@@ -113,7 +114,7 @@ impl SharedAccounts {
         &mut self,
         runtime: &Runtime,
         slug: &str,
-        tool_kind: ToolKind,
+        expected_kind: Option<AccountKind>,
     ) -> Result<AccountPin> {
         let pin = if let Some(pin) = self.0.get(slug) {
             *pin
@@ -127,12 +128,7 @@ impl SharedAccounts {
             self.0.insert(slug.to_owned(), account.pin());
             account.pin()
         };
-        if !matches!(
-            (tool_kind, pin.kind),
-            (ToolKind::Command | ToolKind::Script, AccountKind::SecretKv)
-                | (ToolKind::Http, AccountKind::HttpAuth)
-                | (ToolKind::Ssh, AccountKind::SshKey)
-        ) {
+        if expected_kind != Some(pin.kind) {
             return Err(CliError::message(format!(
                 "shared account {slug} has the wrong kind"
             )));

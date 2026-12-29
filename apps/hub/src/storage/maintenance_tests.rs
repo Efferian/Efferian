@@ -1309,50 +1309,68 @@ async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged()
         max_page_count: 300,
         ..StorageConfig::default()
     })?;
-    let (handle, runtime) = f.start()?;
-    let mut stopped = false;
-    for _ in 0..512 {
-        match handle.invoke(f.request(RequestId::new())).await {
-            Ok(_) => {}
-            Err(WriteError::Storage(StorageError::StoragePressure)) => {
-                stopped = true;
-                break;
-            }
-            Err(other) => return Err(format!("unexpected invoke error: {other}").into()),
-        }
-    }
-    assert!(stopped, "expected admission to hit StoragePressure");
-
+    let db = f.open(OpenMode::Serve)?;
+    fill_pages(&db.conn, &f, 190)?;
+    let (handle, runtime) = db.start_runtime()?;
+    let ro = Connection::open_with_flags(
+        f.dir.join("hub.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
     let wal_path = f.dir.join("hub.sqlite3-wal");
     let wal_len = || -> u64 { std::fs::metadata(&wal_path).map_or(0, |m| m.len()) };
-    let data_version = || async {
-        handle
-            .read_snapshot(|conn| {
-                Ok::<_, StorageError>(
-                    conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?,
-                )
-            })
-            .await
+    let data_version = || -> Result<i64, rusqlite::Error> {
+        ro.query_row("PRAGMA data_version", [], |row| row.get(0))
     };
 
     let wal_before = wal_len();
-    let ver_before = data_version().await?;
+    let ver_before = data_version()?;
+    // Each call enters the savepoint, dirties ~45 SQLite pages via INSERT, and
+    // then fails the post-write page-budget check with StoragePressure. Rolling
+    // back the outer transaction must leave both the WAL and PRAGMA data_version
+    // untouched.
     for _ in 0..8 {
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let denied = handle
+            .execute_work(45 * PAGE_SIZE as usize, move |tx| {
+                tx.write_catalog(
+                    CatalogWrite::Revision {
+                        definition_bytes: 2,
+                        new_tool: true,
+                    },
+                    |conn| {
+                        conn.execute(
+                            "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                                  sealed_secret_blob, created_at_ms, updated_at_ms)
+                             SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                                    zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                            [45 * PAGE_SIZE],
+                        )?;
+                        let _ = entered.send(());
+                        Ok(())
+                    },
+                )?;
+                Ok::<_, WriteTxError<std::convert::Infallible>>(())
+            })
+            .await;
         assert!(matches!(
-            handle.invoke(f.request(RequestId::new())).await,
+            denied,
             Err(WriteError::Storage(StorageError::StoragePressure))
         ));
+        observed
+            .await
+            .map_err(|_| "expected savepoint write before StoragePressure rollback")?;
     }
     assert_eq!(
         wal_len(),
         wal_before,
-        "rejected pressure retries must not append pages to WAL"
+        "post-write savepoint rollbacks under StoragePressure must not append pages to WAL"
     );
     assert_eq!(
-        data_version().await?,
+        data_version()?,
         ver_before,
-        "rejected pressure retries must not bump PRAGMA data_version"
+        "post-write savepoint rollbacks under StoragePressure must not bump PRAGMA data_version"
     );
+    drop(ro);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

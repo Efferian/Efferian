@@ -231,7 +231,7 @@ pub(crate) fn not_found(error: &PlatformError) -> bool {
 
 const MAX_PROBLEM_TEXT_BYTES: usize = 256;
 
-fn sanitize_problem_text(raw: &str) -> String {
+pub(crate) fn sanitize_problem_text(raw: &str) -> String {
     let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
     for ch in raw.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
@@ -254,14 +254,19 @@ fn sanitize_problem_text(raw: &str) -> String {
 /// `detail` carried by a 400 validation `ProblemDetails` body.
 pub(crate) fn format_client_error(error: &ClientError) -> String {
     let base = error.to_string();
-    match error.problem() {
-        Some(problem) => format_problem_error(&base, problem),
-        None => base,
+    match (error.status(), error.problem()) {
+        (Some(status), Some(problem)) => format_problem_error(&base, status.as_u16(), problem),
+        _ => base,
     }
 }
 
-fn format_problem_error(base: &str, problem: &efferian_protocol::ProblemDetails) -> String {
-    if problem.status != 400
+fn format_problem_error(
+    base: &str,
+    http_status: u16,
+    problem: &efferian_protocol::ProblemDetails,
+) -> String {
+    if http_status != 400
+        || problem.status != 400
         || !matches!(
             problem.code.as_str(),
             error_codes::INVALID_INPUT | error_codes::INVALID_ARGUMENTS
@@ -305,6 +310,7 @@ mod tests {
         );
         let formatted = format_problem_error(
             "Hub returned HTTP 400 Bad Request: invalid_input (trace req_1)",
+            400,
             &problem,
         );
         assert!(formatted.contains("invalid_input"), "{formatted}");
@@ -319,6 +325,28 @@ mod tests {
         assert!(formatted.contains("\\u{2028}"), "{formatted}");
         assert!(formatted.contains("\\u{2029}"), "{formatted}");
 
+        // 400 `invalid_arguments` also surfaces sanitized path and detail.
+        let mut bad_args = ProblemDetails::new(
+            400,
+            "invalid_arguments",
+            "Bad Request",
+            false,
+            TraceId::new(),
+        )
+        .with_detail("invalid process argument");
+        bad_args
+            .extensions
+            .insert("path".into(), json!("/candidate/definition/spec/args/0"));
+        let args_formatted = format_problem_error(
+            "Hub returned HTTP 400 Bad Request: invalid_arguments (trace req_args)",
+            400,
+            &bad_args,
+        );
+        assert!(
+            args_formatted.contains("/candidate/definition/spec/args/0: invalid process argument"),
+            "{args_formatted}"
+        );
+
         // Atomic truncation never splits an escape sequence across the 256-byte cap.
         let boundary = format!("{}\x1b", "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2));
         assert_eq!(
@@ -326,12 +354,33 @@ mod tests {
             "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2)
         );
 
-        // Non-400 or non-validation problems keep only the base error summary.
+        // Non-400 wire status, mismatched status, or non-validation 400 codes
+        // keep only the base error summary.
+        let base_409 = "Hub returned HTTP 409 Conflict: revision_conflict (trace req_2)";
         let mut conflict =
             ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new())
                 .with_detail("spoofed server hint");
         conflict.extensions.insert("path".into(), json!("/spoofed"));
-        let base = "Hub returned HTTP 409 Conflict: revision_conflict (trace req_2)";
-        assert_eq!(format_problem_error(base, &conflict), base);
+        assert_eq!(format_problem_error(base_409, 409, &conflict), base_409);
+
+        let base_500 = "Hub returned HTTP 500 Internal Server Error: invalid_input (trace req_3)";
+        assert_eq!(format_problem_error(base_500, 500, &problem), base_500);
+
+        let mut other_400 = ProblemDetails::new(
+            400,
+            "request_id_expired",
+            "Bad Request",
+            false,
+            TraceId::new(),
+        )
+        .with_detail("spoofed expired hint");
+        other_400
+            .extensions
+            .insert("path".into(), json!("/spoofed_expired"));
+        let base_other_400 = "Hub returned HTTP 400 Bad Request: request_id_expired (trace req_4)";
+        assert_eq!(
+            format_problem_error(base_other_400, 400, &other_400),
+            base_other_400
+        );
     }
 }

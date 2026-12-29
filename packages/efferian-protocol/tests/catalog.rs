@@ -2567,7 +2567,8 @@ fn input_schema_pattern_budget_bounds_length_escapes_and_inline_flags() -> Resul
         );
     }
 
-    // Inline flag groups outside character classes are forbidden upfront.
+    // Inline flag groups outside character classes, malformed named-group
+    // headers, and non-letter `\c` control escapes are forbidden upfront.
     let case_fold_bomb = format!("(?i:{})", vec![r"[\x01-\U0010ffff]"; 16].join("|"));
     for bad_flag_pat in [
         case_fold_bomb.as_str(),
@@ -2577,6 +2578,14 @@ fn input_schema_pattern_budget_bounds_length_escapes_and_inline_flags() -> Resul
         r"[\\](?i:a)",
         "[[a](?i:a)",
         r"\\(?i:a)",
+        r"^(?<a[>(?i:x))$",
+        r"^(?<_[>(?i:x))$",
+        r"^(?<α[>(?i:x))$",
+        r"^(?<>a)$",
+        r"^(?<1a>a)$",
+        r"^(?<a)$",
+        r"(?<=a)b",
+        r"\c[(?i:a)",
     ] {
         let err = summarize_input_schema(&json!({
             "type": "object",
@@ -2678,6 +2687,56 @@ fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budge
         }))
         .is_err()
     );
+
+    // Coupled `2V+M` preservation under an outer `allOf` + `unevaluatedProperties`:
+    // branch A has (V=4, M=0) -> 2V+M=8; branch B has (V=1, M=4) -> 2V+M=6.
+    // Neither branch exceeds 8 regardless of branch order.
+    let small_enum_4allof = json!({
+        "allOf": [{
+            "allOf": [{
+                "allOf": [{
+                    "allOf": [{"properties": {"n": {"enum": [1, 2]}}}]
+                }]
+            }]
+        }]
+    });
+    for (then_branch, else_branch) in [
+        (
+            json!({"properties": {"n": {"multipleOf": 2}}}),
+            small_enum_4allof.clone(),
+        ),
+        (
+            small_enum_4allof,
+            json!({"properties": {"n": {"multipleOf": 2}}}),
+        ),
+    ] {
+        assert!(
+            validate_input_schema_structure(&json!({
+                "type": "object",
+                "unevaluatedProperties": false,
+                "allOf": [{
+                    "if": {"properties": {"kind": {"const": "a"}}},
+                    "then": then_branch,
+                    "else": else_branch
+                }]
+            }))
+            .is_ok()
+        );
+    }
+
+    // `has_union` reflects only reachable schema nodes.
+    let unreachable_union = summarize_input_schema(&json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "$defs": {"unused": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}
+    }))?;
+    assert!(!unreachable_union.has_union);
+    let reachable_union = summarize_input_schema(&json!({
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/used"}},
+        "$defs": {"used": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}
+    }))?;
+    assert!(reachable_union.has_union);
 
     // Standalone `then`/`else` without `if` and unused `$defs` are unreachable
     // at runtime and must not trip evaluation-budget caps, even with stacked

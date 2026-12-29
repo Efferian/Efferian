@@ -440,7 +440,7 @@ impl DbActor {
             catalog: self.catalog,
             catalog_pressure: false,
         };
-        let (outcome, fatal_commit) =
+        let (outcome, mut wrote_wal, fatal_commit) =
             run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
         let mut appended = effects.events.len();
         let wrote_result_blob = effects.wrote_result_blob;
@@ -454,9 +454,12 @@ impl DbActor {
                 // before testing the final destination of any accepted request.
                 let dispatches = std::mem::take(&mut effects.dispatches);
                 let published = self.publish(effects);
-                let sent = self
-                    .dispatch(db, dispatches, &mut probe)
-                    .map(|extra| appended += extra);
+                let sent = self.dispatch(db, dispatches, &mut probe).map(|extra| {
+                    appended += extra;
+                    if extra > 0 {
+                        wrote_wal = true;
+                    }
+                });
                 published.and(sent)
             }
             (_, Some(error)) => Err(error),
@@ -477,7 +480,7 @@ impl DbActor {
         }
         self.maintenance.after_write(
             db,
-            committed,
+            wrote_wal,
             bytes,
             wrote_result_blob,
             appended,
@@ -486,7 +489,7 @@ impl DbActor {
         if probe.catalog_pressure {
             self.maintenance.request_reclamation();
         }
-        Ok(committed)
+        Ok(wrote_wal)
     }
 
     /// Run once, only on a proven commit, before any reply or next writer turn.
@@ -560,14 +563,14 @@ fn run_transaction(
     effects: &mut Effects,
     waiters: &Waiters,
     probe: &mut PressureProbe,
-) -> (BatchOutcome, Option<StorageError>) {
+) -> (BatchOutcome, bool, Option<StorageError>) {
     let Ok(mut tx) = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate) else {
-        return (BatchOutcome::Aborted, None);
+        return (BatchOutcome::Aborted, false, None);
     };
     let mut committed_writes = false;
     for command in commands {
         if tx.is_autocommit() {
-            return (BatchOutcome::Aborted, None);
+            return (BatchOutcome::Aborted, false, None);
         }
         let before_changes = tx.total_changes();
         match run_command(db, &mut tx, command.as_mut(), effects, waiters, probe) {
@@ -577,7 +580,7 @@ fn run_transaction(
                 if !tx.is_autocommit() {
                     let _ = tx.rollback();
                 }
-                return (BatchOutcome::Aborted, None);
+                return (BatchOutcome::Aborted, false, None);
             }
         }
     }
@@ -586,15 +589,17 @@ fn run_transaction(
         // rolled back its savepoint on a local error (e.g. storage pressure).
         // Roll back the outer transaction so SQLite does not flush restored
         // dirty pages to the WAL or bump `PRAGMA data_version`.
-        let _ = tx.rollback();
-        return (BatchOutcome::Committed, None);
+        return match tx.rollback() {
+            Ok(()) => (BatchOutcome::Committed, false, None),
+            Err(error) => (BatchOutcome::Aborted, false, Some(error.into())),
+        };
     }
     match tx.execute_batch("COMMIT") {
-        Ok(()) => (BatchOutcome::Committed, None),
+        Ok(()) => (BatchOutcome::Committed, true, None),
         // A connection that has already left the transaction cannot prove it
         // rolled back. Stop publication and require a fresh database snapshot.
-        Err(error) if tx.is_autocommit() => (BatchOutcome::Unknown, Some(error.into())),
-        Err(_) => (BatchOutcome::Unknown, None),
+        Err(error) if tx.is_autocommit() => (BatchOutcome::Unknown, false, Some(error.into())),
+        Err(_) => (BatchOutcome::Unknown, false, None),
     }
 }
 

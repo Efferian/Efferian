@@ -209,7 +209,13 @@ impl SchemaCache {
     fn sender(&self) -> ApiResult<mpsc::SyncSender<CompileJob>> {
         let mut guard = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = guard.as_ref() {
-            return Ok(handle.tx.clone());
+            if !handle.thread.is_finished() {
+                return Ok(handle.tx.clone());
+            }
+            if let Some(dead) = guard.take() {
+                drop(dead.tx);
+                let _ = dead.thread.join();
+            }
         }
         let (tx, rx) = mpsc::sync_channel::<CompileJob>(MAX_PENDING_COMPILES);
         let state = Arc::clone(&self.state);
@@ -423,7 +429,10 @@ fn run_compiler(
                 if reply.is_closed() {
                     continue;
                 }
-                let result = run_check_candidate(candidate);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_check_candidate(candidate)
+                }))
+                .unwrap_or_else(|_| Err(ApiError::internal()));
                 let _ = reply.send(result);
             }
             CompileJob::CompileRevision {
@@ -460,22 +469,25 @@ fn run_compiler(
                     policy,
                 } = *request;
                 let key = (tool_id, version, definition_digest, schema_digest);
-                let result = run_compile_revision(
-                    &state,
-                    key,
-                    raw,
-                    RevisionCompileTarget {
-                        expected_kind,
-                        expected_account,
-                        expected_node,
-                        max_runtime_ms,
-                        policy,
-                    },
-                    #[cfg(test)]
-                    &compiles,
-                    #[cfg(test)]
-                    before_compile.as_ref(),
-                );
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_compile_revision(
+                        &state,
+                        key,
+                        raw,
+                        RevisionCompileTarget {
+                            expected_kind,
+                            expected_account,
+                            expected_node,
+                            max_runtime_ms,
+                            policy,
+                        },
+                        #[cfg(test)]
+                        &compiles,
+                        #[cfg(test)]
+                        before_compile.as_ref(),
+                    )
+                }))
+                .unwrap_or_else(|_| Err(ApiError::internal()));
                 let waiters = state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -591,35 +603,35 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
         return Err(());
     }
-    let check_dfa = |nfa: &thompson::NFA, match_kind: MatchKind| -> Result<(), ()> {
-        let dfa = dense::Builder::new()
-            .configure(
-                dense::Config::new()
-                    .match_kind(match_kind)
-                    .start_kind(StartKind::Both)
-                    .starts_for_each_pattern(true)
-                    .dfa_size_limit(Some(
-                        efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
-                    ))
-                    .determinize_size_limit(Some(
-                        efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
-                    )),
-            )
-            .build_from_nfa(nfa)
-            .map_err(|_| ())?;
-        let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
-        if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
-            return Err(());
-        }
-        Ok(())
-    };
+    let check_dfa =
+        |nfa: &thompson::NFA, match_kind: MatchKind, start_kind: StartKind| -> Result<(), ()> {
+            let dfa = dense::Builder::new()
+                .configure(
+                    dense::Config::new()
+                        .match_kind(match_kind)
+                        .start_kind(start_kind)
+                        .starts_for_each_pattern(false)
+                        .dfa_size_limit(Some(
+                            efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+                        ))
+                        .determinize_size_limit(Some(
+                            efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+                        )),
+                )
+                .build_from_nfa(nfa)
+                .map_err(|_| ())?;
+            let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
+            if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+                return Err(());
+            }
+            Ok(())
+        };
     let fwd_nfa = thompson::Compiler::new()
         .configure(thompson::Config::new().nfa_size_limit(Some(
             efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
         )))
         .build(&translated)
         .map_err(|_| ())?;
-    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst)?;
     let rev_nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
@@ -631,7 +643,18 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    check_dfa(&rev_nfa, MatchKind::All)
+    // Reject unanchored patterns with internal look-arounds (e.g. `...ZZZZ$[k-y]`
+    // or `...ZZZZ[e-y]^`): their full-pattern reverse NFA collapses on the
+    // unsatisfiable tail, whereas `regex`'s `ReverseInner` strips the tail and
+    // can trigger exponential reverse lazy-DFA fallback into `PikeVM`.
+    if !fwd_nfa.is_always_start_anchored()
+        && !rev_nfa.is_always_start_anchored()
+        && !fwd_nfa.look_set_any().is_empty()
+    {
+        return Err(());
+    }
+    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
+    check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -1135,11 +1158,50 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schema_cache_recovers_after_compile_panic() -> TestResult {
+        let panic_once = Arc::new(AtomicBool::new(false));
+        let hook_once = Arc::clone(&panic_once);
+        let mut cache = SchemaCache::default();
+        cache.before_compile = Some(Arc::new(move || {
+            if !hook_once.swap(true, Ordering::AcqRel) {
+                std::panic::resume_unwind(Box::new("simulated compiler panic"));
+            }
+        }));
+        let id = ToolId::new();
+        let node = NodeId::new();
+        let schema = json!({"type": "object", "required": ["sku"]});
+        let def_digest = "f".repeat(64);
+
+        let (req1, _) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        let err = cache
+            .compile_revision(req1)
+            .await
+            .err()
+            .ok_or("expected simulated compile panic to return error")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(state.in_flight.is_empty());
+            assert_eq!(state.in_flight_waiters, 0);
+        }
+
+        // Subsequent compilation on the same cache must succeed cleanly.
+        let (req2, _) = make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema)?;
+        let (compiled, _) = cache.compile_revision(req2).await?;
+        SchemaCache::validate_with(&compiled, &json!({"sku": "A1"}))?;
+        Ok(())
+    }
+
     #[test]
     fn deterministic_pattern_guard_blocks_hybrid_pikevm_fallback() -> TestResult {
-        // Capture-bloated forward NFAs as well as ReverseSuffix and
-        // ReverseAnchored patterns whose reverse DFAs overflow the dense
-        // state/byte budgets must be rejected upfront at compile time.
+        // Capture-bloated forward NFAs, ReverseSuffix/ReverseAnchored blowups,
+        // and unanchored ReverseInner dead-tail patterns must be rejected
+        // upfront at compile time.
         let nested_caps = format!(
             "{}a{}a{}z{}",
             "(".repeat(120),
@@ -1151,6 +1213,9 @@ mod tests {
             nested_caps.as_str(),
             "[c-y][ab]{16}a[ab]*ZZZZ",
             "c[ab]{14}a[ab]*$",
+            "[e-y][a-d]{16}[ab][a-d]*ZZZZ[e-y]^",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$y",
         ] {
             let schema = json!({
                 "type": "object",
@@ -1170,6 +1235,7 @@ mod tests {
             "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
             "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+            "^a$|^b$",
         ] {
             let schema = json!({
                 "type": "object",

@@ -43,7 +43,7 @@ impl TestArgs {
         let spec = &operation.definition.spec;
         if let Some(name) = &operation.account {
             let pin = SharedAccounts::default()
-                .resolve(runtime, name, spec.kind())
+                .resolve(runtime, name, spec.expected_account_kind())
                 .await?;
             if entry.pins.account != Some(pin) {
                 return Err(CliError::message(

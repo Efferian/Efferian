@@ -310,13 +310,16 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
     if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
         return Err(());
     }
-    let check_dfa = |nfa: &thompson::NFA, match_kind: MatchKind| -> std::result::Result<(), ()> {
+    let check_dfa = |nfa: &thompson::NFA,
+                     match_kind: MatchKind,
+                     start_kind: StartKind|
+     -> std::result::Result<(), ()> {
         let dfa = dense::Builder::new()
             .configure(
                 dense::Config::new()
                     .match_kind(match_kind)
-                    .start_kind(StartKind::Both)
-                    .starts_for_each_pattern(true)
+                    .start_kind(start_kind)
+                    .starts_for_each_pattern(false)
                     .dfa_size_limit(Some(
                         efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
                     ))
@@ -338,7 +341,6 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )))
         .build(&translated)
         .map_err(|_| ())?;
-    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst)?;
     let rev_nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
@@ -350,7 +352,14 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    check_dfa(&rev_nfa, MatchKind::All)
+    if !fwd_nfa.is_always_start_anchored()
+        && !rev_nfa.is_always_start_anchored()
+        && !fwd_nfa.look_set_any().is_empty()
+    {
+        return Err(());
+    }
+    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
+    check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)
 }
 
 fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
@@ -431,19 +440,8 @@ fn digest(value: &Value) -> Result<String> {
 
 fn invalid(path: &str, error: impl fmt::Display) -> CliError {
     let pointer = if path.is_empty() { "/" } else { path };
-    CliError::message(format!("{}: {error}", sanitize_pointer(pointer)))
-}
-
-// Escape only control characters so valid JSON Pointers (including apostrophes
-// and UTF-8 keys) remain intact without allowing terminal injection.
-fn sanitize_pointer(pointer: &str) -> String {
-    let mut clean = String::with_capacity(pointer.len());
-    for ch in pointer.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            clean.extend(ch.escape_default());
-        } else {
-            clean.push(ch);
-        }
-    }
-    clean
+    CliError::message(format!(
+        "{}: {error}",
+        crate::support::sanitize_problem_text(pointer)
+    ))
 }

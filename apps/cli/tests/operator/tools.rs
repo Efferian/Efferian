@@ -972,3 +972,88 @@ fn plan_and_prepared_artifacts_reject_versions_exceeding_int64_offline() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult {
+    let f = Files::new(&["first"])?;
+    f.plan()?;
+
+    // 1. Pre-plan 409 `revision_conflict` during `stage` recommends running
+    //    `plan` again and suppresses spoofed detail/path.
+    let (output, _) = f.stage(|request| {
+        if request.url.path().ends_with("/plan") {
+            let mut problem =
+                ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new())
+                    .with_detail("SPOOFED_PREPLAN_409_DETAIL");
+            problem
+                .extensions
+                .insert("path".into(), json!("/spoofed_preplan"));
+            Reply::problem("409 Conflict", &problem)
+        } else {
+            Err("unexpected non-plan request".into())
+        }
+    })?;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("Run plan again and review the changes."),
+        "{err}"
+    );
+    assert!(!err.contains("SPOOFED_PREPLAN_409_DETAIL"), "{err}");
+    assert!(!err.contains("/spoofed_preplan"), "{err}");
+
+    // 2. PUT 409 `revision_conflict` during `stage` recommends running `plan`
+    //    again and suppresses spoofed detail/path.
+    let node = f.node;
+    let (output, _) = f.stage(move |request| {
+        if request.method == "PUT" {
+            let mut problem =
+                ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new())
+                    .with_detail("SPOOFED_PUT_409_DETAIL");
+            problem
+                .extensions
+                .insert("path".into(), json!("/spoofed_put"));
+            Reply::problem("409 Conflict", &problem)
+        } else {
+            plan_reply(request, &[node], None)
+        }
+    })?;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("Run plan again and review the changes."),
+        "{err}"
+    );
+    assert!(!err.contains("SPOOFED_PUT_409_DETAIL"), "{err}");
+    assert!(!err.contains("/spoofed_put"), "{err}");
+
+    // 3. Unverified `/v1/info` returning 400 `invalid_input` during `plan` must
+    //    not surface server-controlled detail/path.
+    let (output, requests) = f.hub.respond(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/unverified.json"),
+        ],
+        &[],
+        Stdio::piped(),
+        |request| {
+            assert_eq!(request.url.path(), "/v1/info");
+            let mut problem =
+                ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+                    .with_detail("SPOOFED_INFO_DETAIL");
+            problem
+                .extensions
+                .insert("path".into(), json!("/spoofed_info"));
+            Reply::problem("400 Bad Request", &problem)
+        },
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 1);
+    let err = stderr(&output);
+    assert!(!err.contains("SPOOFED_INFO_DETAIL"), "{err}");
+    assert!(!err.contains("/spoofed_info"), "{err}");
+    Ok(())
+}

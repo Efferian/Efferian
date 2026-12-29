@@ -485,7 +485,9 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
         }
     }
 
-    walk.max_not_depth = check_schema_complexity(schema, &walk)?;
+    let (max_not_depth, has_union) = check_schema_complexity(schema, &walk)?;
+    walk.max_not_depth = max_not_depth;
+    walk.has_union = has_union;
     Ok(walk)
 }
 
@@ -723,9 +725,6 @@ fn check_schema_node<'a>(
 
     if schema {
         walk.schema_nodes.push(value);
-        if node.contains_key("anyOf") || node.contains_key("oneOf") {
-            walk.has_union = true;
-        }
         if let Some(pattern) = node.get("pattern").and_then(Value::as_str) {
             check_pattern_budget(pattern).map_err(|issue| issue.under("pattern"))?;
             walk.pattern_count = walk.pattern_count.saturating_add(1);
@@ -1144,18 +1143,43 @@ fn check_pattern_budget(pattern: &str) -> Result<(), ToolValidationError> {
                             return Err(schema_issue("input schema pattern size"));
                         }
                     }
+                    if next == b'c' {
+                        if !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                            return Err(schema_issue("input schema pattern"));
+                        }
+                        i += 3;
+                        continue;
+                    }
                     i += 2;
                     continue;
                 }
             }
             b'[' if !in_class => in_class = true,
             b']' if in_class => in_class = false,
-            b'(' if !in_class
-                && bytes.get(i + 1) == Some(&b'?')
-                && !matches!(bytes.get(i + 2), Some(b':' | b'<')) =>
-            {
-                return Err(schema_issue("input schema pattern"));
-            }
+            b'(' if !in_class && bytes.get(i + 1) == Some(&b'?') => match bytes.get(i + 2) {
+                Some(b':') => {
+                    i += 3;
+                    continue;
+                }
+                Some(b'<') => {
+                    let Some(rel_gt) = bytes[i + 3..].iter().position(|&b| b == b'>') else {
+                        return Err(schema_issue("input schema pattern"));
+                    };
+                    let gt = i + 3 + rel_gt;
+                    let name = &pattern[i + 3..gt];
+                    let mut chars = name.chars();
+                    let valid_name = chars
+                        .next()
+                        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+                        && chars.all(|ch| ch.is_alphanumeric() || ch == '_');
+                    if !valid_name {
+                        return Err(schema_issue("input schema pattern"));
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+                _ => return Err(schema_issue("input schema pattern")),
+            },
             _ => {}
         }
         i += 1;
@@ -1176,7 +1200,7 @@ fn check_pattern_budget(pattern: &str) -> Result<(), ToolValidationError> {
 fn check_schema_complexity(
     root: &Value,
     walk: &SchemaWalk<'_>,
-) -> Result<usize, ToolValidationError> {
+) -> Result<(usize, bool), ToolValidationError> {
     #[derive(Clone, Copy)]
     struct ConditionalEdge {
         if_child: Option<usize>,
@@ -1248,22 +1272,25 @@ fn check_schema_complexity(
         }
     }
 
-    // Coupled `(V, M, V+M)` triple so mutually exclusive `if`/`then`/`else`
-    // branches under `unevaluatedProperties` / `unevaluatedItems` never sum
-    // `V` from one branch with `M` from the opposite branch.
+    // Coupled `(V, M, V+M, 2V+M)` tuple so mutually exclusive `if`/`then`/`else`
+    // branches under `unevaluatedProperties` / `unevaluatedItems` and nested
+    // `allOf` never sum `V` from one branch with `M` from the opposite branch.
     #[derive(Clone, Copy, Default)]
     struct EvalBand<T> {
         val: T,
         mark: T,
         combined: T,
+        double_combined: T,
     }
 
     impl<T: BandValue> EvalBand<T> {
         fn leaf(val: T, mark: T) -> Self {
+            let combined = val.band_add(mark);
             Self {
                 val,
                 mark,
-                combined: val.band_add(mark),
+                combined,
+                double_combined: val.band_add(combined),
             }
         }
 
@@ -1271,15 +1298,25 @@ fn check_schema_complexity(
             self.val = self.val.band_add(val);
             self.mark = self.mark.band_add(mark);
             self.combined = self.combined.band_add(val).band_add(mark);
+            self.double_combined = self
+                .double_combined
+                .band_add(val)
+                .band_add(val)
+                .band_add(mark);
         }
 
         fn add_eval_and_mark(&mut self, child: Self, mark_active: bool) {
             self.val = self.val.band_add(child.val);
             if mark_active {
                 self.mark = self.mark.band_add(child.combined);
-                self.combined = self.combined.band_add(child.val).band_add(child.combined);
+                self.combined = self.combined.band_add(child.double_combined);
+                self.double_combined = self
+                    .double_combined
+                    .band_add(child.val)
+                    .band_add(child.double_combined);
             } else {
                 self.combined = self.combined.band_add(child.val);
+                self.double_combined = self.double_combined.band_add(child.val).band_add(child.val);
             }
         }
 
@@ -1288,34 +1325,52 @@ fn check_schema_complexity(
             if mark_active {
                 self.mark = self.mark.band_add(child.mark);
                 self.combined = self.combined.band_add(child.combined);
+                self.double_combined = self.double_combined.band_add(child.double_combined);
             } else {
                 self.combined = self.combined.band_add(child.val);
+                self.double_combined = self.double_combined.band_add(child.val).band_add(child.val);
             }
         }
 
         fn add_cond(&mut self, if_b: Self, then_b: Self, else_b: Self, mark_active: bool) {
             let branch_val = then_b.val.band_max(else_b.val);
-            self.val = self.val.band_add(if_b.val).band_add(branch_val);
+            let total_val = if_b.val.band_add(branch_val);
+            self.val = self.val.band_add(total_val);
             if mark_active {
                 let m_t = if_b.combined.band_add(then_b.mark);
                 let m_f = if_b.val.band_add(else_b.mark);
                 self.mark = self.mark.band_add(m_t.band_max(m_f));
-                let c_t = if_b.val.band_add(if_b.combined).band_add(then_b.combined);
+                let c_t = if_b.double_combined.band_add(then_b.combined);
                 let c_f = if_b.val.band_add(if_b.val).band_add(else_b.combined);
                 self.combined = self.combined.band_add(c_t.band_max(c_f));
+                let d_t = if_b
+                    .val
+                    .band_add(if_b.double_combined)
+                    .band_add(then_b.double_combined);
+                let d_f = if_b
+                    .val
+                    .band_add(if_b.val)
+                    .band_add(if_b.val)
+                    .band_add(else_b.double_combined);
+                self.double_combined = self.double_combined.band_add(d_t.band_max(d_f));
             } else {
-                self.combined = self.combined.band_add(if_b.val).band_add(branch_val);
+                self.combined = self.combined.band_add(total_val);
+                self.double_combined = self.double_combined.band_add(total_val).band_add(total_val);
             }
         }
 
         fn add_not(&mut self, child_val: T) {
             self.val = self.val.band_add(child_val);
             self.combined = self.combined.band_add(child_val);
+            self.double_combined = self.double_combined.band_add(child_val).band_add(child_val);
         }
 
         fn apply_reval(&mut self) {
-            self.val = self.combined;
-            self.combined = self.combined.band_add(self.mark);
+            let new_val = self.combined;
+            let new_combined = self.combined.band_add(self.mark);
+            self.val = new_val;
+            self.combined = new_combined;
+            self.double_combined = new_val.band_add(new_combined);
         }
     }
 
@@ -1623,23 +1678,16 @@ fn check_schema_complexity(
             || !e.same_obj.is_empty()
             || e.has_dynamic_ref
             || e.cond.is_some();
-        descendant_nonstatic_props[u] = own_nonstatic_props
-            || e.unevaluated_properties.is_some()
-            || e.eval_and_mark
-                .iter()
-                .copied()
-                .chain(e.mark_only_any.iter().copied())
-                .chain(e.cond_children())
-                .chain(e.same_obj.iter().copied())
-                .flatten()
-                .any(|v| descendant_nonstatic_props[v]);
-        reval_props[u] = e.unevaluated_properties.is_some()
-            && (own_nonstatic_props
-                || e.mark_only_any
-                    .iter()
-                    .copied()
-                    .flatten()
-                    .any(|v| descendant_nonstatic_props[v]));
+        let ref_nonstatic = e
+            .mark_only_any
+            .iter()
+            .copied()
+            .flatten()
+            .any(|v| descendant_nonstatic_props[v]);
+        descendant_nonstatic_props[u] =
+            own_nonstatic_props || e.unevaluated_properties.is_some() || ref_nonstatic;
+        reval_props[u] =
+            e.unevaluated_properties.is_some() && (own_nonstatic_props || ref_nonstatic);
     }
 
     // Compute reachability from root `0` across active evaluation edges so
@@ -2207,7 +2255,13 @@ fn check_schema_complexity(
             prev_u_any[i] = curr_u_obj[i].val.max(curr_u_arr[i].val);
         }
     }
-    Ok(max_not_depth)
+    let has_union = (0..node_count).any(|i| {
+        reachable[i]
+            && walk.schema_nodes[i]
+                .as_object()
+                .is_some_and(|map| map.contains_key("anyOf") || map.contains_key("oneOf"))
+    });
+    Ok((max_not_depth, has_union))
 }
 
 fn is_valid_root_schema_id(id: &str) -> bool {

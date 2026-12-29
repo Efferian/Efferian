@@ -471,8 +471,9 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         assert_eq!(body["detail"], "example violates the input schema");
     }
 
-    // 4. Oversized raw regexes, >16 ECMA escapes, inline flags, and
-    //    reverse-DFA PikeVM fallback patterns fail `/plan` cleanly.
+    // 4. Oversized raw regexes, >16 ECMA escapes, inline flags, malformed named
+    //    groups, and reverse-DFA / ReverseInner PikeVM fallback patterns fail
+    //    `/plan` cleanly.
     for (bad_pat, expected_detail) in [
         (
             format!("[{}]", r"\S".repeat(20_000)),
@@ -485,8 +486,20 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             r"(?i:[\x01-\U0010ffff])".into(),
             "invalid input schema pattern",
         ),
+        (
+            r"^(?<a[>(?i:[\x01-\U0010ffff]))$".into(),
+            "invalid input schema pattern",
+        ),
         ("[c-y][ab]{16}a[ab]*ZZZZ".into(), "invalid JSON schema"),
         ("c[ab]{14}a[ab]*$".into(), "invalid JSON schema"),
+        (
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]".into(),
+            "invalid JSON schema",
+        ),
+        (
+            "[e-y][a-d]{16}[ab][a-d]*ZZZZ[e-y]^".into(),
+            "invalid JSON schema",
+        ),
     ] {
         let (status, body) = hub
             .request_admin(
@@ -624,6 +637,72 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], error_codes::INVALID_INPUT);
     assert_eq!(body["extensions"]["path"], "/request_id");
+
+    // Truncated >128B key primary error must not hijack unrelated sibling errors.
+    let long_key = "z".repeat(129);
+    let trunc_sibling_raw =
+        format!(r#"{{"{long_key}":1,"request_id":123,"arguments":{{"a":{deep_80}}}}}"#);
+    let (status, body) = hub
+        .request_bytes(
+            Method::POST,
+            "/v1/tools/trunc-sibling/test",
+            &hub.admin_token,
+            trunc_sibling_raw.into_bytes(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "");
+
+    // Non-object arrays at envelope object positions reject directly at the
+    // envelope pointer without descending into array elements.
+    let deep_66 = format!("{}{}", "[".repeat(66), "]".repeat(66));
+    for raw_non_obj in [
+        r#"{"candidate":[{"a":1,"a":2}]}"#.to_owned(),
+        format!(r#"{{"candidate":{deep_66}}}"#),
+    ] {
+        let (status, body) = hub
+            .request_bytes(
+                Method::POST,
+                PLAN,
+                &hub.admin_token,
+                raw_non_obj.into_bytes(),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(body["extensions"]["path"], "/candidate");
+    }
+
+    // Non-kind-first `body.value` with an earlier sibling error before depth-130
+    // nesting matches kind-first and never leaks >depth-64 pointers.
+    let nested_130 = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    let nested_69 = format!("{}{}", "[".repeat(69), "]".repeat(69));
+    let exp_a_depth_64 = format!("/candidate/definition/spec/body/value/a{}", "/0".repeat(63));
+    for (body_json, expected_path) in [
+        (
+            format!(
+                r#"{{"value":{{"a":{{"d":1,"d":2}},"deep":{nested_130}}},"kind":"literal_json"}}"#
+            ),
+            "/candidate/definition/spec/body/value/a".to_owned(),
+        ),
+        (
+            format!(
+                r#"{{"value":{{"a":{nested_69},"b":{{"{long_key}":{nested_130}}}}},"kind":"literal_json"}}"#
+            ),
+            exp_a_depth_64,
+        ),
+    ] {
+        let raw = format!(
+            r#"{{"candidate":{{"definition":{{"description":"Deep sibling","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}}}"#
+        );
+        let (status, body) = hub
+            .request_bytes(Method::POST, PLAN, &hub.admin_token, raw.into_bytes())
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(body["extensions"]["path"], expected_path);
+    }
 
     // 7. Example binding errors (`http-path-parent`, `argv-nul`) attach safe
     //    static `ProblemDetails.detail`.

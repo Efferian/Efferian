@@ -269,6 +269,48 @@
     "error": "/candidate/definition/input_schema/properties/sku/pattern"
   },
   {
+    "name": "oversized-unicode-property-escapes",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}\\p{L}"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "inline-flag-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"(?i:[a-z]+)"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "named-group-bracket-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"^(?<a[>(?i:x))$" }}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "reverse-suffix-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"[c-y][ab]{16}a[ab]*ZZZZ"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "reverse-anchored-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"c[ab]{14}a[ab]*$"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "reverse-inner-dead-tail-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
     "name": "invalid-schema",
     "schema": {"type":"object","required":42},
     "example": {"sku":"A1"},

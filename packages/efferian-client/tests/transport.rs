@@ -424,6 +424,40 @@ async fn problem_codes_in_diagnostics_are_bounded_and_single_line() -> TestResul
 }
 
 #[tokio::test]
+async fn mismatched_problem_status_falls_back_to_unexpected_http_status() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        read_request(&mut stream).await?;
+        let problem =
+            ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+                .with_detail("spoofed detail");
+        reply(
+            &mut stream,
+            "503 Service Unavailable",
+            "Content-Type: application/problem+json\r\n",
+            &serde_json::to_vec(&problem)?,
+        )
+        .await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+    let client = HubClient::builder(url).build()?;
+    let err = client
+        .health()
+        .await
+        .err()
+        .ok_or("expected mismatch error")?;
+    assert!(matches!(
+        err,
+        ClientError::UnexpectedHttpStatus(status) if status.as_u16() == 503
+    ));
+    assert!(err.problem().is_none());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_json_is_rejected_before_receiving_the_body() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let client = HubClient::builder(format!("http://{}", listener.local_addr()?)).build()?;

@@ -117,13 +117,13 @@ async fn follow(client: &HubClient, after: Option<String>, kinds: &[EventKind]) 
 }
 
 fn event_error(error: &ClientError, confirmed: Option<&str>) -> CliError {
-    let formatted = crate::support::format_client_error(error);
-    if let Some(problem) = error.problem()
+    if error.status().is_some_and(|status| status.as_u16() == 410)
+        && let Some(problem) = error.problem()
         && problem.status == 410
         && problem.code == error_codes::RESYNC_REQUIRED
     {
         return resync_error(
-            &formatted,
+            error,
             problem
                 .extensions
                 .get("oldest_available_seq")
@@ -131,7 +131,7 @@ fn event_error(error: &ClientError, confirmed: Option<&str>) -> CliError {
             problem.extensions.get("latest_seq").and_then(Value::as_i64),
         );
     }
-    cursor_error(&formatted, confirmed)
+    cursor_error(error, confirmed)
 }
 
 fn cursor_error(message: impl Display, confirmed: Option<&str>) -> CliError {

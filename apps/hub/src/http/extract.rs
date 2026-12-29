@@ -122,9 +122,11 @@ where
             Err(error) => return Err(refine_json_rejection::<Self>(&bytes, &error)),
         };
         decoder.end().map_err(|error| json_rejection(&error))?;
-        if let Some(path) =
-            efferian_protocol::find_lossy_json_number_path(&bytes, 128, Some("/secret"))
-        {
+        if let Some(path) = efferian_protocol::find_lossy_json_number_path(
+            &bytes,
+            efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES,
+            Some("/secret"),
+        ) {
             return Err(ApiError::bad_input().with_extension("path", path.into()));
         }
         Ok(value)
@@ -330,14 +332,6 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
         Ok(serde_json::Value::Null)
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(StrictValueSeed)? {
-            items.push(item);
-        }
-        Ok(serde_json::Value::Array(items))
-    }
-
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = serde_json::Map::new();
         let mut saw_secret = false;
@@ -389,24 +383,12 @@ const STRICT_VALUE_PREFIXES: [&str; 4] = [
     "/arguments",
 ];
 
-fn strict_value_suffix(path: &str) -> Option<&str> {
-    STRICT_VALUE_PREFIXES.iter().find_map(|prefix| {
-        if path == *prefix {
-            Some("")
-        } else {
-            path.strip_prefix(prefix)
-                .filter(|rest| rest.starts_with('/'))
-        }
-    })
-}
-
 fn is_strict_value_path(path: &str) -> bool {
-    strict_value_suffix(path).is_some()
-}
-
-fn strict_value_exceeds_depth(path: &str) -> bool {
-    strict_value_suffix(path).is_some_and(|suffix| {
-        !suffix.is_empty() && suffix[1..].split('/').count() > efferian_protocol::MAX_JSON_DEPTH
+    STRICT_VALUE_PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -424,30 +406,32 @@ fn refine_json_rejection<T: DeserializeOwned>(
     bytes: &[u8],
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
-    let primary_path = extract_json_path(primary);
-    let excess_strict_depth =
-        primary.inner().is_syntax() && strict_value_exceeds_depth(&primary_path);
+    let (primary_path, primary_truncated) = extract_json_path(primary);
+    let excess_strict_depth = primary.inner().is_syntax()
+        && primary.path().iter().count() > efferian_protocol::MAX_JSON_DEPTH;
     // Strict JSON payload fields already validate duplicate keys and the exact
     // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
     // non-kind-first tagged enum hit serde_json's recursion limit (128).
     if primary_path == "/secret"
         || primary.inner().is_eof()
         || (!excess_strict_depth
-            && (is_strict_value_path(&primary_path) || primary.inner().is_syntax()))
+            && (primary_truncated
+                || is_strict_value_path(&primary_path)
+                || primary.inner().is_syntax()))
     {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);
     let path = match serde_path_to_error::deserialize::<_, StrictDoc>(&mut strict_decoder) {
         Ok(StrictDoc(value)) => {
-            if strict_decoder.end().is_err() {
+            if strict_decoder.end().is_err() || primary_truncated {
                 primary_path
             } else {
                 match serde_path_to_error::deserialize::<_, T>(efferian_protocol::KindFirstValue(
                     &value,
                 )) {
                     Err(refined) => {
-                        let refined_path = extract_json_path(&refined);
+                        let (refined_path, _) = extract_json_path(&refined);
                         if is_descendant_path(&refined_path, &primary_path) {
                             refined_path
                         } else {
@@ -459,9 +443,9 @@ fn refine_json_rejection<T: DeserializeOwned>(
             }
         }
         Err(strict_error) => {
-            let strict_path = extract_json_path(&strict_error);
-            if (excess_strict_depth && is_descendant_path(&primary_path, &strict_path))
-                || is_descendant_path(&strict_path, &primary_path)
+            let (strict_path, _) = extract_json_path(&strict_error);
+            if excess_strict_depth
+                || (!primary_truncated && is_descendant_path(&strict_path, &primary_path))
             {
                 strict_path
             } else {
@@ -475,13 +459,14 @@ fn refine_json_rejection<T: DeserializeOwned>(
 // Extract the Serde path. Keep only the location and never return the
 // offending value, a validator message or secret key names.
 fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
-    ApiError::bad_input().with_extension("path", extract_json_path(error).into())
+    ApiError::bad_input().with_extension("path", extract_json_path(error).0.into())
 }
 
-fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> String {
+fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
     use serde_path_to_error::Segment;
     let mut current = Some(error);
     let mut path = String::new();
+    let mut truncated = false;
     while let Some(cause) = current {
         if let Some(data) = cause.downcast_ref::<serde_path_to_error::Error<serde_json::Error>>() {
             for part in data.path() {
@@ -490,6 +475,7 @@ fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> String {
                     Segment::Map { key } => {
                         let escaped = key.replace('~', "~0").replace('/', "~1");
                         if escaped.len() > efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES {
+                            truncated = true;
                             break;
                         }
                         escaped
@@ -506,7 +492,7 @@ fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> String {
         }
         current = cause.source();
     }
-    path
+    (path, truncated)
 }
 
 /// Reject a bodyless mutation as soon as the request declares or delivers bytes.

@@ -682,6 +682,7 @@ pub(crate) async fn expect_status(
         )
         .await
         && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
+        && problem.status == status.as_u16()
     {
         return Err(ClientError::Problem {
             status,
