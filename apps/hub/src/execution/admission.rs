@@ -410,78 +410,78 @@ impl Test {
         let revision_kind = revision.kind;
         let schema_digest = revision.schema_digest;
         let expected_digest = (!digest_verified).then(|| self.definition_digest.clone());
-        state
-            .run_cpu(move || {
-                #[derive(Deserialize)]
-                struct SpecOnly {
-                    spec: ToolSpec,
-                }
+        let use_regex_pool = validator.has_patterns();
+        let work = move || {
+            #[derive(Deserialize)]
+            struct SpecOnly {
+                spec: ToolSpec,
+            }
 
-                // Cryptographic match on canonical bytes plus a validated cache
-                // entry prove the immutable revision's source invariants and schema
-                // digest already passed full validation under this Hub's policy.
-                if let Some(expected_digest) = expected_digest
-                    && sha256_hex(raw.as_bytes()) != expected_digest
-                {
-                    return Err(revision_conflict());
-                }
-                let SpecOnly { spec } =
-                    serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
-                if spec.kind() != revision_kind
-                    || spec.account_id() != account_pin.map(|pin| pin.account_id)
-                    || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
-                {
-                    return Err(revision_conflict());
-                }
-                SchemaCache::validate_with(&validator, &arguments)?;
-                let definition = ToolDefinition {
-                    description: None,
-                    input_schema: None,
-                    annotations: None,
-                    spec,
-                };
-                let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
-                let secret = account_pin
-                    .as_ref()
-                    .zip(sealed_account?)
-                    .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
-                    .transpose()?;
-                let account = account_pin
-                    .zip(secret.as_ref())
-                    .map(|(pin, payload)| ManagedAccount {
-                        account_id: pin.account_id,
-                        upstream_id: None,
-                        payload,
-                    });
-                let execution_id = ExecutionId::new();
-                let action = definition
-                    .resolve_managed_validated(
-                        execution_id,
-                        key,
-                        arguments,
-                        account,
-                        maximum,
-                        &policy,
-                    )
-                    .map_err(|error| match error {
-                        ValidationError::InvalidAccount
-                        | ValidationError::MissingSecret
-                        | ValidationError::HeaderCollision => revision_conflict(),
-                        other => invalid_arguments().with_validation_error(other),
-                    })?;
-                let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
-                let frame = ExecuteFrame::new(node, epoch, action)
-                    .map_err(|_| invalid_arguments().with_validation_error(ValidationError::ActionLimit))?;
-                Ok(Prepared {
-                    execution_id,
-                    epoch,
-                    runtime_ms: definition.spec.runtime_ms(),
-                    kind: definition.kind(),
-                    schema_digest,
-                    frame,
-                })
+            // Cryptographic match on canonical bytes plus a validated cache
+            // entry prove the immutable revision's source invariants and schema
+            // digest already passed full validation under this Hub's policy.
+            if let Some(expected_digest) = expected_digest
+                && sha256_hex(raw.as_bytes()) != expected_digest
+            {
+                return Err(revision_conflict());
+            }
+            let SpecOnly { spec } = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+            if spec.kind() != revision_kind
+                || spec.account_id() != account_pin.map(|pin| pin.account_id)
+                || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
+            {
+                return Err(revision_conflict());
+            }
+            SchemaCache::validate_with(&validator, &arguments)?;
+            let definition = ToolDefinition {
+                description: None,
+                input_schema: None,
+                annotations: None,
+                spec,
+            };
+            let arguments = arguments.as_object().ok_or_else(ApiError::internal)?;
+            let secret = account_pin
+                .as_ref()
+                .zip(sealed_account?)
+                .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
+                .transpose()?;
+            let account = account_pin
+                .zip(secret.as_ref())
+                .map(|(pin, payload)| ManagedAccount {
+                    account_id: pin.account_id,
+                    upstream_id: None,
+                    payload,
+                });
+            let execution_id = ExecutionId::new();
+            let action = definition
+                .resolve_managed_validated(execution_id, key, arguments, account, maximum, &policy)
+                .map_err(|error| match error {
+                    ValidationError::InvalidAccount
+                    | ValidationError::MissingSecret
+                    | ValidationError::HeaderCollision => revision_conflict(),
+                    other => invalid_arguments().with_validation_error(other),
+                })?;
+            let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
+            let frame = ExecuteFrame::new(node, epoch, action).map_err(|_| {
+                invalid_arguments().with_validation_error(ValidationError::ActionLimit)
+            })?;
+            Ok(Prepared {
+                execution_id,
+                epoch,
+                runtime_ms: definition.spec.runtime_ms(),
+                kind: definition.kind(),
+                schema_digest,
+                frame,
             })
-            .await?
+        };
+        if use_regex_pool {
+            state
+                .schemas
+                .run_regex_work(&state.cpu_offload, work)
+                .await?
+        } else {
+            state.run_cpu(work).await?
+        }
     }
 
     /// The catalog never rewrites a revision. The writer confirms the exact

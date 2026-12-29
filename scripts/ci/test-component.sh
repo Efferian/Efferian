@@ -21,7 +21,7 @@ echo "Testing $component (default features)"
         function hint(pkg, target, features, name) {
             if (target) print "Rerun: make rerun case=" pkg "/" target "/" features "/" name
         }
-        /^---- [[:alnum:]_:#\200-\377]+ stdout ----$/ { enclosing = $2 }
+        /^---- (openapi_contracts_pass_with_the_feature_enabled|schema_regex_passes_with_the_feature_enabled) stdout ----$/ { enclosing = $2 }
         /^error: test failed, to rerun pass / {
             sub(/`$/, "")
             target = ""

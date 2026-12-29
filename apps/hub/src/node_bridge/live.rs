@@ -13,7 +13,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
 use efferian_protocol::{
     BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecutionId, HubMode, MAX_BRIDGE_FRAME_BYTES,
-    NodeId, ReceiptAckPayload, encode_bridge_frame,
+    NodeId, ReceiptAckPayload, ZeroizingBytes, encode_bridge_frame,
 };
 use futures_util::future::{AbortHandle, BoxFuture};
 use http::StatusCode;
@@ -21,7 +21,6 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::Instant,
 };
-use zeroize::Zeroizing;
 
 use super::{
     BridgeCloseReason, ExecuteFrame, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode,
@@ -85,7 +84,7 @@ struct SessionIo {
 }
 
 struct Outgoing {
-    frame: Zeroizing<Vec<u8>>,
+    frame: ZeroizingBytes,
     _bytes: Option<OwnedSemaphorePermit>,
     _slot: Option<OwnedSemaphorePermit>,
     _receipt: Option<ReceiptInFlight>,
@@ -112,14 +111,14 @@ struct ReceiptInFlight(Arc<Shared>);
 
 impl ReceiptInFlight {
     fn new(shared: &Arc<Shared>) -> Self {
-        shared.receipt_count.fetch_add(1, Ordering::Relaxed);
+        shared.receipt_count.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(shared))
     }
 }
 
 impl Drop for ReceiptInFlight {
     fn drop(&mut self) {
-        self.0.receipt_count.fetch_sub(1, Ordering::Relaxed);
+        self.0.receipt_count.fetch_sub(1, Ordering::SeqCst);
         self.0.activity.notify_one();
     }
 }
@@ -378,7 +377,7 @@ impl SessionIo {
         })
     }
 
-    fn enqueue_execute(&self, frame: Zeroizing<Vec<u8>>) -> Result<(), NodeSendError> {
+    fn enqueue_execute(&self, frame: ZeroizingBytes) -> Result<(), NodeSendError> {
         let slot = Arc::clone(&self.data_slots)
             .try_acquire_owned()
             .map_err(|_| NodeSendError::Full)?;
@@ -502,7 +501,7 @@ impl NodeDispatcher for LiveNodeBridge {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1200),
                     self.shared
-                        .wait_until(|| self.shared.receipt_count.load(Ordering::Relaxed) == 0),
+                        .wait_until(|| self.shared.receipt_count.load(Ordering::SeqCst) == 0),
                 )
                 .await;
             }

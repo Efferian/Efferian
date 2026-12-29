@@ -5,7 +5,7 @@ mod introspection;
 
 use axum::{Json, extract::State};
 use efferian_authz::{PrincipalAccess, authorize_principal_manage};
-use efferian_protocol::{ActorId, PrincipalId, ProblemDetails, validate_resource_name};
+use efferian_protocol::{ActorId, PrincipalId, ProblemDetails};
 use http::StatusCode;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -68,7 +68,7 @@ async fn list(
     get,
     path = "/v1/principals/{principal_ref}",
     tag = "Principals",
-    params(("principal_ref" = String, Path, description = "Principal name")),
+    params(("principal_ref" = String, Path, pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description = "Principal name")),
     responses(
         (status = 200, description = "Principal metadata", body = Principal),
         (status = 404, description = "Principal does not exist", body = ProblemDetails, content_type = "application/problem+json")
@@ -78,9 +78,8 @@ async fn list(
 async fn get(
     State(state): State<AppState>,
     ApiCaller(caller): ApiCaller,
-    ApiPath(name): ApiPath<String>,
+    ApiResourceName(name): ApiResourceName,
 ) -> ApiResult<Json<Principal>> {
-    validate_resource_name(&name).map_err(|_| ApiError::bad_input())?;
     let clock = state.clock;
     let principal = state
         .storage
@@ -99,7 +98,7 @@ async fn get(
     put,
     path = "/v1/principals/{principal_ref}",
     tag = "Principals",
-    params(("principal_ref" = String, Path, description = "Principal name")),
+    params(("principal_ref" = String, Path, pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description = "Principal name")),
     request_body = PrincipalPut,
     responses(
         (status = 200, description = "Principal updated or unchanged", body = PrincipalPutResponse),

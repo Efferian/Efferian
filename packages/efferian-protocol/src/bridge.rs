@@ -2,12 +2,11 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
-use zeroize::Zeroizing;
 
 use crate::{
     BodyTruncationReason, ExecutionId, ExecutionSummary, HistoryId, HubId, MAX_OUTPUT_BYTES,
     NodeId, OutputLossReason, PlatformOs, RequestKey, ResolvedAction, SecretString,
-    TerminalExecutionState, ValidationError,
+    TerminalExecutionState, ValidationError, ZeroizingBytes,
     result::{DecodedOutput, check_output_lengths, decode_output, validate_terminal_summary},
     wire::{BoundedJsonError, deserialize_object, encode_json, strict_struct},
 };
@@ -380,7 +379,7 @@ fn encode_message<T: Serialize>(
     epoch: u64,
     kind: BridgeKind,
     payload: &T,
-) -> Result<Zeroizing<Vec<u8>>, BridgeCodecError> {
+) -> Result<ZeroizingBytes, BridgeCodecError> {
     let frame = WireFrame {
         v: BRIDGE_PROTOCOL_VERSION,
         epoch,
@@ -393,9 +392,7 @@ fn encode_message<T: Serialize>(
     })
 }
 
-pub fn encode_bridge_frame(
-    envelope: &BridgeEnvelope,
-) -> Result<Zeroizing<Vec<u8>>, BridgeCodecError> {
+pub fn encode_bridge_frame(envelope: &BridgeEnvelope) -> Result<ZeroizingBytes, BridgeCodecError> {
     envelope.validate_wire()?;
     let epoch = envelope.epoch;
     let kind = envelope.kind();
@@ -418,7 +415,7 @@ pub fn encode_execute_res_frame(
     metadata: &ExecuteResPayload,
     stdout: Option<&[u8]>,
     stderr: Option<&[u8]>,
-) -> Result<Zeroizing<Vec<u8>>, BridgeCodecError> {
+) -> Result<ZeroizingBytes, BridgeCodecError> {
     struct Base64Bytes<'a>(&'a [u8]);
 
     impl Serialize for Base64Bytes<'_> {

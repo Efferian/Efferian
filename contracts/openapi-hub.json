@@ -81,7 +81,7 @@
             }
           },
           "400": {
-            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "description": "invalid_input with a JSON pointer in extensions.path when applicable. invalid_input for malformed headers, missing required identity pins or invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1706,7 +1706,7 @@
             }
           },
           "400": {
-            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "description": "invalid_input with a JSON pointer in extensions.path when applicable. invalid_input for malformed headers, missing required identity pins or invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3936,7 +3936,8 @@
             "description": "Principal name",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
             }
           },
           {
@@ -4108,7 +4109,8 @@
             "description": "Principal name",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
             }
           },
           {

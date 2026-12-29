@@ -18,7 +18,7 @@ use crate::{
 };
 
 const HIR_NEST_LIMIT: u32 = 250;
-const MAX_AMBIGUOUS_INNER_PREFIX_CHECKS: usize = 8;
+const MAX_AMBIGUOUS_INNER_PREFIX_CHECKS: usize = 4;
 
 /// Reject any regex pattern that cannot be proven to stay inside `regex`'s
 /// 64 KiB lazy DFA cache without clearing or falling back to `PikeVM` across
@@ -368,7 +368,7 @@ mod tests {
         }
 
         // Long nullable tails and literal-bearing chains must stay fast (no
-        // quadratic O(N^2) prefix-DFA loop), while chains of > 8 ambiguous
+        // quadratic O(N^2) prefix-DFA loop), while chains of > 4 ambiguous
         // multi-literal Teddy candidates fail closed.
         let nullable_tail = format!("(?:cd|ef|gh|ij)?[01]{{5}}1[01]*{}", "a*".repeat(80));
         assert!(verify_deterministic_pattern(&nullable_tail).is_ok());

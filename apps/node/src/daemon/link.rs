@@ -4,7 +4,7 @@ use bytes::Bytes;
 use efferian_protocol::{
     BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
     BRIDGE_CLOSE_NODE_REVOKED, BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver,
-    decode_bridge_frame, encode_bridge_frame,
+    ZeroizingBytes, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -20,7 +20,6 @@ use tokio_tungstenite::tungstenite::{
     error::ProtocolError,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
-use zeroize::Zeroizing;
 
 use crate::{
     Error,
@@ -180,7 +179,7 @@ pub(super) struct Link {
 }
 
 struct Outgoing {
-    frame: Zeroizing<Vec<u8>>,
+    frame: ZeroizingBytes,
     // Keep at most one encoded output buffer in the queue or writer. Once
     // flushed, ACK credit remains occupied but the next result can be encoded.
     _slot: Option<OwnedSemaphorePermit>,

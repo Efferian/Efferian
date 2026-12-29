@@ -264,7 +264,8 @@ fn maximum_raw_streams_fit_the_work_batch_and_escaped_api_response() -> TestResu
     let receipt = frame(&metadata, Some(&bytes), Some(&bytes))?;
     let body = prepare_result_sync(receipt, Some(output))?.ok_or("missing output")?;
     assert_eq!(body.len(), MAX_OUTPUT_BYTES as usize + 11);
-    let vault = Arc::new(VaultKeys::derive(Zeroizing::new([2; 32]))?.bind_hub(HubId::new()));
+    let vault =
+        Arc::new(VaultKeys::derive(zeroize::Zeroizing::new([2; 32]))?.bind_hub(HubId::new()));
     let aad = ExecutionAad {
         execution_id: metadata.execution_id,
         caller_principal_id: metadata.request_key.caller_principal_id,
@@ -293,7 +294,8 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     use crate::vault::VaultKeys;
     use efferian_protocol::HubId;
 
-    let vault = Arc::new(VaultKeys::derive(Zeroizing::new([3; 32]))?.bind_hub(HubId::new()));
+    let vault =
+        Arc::new(VaultKeys::derive(zeroize::Zeroizing::new([3; 32]))?.bind_hub(HubId::new()));
     let cpu_offload = Arc::new(Semaphore::new(1));
     let held = Arc::clone(&cpu_offload).acquire_owned().await?;
 
@@ -564,12 +566,15 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         Err(InvalidPayload)
     ));
 
-    // 2. Text streams with control-char JSON escapes and invalid UTF-8 bytes
-    //    must serialize byte-for-byte identically to `StoredResult` with exact
-    //    single-allocation capacity (zero `Vec` reallocation).
-    let raw_out = b"line1\n\t\"quote\"\\\x00\x08\x0c\x1f\xff\xfeok";
-    let raw_err = b"err\r\n\x01\x80!";
-    let text_blob = encode(Format::Text, false, raw_out, raw_err);
+    // 2. Text streams with every control-char escape (`0x00..=0x1f`, `"`, `\`)
+    //    and invalid UTF-8 bytes must match `serde_json::to_vec` byte-for-byte
+    //    on the streamed `"payload"` object with exact single-allocation capacity
+    //    (zero `Vec` reallocation).
+    let mut raw_out = Vec::new();
+    raw_out.extend(0x00u8..=0x1fu8);
+    raw_out.extend_from_slice(b"line1\"quote\"\\\x7f\xff\xfeok");
+    let raw_err = b"err\r\n\x01\x1f\x80!";
+    let text_blob = encode(Format::Text, false, &raw_out, raw_err);
     let detail = base_detail();
     let wire =
         serialize_detail_with_payload(&detail, &text_blob, text_spec, ExecutionState::Succeeded)?;
@@ -578,23 +583,29 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         wire.len(),
         "text buffer must not reallocate"
     );
-    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
-    assert_eq!(
-        parsed.payload,
-        Some(StoredResult::TextStreams {
-            stdout: String::from_utf8_lossy(raw_out).into_owned(),
-            stderr: String::from_utf8_lossy(raw_err).into_owned(),
-        })
+    let expected_text_payload = StoredResult::TextStreams {
+        stdout: String::from_utf8_lossy(&raw_out).into_owned(),
+        stderr: String::from_utf8_lossy(raw_err).into_owned(),
+    };
+    let expected_suffix = format!(
+        ",\"payload\":{}}}",
+        serde_json::to_string(&expected_text_payload)?
     );
+    assert!(
+        wire.ends_with(expected_suffix.as_bytes()),
+        "streamed text payload must match serde_json byte-for-byte"
+    );
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(parsed.payload, Some(expected_text_payload));
 
-    // 3. HTTP body with escaping and invalid UTF-8 bytes.
+    // 3. HTTP body with escaping and invalid UTF-8 bytes matches byte-for-byte.
     let http_spec = OutputSpec {
         format: Format::Http,
         budget: OutputBudget::for_tool(ToolKind::Http, None, 16_384),
         runtime_ms: 1_000,
         max_output_bytes: 16_384,
     };
-    let http_blob = encode(Format::Http, false, raw_out, b"");
+    let http_blob = encode(Format::Http, false, &raw_out, b"");
     let wire =
         serialize_detail_with_payload(&detail, &http_blob, http_spec, ExecutionState::Succeeded)?;
     assert_eq!(
@@ -602,22 +613,30 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         wire.len(),
         "http buffer must not reallocate"
     );
-    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
-    assert_eq!(
-        parsed.payload,
-        Some(StoredResult::Http {
-            body: String::from_utf8_lossy(raw_out).into_owned(),
-        })
+    let expected_http_payload = StoredResult::Http {
+        body: String::from_utf8_lossy(&raw_out).into_owned(),
+    };
+    let expected_suffix = format!(
+        ",\"payload\":{}}}",
+        serde_json::to_string(&expected_http_payload)?
     );
+    assert!(
+        wire.ends_with(expected_suffix.as_bytes()),
+        "streamed http payload must match serde_json byte-for-byte"
+    );
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(parsed.payload, Some(expected_http_payload));
 
-    // 4. Successful `IoMode::Json` splices exact value (including explicit null
-    //    and nested objects) and streams lossy stderr with exact capacity.
+    // 4. Successful `IoMode::Json` splices raw trimmed JSON verbatim (including
+    //    explicit null, `-0.0`, and `\u2028`) and streams lossy stderr identically
+    //    to `serde_json` with exact capacity.
     let json_spec = command(IoMode::Json, 16_384);
-    for (raw_json, expected_val) in [
-        (&b"  null \n"[..], Value::Null),
+    for (raw_json, expected_raw, expected_val) in [
+        (&b"  null \n"[..], "null", Value::Null),
         (
-            b"{\"a\":-0.0,\"b\":[true,\"\\u2028\"]}",
-            json!({"a": 0, "b": [true, "\u{2028}"]}),
+            b"{\"a\":-0.0,\"b\":[true,\"\\u2028\",\"\\uD83D\\uDE00\"]}",
+            "{\"a\":-0.0,\"b\":[true,\"\\u2028\",\"\\uD83D\\uDE00\"]}",
+            json!({"a": 0, "b": [true, "\u{2028}", "😀"]}),
         ),
     ] {
         let blob = encode(Format::Json, true, raw_json, raw_err);
@@ -627,6 +646,14 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
             wire.capacity(),
             wire.len(),
             "json buffer must not reallocate"
+        );
+        let expected_stderr = serde_json::to_string(&String::from_utf8_lossy(raw_err))?;
+        let expected_suffix = format!(
+            ",\"payload\":{{\"kind\":\"json_value_and_stderr\",\"value\":{expected_raw},\"stderr\":{expected_stderr}}}}}"
+        );
+        assert!(
+            wire.ends_with(expected_suffix.as_bytes()),
+            "raw validated JSON and lossy stderr must match byte-for-byte"
         );
         let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
         assert_eq!(
@@ -638,7 +665,41 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         );
     }
 
-    // 5. Failed `IoMode::Json` omits `"value"` on the wire and keeps exact capacity.
+    // 4b. Zero-alloc JSON validator enforces RFC 8259 grammar and depth 64/65.
+    let depth_64 = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_DEPTH),
+        "]".repeat(MAX_JSON_DEPTH)
+    );
+    let depth_65 = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_DEPTH + 1),
+        "]".repeat(MAX_JSON_DEPTH + 1)
+    );
+    assert!(validate_single_json_value_no_alloc(depth_64.as_bytes()).is_ok());
+    assert!(validate_single_json_value_no_alloc(depth_65.as_bytes()).is_err());
+    for bad in [
+        &b""[..],
+        b"{}{}",
+        b"[1,]",
+        b"01",
+        b"\"unterminated",
+        b"\"\\uD800\"",
+        b"\"\\uDC00\"",
+        b"\"\\uD800\\u0041\"",
+        b"\"\x01\"",
+        b"{\"a\":1,}",
+        b"1.",
+        b"1e+",
+    ] {
+        assert!(
+            validate_single_json_value_no_alloc(bad).is_err(),
+            "invalid JSON should be rejected: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // 5. Failed `IoMode::Json` omits `"value"` on the wire and matches byte-for-byte.
     let failed_blob = encode(Format::Json, false, b"", raw_err);
     let mut failed_detail = base_detail();
     failed_detail.state = ExecutionState::Failed;
@@ -653,15 +714,19 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         wire.len(),
         "failed json buffer must not reallocate"
     );
-    let raw_value: Value = serde_json::from_slice(&wire)?;
-    assert!(raw_value["payload"].get("value").is_none());
-    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
-    assert_eq!(
-        parsed.payload,
-        Some(StoredResult::JsonValueAndStderr {
-            value: None,
-            stderr: String::from_utf8_lossy(raw_err).into_owned(),
-        })
+    let expected_failed_payload = StoredResult::JsonValueAndStderr {
+        value: None,
+        stderr: String::from_utf8_lossy(raw_err).into_owned(),
+    };
+    let expected_suffix = format!(
+        ",\"payload\":{}}}",
+        serde_json::to_string(&expected_failed_payload)?
     );
+    assert!(
+        wire.ends_with(expected_suffix.as_bytes()),
+        "failed json payload must match serde_json byte-for-byte"
+    );
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(parsed.payload, Some(expected_failed_payload));
     Ok(())
 }

@@ -1271,5 +1271,124 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             "{err}"
         );
     }
+
+    // Explicit `state: unknown` from Hub must warn operators about possible
+    // external effects and preserve both execution ID and request ID.
+    let unknown_exec = ExecutionId::new();
+    let mut unknown_body = base_detail("unknown", hub_id, history_id, 1000);
+    unknown_body["execution_id"] = json!(unknown_exec);
+    unknown_body["effect_may_have_occurred"] = json!(true);
+    unknown_body["summary"]["effect_may_have_occurred"] = json!(true);
+    let (output, requests) = f.run(
+        &[
+            "test",
+            "-f",
+            &ready_file,
+            "--tool",
+            "first",
+            "--node",
+            &node_str,
+        ],
+        move |request| {
+            let mut reply_body = unknown_body.clone();
+            let req: Value = serde_json::from_slice(&request.body)?;
+            reply_body["request_id"] = req["request_id"].clone();
+            Reply::json("200 OK", &reply_body)
+        },
+    )?;
+    assert!(!output.status.success());
+    let post_req = requests
+        .iter()
+        .find(|r| r.method == "POST")
+        .ok_or("missing POST test request")?;
+    let sent: Value = serde_json::from_slice(&post_req.body)?;
+    let req_id = sent["request_id"].as_str().ok_or("missing request_id")?;
+    let err = stderr(&output);
+    assert!(err.contains(&unknown_exec.to_string()), "{err}");
+    assert!(err.contains(req_id), "{err}");
+    assert!(err.contains("unknown outcome"), "{err}");
+    assert!(err.contains("Do not retry automatically."), "{err}");
+
+    // Contradictory `state: succeeded` responses with non-zero exit_code or
+    // error_code must be rejected by the SDK (`ResponseMismatch`) and exit non-zero.
+    for (patch_key, patch_val) in [
+        ("exit_code", json!(9)),
+        ("error_code", json!("invalid_output")),
+    ] {
+        let mut bad_body = base_detail("succeeded", hub_id, history_id, 1000);
+        bad_body["effect_may_have_occurred"] = json!(true);
+        bad_body["summary"]["effect_may_have_occurred"] = json!(true);
+        bad_body["summary"][patch_key] = patch_val.clone();
+        if patch_key == "error_code" {
+            bad_body["error_code"] = patch_val;
+        }
+        let (output, _) = f.run(
+            &[
+                "test",
+                "-f",
+                &ready_file,
+                "--tool",
+                "first",
+                "--node",
+                &node_str,
+            ],
+            move |request| {
+                let mut reply_body = bad_body.clone();
+                let req: Value = serde_json::from_slice(&request.body)?;
+                reply_body["request_id"] = req["request_id"].clone();
+                Reply::json("200 OK", &reply_body)
+            },
+        )?;
+        assert!(
+            !output.status.success(),
+            "contradictory succeeded response ({patch_key}) must not succeed"
+        );
+        let err = stderr(&output);
+        assert!(err.contains("Do not retry automatically."), "{err}");
+    }
+
+    // Account rotation responses with mismatched outcome/secret_version must be
+    // rejected by the SDK (`ResponseMismatch`).
+    let acct_id = AccountId::new();
+    let acct_id_str = acct_id.to_string();
+    let rot_secret = json!({"kind": "secret_kv", "entries": {"token": "x"}});
+    f.write("rot.json", &rot_secret)?;
+    let rot_source = format!("file:{}", f.path("rot.json"));
+    for (outcome, returned_version) in [("updated", 6u64), ("unchanged", 9u64), ("created", 1u64)] {
+        let body = json!({
+            "outcome": outcome,
+            "account": {
+                "slug": "rot",
+                "account_id": acct_id,
+                "kind": "secret_kv",
+                "secret_version": returned_version,
+                "available": true
+            }
+        });
+        let status = if outcome == "created" {
+            "201 Created"
+        } else {
+            "200 OK"
+        };
+        let (output, _) = f.run(
+            &[
+                "account",
+                "put",
+                "rot",
+                "--shared",
+                "--account-id",
+                &acct_id_str,
+                "--secret-version",
+                "7",
+                "--secret-from",
+                &rot_source,
+            ],
+            move |_| Reply::json(status, &body),
+        )?;
+        assert!(
+            !output.status.success(),
+            "mismatched account rotation ({outcome}/{returned_version}) must fail"
+        );
+    }
     Ok(())
 }

@@ -229,6 +229,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ValidatedExecutionQuery {
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"), ("visibility" = inline(SharedVisibility), Query)),
     responses(
         (status = 200, description = "Shared account metadata", body = SharedAccount),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "Shared account not found", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -359,6 +360,7 @@ async fn test_tool(
     params(("id" = ExecutionId, Path), ("wait_ms" = Option<u32>, Query, minimum = 0, maximum = 25_000), ("sensitive" = Option<bool>, Query)),
     responses(
         (status = 200, description = "Current state of this test", body = ExecutionDetail),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "Test execution not found", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))

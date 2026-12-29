@@ -664,7 +664,7 @@ async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready(
             }),
         },
     );
-    let frame = || Zeroizing::new(vec![0; 4096]);
+    let frame = || efferian_protocol::ZeroizingBytes::zeroed(4096);
     io.enqueue_execute(frame()).unwrap();
     assert_eq!(io.enqueue_execute(frame()), Err(NodeSendError::Full));
     assert_eq!(io.data_budget.available_permits(), 4);
@@ -1236,6 +1236,10 @@ async fn aborted_registration_records_disconnect_after_commit() -> TestResult {
     // `s3`, BEFORE `DbActor` sends `command.reply` to wake `register()`.
     // Exercises `HandshakeGuard::abort()` returning `Some(epoch)` directly.
     {
+        fixture
+            .hub
+            .clock
+            .set(crate::storage::StorageClock::wall_now_ms(&*fixture.hub.clock) + 1);
         let (mut s3, e3) = fixture.ready_socket(node, &token).await?;
         assert_eq!(e3, 3);
         let (release, writer) = pause_writer(storage).await?;

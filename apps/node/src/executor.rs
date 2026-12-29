@@ -10,10 +10,9 @@ use efferian_platform::{FileLock, MonotonicClock, PrivateFs};
 use efferian_protocol::{
     BridgeCodecError, ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputBudget,
     OutputLossReason, RequestKey, ResolvedAction, TerminalExecutionState, ValidationError,
-    encode_execute_res_frame, error_codes,
+    ZeroizingBytes, encode_execute_res_frame, error_codes,
 };
 use tokio::sync::{oneshot, watch};
-use zeroize::Zeroizing;
 
 use crate::{Error, config::Settings, now_ms};
 
@@ -62,8 +61,8 @@ enum Operation {
 
 pub(crate) struct Completed {
     pub metadata: ExecuteResPayload,
-    stdout: Option<Zeroizing<Box<[u8]>>>,
-    stderr: Option<Zeroizing<Box<[u8]>>>,
+    stdout: Option<ZeroizingBytes>,
+    stderr: Option<ZeroizingBytes>,
 }
 
 impl Executor {
@@ -242,7 +241,7 @@ impl Completed {
         self.metadata.loss_reason = Some(OutputLossReason::RamCap);
     }
 
-    pub fn encode_frame(&self, epoch: u64) -> Result<Zeroizing<Vec<u8>>, BridgeCodecError> {
+    pub fn encode_frame(&self, epoch: u64) -> Result<ZeroizingBytes, BridgeCodecError> {
         encode_execute_res_frame(
             epoch,
             &self.metadata,
@@ -260,12 +259,20 @@ impl Completed {
     }
 }
 
-fn compact(mut bytes: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Box<[u8]>>> {
-    (!bytes.is_empty()).then(|| Zeroizing::new(std::mem::take(&mut *bytes).into_boxed_slice()))
+fn compact(bytes: ZeroizingBytes) -> Option<ZeroizingBytes> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.capacity() == bytes.len() {
+        return Some(bytes);
+    }
+    let mut exact = ZeroizingBytes::with_capacity(bytes.len());
+    exact.extend_from_slice(&bytes);
+    Some(exact)
 }
 
 struct Capture {
-    bytes: Zeroizing<Vec<u8>>,
+    bytes: ZeroizingBytes,
     limit: usize,
     overflow: bool,
     eof: bool,
@@ -274,7 +281,7 @@ struct Capture {
 impl Capture {
     fn new(limit: u32) -> Self {
         Self {
-            bytes: Zeroizing::new(Vec::new()),
+            bytes: ZeroizingBytes::new(),
             limit: limit as usize,
             overflow: false,
             eof: false,
@@ -324,7 +331,7 @@ impl Completed {
         let mut result = Self::timed_out(ExecutionIdentity { id, key });
         result.metadata.exit_code = Some(42);
         if len > 0 {
-            result.stdout = Some(Zeroizing::new(vec![b'x'; len].into_boxed_slice()));
+            result.stdout = Some(ZeroizingBytes::from(vec![b'x'; len]));
         }
         result
     }

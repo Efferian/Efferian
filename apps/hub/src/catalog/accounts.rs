@@ -1,10 +1,168 @@
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use efferian_protocol::{
     AccountExpected, AccountId, AccountPin, AccountPutRequest, AccountPutResponse,
-    AccountSecretPayload, Outcome, SharedAccount, encode_api_body,
+    AccountSecretPayload, HttpAuthSecret, MAX_API_BODY_BYTES, MAX_SECRET_KV_ENTRIES, Outcome,
+    SecretString, SharedAccount, ZeroizingBytes,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+
+const ACCOUNT_SECRET_FORMAT: u8 = 2;
+const TAG_HTTP_BEARER: u8 = b'B';
+const TAG_HTTP_HEADER: u8 = b'H';
+const TAG_HTTP_BASIC: u8 = b'U';
+const TAG_SSH_KEY: u8 = b'S';
+const TAG_SECRET_KV: u8 = b'K';
+
+fn write_len_str(out: &mut ZeroizingBytes, text: &str) {
+    out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn read_len_str<'a>(input: &mut &'a [u8]) -> Result<&'a str, ApiError> {
+    let (len_bytes, rest) = input.split_at_checked(4).ok_or_else(ApiError::internal)?;
+    let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+    let (raw, rest) = rest.split_at_checked(len).ok_or_else(ApiError::internal)?;
+    *input = rest;
+    std::str::from_utf8(raw).map_err(|_| ApiError::internal())
+}
+
+/// Encode an account secret directly into one exact-sized bulk-zeroizing binary
+/// buffer so Vault sealing and decryption never pass plaintext PEM keys or
+/// escaped secrets through `serde_json`'s unzeroized scratch buffer.
+fn encode_account_secret(secret: &AccountSecretPayload) -> ApiResult<ZeroizingBytes> {
+    let add_str = |acc: usize, text: &str| -> ApiResult<usize> {
+        u32::try_from(text.len()).map_err(|_| ApiError::too_large())?;
+        acc.checked_add(4)
+            .and_then(|n| n.checked_add(text.len()))
+            .filter(|&n| n <= MAX_API_BODY_BYTES)
+            .ok_or_else(ApiError::too_large)
+    };
+    let exact_len = match secret {
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Bearer { token },
+        } => add_str(2, token.expose_secret())?,
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Header { name, value },
+        } => {
+            let n = add_str(2, name)?;
+            add_str(n, value.expose_secret())?
+        }
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Basic { username, password },
+        } => {
+            let n = add_str(2, username)?;
+            add_str(n, password.expose_secret())?
+        }
+        AccountSecretPayload::SshKey { private_key_pem } => {
+            add_str(2, private_key_pem.expose_secret())?
+        }
+        AccountSecretPayload::SecretKv { entries } => {
+            let mut n = 2usize.checked_add(4).ok_or_else(ApiError::too_large)?;
+            for (k, v) in entries {
+                n = add_str(n, k)?;
+                n = add_str(n, v.expose_secret())?;
+            }
+            n
+        }
+    };
+    let mut out = ZeroizingBytes::with_capacity(exact_len);
+    out.push(ACCOUNT_SECRET_FORMAT);
+    match secret {
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Bearer { token },
+        } => {
+            out.push(TAG_HTTP_BEARER);
+            write_len_str(&mut out, token.expose_secret());
+        }
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Header { name, value },
+        } => {
+            out.push(TAG_HTTP_HEADER);
+            write_len_str(&mut out, name);
+            write_len_str(&mut out, value.expose_secret());
+        }
+        AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Basic { username, password },
+        } => {
+            out.push(TAG_HTTP_BASIC);
+            write_len_str(&mut out, username);
+            write_len_str(&mut out, password.expose_secret());
+        }
+        AccountSecretPayload::SshKey { private_key_pem } => {
+            out.push(TAG_SSH_KEY);
+            write_len_str(&mut out, private_key_pem.expose_secret());
+        }
+        AccountSecretPayload::SecretKv { entries } => {
+            out.push(TAG_SECRET_KV);
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (k, v) in entries {
+                write_len_str(&mut out, k);
+                write_len_str(&mut out, v.expose_secret());
+            }
+        }
+    }
+    if out.len() != exact_len {
+        return Err(ApiError::internal());
+    }
+    Ok(out)
+}
+
+fn decode_account_secret(bytes: &[u8]) -> ApiResult<AccountSecretPayload> {
+    let (header, mut input) = bytes.split_at_checked(2).ok_or_else(ApiError::internal)?;
+    if header[0] != ACCOUNT_SECRET_FORMAT {
+        return Err(ApiError::internal());
+    }
+    let payload = match header[1] {
+        TAG_HTTP_BEARER => AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Bearer {
+                token: SecretString::new(read_len_str(&mut input)?),
+            },
+        },
+        TAG_HTTP_HEADER => AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Header {
+                name: read_len_str(&mut input)?.to_owned(),
+                value: SecretString::new(read_len_str(&mut input)?),
+            },
+        },
+        TAG_HTTP_BASIC => AccountSecretPayload::HttpAuth {
+            auth: HttpAuthSecret::Basic {
+                username: read_len_str(&mut input)?.to_owned(),
+                password: SecretString::new(read_len_str(&mut input)?),
+            },
+        },
+        TAG_SSH_KEY => AccountSecretPayload::SshKey {
+            private_key_pem: SecretString::new(read_len_str(&mut input)?),
+        },
+        TAG_SECRET_KV => {
+            let (count_bytes, rest) = input.split_at_checked(4).ok_or_else(ApiError::internal)?;
+            let count = u32::from_be_bytes([
+                count_bytes[0],
+                count_bytes[1],
+                count_bytes[2],
+                count_bytes[3],
+            ]) as usize;
+            if count == 0 || count > MAX_SECRET_KV_ENTRIES {
+                return Err(ApiError::internal());
+            }
+            input = rest;
+            let mut entries = BTreeMap::new();
+            for _ in 0..count {
+                let key = read_len_str(&mut input)?.to_owned();
+                let value = SecretString::new(read_len_str(&mut input)?);
+                if entries.insert(key, value).is_some() {
+                    return Err(ApiError::internal());
+                }
+            }
+            AccountSecretPayload::SecretKv { entries }
+        }
+        _ => return Err(ApiError::internal()),
+    };
+    if !input.is_empty() {
+        return Err(ApiError::internal());
+    }
+    Ok(payload)
+}
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
@@ -88,8 +246,7 @@ pub(crate) fn decrypt_account(
     sealed: &[u8],
 ) -> ApiResult<AccountSecretPayload> {
     let plaintext = vault.open_account(&aad(pin), sealed)?;
-    let payload: AccountSecretPayload =
-        serde_json::from_slice(&plaintext).map_err(|_| ApiError::internal())?;
+    let payload = decode_account_secret(&plaintext)?;
     if payload.kind() != pin.kind || payload.validate().is_err() {
         return Err(ApiError::internal());
     }
@@ -172,7 +329,7 @@ impl PreparedAccount {
         let sealed = if outcome == Outcome::Unchanged {
             None
         } else {
-            let bytes = encode_api_body(&secret).map_err(|_| ApiError::too_large())?;
+            let bytes = encode_account_secret(&secret)?;
             Some(vault.seal_account(&aad(&account.pin()), &bytes)?)
         };
         Ok(Self {

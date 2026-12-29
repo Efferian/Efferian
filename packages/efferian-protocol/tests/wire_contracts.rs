@@ -1241,7 +1241,7 @@ fn raw_receipt_encoder_matches_wire_and_enforces_both_limits() -> Result {
             ValidationError::InvalidReceipt
         ))
     );
-    let mut padded = encode_execute_res_frame(7, &metadata, None, None)?;
+    let mut padded = encode_execute_res_frame(7, &metadata, None, None)?.to_vec();
     padded.resize(MAX_BRIDGE_FRAME_BYTES, b' ');
     assert!(decode_bridge_frame(&padded, BridgeReceiver::Hub).is_ok());
     padded.push(b' ');

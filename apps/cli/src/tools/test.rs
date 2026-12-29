@@ -100,6 +100,12 @@ impl TestArgs {
                 "test still active. Read it with 'efferian execution get {id} --sensitive'"
             )));
         }
+        if detail.state == ExecutionState::Unknown {
+            return Err(CliError::message(format!(
+                "test {id} (request {}) ended with an unknown outcome. External effects may have occurred. Do not retry automatically.",
+                request.request_id
+            )));
+        }
         if detail.state != ExecutionState::Succeeded {
             return Err(CliError::message(format!("test {id} did not succeed")));
         }

@@ -61,11 +61,16 @@ impl Revocation {
     /// Scan only on the read pool. Disabled tools still own their targets.
     pub(super) fn check_revisions(&self, conn: &Connection) -> ApiResult<()> {
         let mut revisions = conn.prepare_cached(
-            "SELECT upstream_id IS NOT NULL,
-                    json_valid(definition_json),
-                    CASE WHEN json_valid(definition_json) THEN definition_json ->> '$.spec.kind' END,
-                    CASE WHEN json_valid(definition_json) THEN definition_json -> '$.spec.target_selector' END
-             FROM tool_revisions",
+            "SELECT is_upstream,
+                    valid_json,
+                    CASE WHEN valid_json THEN definition_json -> '$.spec.kind' END,
+                    CASE WHEN valid_json THEN definition_json -> '$.spec.target_selector' END
+             FROM (
+                 SELECT upstream_id IS NOT NULL AS is_upstream,
+                        json_valid(definition_json) AS valid_json,
+                        definition_json
+                 FROM tool_revisions
+             )",
         )?;
         let mut rows = revisions.query([])?;
         while let Some(row) = rows.next()? {
@@ -74,9 +79,12 @@ impl Revocation {
             if !valid_json {
                 return Err(in_use());
             }
-            let kind: Option<String> = row.get(2)?;
+            let kind_json: Option<String> = row.get(2)?;
             let selector_json: Option<String> = row.get(3)?;
-            if is_upstream && kind.as_deref() == Some("upstream_ref") && selector_json.is_none() {
+            if is_upstream
+                && kind_json.as_deref() == Some("\"upstream_ref\"")
+                && selector_json.is_none()
+            {
                 continue;
             }
             let Some(raw_selector) = selector_json else {

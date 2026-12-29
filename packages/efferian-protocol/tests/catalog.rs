@@ -2306,17 +2306,18 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         not4_summary.cache_bytes(16),
         flat_summary.cache_bytes(16)
     );
-    let expected_pat_delta =
-        3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 2 * (16 + 1);
+    let per_thread_cache = efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 3
+        + efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 2;
+    let expected_pat_delta = 3 * per_thread_cache * 4;
     assert!(
-        four_pats_summary.cache_bytes(16) >= one_pat_summary.cache_bytes(16) + expected_pat_delta,
+        four_pats_summary.cache_bytes(4) >= one_pat_summary.cache_bytes(4) + expected_pat_delta,
         "expected repeated patterns estimate ({}) to scale per occurrence from ({})",
-        four_pats_summary.cache_bytes(16),
-        one_pat_summary.cache_bytes(16)
+        four_pats_summary.cache_bytes(4),
+        one_pat_summary.cache_bytes(4)
     );
     assert!(
         one_pat_summary.cache_bytes(16) > one_pat_summary.cache_bytes(4),
-        "cache_bytes must scale with caller worker concurrency"
+        "cache_bytes must scale with fixed validator thread count"
     );
 
     // 8b. Compile-time uncached DAG expansion inside `unevaluatedProperties` /
@@ -2494,6 +2495,196 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             .map(|e| e.error),
         Some(ValidationError::InvalidField("input schema size"))
     );
+
+    // 8c. Inherited `ctx.location()` prefix amplification under `unevaluated*`,
+    //     `Discriminator::compile` string/key cloning across 3-branch `anyOf`,
+    //     nested `const`/`enum` cloning, `format`/`content*` under `unevaluated*`,
+    //     root `$id` absolute URI copies, nested annotation keys, and `$ref`
+    //     to `SchemaMap` containers.
+    let loc_key = "k".repeat(120 * 1024);
+    let loc_bomb = json!({
+        "type": "object",
+        "$defs": {
+            "leaf": {
+                "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "format": "x",
+                    "contentMediaType": "y",
+                    "contentEncoding": "z"
+                }
+            }
+        },
+        "properties": {
+            loc_key: {"$ref": "#/$defs/leaf", "unevaluatedProperties": false}
+        }
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&loc_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    let mut disc_props = serde_json::Map::new();
+    for idx in 0..20 {
+        disc_props.insert(
+            format!("p{idx}"),
+            json!({"anyOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}, {"$ref": "#/$defs/c"}]}),
+        );
+    }
+    let disc_bomb = json!({
+        "type": "object",
+        "$defs": {
+            "a": {"required": ["k"], "properties": {"k": {"const": "A".repeat(32 * 1024)}}},
+            "b": {"required": ["k"], "properties": {"k": {"const": "B".repeat(32 * 1024)}}},
+            "c": {"required": ["k"], "properties": {"k": {"const": "C".repeat(32 * 1024)}}}
+        },
+        "properties": disc_props
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&disc_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let mut nested_const = json!({"type": "string", "const": "C".repeat(64 * 1024)});
+    for _ in 0..24 {
+        nested_const = json!({"const": nested_const});
+    }
+    let mut const_props = serde_json::Map::new();
+    let mut ptr = String::from("#/x-0");
+    for level in 0..24 {
+        const_props.insert(format!("p{level}"), json!({"$ref": ptr}));
+        ptr.push_str("/const");
+    }
+    let const_bomb = json!({
+        "type": "object",
+        "x-0": nested_const,
+        "properties": const_props
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&const_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let mut nested_enum = json!({"type": "string", "enum": ["E".repeat(64 * 1024)]});
+    for _ in 0..16 {
+        nested_enum = json!({"enum": [nested_enum]});
+    }
+    let mut enum_props = serde_json::Map::new();
+    let mut ptr = String::from("#/x-0");
+    for level in 0..16 {
+        enum_props.insert(format!("p{level}"), json!({"$ref": ptr}));
+        ptr.push_str("/enum/0");
+    }
+    let enum_bomb = json!({
+        "type": "object",
+        "x-0": nested_enum,
+        "properties": enum_props
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&enum_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let mut fmt_defs = serde_json::Map::new();
+    for level in 0..6 {
+        let next = format!("#/$defs/f{}", level + 1);
+        fmt_defs.insert(
+            format!("f{level}"),
+            json!({"if": true, "then": {"$ref": next}, "else": {"$ref": next}}),
+        );
+    }
+    fmt_defs.insert(
+        "f6".into(),
+        json!({
+            "additionalProperties": {
+                "format": "F".repeat(32 * 1024),
+                "contentMediaType": "M".repeat(32 * 1024),
+                "contentEncoding": "E".repeat(32 * 1024)
+            }
+        }),
+    );
+    let fmt_bomb = json!({
+        "type": "object",
+        "$defs": fmt_defs,
+        "$ref": "#/$defs/f0",
+        "unevaluatedProperties": false
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&fmt_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    let short_id = efferian_protocol::summarize_input_schema(&json!({
+        "$id": "https://example.com/a.json",
+        "type": "object",
+        "properties": {"a": {"type": "number"}, "b": {"type": "number"}}
+    }))?;
+    let longer_id = efferian_protocol::summarize_input_schema(&json!({
+        "$id": "https://example.com/abcd.json",
+        "type": "object",
+        "properties": {"a": {"type": "number"}, "b": {"type": "number"}}
+    }))?;
+    assert!(
+        longer_id.structural_bytes >= short_id.structural_bytes + 3 * 7,
+        "root $id growth must scale across compiled nodes and keywords"
+    );
+    let huge_id_bomb = json!({
+        "$id": format!("https://example.com/{}", "a".repeat(160 * 1024)),
+        "type": "object",
+        "properties": {"a": {"type": "number"}, "b": {"type": "number"}, "c": {"type": "number"}}
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&huge_id_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let ann_key_short = efferian_protocol::summarize_input_schema(&json!({
+        "type": "object",
+        "$ref": "#/x",
+        "x": {"x-a": "a"}
+    }))?;
+    let ann_key_long = efferian_protocol::summarize_input_schema(&json!({
+        "type": "object",
+        "$ref": "#/x",
+        "x": {"x-aaaaaaaaaaaaaaaaaaaa": "a"}
+    }))?;
+    assert!(
+        ann_key_long.structural_bytes >= ann_key_short.structural_bytes + 19 * 6,
+        "nested unknown annotation keys must count toward extra_clone_bytes"
+    );
+
+    for bad_ref in ["#/$defs", "#/properties", "#/patternProperties"] {
+        let map_ref = json!({
+            "type": "object",
+            "$defs": {"x": {"type": "string"}},
+            "properties": {"p": {"$ref": bad_ref}},
+            "patternProperties": {"^a": {"type": "string"}}
+        });
+        assert_eq!(
+            efferian_protocol::summarize_input_schema(&map_ref)
+                .err()
+                .map(|e| e.error),
+            Some(ValidationError::InvalidField("input schema reference")),
+            "SchemaMap $ref target {bad_ref} must be rejected"
+        );
+    }
 
     // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate
     //    `ToolValidationError::path` segments to `MAX_ERROR_PATH_SEGMENT_BYTES`.

@@ -12,8 +12,8 @@ use efferian_protocol::{
     BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
     BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event,
     ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HistoryId, HubMode,
-    MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, decode_bridge_frame,
-    encode_bridge_frame,
+    MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, ZeroizingBytes, decode_bridge_frame,
+    encode_bridge_frame, zeroize_string,
 };
 use futures_util::{
     Sink, SinkExt, StreamExt,
@@ -25,7 +25,6 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::Instant,
 };
-use zeroize::Zeroizing;
 
 use super::{
     CLOSE_AWAY, CLOSE_OVERLOAD, HANDSHAKE_TIMEOUT, HandshakeGuard, HandshakeSlot, Outgoing,
@@ -390,10 +389,41 @@ fn decode(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<BridgeMessag
     Ok(frame.message)
 }
 
-fn text_frame(raw: Zeroizing<Vec<u8>>) -> Result<Message, u16> {
+fn text_frame(raw: ZeroizingBytes) -> Result<Message, u16> {
     Utf8Bytes::try_from(Bytes::from_owner(raw))
         .map(Message::Text)
         .map_err(|_| CLOSE_INTERNAL)
+}
+
+/// Scrubs encoded receipt output if a received frame is dropped before
+/// `apply_node_result` takes ownership (e.g. during shutdown, queue overflow,
+/// or session teardown).
+struct QueuedReceipt(Option<ExecuteResPayload>);
+
+impl QueuedReceipt {
+    fn new(payload: ExecuteResPayload) -> Self {
+        Self(Some(payload))
+    }
+
+    fn take(&mut self) -> Option<ExecuteResPayload> {
+        self.0.take()
+    }
+}
+
+impl Drop for QueuedReceipt {
+    fn drop(&mut self) {
+        if let Some(payload) = &mut self.0 {
+            if let Some(stdout) = &mut payload.stdout_b64 {
+                zeroize_string(stdout);
+            }
+            if let Some(stderr) = &mut payload.stderr_b64 {
+                zeroize_string(stderr);
+            }
+            if let Some(message) = &mut payload.error_message {
+                zeroize_string(message);
+            }
+        }
+    }
 }
 
 async fn close_socket(socket: &mut (impl Sink<Message> + Unpin), code: u16) {
@@ -423,11 +453,7 @@ struct ActiveSession<'a> {
 
 enum Inbound {
     Ack(ExecuteAckPayload, OwnedSemaphorePermit),
-    Receipt(
-        Box<ExecuteResPayload>,
-        OwnedSemaphorePermit,
-        ReceiptInFlight,
-    ),
+    Receipt(Box<QueuedReceipt>, OwnedSemaphorePermit, ReceiptInFlight),
     SyncComplete(OwnedSemaphorePermit),
 }
 
@@ -497,6 +523,7 @@ impl ActiveSession<'_> {
                     Inbound::Ack(ack, slot)
                 }
                 BridgeMessage::ExecuteRes(receipt) => {
+                    let receipt = Box::new(QueuedReceipt::new(receipt));
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
                         return CLOSE_OVERLOAD;
                     };
@@ -505,7 +532,7 @@ impl ActiveSession<'_> {
                         continue;
                     }
                     let pending = ReceiptInFlight::new(self.shared);
-                    Inbound::Receipt(Box::new(receipt), slot, pending)
+                    Inbound::Receipt(receipt, slot, pending)
                 }
                 BridgeMessage::SyncComplete(_) if !sync_complete => {
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
@@ -538,15 +565,18 @@ impl ActiveSession<'_> {
                         return CLOSE_OVERLOAD;
                     }
                 }
-                Inbound::Receipt(receipt, slot, pending) => {
-                    let id = receipt.execution_id;
+                Inbound::Receipt(mut receipt, slot, pending) => {
+                    let Some(payload) = receipt.take() else {
+                        return CLOSE_INTERNAL;
+                    };
+                    let id = payload.execution_id;
                     let result = apply_node_result(
                         &self.shared.storage,
                         &self.shared.vault,
                         &self.shared.cpu_offload,
                         self.node_id,
                         self.epoch,
-                        *receipt,
+                        payload,
                     )
                     .await;
                     drop(slot);

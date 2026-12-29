@@ -5,10 +5,10 @@ use std::sync::Arc;
 use efferian_authz::authorize_admin;
 use efferian_protocol::{
     BridgeCodecError, BridgeEnvelope, BridgeMessage, ExecuteReqPayload, ExecutionId,
-    ExecutionState, HubId, NodeId, RequestKey, TokenId, encode_bridge_frame, error_codes as code,
+    ExecutionState, HubId, NodeId, RequestKey, TokenId, ZeroizingBytes, encode_bridge_frame,
+    error_codes as code,
 };
 use rusqlite::{Connection, params};
-use zeroize::Zeroizing;
 
 use super::NodeSendError;
 use crate::{
@@ -25,7 +25,7 @@ pub(crate) struct ExecuteFrame {
     pub(super) epoch: u64,
     pub(super) key: RequestKey,
     execution_id: ExecutionId,
-    pub(super) bytes: Zeroizing<Vec<u8>>,
+    pub(super) bytes: ZeroizingBytes,
 }
 
 impl ExecuteFrame {

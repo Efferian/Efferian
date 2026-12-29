@@ -2,14 +2,13 @@ use std::{io, sync::Arc};
 
 use efferian_protocol::{
     BodyTruncationReason, ExecuteResPayload, ExecutionDetail, ExecutionState, HubMode, IoMode,
-    MAX_OUTPUT_BYTES, NodeId, OutputBudget, TerminalExecutionState, ToolKind, error_codes as code,
-    validate_strict_json,
+    MAX_JSON_DEPTH, MAX_OUTPUT_BYTES, NodeId, OutputBudget, TerminalExecutionState, ToolKind,
+    ZeroizingBytes, error_codes as code, validate_strict_json, zeroize_string,
 };
 #[cfg(test)]
 use efferian_protocol::{StoredResult, parse_strict_json};
 use rusqlite::{Row, params};
 use tokio::sync::Semaphore;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::{
     ReceiptOutcome, ReceiptWrite, StorageError, StorageHandle, WriteError, invalid_text_msg, json,
@@ -111,9 +110,15 @@ struct Receipt(ExecuteResPayload);
 
 impl Drop for Receipt {
     fn drop(&mut self) {
-        self.0.stdout_b64.zeroize();
-        self.0.stderr_b64.zeroize();
-        self.0.error_message.zeroize();
+        if let Some(stdout) = &mut self.0.stdout_b64 {
+            zeroize_string(stdout);
+        }
+        if let Some(stderr) = &mut self.0.stderr_b64 {
+            zeroize_string(stderr);
+        }
+        if let Some(message) = &mut self.0.error_message {
+            zeroize_string(message);
+        }
     }
 }
 
@@ -198,7 +203,7 @@ pub(crate) async fn apply_node_result(
 fn prepare_result_sync(
     receipt: Receipt,
     output: Option<OutputSpec>,
-) -> Result<Option<Zeroizing<Vec<u8>>>, NodeReceiptError> {
+) -> Result<Option<ZeroizingBytes>, NodeReceiptError> {
     let payload = &receipt.0;
     let limit = output.map_or(MAX_OUTPUT_BYTES, |o| o.max_output_bytes);
     let decoded = payload
@@ -377,14 +382,235 @@ fn valid_http(result: &ExecuteResPayload, stdout_len: usize, budget: u32) -> boo
 
 // Format, kind, JSON presence, then two length-prefixed raw streams (big-endian).
 // Keeping raw bytes through sealing bounds the plaintext at 1 MiB + 11 bytes.
-fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(11 + stdout.len() + stderr.len()));
+fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> ZeroizingBytes {
+    let mut bytes = ZeroizingBytes::with_capacity(11 + stdout.len() + stderr.len());
     bytes.extend_from_slice(&[RESULT_FORMAT, format as u8, u8::from(has_value)]);
     for stream in [stdout, stderr] {
         bytes.extend_from_slice(&(stream.len() as u32).to_be_bytes());
         bytes.extend_from_slice(stream);
     }
     bytes
+}
+
+/// Validate a single RFC 8259 JSON value with container nesting `<= MAX_JSON_DEPTH`
+/// strictly in place with zero heap allocations and zero intermediate string copies.
+/// Full duplicate-key and exact-number checks run before AEAD sealing in
+/// `prepare_result_sync`; this read-path guard prevents corrupt blobs from
+/// breaking JSON splicing without leaking unzeroed keys or scratch buffers.
+fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<(), ()> {
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while let Some(&b) = bytes.get(*pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn hex_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, ()> {
+        let mut out = 0u16;
+        for _ in 0..4 {
+            let b = *bytes.get(*pos).ok_or(())?;
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            out = (out << 4) | nibble;
+            *pos += 1;
+        }
+        Ok(out)
+    }
+
+    fn scan_string(bytes: &[u8], pos: &mut usize) -> Result<(), ()> {
+        if bytes.get(*pos) != Some(&b'"') {
+            return Err(());
+        }
+        *pos += 1;
+        while let Some(&b) = bytes.get(*pos) {
+            match b {
+                b'"' => {
+                    *pos += 1;
+                    return Ok(());
+                }
+                b'\\' => {
+                    *pos += 1;
+                    let esc = *bytes.get(*pos).ok_or(())?;
+                    *pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let code = hex_u16(bytes, pos)?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if bytes.get(*pos..*pos + 2) != Some(b"\\u") {
+                                    return Err(());
+                                }
+                                *pos += 2;
+                                let low = hex_u16(bytes, pos)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(());
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(());
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                0x00..=0x1F => return Err(()),
+                _ => *pos += 1,
+            }
+        }
+        Err(())
+    }
+
+    fn scan_number(bytes: &[u8], pos: &mut usize) -> Result<(), ()> {
+        if bytes.get(*pos) == Some(&b'-') {
+            *pos += 1;
+        }
+        match bytes.get(*pos) {
+            Some(b'0') => *pos += 1,
+            Some(b'1'..=b'9') => {
+                *pos += 1;
+                while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                    *pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if bytes.get(*pos) == Some(&b'.') {
+            *pos += 1;
+            if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                return Err(());
+            }
+            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                *pos += 1;
+            }
+        }
+        if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+            *pos += 1;
+            if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+                *pos += 1;
+            }
+            if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                return Err(());
+            }
+            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                *pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut pos = 0usize;
+    let mut stack = [false; MAX_JSON_DEPTH];
+    let mut depth = 0usize;
+
+    'value: loop {
+        skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b'{') => {
+                if depth == MAX_JSON_DEPTH {
+                    return Err(());
+                }
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                } else {
+                    stack[depth] = true;
+                    depth += 1;
+                    scan_string(bytes, &mut pos)?;
+                    skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        return Err(());
+                    }
+                    pos += 1;
+                    continue 'value;
+                }
+            }
+            Some(b'[') => {
+                if depth == MAX_JSON_DEPTH {
+                    return Err(());
+                }
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                } else {
+                    stack[depth] = false;
+                    depth += 1;
+                    continue 'value;
+                }
+            }
+            Some(b'"') => scan_string(bytes, &mut pos)?,
+            Some(b't') => {
+                if bytes.get(pos..pos + 4) != Some(b"true") {
+                    return Err(());
+                }
+                pos += 4;
+            }
+            Some(b'f') => {
+                if bytes.get(pos..pos + 5) != Some(b"false") {
+                    return Err(());
+                }
+                pos += 5;
+            }
+            Some(b'n') => {
+                if bytes.get(pos..pos + 4) != Some(b"null") {
+                    return Err(());
+                }
+                pos += 4;
+            }
+            Some(b'-' | b'0'..=b'9') => scan_number(bytes, &mut pos)?,
+            _ => return Err(()),
+        }
+
+        loop {
+            skip_ws(bytes, &mut pos);
+            if depth == 0 {
+                break 'value;
+            }
+            if stack[depth - 1] {
+                match bytes.get(pos) {
+                    Some(b',') => {
+                        pos += 1;
+                        skip_ws(bytes, &mut pos);
+                        scan_string(bytes, &mut pos)?;
+                        skip_ws(bytes, &mut pos);
+                        if bytes.get(pos) != Some(&b':') {
+                            return Err(());
+                        }
+                        pos += 1;
+                        continue 'value;
+                    }
+                    Some(b'}') => {
+                        pos += 1;
+                        depth -= 1;
+                    }
+                    _ => return Err(()),
+                }
+            } else {
+                match bytes.get(pos) {
+                    Some(b',') => {
+                        pos += 1;
+                        continue 'value;
+                    }
+                    Some(b']') => {
+                        pos += 1;
+                        depth -= 1;
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+    }
+
+    skip_ws(bytes, &mut pos);
+    if pos == bytes.len() { Ok(()) } else { Err(()) }
 }
 
 struct ByteCounter(usize);
@@ -507,7 +733,7 @@ pub(super) fn serialize_detail_with_payload(
     bytes: &[u8],
     output: OutputSpec,
     state: ExecutionState,
-) -> Result<Zeroizing<Vec<u8>>, NodeReceiptError> {
+) -> Result<ZeroizingBytes, NodeReceiptError> {
     if detail.payload.is_some() {
         return Err(InvalidPayload);
     }
@@ -522,7 +748,7 @@ pub(super) fn serialize_detail_with_payload(
     }
 
     let raw_json = if output.format == Format::Json && has_value {
-        validate_strict_json(stdout).map_err(|_| InvalidPayload)?;
+        validate_single_json_value_no_alloc(stdout).map_err(|()| InvalidPayload)?;
         let raw = std::str::from_utf8(stdout)
             .map_err(|_| InvalidPayload)?
             .trim_ascii();
@@ -545,9 +771,9 @@ pub(super) fn serialize_detail_with_payload(
         .map_err(|_| InvalidPayload)?;
     let exact_len = prefix.len().checked_add(counter.0).ok_or(InvalidPayload)?;
 
-    let mut buf = Zeroizing::new(Vec::with_capacity(exact_len));
+    let mut buf = ZeroizingBytes::with_capacity(exact_len);
     buf.extend_from_slice(prefix);
-    write_payload_suffix(&mut *buf, output.format, raw_json, stdout, stderr)
+    write_payload_suffix(&mut buf, output.format, raw_json, stdout, stderr)
         .map_err(|_| InvalidPayload)?;
     if buf.len() != exact_len {
         return Err(InvalidPayload);

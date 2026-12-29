@@ -22,7 +22,7 @@ fn openapi_is_opt_in_for_consumers() -> Result<(), Box<dyn Error>> {
 
 /// The component test normally builds with default features. Exercise the
 /// schema-enabled integration tests as primary targets in the same offline cache.
-#[cfg(not(feature = "openapi"))]
+#[cfg(not(any(feature = "openapi", feature = "schema-regex")))]
 #[test]
 fn openapi_contracts_pass_with_the_feature_enabled() -> Result<(), Box<dyn Error>> {
     let output = std::process::Command::new(env!("CARGO"))
@@ -49,7 +49,7 @@ fn openapi_contracts_pass_with_the_feature_enabled() -> Result<(), Box<dyn Error
     Ok(())
 }
 
-#[cfg(not(feature = "schema-regex"))]
+#[cfg(not(any(feature = "openapi", feature = "schema-regex")))]
 #[test]
 fn schema_regex_passes_with_the_feature_enabled() -> Result<(), Box<dyn Error>> {
     let output = std::process::Command::new(env!("CARGO"))
@@ -60,7 +60,6 @@ fn schema_regex_passes_with_the_feature_enabled() -> Result<(), Box<dyn Error>> 
             "--locked",
             "-p",
             "efferian-protocol",
-            "--lib",
             "--no-default-features",
             "--features",
             "schema-regex",

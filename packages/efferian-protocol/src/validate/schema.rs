@@ -54,14 +54,19 @@ pub struct InputSchemaSummary {
 
 impl InputSchemaSummary {
     /// Conservative compiled-cache weight estimate (in bytes) for a consumer
-    /// with `concurrent_workers` regex cache slots.
-    pub const fn cache_bytes(&self, concurrent_workers: usize) -> usize {
-        // Unanchored `ReverseSuffix` / `ReverseInner` patterns populate both
-        // forward and reverse 64 KiB lazy DFA caches across up to
-        // `concurrent_workers + 1` pool slots.
-        let pattern_weight = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
-            .saturating_mul(2)
-            .saturating_mul(concurrent_workers.saturating_add(1));
+    /// validating cached schemas exclusively on `fixed_validator_threads`
+    /// long-lived OS threads.
+    pub const fn cache_bytes(&self, fixed_validator_threads: usize) -> usize {
+        // When only `fixed_validator_threads` distinct OS threads ever invoke
+        // a cached `Regex`, `regex-automata::util::pool::Pool` retains at most
+        // `fixed_validator_threads` `Cache` entries across its owner slot and
+        // all 8 sharded stacks combined. Each `Cache` holds up to three 64 KiB
+        // lazy DFA caches (`hybrid.fwd`, `hybrid.rev`, `revhybrid` under
+        // `ReverseInner`) plus bounded NFA/meta cache overhead (~32 KiB).
+        let per_thread_cache = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
+            .saturating_mul(3)
+            .saturating_add(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(2));
+        let pattern_weight = per_thread_cache.saturating_mul(fixed_validator_threads);
         self.structural_bytes
             .saturating_add(self.pattern_count.saturating_mul(pattern_weight))
     }
@@ -516,8 +521,15 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(schema_issue("object input schema").under("type"));
     }
-    let mut walk = SchemaWalk::default();
-    check_schema_node(schema, true, 0, 0, true, None, &mut walk)?;
+    let root_id_bytes = schema
+        .get("$id")
+        .and_then(Value::as_str)
+        .map_or(0, |id| id.len().saturating_add(1));
+    let mut walk = SchemaWalk {
+        root_id_bytes,
+        ..SchemaWalk::default()
+    };
+    check_schema_node(schema, true, 0, root_id_bytes, true, None, &mut walk)?;
 
     let mut cursor = 0;
     while cursor < walk.refs.len() {
@@ -665,7 +677,9 @@ struct SchemaWalk<'a> {
     refs: Vec<SchemaRef<'a>>,
     checked_schemas: HashSet<*const Value>,
     checked_non_schemas: HashSet<*const Value>,
+    node_path_bytes: HashMap<*const Value, usize>,
     schema_nodes: Vec<&'a Value>,
+    root_id_bytes: usize,
     has_union: bool,
     pattern_count: usize,
     location_bytes: usize,
@@ -782,6 +796,9 @@ fn check_schema_node<'a>(
     }
     if charge_tree {
         walk.charge_node()?;
+        if schema {
+            walk.charge_location_bytes(path_bytes)?;
+        }
         if let Some(text) = value.as_str() {
             walk.string_bytes = walk.string_bytes.saturating_add(text.len());
         }
@@ -805,6 +822,12 @@ fn check_schema_node<'a>(
     };
 
     let ptr = value as *const Value;
+    if charge_tree {
+        walk.node_path_bytes
+            .entry(ptr)
+            .and_modify(|existing| *existing = (*existing).max(path_bytes))
+            .or_insert(path_bytes);
+    }
     if schema {
         if !walk.checked_schemas.insert(ptr) {
             return Ok(());
@@ -1477,9 +1500,22 @@ fn check_schema_complexity(
         // Same-instance combinators where `mark_evaluated_*` invokes both
         // `is_valid` and `mark_evaluated_*` (`allOf`, `anyOf`, `oneOf`).
         eval_and_mark: Vec<Option<usize>>,
+        // Pointer segment byte lengths corresponding to `eval_and_mark` entries.
+        eval_and_mark_seg_bytes: Vec<usize>,
         // Same-instance applicators where `mark_evaluated_*` invokes ONLY
         // `child.mark_evaluated_*` (`$ref`, `$dynamicRef`).
         mark_only_any: Vec<Option<usize>>,
+        // `$ref` targets only (used for `Discriminator::compile` analysis).
+        ref_targets: Vec<usize>,
+        // `allOf` children only (used for `Discriminator::compile` analysis).
+        all_of: Vec<Option<usize>>,
+        // `anyOf`/`oneOf` arrays with `>= 3` branches (candidates for
+        // `Discriminator::compile` string/key cloning).
+        unions: Vec<Vec<Option<usize>>>,
+        // Own pinned string length from `const: "..."` or 1-item `enum: ["..."]`.
+        own_pinned_str_len: Option<usize>,
+        // Own maximum required property key length from `required: [...]`.
+        own_max_required_key_len: Option<usize>,
         // Active `if` with optional mutually-exclusive `then`/`else` branches
         // (standalone `then`/`else` without `if` are inactive in Draft 2020-12).
         cond: Option<ConditionalEdge>,
@@ -1487,9 +1523,12 @@ fn check_schema_complexity(
         not_child: Option<Option<usize>>,
         // `dependentSchemas` entries (same-instance, Object only, `mark_only`).
         same_obj: Vec<Option<usize>>,
+        same_obj_seg_bytes: Vec<usize>,
         // Object child edges (evaluated at depth - 1 on Object instances).
         properties: Vec<Option<usize>>,
+        properties_seg_bytes: Vec<usize>,
         pattern_properties: Vec<Option<usize>>,
+        pattern_properties_seg_bytes: Vec<usize>,
         additional_properties: Option<Option<usize>>,
         unevaluated_properties: Option<Option<usize>>,
         property_names: Option<Option<usize>>,
@@ -1499,6 +1538,9 @@ fn check_schema_complexity(
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
         has_dynamic_ref: bool,
+        // Number of keywords on this schema object (bounds `KeywordMetadata`
+        // and keyword validator `Location`/`Uri` copies on uncached expansion).
+        own_keyword_count: usize,
         // Estimated cloned property-key bytes (`key.len() + 32` per property,
         // patternProperty, or dependentSchemas key) for uncached
         // `PropertyValidators` compilation.
@@ -1507,7 +1549,7 @@ fn check_schema_complexity(
         own_pattern_prop_count: usize,
         // Estimated bytes cloned when `compiler::compile` builds this node
         // inline under a shifted `ctx.location()` (literals, annotations,
-        // `not`, `contentSchema`, keys).
+        // `not`, `contentSchema`, `format`, `content*`, keys, discriminators).
         own_compile_bytes: usize,
         // Number of regex patterns (`pattern` + `patternProperties`) compiled
         // directly by `compiler::compile` on this node.
@@ -1604,12 +1646,14 @@ fn check_schema_complexity(
     for &node in &walk.schema_nodes {
         let mut e = NodeEdges::default();
         if let Some(map) = node.as_object() {
+            e.own_keyword_count = map.len();
             e.own_compile_bytes = 256;
             let has_content_media_type = map.contains_key("contentMediaType");
             for (key, child) in map {
                 let extra = match key.as_str() {
-                    "const" | "enum" | "default" | "examples" | "not" | "required"
-                    | "dependentRequired" => value_bytes(child),
+                    "enum" => value_bytes(child).saturating_mul(2),
+                    "const" | "default" | "examples" | "not" | "required" | "dependentRequired"
+                    | "format" | "contentMediaType" | "contentEncoding" => value_bytes(child),
                     "contentSchema" if has_content_media_type => value_bytes(child),
                     k if !is_draft_2020_12_known_keyword(k) => k
                         .len()
@@ -1618,6 +1662,18 @@ fn check_schema_complexity(
                     _ => 0,
                 };
                 e.own_compile_bytes = e.own_compile_bytes.saturating_add(extra);
+            }
+            e.own_pinned_str_len = match (map.get("const"), map.get("enum")) {
+                (Some(Value::String(s)), _) => Some(s.len()),
+                (_, Some(Value::Array(items))) => match items.as_slice() {
+                    [Value::String(s)] => Some(s.len()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(items) = map.get("required").and_then(Value::as_array) {
+                e.own_max_required_key_len =
+                    items.iter().filter_map(Value::as_str).map(str::len).max();
             }
             if let Some(pat) = map.get("pattern").and_then(Value::as_str) {
                 e.costly_str = e.costly_str.saturating_add(3);
@@ -1685,13 +1741,36 @@ fn check_schema_complexity(
                     };
                     if let Some(target_idx) = resolved {
                         e.mark_only_any.push(target_idx);
+                        if key == "$ref"
+                            && let Some(v) = target_idx
+                        {
+                            e.ref_targets.push(v);
+                        }
                     }
                 }
             }
             for key in ["allOf", "anyOf", "oneOf"] {
                 if let Some(items) = map.get(key).and_then(Value::as_array) {
-                    for item in items {
-                        e.eval_and_mark.push(idx_of(item));
+                    let kw_seg = pointer_segment_bytes(key);
+                    let mut branches = if key != "allOf" && items.len() >= 3 {
+                        Some(Vec::with_capacity(items.len()))
+                    } else {
+                        None
+                    };
+                    for (idx, item) in items.iter().enumerate() {
+                        let child_idx = idx_of(item);
+                        e.eval_and_mark.push(child_idx);
+                        e.eval_and_mark_seg_bytes
+                            .push(kw_seg.saturating_add(pointer_index_bytes(idx)));
+                        if key == "allOf" {
+                            e.all_of.push(child_idx);
+                        }
+                        if let Some(branch_list) = &mut branches {
+                            branch_list.push(child_idx);
+                        }
+                    }
+                    if let Some(branch_list) = branches {
+                        e.unions.push(branch_list);
                     }
                 }
             }
@@ -1706,22 +1785,29 @@ fn check_schema_complexity(
                 e.not_child = Some(idx_of(child));
             }
             if let Some(entries) = map.get("dependentSchemas").and_then(Value::as_object) {
+                let kw_seg = pointer_segment_bytes("dependentSchemas");
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
                     e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.same_obj.push(idx_of(entry));
+                    e.same_obj_seg_bytes
+                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
                 }
             }
             if let Some(entries) = map.get("properties").and_then(Value::as_object) {
+                let kw_seg = pointer_segment_bytes("properties");
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
                     e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.properties.push(idx_of(entry));
+                    e.properties_seg_bytes
+                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
                 }
             }
             if let Some(entries) = map.get("patternProperties").and_then(Value::as_object) {
+                let kw_seg = pointer_segment_bytes("patternProperties");
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
@@ -1729,6 +1815,8 @@ fn check_schema_complexity(
                     e.own_pattern_prop_count = e.own_pattern_prop_count.saturating_add(1);
                     e.own_patterns = e.own_patterns.saturating_add(1);
                     e.pattern_properties.push(idx_of(entry));
+                    e.pattern_properties_seg_bytes
+                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
                 }
             }
             if let Some(child) = map.get("additionalProperties") {
@@ -1826,10 +1914,10 @@ fn check_schema_complexity(
     }
 
     // Check AST negation nesting and cumulative deep-cloned subtree bytes across
-    // the entire JSON document (`not`, `contentMediaType` + `contentSchema`, and
-    // unknown annotation keywords cloned by `jsonschema::compiler` into
-    // `SchemaNode.annotations`), so nested `$ref` chains into `x-*` or
-    // `contentSchema` cannot bypass `SchemaCache` byte accounting.
+    // the entire JSON document (`const` 1x, `enum` 2x, `not` 1x,
+    // `contentMediaType` + `contentSchema` 1x, and unknown annotation keywords
+    // cloned key+value by `jsonschema::compiler` into `SchemaNode.annotations`),
+    // so nested `$ref` chains cannot bypass `SchemaCache` byte accounting.
     let mut extra_clone_bytes = 0usize;
     let mut ast_stack: Vec<(&Value, usize, usize)> = vec![(root, 0, 0)];
     while let Some((value, anc_nots, anc_clones)) = ast_stack.pop() {
@@ -1862,18 +1950,29 @@ fn check_schema_complexity(
                     } else {
                         anc_nots
                     };
-                    let clones_child = is_schema
-                        && (key == "not"
-                            || (key == "contentSchema" && has_content_media_type)
-                            || !is_draft_2020_12_known_keyword(key));
-                    let next_clones = if clones_child {
-                        anc_clones.saturating_add(1)
+                    let is_unknown_kw = is_schema && !is_draft_2020_12_known_keyword(key);
+                    let clone_delta = if is_schema {
+                        match key.as_str() {
+                            "enum" => 2,
+                            "const" | "not" => 1,
+                            "contentSchema" if has_content_media_type => 1,
+                            _ if is_unknown_kw => 1,
+                            _ => 0,
+                        }
                     } else {
-                        anc_clones
+                        0
                     };
-                    if extra_copies > 0 {
+                    let next_clones = anc_clones.saturating_add(clone_delta);
+                    let key_extra_copies = if is_unknown_kw {
+                        next_clones.saturating_sub(1)
+                    } else {
+                        extra_copies
+                    };
+                    if key_extra_copies > 0 {
                         extra_clone_bytes = extra_clone_bytes.saturating_add(
-                            key.len().saturating_add(48).saturating_mul(extra_copies),
+                            key.len()
+                                .saturating_add(48)
+                                .saturating_mul(key_extra_copies),
                         );
                         if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
                             return Err(schema_issue("input schema size"));
@@ -1947,14 +2046,89 @@ fn check_schema_complexity(
         }
     }
 
+    // Account for `jsonschema::keywords::Discriminator::compile`, which runs
+    // uncached on every `anyOf`/`oneOf` with `>= 3` branches, walks `$ref` and
+    // `allOf` to collect pinned string `const`/1-item `enum` values and
+    // `required` keys, and clones every branch's string plus the shared key.
+    let mut pinned_str = vec![None; node_count];
+    for &u in &topo {
+        let mut best = edges[u].own_pinned_str_len;
+        for &v in &edges[u].ref_targets {
+            if let Some(len) = pinned_str[v] {
+                best = Some(best.map_or(len, |cur| cur.max(len)));
+            }
+        }
+        pinned_str[u] = best;
+    }
+    let mut disc_max_key = vec![None; node_count];
+    let mut disc_max_val = vec![None; node_count];
+    for &u in &topo {
+        let e = &edges[u];
+        let mut max_key = e.own_max_required_key_len;
+        let mut max_val: Option<usize> = None;
+        for v in e.properties.iter().copied().flatten() {
+            if let Some(len) = pinned_str[v] {
+                max_val = Some(max_val.map_or(len, |cur| cur.max(len)));
+            }
+        }
+        for v in e
+            .ref_targets
+            .iter()
+            .copied()
+            .chain(e.all_of.iter().copied().flatten())
+        {
+            if let Some(len) = disc_max_key[v] {
+                max_key = Some(max_key.map_or(len, |cur| cur.max(len)));
+            }
+            if let Some(len) = disc_max_val[v] {
+                max_val = Some(max_val.map_or(len, |cur| cur.max(len)));
+            }
+        }
+        disc_max_key[u] = max_key;
+        disc_max_val[u] = max_val;
+    }
+    for u in 0..node_count {
+        let mut disc_total = 0usize;
+        for branches in &edges[u].unions {
+            let all_pinned = branches
+                .iter()
+                .all(|b| b.is_some_and(|v| disc_max_key[v].is_some() && disc_max_val[v].is_some()));
+            if !all_pinned {
+                continue;
+            }
+            let branch_sum = branches.iter().flatten().fold(0usize, |acc, &v| {
+                acc.saturating_add(disc_max_val[v].unwrap_or(0).saturating_add(64))
+            });
+            let key_bytes = branches[0]
+                .and_then(|v| disc_max_key[v])
+                .unwrap_or(0)
+                .saturating_add(64);
+            disc_total = disc_total.saturating_add(branch_sum.saturating_add(key_bytes));
+        }
+        if disc_total > 0 {
+            edges[u].own_compile_bytes = edges[u].own_compile_bytes.saturating_add(disc_total);
+            if reachable[u] {
+                extra_clone_bytes = extra_clone_bytes.saturating_add(disc_total);
+                if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
+                    return Err(schema_issue("input schema size"));
+                }
+            }
+        }
+    }
+
     // Bound compile-time uncached DAG expansion inside `jsonschema`'s
     // `PropertyValidators` and `ItemsValidators` compilers, mirroring their
     // exact traversal: both `then`/`else` branches and `$ref` sites expand
     // under the caller's `ctx.location()`, causing inline container descendants
     // (`additionalProperties`, `patternProperties`, `unevaluatedProperties`,
     // `contains`, `unevaluatedItems`, `allOf`/`anyOf`/`oneOf`, `if`) and any
-    // nested `unevaluated*` sites inside them to re-compile uncached. Every
-    // visited step increments `expanded_nodes` and aborts immediately beyond
+    // nested `unevaluated*` sites inside them to re-compile uncached with the
+    // caller's inherited `loc_bytes` (including any root `$id` base URI).
+    // Pending-node reuse applies only to `$ref`/`$dynamicRef` cycles
+    // (`compile_props_ref`/`compile_items_ref`), while nested inline
+    // `unevaluated*` sites shadow outer pending entries just as in
+    // `jsonschema-0.60.2/src/compiler.rs:755-784`. Every visited step
+    // increments `expanded_nodes` and aborts immediately beyond
     // `MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES`, bounding the simulator
     // itself to O(512) steps.
     struct UnevalCompileTracker<'a> {
@@ -1985,45 +2159,83 @@ fn check_schema_complexity(
             Ok(())
         }
 
-        fn compile_opt_inline(&mut self, child: Option<usize>) -> Result<(), ToolValidationError> {
+        fn compile_opt_inline(
+            &mut self,
+            child: Option<usize>,
+            loc_bytes: usize,
+        ) -> Result<(), ToolValidationError> {
             match child {
-                Some(v) => self.compile_inline(v),
-                None => self.charge(1, 0, 0),
+                Some(v) => self.compile_inline(v, loc_bytes),
+                None => self.charge(1, loc_bytes.saturating_mul(2), 0),
             }
         }
 
-        fn compile_inline(&mut self, u: usize) -> Result<(), ToolValidationError> {
+        fn compile_inline(
+            &mut self,
+            u: usize,
+            loc_bytes: usize,
+        ) -> Result<(), ToolValidationError> {
             let e = &self.edges[u];
-            self.charge(1, e.own_compile_bytes, e.own_patterns)?;
-            for &child in e
-                .properties
-                .iter()
-                .chain(e.pattern_properties.iter())
-                .chain(e.prefix_items.iter())
-                .chain(e.eval_and_mark.iter())
-                .chain(e.same_obj.iter())
-            {
-                self.compile_opt_inline(child)?;
+            // Each compiled `SchemaNode` and every keyword validator/metadata
+            // entry retains up to two copies of the inherited location/URI.
+            let loc_cost = loc_bytes
+                .saturating_mul(2usize.saturating_add(e.own_keyword_count.saturating_mul(2)));
+            self.charge(
+                1,
+                e.own_compile_bytes.saturating_add(loc_cost),
+                e.own_patterns,
+            )?;
+            for (&child, &seg) in e.properties.iter().zip(&e.properties_seg_bytes) {
+                self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
             }
-            for child in [
-                e.additional_properties,
-                e.property_names,
-                e.items,
-                e.contains,
-                e.not_child,
-            ]
-            .into_iter()
-            .flatten()
+            for (&child, &seg) in e
+                .pattern_properties
+                .iter()
+                .zip(&e.pattern_properties_seg_bytes)
             {
-                self.compile_opt_inline(child)?;
+                self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+            }
+            let prefix_kw = pointer_segment_bytes("prefixItems");
+            for (idx, &child) in e.prefix_items.iter().enumerate() {
+                let seg = prefix_kw.saturating_add(pointer_index_bytes(idx));
+                self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+            }
+            for (&child, &seg) in e.eval_and_mark.iter().zip(&e.eval_and_mark_seg_bytes) {
+                self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+            }
+            for (&child, &seg) in e.same_obj.iter().zip(&e.same_obj_seg_bytes) {
+                self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+            }
+            for (kw, child) in [
+                ("additionalProperties", e.additional_properties),
+                ("propertyNames", e.property_names),
+                ("items", e.items),
+                ("contains", e.contains),
+                ("not", e.not_child),
+            ] {
+                if let Some(target) = child {
+                    self.compile_opt_inline(
+                        target,
+                        loc_bytes.saturating_add(pointer_segment_bytes(kw)),
+                    )?;
+                }
             }
             if let Some(cond) = e.cond {
-                self.compile_opt_inline(cond.if_child)?;
+                self.compile_opt_inline(
+                    cond.if_child,
+                    loc_bytes.saturating_add(pointer_segment_bytes("if")),
+                )?;
                 if let Some(then_child) = cond.then_child {
-                    self.compile_opt_inline(then_child)?;
+                    self.compile_opt_inline(
+                        then_child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("then")),
+                    )?;
                 }
                 if let Some(else_child) = cond.else_child {
-                    self.compile_opt_inline(else_child)?;
+                    self.compile_opt_inline(
+                        else_child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("else")),
+                    )?;
                 }
             }
             // Regular `$ref` / `$dynamicRef` hits `alias_nodes` / `location_nodes`
@@ -2032,97 +2244,156 @@ fn check_schema_complexity(
             // on `u` still invoke `compile_props(u)` / `compile_items(u)` which
             // follow `$ref` under the shifted caller `ctx.location()`.
             if e.unevaluated_properties.is_some() {
-                self.compile_props(u)?;
+                self.compile_props(u, loc_bytes)?;
             }
             if e.unevaluated_items.is_some() {
-                self.compile_items(u)?;
+                self.compile_items(u, loc_bytes)?;
             }
             Ok(())
         }
 
-        fn compile_props(&mut self, u: usize) -> Result<(), ToolValidationError> {
+        fn compile_props_ref(
+            &mut self,
+            u: usize,
+            loc_bytes: usize,
+        ) -> Result<(), ToolValidationError> {
             if self.prop_active[u] {
                 return Ok(());
             }
-            let e = &self.edges[u];
-            self.charge(1, e.own_prop_key_bytes, e.own_pattern_prop_count)?;
-            self.prop_active[u] = true;
-            if let Some(child) = e.additional_properties {
-                self.compile_opt_inline(child)?;
-            }
-            for &child in &e.pattern_properties {
-                self.compile_opt_inline(child)?;
-            }
-            if let Some(child) = e.unevaluated_properties {
-                self.compile_opt_inline(child)?;
-            }
-            for &child in &e.eval_and_mark {
-                self.compile_opt_inline(child)?;
-                if let Some(v) = child {
-                    self.compile_props(v)?;
-                }
-            }
-            if let Some(cond) = e.cond {
-                self.compile_opt_inline(cond.if_child)?;
-                if let Some(v) = cond.if_child {
-                    self.compile_props(v)?;
-                }
-                if let Some(Some(v)) = cond.then_child {
-                    self.compile_props(v)?;
-                }
-                if let Some(Some(v)) = cond.else_child {
-                    self.compile_props(v)?;
-                }
-            }
-            for v in e
-                .mark_only_any
-                .iter()
-                .copied()
-                .chain(e.same_obj.iter().copied())
-                .flatten()
-            {
-                self.compile_props(v)?;
-            }
-            self.prop_active[u] = false;
-            Ok(())
+            self.compile_props(u, loc_bytes)
         }
 
-        fn compile_items(&mut self, u: usize) -> Result<(), ToolValidationError> {
+        fn compile_props(&mut self, u: usize, loc_bytes: usize) -> Result<(), ToolValidationError> {
+            let e = &self.edges[u];
+            self.charge(
+                1,
+                e.own_prop_key_bytes.saturating_add(loc_bytes),
+                e.own_pattern_prop_count,
+            )?;
+            let prev = self.prop_active[u];
+            self.prop_active[u] = true;
+            let result = (|| {
+                if let Some(child) = e.additional_properties {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("additionalProperties")),
+                    )?;
+                }
+                for (&child, &seg) in e
+                    .pattern_properties
+                    .iter()
+                    .zip(&e.pattern_properties_seg_bytes)
+                {
+                    self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+                }
+                if let Some(child) = e.unevaluated_properties {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedProperties")),
+                    )?;
+                }
+                for (&child, &seg) in e.eval_and_mark.iter().zip(&e.eval_and_mark_seg_bytes) {
+                    let child_loc = loc_bytes.saturating_add(seg);
+                    self.compile_opt_inline(child, child_loc)?;
+                    if let Some(v) = child {
+                        self.compile_props(v, child_loc)?;
+                    }
+                }
+                if let Some(cond) = e.cond {
+                    let if_loc = loc_bytes.saturating_add(pointer_segment_bytes("if"));
+                    self.compile_opt_inline(cond.if_child, if_loc)?;
+                    if let Some(v) = cond.if_child {
+                        self.compile_props(v, if_loc)?;
+                    }
+                    if let Some(Some(v)) = cond.then_child {
+                        self.compile_props(
+                            v,
+                            loc_bytes.saturating_add(pointer_segment_bytes("then")),
+                        )?;
+                    }
+                    if let Some(Some(v)) = cond.else_child {
+                        self.compile_props(
+                            v,
+                            loc_bytes.saturating_add(pointer_segment_bytes("else")),
+                        )?;
+                    }
+                }
+                for v in e.mark_only_any.iter().copied().flatten() {
+                    self.compile_props_ref(v, loc_bytes)?;
+                }
+                for (&child, &seg) in e.same_obj.iter().zip(&e.same_obj_seg_bytes) {
+                    if let Some(v) = child {
+                        self.compile_props(v, loc_bytes.saturating_add(seg))?;
+                    }
+                }
+                Ok(())
+            })();
+            self.prop_active[u] = prev;
+            result
+        }
+
+        fn compile_items_ref(
+            &mut self,
+            u: usize,
+            loc_bytes: usize,
+        ) -> Result<(), ToolValidationError> {
             if self.item_active[u] {
                 return Ok(());
             }
-            self.charge(1, 0, 0)?;
+            self.compile_items(u, loc_bytes)
+        }
+
+        fn compile_items(&mut self, u: usize, loc_bytes: usize) -> Result<(), ToolValidationError> {
+            self.charge(1, loc_bytes, 0)?;
+            let prev = self.item_active[u];
             self.item_active[u] = true;
-            let e = &self.edges[u];
-            if let Some(child) = e.unevaluated_items {
-                self.compile_opt_inline(child)?;
-            }
-            if let Some(child) = e.contains {
-                self.compile_opt_inline(child)?;
-            }
-            for v in e.mark_only_any.iter().copied().flatten() {
-                self.compile_items(v)?;
-            }
-            for &child in &e.eval_and_mark {
-                self.compile_opt_inline(child)?;
-                if let Some(v) = child {
-                    self.compile_items(v)?;
+            let result = (|| {
+                let e = &self.edges[u];
+                if let Some(child) = e.unevaluated_items {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedItems")),
+                    )?;
                 }
-            }
-            if let Some(cond) = e.cond {
-                self.compile_opt_inline(cond.if_child)?;
-                if let Some(v) = cond.if_child {
-                    self.compile_items(v)?;
+                if let Some(child) = e.contains {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("contains")),
+                    )?;
                 }
-                if let Some(Some(v)) = cond.then_child {
-                    self.compile_items(v)?;
+                for v in e.mark_only_any.iter().copied().flatten() {
+                    self.compile_items_ref(v, loc_bytes)?;
                 }
-                if let Some(Some(v)) = cond.else_child {
-                    self.compile_items(v)?;
+                for (&child, &seg) in e.eval_and_mark.iter().zip(&e.eval_and_mark_seg_bytes) {
+                    let child_loc = loc_bytes.saturating_add(seg);
+                    self.compile_opt_inline(child, child_loc)?;
+                    if let Some(v) = child {
+                        self.compile_items(v, child_loc)?;
+                    }
                 }
-            }
-            self.item_active[u] = false;
-            Ok(())
+                if let Some(cond) = e.cond {
+                    let if_loc = loc_bytes.saturating_add(pointer_segment_bytes("if"));
+                    self.compile_opt_inline(cond.if_child, if_loc)?;
+                    if let Some(v) = cond.if_child {
+                        self.compile_items(v, if_loc)?;
+                    }
+                    if let Some(Some(v)) = cond.then_child {
+                        self.compile_items(
+                            v,
+                            loc_bytes.saturating_add(pointer_segment_bytes("then")),
+                        )?;
+                    }
+                    if let Some(Some(v)) = cond.else_child {
+                        self.compile_items(
+                            v,
+                            loc_bytes.saturating_add(pointer_segment_bytes("else")),
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            self.item_active[u] = prev;
+            result
         }
     }
 
@@ -2138,11 +2409,16 @@ fn check_schema_complexity(
         if !reachable[i] {
             continue;
         }
+        let base_loc = walk
+            .node_path_bytes
+            .get(&(walk.schema_nodes[i] as *const Value))
+            .copied()
+            .unwrap_or(walk.root_id_bytes);
         if edges[i].unevaluated_properties.is_some() {
-            tracker.compile_props(i)?;
+            tracker.compile_props(i, base_loc)?;
         }
         if edges[i].unevaluated_items.is_some() {
-            tracker.compile_items(i)?;
+            tracker.compile_items(i, base_loc)?;
         }
     }
     let uneval_compile_bytes = tracker
@@ -2157,10 +2433,13 @@ fn check_schema_complexity(
     //   stay O(1)),
     // - `unevaluatedProperties`/`unevaluatedItems` evaluations across container
     //   steps (`<= 4`, including `M` re-walk passes),
-    // - per-key/per-value costly evaluations (`<= 8`, split by JSON value type
-    //   across `pattern`, `patternProperties`, `multipleOf`,
-    //   `dependentRequired`, large `required`, non-string `enum`,
-    //   `uniqueItems`, `contains`).
+    // - per-key/per-value costly evaluations (`<= 8` for `is_valid` / passing
+    //   passes, split by JSON value type across `pattern`, `patternProperties`,
+    //   `multipleOf`, `dependentRequired`, large `required`, non-string `enum`,
+    //   `uniqueItems`, `contains`). For non-union schemas, `Validator::validate`
+    //   runs `is_valid` followed by `validate` on at most one failing leaf
+    //   across the entire instance before short-circuiting immediately via `?`
+    //   (`jsonschema/src/node.rs`), adding strictly `<= 1` leaf call total.
     let mut r_val_str = vec![0usize; node_count];
     let mut r_val_num = vec![0usize; node_count];
     let mut r_val_obj = vec![EvalBand::<usize>::default(); node_count];
@@ -2907,6 +3186,9 @@ fn resolve_pointer_target<'a>(root: &'a Value, reference: &str) -> Result<(&'a V
             }
             _ => return Err(()),
         }
+    }
+    if matches!(pos, Pos::SchemaMap | Pos::SchemaArray) {
+        return Err(());
     }
     Ok((current, depth))
 }

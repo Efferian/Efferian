@@ -7,7 +7,7 @@ use std::{fmt, num::NonZeroU64};
 use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::inout::InOutBuf};
 use efferian_protocol::{
     AccountId, AccountKind, EnrollmentId, ExecutionId, HistoryId, HubId, HubMode, NodeId,
-    PrincipalId, SecretString, TokenId,
+    PrincipalId, SecretString, TokenId, ZeroizingBytes,
 };
 use hmac::{Hmac, Mac, digest::FixedOutput};
 use sha2::Sha256;
@@ -220,7 +220,7 @@ impl Vault {
         &self,
         aad: &AccountAad,
         envelope: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    ) -> Result<ZeroizingBytes, VaultError> {
         self.open(&self.account_aad(aad), envelope)
     }
 
@@ -236,7 +236,7 @@ impl Vault {
         &self,
         aad: &ExecutionAad,
         envelope: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    ) -> Result<ZeroizingBytes, VaultError> {
         self.open(&self.execution_aad(aad), envelope)
     }
 
@@ -266,7 +266,7 @@ impl Vault {
         Ok(envelope)
     }
 
-    fn open(&self, aad: &str, envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    fn open(&self, aad: &str, envelope: &[u8]) -> Result<ZeroizingBytes, VaultError> {
         if envelope.len() > MAX_WORK_BYTES {
             return Err(VaultError::PayloadTooLarge);
         }
@@ -280,7 +280,7 @@ impl Vault {
             .map_err(|_| VaultError::InvalidEnvelope)?;
         let (ciphertext, tag_bytes) = envelope[HEADER_BYTES..].split_at(envelope.len() - OVERHEAD);
         let tag = <&Tag>::try_from(tag_bytes).map_err(|_| VaultError::InvalidEnvelope)?;
-        let mut plaintext = Zeroizing::new(vec![0; ciphertext.len()]);
+        let mut plaintext = ZeroizingBytes::zeroed(ciphertext.len());
         let buffer =
             InOutBuf::new(ciphertext, plaintext.as_mut_slice()).map_err(|_| VaultError::Open)?;
         self.cipher()

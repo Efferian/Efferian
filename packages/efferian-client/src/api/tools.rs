@@ -1,7 +1,10 @@
+use std::num::NonZeroU64;
+
 use bytes::Bytes;
 use efferian_protocol::{
-    ExecutionId, ExecutionState, InvokeKind, MAX_WAIT_MS, ResultAccess, StoredResult,
-    ValidationError, encode_api_body, validate_slug,
+    ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_WAIT_MS, Outcome, ResultAccess,
+    StoredResult, TerminalExecutionState, ValidationError, encode_api_body, validate_slug,
+    validate_terminal_summary,
 };
 use reqwest::{Method, RequestBuilder, StatusCode as Status, header::CONTENT_TYPE};
 use serde::Serialize;
@@ -44,9 +47,28 @@ impl HubClient {
             .await?
             .query(SHARED);
         let result: AccountPutResponse = self.json(request, UPSERT).await?;
+        let expected_matches = match body.expected {
+            AccountExpected::Absent {} => {
+                result.outcome == Outcome::Created
+                    && result.account.secret_version == NonZeroU64::MIN
+            }
+            AccountExpected::Existing {
+                account_id,
+                secret_version,
+            } => {
+                result.account.account_id == account_id
+                    && match result.outcome {
+                        Outcome::Unchanged => result.account.secret_version == secret_version,
+                        Outcome::Updated => {
+                            secret_version.checked_add(1) == Some(result.account.secret_version)
+                        }
+                        Outcome::Created => false,
+                    }
+            }
+        };
         if result.account.slug != slug
             || result.account.kind != body.secret.kind()
-            || matches!(body.expected, AccountExpected::Existing {account_id, ..} if account_id != result.account.account_id)
+            || !expected_matches
         {
             return Err(ClientError::ResponseMismatch);
         }
@@ -162,7 +184,29 @@ impl HubClient {
             || detail.preview_truncated
             || detail.payload.is_some() != (detail.access == ResultAccess::Available)
             || (!sensitive && detail.payload.is_some())
-            || (!detail.state.is_terminal() && detail.access != ResultAccess::None)
+            || detail.error_code != detail.summary.error_code
+            || detail.effect_may_have_occurred != detail.summary.effect_may_have_occurred
+        {
+            return Err(ClientError::ResponseMismatch);
+        }
+        let terminal_state = match detail.state {
+            ExecutionState::Accepted | ExecutionState::Running => None,
+            ExecutionState::Succeeded => Some(TerminalExecutionState::Succeeded),
+            ExecutionState::Failed => Some(TerminalExecutionState::Failed),
+            ExecutionState::TimedOut => Some(TerminalExecutionState::TimedOut),
+            ExecutionState::Cancelled => Some(TerminalExecutionState::Cancelled),
+            ExecutionState::Unknown => Some(TerminalExecutionState::Unknown),
+        };
+        if let Some(terminal_state) = terminal_state {
+            let has_result = matches!(
+                detail.access,
+                ResultAccess::Available | ResultAccess::Withheld
+            );
+            if validate_terminal_summary(terminal_state, &detail.summary, has_result).is_err() {
+                return Err(ClientError::ResponseMismatch);
+            }
+        } else if detail.access != ResultAccess::None
+            || detail.summary != ExecutionSummary::default()
         {
             return Err(ClientError::ResponseMismatch);
         }

@@ -2055,7 +2055,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
 
     // 5. Chunked growth helper stays strictly capped at `limit` and rejects
     //    `limit + 1`.
-    let mut chunked_buf = zeroize::Zeroizing::new(Vec::new());
+    let mut chunked_buf = efferian_protocol::ZeroizingBytes::new();
     for _ in 0..32 {
         assert!(
             extract::append_zeroizing_capped(
@@ -2080,6 +2080,80 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         extract::append_zeroizing_capped(&mut chunked_buf, &overflow, API_LIMIT, API_LIMIT)
             .is_err()
     );
+
+    // 6. Trailing `"kind"` siblings on ancestor structs/maps and duplicate
+    //    `"kind"` on streaming tagged ancestors must not hijack pointer
+    //    refinement.
+    for (method, path, payload, expected_path) in [
+        (
+            Method::PUT,
+            "/v1/accounts/k1?visibility=shared",
+            br#"{"expected":{"bogus":1,"kind":"absent"},"kind":"hijack","secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#.as_slice(),
+            "/expected/bogus",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/k2/plan",
+            br#"{"candidate":{"definition":{"spec":{"bogus":1,"kind":"command"},"kind":"hijack"},"example":{}}}"#.as_slice(),
+            "/candidate/definition/spec/bogus",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/k3/plan",
+            br#"{"candidate":{"definition":{"spec":{"kind":"http","query":{"filter":{"bogus":1,"kind":"literal","value":"a"},"kind":"hijack"},"kind":"http","base_url":"https://example.com","method":"GET","path_segments":[],"headers":{},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"fixed","node_ids":[]}}},"example":{}}}"#.as_slice(),
+            "/candidate/definition/spec/query/filter/bogus",
+        ),
+    ] {
+        let mut req = fixture.request(method, path, Some(&fixture.api), Body::from(payload));
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        let resp = send(prod.clone(), req).await;
+        let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+        assert_eq!(body.extensions["path"], expected_path, "path={path}");
+    }
+
+    // 7. Root-level non-kind-first `ExchangeEnrollment` refines member pointers
+    //    while non-enum structs and kind-first tagged enums skip AST building.
+    for (body_text, expected_path) in [
+        (
+            r#"{"expected_node_id":"bad","kind":"rotate"}"#,
+            "/expected_node_id",
+        ),
+        (r#"{"extra":1,"kind":"new"}"#, "/extra"),
+        (
+            r#"{"expected_node_id":"node_01900000000070008000000000000000","kind":"bogus"}"#,
+            "/kind",
+        ),
+    ] {
+        let mut req = fixture.request(
+            Method::POST,
+            "/v1/enrollment/exchange",
+            Some(&fixture.enrollment),
+            Body::from(body_text),
+        );
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        let resp = send(prod.clone(), req).await;
+        let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+        assert_eq!(body.extensions["path"], expected_path, "body={body_text}");
+    }
+
+    assert!(!extract::target_is_non_kind_first_enum(
+        br#"{"candidate":{"example":{"a":[1,2,3]}}}"#,
+        &[extract::TargetSegment::Key("candidate")],
+    ));
+    assert!(!extract::target_is_non_kind_first_enum(
+        br#"{"candidate":{"definition":{"spec":{"kind":"http","body":{"kind":"json","value":[1,2,3]}}}}}"#,
+        &[
+            extract::TargetSegment::Key("candidate"),
+            extract::TargetSegment::Key("definition"),
+            extract::TargetSegment::Key("spec"),
+        ],
+    ));
+    assert!(extract::target_is_non_kind_first_enum(
+        br#"{"expected_node_id":"bad","kind":"rotate"}"#,
+        &[],
+    ));
 
     fixture.finish().await;
 }

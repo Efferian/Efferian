@@ -164,10 +164,12 @@ pub(crate) fn resolve_json(
     value: &impl serde::Serialize,
     remaining: &mut usize,
 ) -> Result<String, ValidationError> {
-    let mut bytes = encode_json(value, *remaining).map_err(|error| match error {
+    let bytes = encode_json(value, *remaining).map_err(|error| match error {
         BoundedJsonError::TooLarge => ValidationError::ActionLimit,
         BoundedJsonError::Serialization => ValidationError::InvalidJson,
     })?;
     spend_action_bytes(remaining, bytes.len())?;
-    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| ValidationError::InvalidJson)
+    bytes
+        .into_utf8_string()
+        .map_err(|_| ValidationError::InvalidJson)
 }

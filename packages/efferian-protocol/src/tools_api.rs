@@ -4,12 +4,12 @@ use std::{fmt, num::NonZeroU64};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
 
 use crate::{
     AccountId, AccountKind, AccountSecretPayload, ExecutionId, ExecutionState, ExecutionSummary,
     HistoryId, HubId, InvokeKind, NodeId, OutputBudget, PrincipalId, RequestId, RequestKey,
     ResultAccess, StoredResult, ToolAnnotations, ToolDefinition, ToolId, ToolSpec, ValidationError,
+    ZeroizingBytes,
     wire::{
         BoundedJsonError, deserialize_object_forbidding_tag, encode_json, strict_enum,
         strict_struct,
@@ -19,7 +19,7 @@ use crate::{
 pub const MAX_API_BODY_BYTES: usize = 256 * 1024;
 
 /// Bound the allocation before encoding, including for bodies containing secrets.
-pub fn encode_api_body(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, ValidationError> {
+pub fn encode_api_body(value: &impl Serialize) -> Result<ZeroizingBytes, ValidationError> {
     encode_json(value, MAX_API_BODY_BYTES).map_err(|error| match error {
         BoundedJsonError::TooLarge => ValidationError::BodyLimit,
         BoundedJsonError::Serialization => ValidationError::InvalidJson,

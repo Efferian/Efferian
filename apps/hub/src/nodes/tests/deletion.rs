@@ -462,6 +462,7 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
             "target_selector": json!({"kind": "fixed", "node_ids": [NodeId::new()]}).to_string()
         }
     });
+    let bad_tool_delete = bad_tool.clone();
     hub.write(move |conn| {
         conn.execute(
             "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
@@ -481,6 +482,31 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
         hub.revoke(other, &hub.hub.admin_token).await?.0,
         StatusCode::NO_CONTENT
     );
+    assert_resource_in_use(hub.delete(other).await?);
+
+    // Corrupted numeric `spec.kind` must also fail closed as 409 resource_in_use
+    // rather than failing SQLite type extraction with 500 internal_error.
+    let numeric_kind_tool = ToolId::new().to_string();
+    let numeric_kind_def = json!({"description": "Corrupt kind", "spec": {"kind": 123}});
+    hub.write(move |conn| {
+        conn.execute(
+            "DELETE FROM tool_revisions WHERE tool_id = ?1",
+            params![bad_tool_delete],
+        )?;
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'corrupt-kind', 'command', ?2, 1, 1, 1)",
+            params![numeric_kind_tool, admin.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                         created_at_ms, stage_expires_at_ms, definition_json)
+             VALUES (?1, 1, 'digest', 'schema', 1, 50000, ?2)",
+            params![numeric_kind_tool, numeric_kind_def.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
     assert_resource_in_use(hub.delete(other).await?);
     hub.shutdown().await;
     Ok(())

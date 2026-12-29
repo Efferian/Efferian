@@ -82,4 +82,7 @@ pub use validate::*;
 pub use validation_error::{
     MAX_ERROR_PATH_SEGMENT_BYTES, ToolValidationError, ValidationError, truncate_json_pointer,
 };
-pub use wire::{KindFirstValue, deserialize_object, deserialize_version, json_fits_byte_limit};
+pub use wire::{
+    KindFirstValue, ZeroizingBytes, deserialize_object, deserialize_version, json_fits_byte_limit,
+    zeroize_string,
+};

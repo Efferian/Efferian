@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt, io,
+    ops::{Deref, DerefMut},
+};
 
 use serde::{
     Deserialize, Deserializer,
@@ -8,7 +13,144 @@ use serde::{
     },
 };
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
+use zeroize::Zeroize;
+
+/// Owned byte buffer whose entire allocation (both initialized bytes and spare
+/// capacity) is scrubbed on drop via `<[u8] as Zeroize>` (`memset` + compiler
+/// barrier) rather than `zeroize`'s generic byte-by-byte volatile `Vec<u8>`
+/// iterator loop.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub fn zeroed(len: usize) -> Self {
+        Self(vec![0; len])
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.0.extend_from_slice(data);
+    }
+
+    pub fn push(&mut self, byte: u8) {
+        self.0.push(byte);
+    }
+
+    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::string::FromUtf8Error> {
+        String::from_utf8(std::mem::take(&mut self.0))
+    }
+}
+
+impl Zeroize for ZeroizingBytes {
+    fn zeroize(&mut self) {
+        self.0.as_mut_slice().zeroize();
+        self.0.spare_capacity_mut().zeroize();
+        self.0.clear();
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for ZeroizingBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ZeroizingBytes([redacted; {}])", self.0.len())
+    }
+}
+
+impl Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for ZeroizingBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl PartialEq<[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for ZeroizingBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &self.0 == other
+    }
+}
+
+impl io::Write for ZeroizingBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Scrub a `String`'s entire heap allocation using bulk `<[u8] as Zeroize>`
+/// (`memset` + barrier) instead of `zeroize`'s byte-by-byte volatile loop.
+pub fn zeroize_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.as_mut_slice().zeroize();
+    bytes.spare_capacity_mut().zeroize();
+    bytes.clear();
+}
 
 /// Decode an explicit optional field while rejecting JSON `null`.
 pub(crate) fn deserialize_present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
@@ -708,9 +850,9 @@ pub fn json_fits_byte_limit(value: &impl serde::Serialize, limit: usize) -> bool
 pub(crate) fn encode_json(
     value: &impl serde::Serialize,
     limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, BoundedJsonError> {
+) -> Result<ZeroizingBytes, BoundedJsonError> {
     let len = bounded_json_len(limit, |writer| serde_json::to_writer(writer, value))?;
-    let mut bytes = Zeroizing::new(vec![0; len]);
+    let mut bytes = ZeroizingBytes::zeroed(len);
     let mut remaining = bytes.as_mut_slice();
     serde_json::to_writer(&mut remaining, value).map_err(|_| BoundedJsonError::Serialization)?;
     if !remaining.is_empty() {
