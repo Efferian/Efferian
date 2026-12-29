@@ -601,7 +601,11 @@ fn run_transaction(
         // A connection that has already left the transaction cannot prove it
         // rolled back. Stop publication and require a fresh database snapshot.
         Err(error) if tx.is_autocommit() => (BatchOutcome::Unknown, false, Some(error.into())),
-        Err(_) => (BatchOutcome::Unknown, false, None),
+        Err(_) => (
+            BatchOutcome::Unknown,
+            false,
+            tx.rollback().err().map(StorageError::from),
+        ),
     }
 }
 

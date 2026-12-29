@@ -20,6 +20,7 @@ use regex_automata::{
     MatchKind,
     dfa::{StartKind, dense},
     nfa::thompson::{self, WhichCaptures},
+    util::{look::Look, primitives::StateID},
 };
 use serde::Deserializer;
 use serde_json::{Map, Value};
@@ -305,6 +306,110 @@ fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
     Ok(value)
 }
 
+fn has_internal_look_around(nfa: &thompson::NFA) -> bool {
+    let states = nfa.states();
+    let mut look_ends = Vec::new();
+    for state in states {
+        if let thompson::State::Look { look, next } = state {
+            match *look {
+                Look::Start => {}
+                Look::End => look_ends.push(*next),
+                _ => return true,
+            }
+        }
+    }
+    let mut visited = vec![0u8; states.len()];
+    let start = nfa.start_anchored().as_usize();
+    visited[start] = 1;
+    let mut work = vec![(start, false)];
+    while let Some((id, consumed)) = work.pop() {
+        let mut push = |next: StateID, next_consumed: bool| {
+            let idx = next.as_usize();
+            let bit = if next_consumed { 2 } else { 1 };
+            if visited[idx] & bit == 0 {
+                visited[idx] |= bit;
+                work.push((idx, next_consumed));
+            }
+        };
+        match &states[id] {
+            thompson::State::ByteRange { trans } => push(trans.next, true),
+            thompson::State::Sparse(sparse) => {
+                for trans in sparse.transitions.iter() {
+                    push(trans.next, true);
+                }
+            }
+            thompson::State::Dense(dense) => {
+                for &next in dense.transitions.iter() {
+                    if next != StateID::ZERO {
+                        push(next, true);
+                    }
+                }
+            }
+            thompson::State::Look { look, next } => {
+                if consumed && *look == Look::Start {
+                    return true;
+                }
+                push(*next, consumed);
+            }
+            thompson::State::Union { alternates } => {
+                for &alt in alternates.iter() {
+                    push(alt, consumed);
+                }
+            }
+            thompson::State::BinaryUnion { alt1, alt2 } => {
+                push(*alt1, consumed);
+                push(*alt2, consumed);
+            }
+            thompson::State::Capture { next, .. } => push(*next, consumed),
+            thompson::State::Fail | thompson::State::Match { .. } => {}
+        }
+    }
+    if !look_ends.is_empty() {
+        let mut seen = vec![false; states.len()];
+        let mut stack = Vec::with_capacity(look_ends.len());
+        for next in look_ends {
+            let idx = next.as_usize();
+            if !seen[idx] {
+                seen[idx] = true;
+                stack.push(idx);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            match &states[id] {
+                thompson::State::ByteRange { .. }
+                | thompson::State::Sparse(_)
+                | thompson::State::Dense(_) => return true,
+                thompson::State::Look { next, .. } | thompson::State::Capture { next, .. } => {
+                    let idx = next.as_usize();
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        stack.push(idx);
+                    }
+                }
+                thompson::State::Union { alternates } => {
+                    for &alt in alternates.iter() {
+                        let idx = alt.as_usize();
+                        if !seen[idx] {
+                            seen[idx] = true;
+                            stack.push(idx);
+                        }
+                    }
+                }
+                thompson::State::BinaryUnion { alt1, alt2 } => {
+                    for alt in [alt1.as_usize(), alt2.as_usize()] {
+                        if !seen[alt] {
+                            seen[alt] = true;
+                            stack.push(alt);
+                        }
+                    }
+                }
+                thompson::State::Fail | thompson::State::Match { .. } => {}
+            }
+        }
+    }
+    false
+}
+
 fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
     let translated = jsonschema_regex::to_rust_regex(pattern)?;
     if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
@@ -331,6 +436,15 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
             .map_err(|_| ())?;
         let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
         if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+            return Err(());
+        }
+        let hybrid_cache_bound = dfa
+            .memory_usage()
+            .saturating_add(efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES)
+            .saturating_add(nfa.states().len().saturating_mul(16))
+            .saturating_add(dfa.stride().saturating_mul(size_of::<u32>()))
+            .saturating_add(8 * 1024);
+        if hybrid_cache_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES {
             return Err(());
         }
         Ok(())
@@ -362,7 +476,7 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    if !rev_nfa.is_always_start_anchored() && !fwd_nfa.look_set_any().is_empty() {
+    if !rev_nfa.is_always_start_anchored() && has_internal_look_around(&fwd_nfa) {
         return Err(());
     }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;

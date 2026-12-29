@@ -1028,12 +1028,19 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     assert!(!err.contains("/spoofed_put"), "{err}");
 
     // 3. Unverified `/v1/info` returning 400 `invalid_input` during `plan`,
-    //    `stage`, and `account put` must never surface server-controlled
+    //    `stage`, `test`, and `account put` must never surface server-controlled
     //    `detail` or `extensions.path`.
+    let (staged_out, _) = f.stage(move |request| match request.method.as_str() {
+        "POST" => plan_reply(request, &[node], None),
+        "PUT" => put_reply(request, ToolId::new(), "created"),
+        _ => Err("unexpected stage request".into()),
+    })?;
+    require_success(&staged_out)?;
     let secret_path = f.path("unverified-account.json");
     fs::write(&secret_path, r#"{"kind":"secret_kv","entries":{"a":"b"}}"#)?;
     let secret_arg = format!("file:{secret_path}");
-    let unverified_cases: [Vec<String>; 3] = [
+    let node_arg = node.to_string();
+    let unverified_cases: [Vec<String>; 4] = [
         vec![
             "plan".into(),
             "-f".into(),
@@ -1049,6 +1056,15 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             f.path("review/plan.json"),
             "--out".into(),
             f.path("staged/unverified.json"),
+        ],
+        vec![
+            "test".into(),
+            "-f".into(),
+            f.path("staged/ready.json"),
+            "--tool".into(),
+            "first".into(),
+            "--node".into(),
+            node_arg,
         ],
         vec![
             "account".into(),

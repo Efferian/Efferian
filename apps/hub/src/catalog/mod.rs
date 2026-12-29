@@ -7,7 +7,7 @@ mod tools;
 
 use std::num::NonZeroU64;
 
-use efferian_protocol::{TokenId, ValidationError, error_codes, validate_slug};
+use efferian_protocol::{TokenId, error_codes, validate_slug};
 
 use crate::{
     http::{ApiError, ApiResult},
@@ -23,9 +23,7 @@ pub(crate) use tools::{plan_tool, put_tool};
 type Credential = VerifiedCredential<TokenId>;
 
 fn check_slug(slug: &str) -> ApiResult<()> {
-    validate_slug(slug).map_err(|_| {
-        invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
-    })
+    validate_slug(slug).map_err(|error| invalid_input("/slug").with_validation_error(error))
 }
 
 fn invalid_input(path: impl Into<String>) -> ApiError {

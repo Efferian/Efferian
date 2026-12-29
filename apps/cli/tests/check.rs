@@ -716,9 +716,9 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.file(
         "ops/input.json",
-        r#"{"type":"object","patternProperties":{"a[ab]{7}c":{"type":"string"}}}"#,
+        r#"{"type":"object","patternProperties":{"a[ab]{8}c":{"type":"string"}}}"#,
     )?;
-    f.error("/candidate/definition/input_schema/patternProperties/a[ab]{7}c:")?;
+    f.error("/candidate/definition/input_schema/patternProperties/a[ab]{8}c:")?;
     f.file(
         "ops/input.json",
         format!(

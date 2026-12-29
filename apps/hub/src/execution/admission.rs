@@ -78,15 +78,19 @@ pub(crate) async fn admit(
         return Err(ApiError::conflict(code::HISTORY_CHANGED));
     }
     if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
-        return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
+        return Err(ApiError::bad_input()
+            .with_extension("path", "/wait_ms".into())
+            .with_validation_error(ValidationError::InvalidField("wait_ms")));
     }
-    validate_slug(&slug).map_err(|_| {
+    validate_slug(&slug).map_err(|error| {
         ApiError::bad_input()
             .with_extension("path", "/slug".into())
-            .with_validation_error(ValidationError::InvalidField("slug"))
+            .with_validation_error(error)
     })?;
     if !is_sha256_hex(&request.definition_digest) {
-        return Err(ApiError::bad_input().with_extension("path", "/definition_digest".into()));
+        return Err(ApiError::bad_input()
+            .with_extension("path", "/definition_digest".into())
+            .with_validation_error(ValidationError::InvalidField("definition_digest")));
     }
 
     let key = request.request_key();

@@ -2,10 +2,15 @@
 
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
-use efferian_protocol::{
-    ExecutionDetail, ExecutionId, ExecutionSummary, InvokeKind, MAX_WAIT_MS, PrincipalId,
-    ResultAccess, ResultStatus, TokenId,
+use axum::{
+    body::Bytes,
+    response::{IntoResponse, Response},
 };
+use efferian_protocol::{
+    ExecutionDetail, ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_WAIT_MS,
+    PrincipalId, ResultAccess, ResultStatus, TokenId, ValidationError,
+};
+use http::{StatusCode, header::CONTENT_TYPE};
 use rusqlite::{OptionalExtension, Row, params};
 use tokio::{
     sync::{Semaphore, watch},
@@ -46,12 +51,32 @@ impl WaiterLimits {
     }
 }
 
+pub(crate) struct DetailResponse {
+    state: ExecutionState,
+    body: Bytes,
+}
+
+impl DetailResponse {
+    pub(crate) fn state(&self) -> ExecutionState {
+        self.state
+    }
+
+    pub(crate) fn into_json_response(self, status: StatusCode) -> Response {
+        (status, [(CONTENT_TYPE, "application/json")], self.body).into_response()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
 pub(crate) async fn after_admission(
     state: &AppState,
     credential: &Credential,
     outcome: InvokeOutcome,
     wait_ms: u32,
-) -> ApiResult<ExecutionDetail> {
+) -> ApiResult<DetailResponse> {
     if !outcome.snapshot.state.is_terminal() {
         wait(
             state,
@@ -71,7 +96,7 @@ pub(crate) async fn get(
     execution_id: ExecutionId,
     wait_ms: u32,
     sensitive: bool,
-) -> ApiResult<ExecutionDetail> {
+) -> ApiResult<DetailResponse> {
     wait(state, credential, execution_id, wait_ms, None).await?;
     read(state, credential, execution_id, sensitive).await
 }
@@ -84,7 +109,9 @@ async fn wait(
     waiter: Option<Waiter>,
 ) -> ApiResult<()> {
     if wait_ms > MAX_WAIT_MS {
-        return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
+        return Err(ApiError::bad_input()
+            .with_extension("path", "/wait_ms".into())
+            .with_validation_error(ValidationError::InvalidField("wait_ms")));
     }
     if wait_ms == 0 || !state.is_accepting() {
         return Ok(());
@@ -182,7 +209,7 @@ async fn read(
     credential: &Credential,
     execution_id: ExecutionId,
     sensitive: bool,
-) -> ApiResult<ExecutionDetail> {
+) -> ApiResult<DetailResponse> {
     let proof = credential.clone();
     let clock = Arc::clone(&state.clock);
     let hub_id = *state.storage.hub_id();
@@ -257,41 +284,95 @@ async fn read(
             caller_principal_id: detail.caller_principal_id,
         };
         let state_flag = detail.state;
-        let payload = if sealed.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
-            let plaintext = state.vault.open_execution(&aad, &sealed)?;
-            decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?
-        } else {
-            let vault = Arc::clone(&state.vault);
-            state
-                .run_cpu(move || {
-                    let plaintext = vault.open_execution(&aad, &sealed)?;
-                    decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())
+        let recheck = || {
+            let proof = credential.clone();
+            let clock = Arc::clone(&state.clock);
+            state.storage.read_snapshot(move |conn| {
+                let now = clock.wall_now_ms();
+                refresh_admin(conn, &proof, now)?;
+                conn.prepare_cached(
+                    "SELECT revision, summary_json, result_status, result_expires_at_ms FROM executions
+                     WHERE execution_id = ?1 AND invoke_kind = 'tool_test' AND executor_kind = 'node'",
+                )?
+                .query_row([execution_id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        json::<ExecutionSummary>(row, 1)?,
+                        access(scalar(row, 2)?, row.get::<_, i64>(3)? <= now, true),
+                    ))
                 })
-                .await??
+                .optional()?
+                .ok_or_else(ApiError::not_found)
+            })
         };
+
+        if sealed.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
+            let plaintext = state.vault.open_execution(&aad, &sealed)?;
+            let payload =
+                decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?;
+            let (revision, summary, current) = recheck().await?;
+            detail.access = current;
+            detail.revision = revision;
+            detail.summary = summary;
+            if current == ResultAccess::Available {
+                detail.payload = Some(payload);
+            }
+            let body = serde_json::to_vec(&detail).map_err(|_| ApiError::internal())?;
+            return Ok(DetailResponse {
+                state: detail.state,
+                body: Bytes::from(body),
+            });
+        }
+
+        // Decrypt, decode, serialize to JSON bytes, and drop the `Value` AST
+        // inside a single CPU-offload closure so large payloads never serialize
+        // or recursively drop on Tokio worker threads (even on cancellation or
+        // revocation during the post-decrypt recheck).
+        let sealed = Arc::new(sealed);
+        let orig_revision = detail.revision;
+        let mut metadata = detail.clone();
+        let serialize_offload = |mut target: ExecutionDetail, sealed_ref: Arc<Vec<u8>>| {
+            let vault = Arc::clone(&state.vault);
+            state.run_cpu(move || {
+                let plaintext = vault.open_execution(&aad, &sealed_ref)?;
+                let payload = decode_result(&plaintext, output, state_flag)
+                    .map_err(|_| ApiError::internal())?;
+                target.payload = Some(payload);
+                let bytes = serde_json::to_vec(&target).map_err(|_| ApiError::internal())?;
+                drop(target);
+                Ok::<_, ApiError>(bytes)
+            })
+        };
+        let pre_serialized = serialize_offload(detail, Arc::clone(&sealed)).await??;
 
         // Opening and parsing can yield. Recheck both the caller and retention
         // before disclosure, including TTL expiry before the next GC pass.
-        let proof = credential.clone();
-        let clock = Arc::clone(&state.clock);
-        let (revision, summary, current) = state.storage.read_snapshot(move |conn| {
-            let now = clock.wall_now_ms();
-            refresh_admin(conn, &proof, now)?;
-            conn.prepare_cached(
-                "SELECT revision, summary_json, result_status, result_expires_at_ms FROM executions
-                 WHERE execution_id = ?1 AND invoke_kind = 'tool_test' AND executor_kind = 'node'"
-            )?.query_row([execution_id.to_string()], |row| {
-                Ok((row.get(0)?, json(row, 1)?, access(scalar(row, 2)?, row.get::<_, i64>(3)? <= now, true)))
-            }).optional()?.ok_or_else(ApiError::not_found)
-        }).await?;
-        detail.access = current;
-        detail.revision = revision;
-        detail.summary = summary;
-        if current == ResultAccess::Available {
-            detail.payload = Some(payload);
+        let (revision, summary, current) = recheck().await?;
+        if current == ResultAccess::Available && revision == orig_revision {
+            return Ok(DetailResponse {
+                state: metadata.state,
+                body: Bytes::from(pre_serialized),
+            });
         }
+        drop(pre_serialized);
+        metadata.access = current;
+        metadata.revision = revision;
+        metadata.summary = summary;
+        let body = if current == ResultAccess::Available {
+            serialize_offload(metadata, sealed).await??
+        } else {
+            serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?
+        };
+        return Ok(DetailResponse {
+            state: state_flag,
+            body: Bytes::from(body),
+        });
     }
-    Ok(detail)
+    let body = serde_json::to_vec(&detail).map_err(|_| ApiError::internal())?;
+    Ok(DetailResponse {
+        state: detail.state,
+        body: Bytes::from(body),
+    })
 }
 
 #[cfg(test)]

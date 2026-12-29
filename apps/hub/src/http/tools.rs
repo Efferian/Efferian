@@ -3,6 +3,7 @@
 use axum::{
     Json,
     extract::{FromRequestParts, State},
+    response::Response,
 };
 use efferian_protocol::{
     AccountPutRequest, AccountPutResponse, ExecutionDetail, ExecutionId, ProblemDetails,
@@ -335,16 +336,16 @@ async fn test_tool(
     ApiPath(slug): ApiPath<String>,
     _: ApiQuery<NoQuery>,
     ApiJson(request): ApiJson<ToolTestRequest>,
-) -> ApiResult<(StatusCode, Json<ExecutionDetail>)> {
+) -> ApiResult<Response> {
     let wait_ms = request.wait_ms.unwrap_or_default();
     let outcome = admission::admit(&state, &credential, slug, request).await?;
     let result = detail::after_admission(&state, &credential, outcome, wait_ms).await?;
-    let status = if result.state.is_terminal() {
+    let status = if result.state().is_terminal() {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
     };
-    Ok((status, Json(result)))
+    Ok(result.into_json_response(status))
 }
 
 /// Read an administrative test. Output is withheld unless explicitly requested.
@@ -363,8 +364,8 @@ async fn get_execution(
     ApiPath(id): ApiPath<ExecutionId>,
     ApiQuery(query): ApiQuery<ExecutionQuery>,
     _: EmptyBody,
-) -> ApiResult<Json<ExecutionDetail>> {
+) -> ApiResult<Response> {
     detail::get(&state, &credential, id, query.wait_ms, query.sensitive)
         .await
-        .map(Json)
+        .map(|detail| detail.into_json_response(StatusCode::OK))
 }

@@ -860,6 +860,32 @@ mod tests {
             }
         }
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        // A multi-hard-link private key is also rejected pre-start.
+        let alias = ssh.join("key-hardlink");
+        fs::hard_link(&key, &alias)?;
+        let linked_req = ExecuteReqPayload {
+            execution_id: ExecutionId::new(),
+            request_key: crate::executor::fixture_key(HistoryId::new()),
+            action: ResolvedAction::Ssh {
+                host: "localhost".into(),
+                port: 2222,
+                user: "runner".into(),
+                command: "/bin/printf".into(),
+                args: vec!["ok".into()],
+                known_hosts_file: known.to_str().ok_or("invalid fixture path")?.into(),
+                identity_file: Some(key.to_str().ok_or("invalid fixture path")?.into()),
+            },
+            env_secrets: BTreeMap::new(),
+            http_auth_headers: vec![],
+            ssh_key_pem: None,
+            runtime_ms: 3000,
+            max_output_bytes: 1024,
+        };
+        assert_eq!(
+            prepare(&executor, linked_req).err(),
+            Some(error_codes::NODE_POLICY_DENIED)
+        );
+        fs::remove_file(&alias)?;
         fs::remove_file(&key)?;
         Ok(())
     }

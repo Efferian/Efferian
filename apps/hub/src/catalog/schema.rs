@@ -19,6 +19,7 @@ use regex_automata::{
     MatchKind,
     dfa::{StartKind, dense},
     nfa::thompson::{self, WhichCaptures},
+    util::{look::Look, primitives::StateID},
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -27,7 +28,7 @@ use super::{conflict, invalid_input};
 use crate::http::{ApiError, ApiResult};
 
 const MAX_SCHEMAS: usize = 256;
-const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 
 type CacheKey = (ToolId, NonZeroU64, String, String);
@@ -558,11 +559,11 @@ fn run_compile_revision(
         .validate_with_summary(target.max_runtime_ms, target.max_runtime_ms, &target.policy)
         .map_err(|_| conflict())?
         .ok_or_else(conflict)?;
-    if let Some(cached) = state
+    let cached = state
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-    {
+        .get(&key);
+    if let Some(cached) = cached {
         drop(definition);
         return Ok((cached, raw));
     }
@@ -587,34 +588,154 @@ fn run_compile_revision(
     Ok((compiled, raw))
 }
 
+fn has_internal_look_around(nfa: &thompson::NFA) -> bool {
+    let states = nfa.states();
+    let mut look_ends = Vec::new();
+    for state in states {
+        if let thompson::State::Look { look, next } = state {
+            match *look {
+                Look::Start => {}
+                Look::End => look_ends.push(*next),
+                _ => return true,
+            }
+        }
+    }
+    // Reject any `Look::Start` reachable after consuming at least one byte.
+    let mut visited = vec![0u8; states.len()];
+    let start = nfa.start_anchored().as_usize();
+    visited[start] = 1;
+    let mut work = vec![(start, false)];
+    while let Some((id, consumed)) = work.pop() {
+        let mut push = |next: StateID, next_consumed: bool| {
+            let idx = next.as_usize();
+            let bit = if next_consumed { 2 } else { 1 };
+            if visited[idx] & bit == 0 {
+                visited[idx] |= bit;
+                work.push((idx, next_consumed));
+            }
+        };
+        match &states[id] {
+            thompson::State::ByteRange { trans } => push(trans.next, true),
+            thompson::State::Sparse(sparse) => {
+                for trans in sparse.transitions.iter() {
+                    push(trans.next, true);
+                }
+            }
+            thompson::State::Dense(dense) => {
+                for &next in dense.transitions.iter() {
+                    if next != StateID::ZERO {
+                        push(next, true);
+                    }
+                }
+            }
+            thompson::State::Look { look, next } => {
+                if consumed && *look == Look::Start {
+                    return true;
+                }
+                push(*next, consumed);
+            }
+            thompson::State::Union { alternates } => {
+                for &alt in alternates.iter() {
+                    push(alt, consumed);
+                }
+            }
+            thompson::State::BinaryUnion { alt1, alt2 } => {
+                push(*alt1, consumed);
+                push(*alt2, consumed);
+            }
+            thompson::State::Capture { next, .. } => push(*next, consumed),
+            thompson::State::Fail | thompson::State::Match { .. } => {}
+        }
+    }
+    // Reject any `Look::End` that can still reach a consuming transition.
+    if !look_ends.is_empty() {
+        let mut seen = vec![false; states.len()];
+        let mut stack = Vec::with_capacity(look_ends.len());
+        for next in look_ends {
+            let idx = next.as_usize();
+            if !seen[idx] {
+                seen[idx] = true;
+                stack.push(idx);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            match &states[id] {
+                thompson::State::ByteRange { .. }
+                | thompson::State::Sparse(_)
+                | thompson::State::Dense(_) => return true,
+                thompson::State::Look { next, .. } | thompson::State::Capture { next, .. } => {
+                    let idx = next.as_usize();
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        stack.push(idx);
+                    }
+                }
+                thompson::State::Union { alternates } => {
+                    for &alt in alternates.iter() {
+                        let idx = alt.as_usize();
+                        if !seen[idx] {
+                            seen[idx] = true;
+                            stack.push(idx);
+                        }
+                    }
+                }
+                thompson::State::BinaryUnion { alt1, alt2 } => {
+                    for alt in [alt1.as_usize(), alt2.as_usize()] {
+                        if !seen[alt] {
+                            seen[alt] = true;
+                            stack.push(alt);
+                        }
+                    }
+                }
+                thompson::State::Fail | thompson::State::Match { .. } => {}
+            }
+        }
+    }
+    false
+}
+
 fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     let translated = jsonschema_regex::to_rust_regex(pattern)?;
     if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
         return Err(());
     }
-    let check_dfa =
-        |nfa: &thompson::NFA, match_kind: MatchKind, start_kind: StartKind| -> Result<(), ()> {
-            let dfa = dense::Builder::new()
-                .configure(
-                    dense::Config::new()
-                        .match_kind(match_kind)
-                        .start_kind(start_kind)
-                        .starts_for_each_pattern(false)
-                        .dfa_size_limit(Some(
-                            efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
-                        ))
-                        .determinize_size_limit(Some(
-                            efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
-                        )),
-                )
-                .build_from_nfa(nfa)
-                .map_err(|_| ())?;
-            let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
-            if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
-                return Err(());
-            }
-            Ok(())
-        };
+    let check_dfa = |nfa: &thompson::NFA,
+                     match_kind: MatchKind,
+                     start_kind: StartKind|
+     -> Result<(), ()> {
+        let dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .match_kind(match_kind)
+                    .start_kind(start_kind)
+                    .starts_for_each_pattern(false)
+                    .dfa_size_limit(Some(
+                        efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+                    ))
+                    .determinize_size_limit(Some(
+                        efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+                    )),
+            )
+            .build_from_nfa(nfa)
+            .map_err(|_| ())?;
+        let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
+        if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+            return Err(());
+        }
+        // Guarantee the runtime lazy DFA cache (64 KiB) never clears or
+        // falls back to `PikeVM`, accounting for transition table, subset
+        // states, NFA sparse sets, sentinel unknown state, and Vec slack.
+        let hybrid_cache_bound = dfa
+            .memory_usage()
+            .saturating_add(efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES)
+            .saturating_add(nfa.states().len().saturating_mul(16))
+            .saturating_add(dfa.stride().saturating_mul(size_of::<u32>()))
+            .saturating_add(8 * 1024);
+        if hybrid_cache_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES {
+            return Err(());
+        }
+        Ok(())
+    };
     let fwd_nfa = thompson::Compiler::new()
         .configure(thompson::Config::new().nfa_size_limit(Some(
             efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
@@ -653,7 +774,9 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     // or `...ZZZZ[e-y]^`): their full-pattern reverse NFA collapses on the
     // unsatisfiable tail, whereas `regex`'s `ReverseInner` strips the tail and
     // can trigger exponential reverse lazy-DFA fallback into `PikeVM`.
-    if !rev_nfa.is_always_start_anchored() && !fwd_nfa.look_set_any().is_empty() {
+    // Mixed-anchor alternations such as `^x-|_id$` have only boundary anchors
+    // and stay allowed.
+    if !rev_nfa.is_always_start_anchored() && has_internal_look_around(&fwd_nfa) {
         return Err(());
     }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
@@ -1194,8 +1317,10 @@ mod tests {
         let schema = json!({"type": "object", "required": ["sku"]});
         let def_digest = "f".repeat(64);
 
-        // 1. Both leader and concurrent follower fail with 500 on panic and
-        //    leave zero leaked in-flight entries or waiters.
+        // 1. Both leader and concurrent follower fail with 500 on panic,
+        //    observe exact singleflight counts before release, keep the same
+        //    compiler thread alive via `catch_unwind`, and leave zero leaked
+        //    in-flight entries or waiters.
         let (req1, _) =
             make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let (req_follower, _) =
@@ -1209,6 +1334,20 @@ mod tests {
         if queued.load(Ordering::Acquire) < 2 {
             follower_joined.notified().await;
         }
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(state.in_flight.len(), 1);
+            assert_eq!(state.in_flight_waiters, 1);
+        }
+        let thread_before_panic = cache
+            .compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or("missing compiler thread")?
+            .thread
+            .thread()
+            .id();
         release_guard.release();
         for res in [
             leader.await.map_err(|_| "leader task panicked")?,
@@ -1228,47 +1367,125 @@ mod tests {
             assert_eq!(state.in_flight_waiters, 0);
         }
 
-        // 2. Subsequent compilation on the same cache succeeds cleanly.
+        // 2. Subsequent compilation on the same compiler thread succeeds cleanly.
         let (req2, _) =
             make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let (compiled, _) = cache.compile_revision(req2).await?;
         SchemaCache::validate_with(&compiled, &json!({"sku": "A1"}))?;
+        let thread_after_panic = cache
+            .compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or("missing compiler thread after recovery")?
+            .thread
+            .thread()
+            .id();
+        assert_eq!(thread_before_panic, thread_after_panic);
 
-        // 3. If the compiler thread has exited, `sender()` joins and respawns
-        //    a fresh worker on the next miss.
+        // 3. Leader + follower on a failing schema compile both receive 409
+        //    (verifying explicit error fan-out rather than dropped oneshot 500).
+        let err_started = Arc::new(tokio::sync::Notify::new());
+        let err_joined = Arc::new(tokio::sync::Notify::new());
+        let err_queued = Arc::new(AtomicUsize::new(0));
+        let err_release = Arc::new(std::sync::Barrier::new(2));
+        let err_once = Arc::new(AtomicBool::new(false));
+        let mut err_cache = SchemaCache::default();
+        let es = Arc::clone(&err_started);
+        let er = Arc::clone(&err_release);
+        let eo = Arc::clone(&err_once);
+        err_cache.before_compile = Some(Arc::new(move || {
+            if !eo.swap(true, Ordering::AcqRel) {
+                es.notify_one();
+                er.wait();
+            }
+        }));
+        let eq = Arc::clone(&err_queued);
+        let ej = Arc::clone(&err_joined);
+        err_cache.after_enqueue = Some(Arc::new(move || {
+            if eq.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                ej.notify_one();
+            }
+        }));
+        let err_cache = Arc::new(err_cache);
+        let bad_schema = json!({"type": "object", "properties": {"s": {"type": "string", "pattern": "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]"}}});
+        let bad_id = ToolId::new();
+        let (bad_req1, _) = make_compile_request(
+            bad_id,
+            NonZeroU64::MIN,
+            &def_digest,
+            node,
+            bad_schema.clone(),
+        )?;
+        let (bad_req2, _) =
+            make_compile_request(bad_id, NonZeroU64::MIN, &def_digest, node, bad_schema)?;
+        let ec1 = Arc::clone(&err_cache);
+        let bad_leader = tokio::spawn(async move { ec1.compile_revision(bad_req1).await });
+        err_started.notified().await;
+        let mut err_guard = BarrierGuard(Some(Arc::clone(&err_release)));
+        let ec2 = Arc::clone(&err_cache);
+        let bad_follower = tokio::spawn(async move { ec2.compile_revision(bad_req2).await });
+        if err_queued.load(Ordering::Acquire) < 2 {
+            err_joined.notified().await;
+        }
+        err_guard.release();
+        for res in [
+            bad_leader.await.map_err(|_| "bad leader panicked")?,
+            bad_follower.await.map_err(|_| "bad follower panicked")?,
+        ] {
+            let err = res
+                .err()
+                .ok_or("expected bad schema compile to return 409")?;
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::CONFLICT
+            );
+        }
+
+        // 4. Closing the real worker's sender causes the real `efferian-schema`
+        //    thread to exit (running `CompilerExitGuard`); the next miss joins
+        //    the finished handle in `sender()` and respawns a fresh worker
+        //    before registering `in_flight`.
         {
             let mut guard = cache
                 .compiler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let old = guard.take();
-            drop(old);
-            let (tx, _rx) = mpsc::sync_channel(1);
-            let exited = std::thread::spawn(|| {});
-            while !exited.is_finished() {
+            let handle = guard.as_mut().ok_or("missing active compiler handle")?;
+            let (dummy_tx, _dummy_rx) = mpsc::sync_channel(1);
+            let real_tx = std::mem::replace(&mut handle.tx, dummy_tx);
+            drop(real_tx);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !handle.thread.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    return Err("real compiler thread did not exit after channel close".into());
+                }
                 std::thread::yield_now();
             }
-            *guard = Some(CompilerHandle { tx, thread: exited });
         }
         let id2 = ToolId::new();
         let (req3, _) = make_compile_request(id2, NonZeroU64::MIN, &def_digest, node, schema)?;
         let (compiled2, _) = cache.compile_revision(req3).await?;
         SchemaCache::validate_with(&compiled2, &json!({"sku": "B2"}))?;
+        let thread_after_respawn = cache
+            .compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or("missing respawned compiler thread")?
+            .thread
+            .thread()
+            .id();
+        assert_ne!(thread_after_panic, thread_after_respawn);
         Ok(())
     }
 
     #[test]
     fn deterministic_pattern_guard_blocks_hybrid_pikevm_fallback() -> TestResult {
         // Capture-bloated forward NFAs, ReverseSuffix/ReverseAnchored blowups,
-        // and unanchored ReverseInner dead-tail patterns (both look-around and
-        // empty character classes) must be rejected upfront at compile time.
-        let nested_caps = format!(
-            "{}a{}a{}z{}",
-            "(".repeat(120),
-            "(([ab]))".repeat(4),
-            "(([ab]))".repeat(4),
-            ")".repeat(120)
-        );
+        // and unanchored ReverseInner dead-tail patterns (both internal
+        // look-arounds and empty character classes) must be rejected upfront.
+        let nested_caps = format!("{}a{}", "(".repeat(255), ")".repeat(255));
         let capture_empty_class = format!(
             "{}[k-y][a-h]{{16}}[a-d][a-h]*{}ZZZZ[^\\s\\S]",
             "(".repeat(60),
@@ -1281,6 +1498,7 @@ mod tests {
             "[e-y][a-d]{16}[ab][a-d]*ZZZZ[e-y]^",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$y",
+            "(?:^|[k-y][a-h]{16}[a-d][a-h]*ZZZZ)*",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\d\\D]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\w\\W]",
@@ -1302,8 +1520,9 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
-        // Practical patterns (including start-anchored slug patterns whose
-        // reverse DFA is never executed) still pass.
+        // Practical patterns (including start-anchored slug patterns, Unicode
+        // shorthand classes, fixed-length dot patterns, and boundary-only
+        // mixed-anchor alternations) still pass within the 64 KiB cache bound.
         for good_pattern in [
             "^((?:[a-z]{2})-([0-9]{4}))$",
             "^[a-z0-9][a-z0-9_-]{0,63}$",
@@ -1311,6 +1530,12 @@ mod tests {
             "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
             "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
             "^a$|^b$",
+            "^x-|_id$",
+            "\\S+",
+            "^\\S\\S$",
+            "^\\S+@\\S+$",
+            "^.{8}$",
+            "^[\\s\\S]{14}$",
             "^$",
             "",
         ] {

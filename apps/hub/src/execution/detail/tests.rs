@@ -377,11 +377,14 @@ async fn closed_or_already_terminal_waiter_triggers_an_immediate_fresh_read() ->
             waiter: Some(receiver),
             replayed: false,
         };
-        let observed = timeout(
-            SHORT,
-            after_admission(state, &auth.credential, outcome, MAX_WAIT_MS),
-        )
-        .await??;
+        let observed: ExecutionDetail = serde_json::from_slice(
+            timeout(
+                SHORT,
+                after_admission(state, &auth.credential, outcome, MAX_WAIT_MS),
+            )
+            .await??
+            .body(),
+        )?;
         assert_eq!(observed.execution_id, execution_id);
         assert_eq!(observed.state, ExecutionState::Accepted);
         assert_eq!(

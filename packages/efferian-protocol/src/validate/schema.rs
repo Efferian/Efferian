@@ -28,9 +28,9 @@ pub const MAX_INPUT_SCHEMA_PATTERNS: usize = 32;
 pub const MAX_INPUT_SCHEMA_PATTERN_PROPERTIES: usize = 2;
 pub const MAX_INPUT_SCHEMA_PATTERN_BYTES: usize = 512;
 pub const MAX_INPUT_SCHEMA_PATTERN_ESCAPES: usize = 16;
-pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 10 * 1024;
+pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES: usize = 64 * 1024;
-pub const INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES: usize = 8 * 1024;
+pub const INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES: usize = 24 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_MAX_DFA_STATES: usize = 512;
 
@@ -97,9 +97,9 @@ pub fn summarize_input_schema(schema: &Value) -> Result<InputSchemaSummary, Tool
     let cache_bytes = walk
         .node_count
         .saturating_mul(2_048)
-        .saturating_add(walk.string_bytes.saturating_mul(2))
+        .saturating_add(walk.string_bytes.saturating_mul(3))
         .saturating_mul(not_factor)
-        .saturating_add(walk.location_bytes.saturating_mul(2))
+        .saturating_add(walk.location_bytes.saturating_mul(3))
         .saturating_add(walk.pattern_count.saturating_mul(pattern_weight))
         .max(4 * 1024);
     Ok(InputSchemaSummary {

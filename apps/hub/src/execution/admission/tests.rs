@@ -648,9 +648,36 @@ async fn warm_schema_cache_fast_path_preserves_node_argument_and_tamper_checks()
     let (status, second) = f.post(&warm_ok).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{second}");
 
+    // Invalid slug, wait_ms, and definition_digest return 400 with static details.
+    let (status, err) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/BAD_SLUG/test",
+            Some(serde_json::to_value(&f.request)?),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], code::INVALID_INPUT);
+    assert_eq!(err["extensions"]["path"], "/slug");
+    assert_eq!(err["detail"], "invalid slug");
+
     // Space-padded / non-canonical / oversized definition_json must also fail
     // 409 revision_conflict without parsing or re-canonicalizing a fallback.
     let tool_id = f.request.tool_id;
+    let original_json: String = f
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            let raw: String = conn.query_row(
+                "SELECT definition_json FROM tool_revisions WHERE tool_id = ?1 AND version = 1",
+                [tool_id.to_string()],
+                |row| row.get(0),
+            )?;
+            Ok::<_, crate::storage::StorageError>(raw)
+        })
+        .await?;
     f.hub
         .write(move |conn| {
             conn.execute(
@@ -667,14 +694,17 @@ async fn warm_schema_cache_fast_path_preserves_node_argument_and_tamper_checks()
     assert_eq!(status, StatusCode::CONFLICT, "{err}");
     assert_eq!(err["code"], code::REVISION_CONFLICT);
 
-    // Tampering with definition_json in SQLite breaks the raw SHA-256 match and
-    // must be rejected as 409 revision_conflict rather than hitting the cache.
+    // Tampering with definition_json in SQLite (at valid byte length) breaks
+    // the raw SHA-256 match and must be rejected as 409 revision_conflict
+    // rather than hitting the cache.
+    let tampered_json = original_json.replace("sku", "alt");
+    assert_ne!(tampered_json, original_json);
     f.hub
         .write(move |conn| {
             conn.execute(
-                "UPDATE tool_revisions SET definition_json = replace(definition_json, 'sku', 'alt')
+                "UPDATE tool_revisions SET definition_json = ?2
                  WHERE tool_id = ?1 AND version = 1",
-                [tool_id.to_string()],
+                rusqlite::params![tool_id.to_string(), tampered_json],
             )?;
             Ok(())
         })

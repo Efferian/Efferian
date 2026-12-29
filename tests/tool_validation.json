@@ -335,7 +335,22 @@
     "name": "valid-anchored-slug-regex",
     "schema": {"type":"object","properties":{"slug":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"}},"required":["slug"]},
     "example": {"slug":"stock-item_1"},
-    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}}
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": null
+  },
+  {
+    "name": "valid-nonspace-email-regex",
+    "schema": {"type":"object","properties":{"email":{"type":"string","pattern":"^\\S+@\\S+$"},"token":{"type":"string","pattern":"\\S+"}},"required":["email","token"]},
+    "example": {"email":"ops@example.com","token":"abc"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": null
+  },
+  {
+    "name": "valid-fixed-dot-and-mixed-anchor-regex",
+    "schema": {"type":"object","properties":{"code":{"type":"string","pattern":"^.{8}$"},"raw":{"type":"string","pattern":"^[\\s\\S]{14}$"},"tag":{"type":"string","pattern":"^x-|_id$"}},"required":["code","raw","tag"]},
+    "example": {"code":"abcdefgh","raw":"0123456789abcd","tag":"x-blue"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": null
   },
   {
     "name": "invalid-schema",

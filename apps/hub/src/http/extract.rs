@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::vault::auth::{AuthenticatedApi, AuthenticatedEnrollment, VerifiedCredential};
 
-use super::{ApiError, ApiResult};
+use super::{ApiError, ApiResult, AppState};
 
 pub const ENROLLMENT_LIMIT: usize = 16 * 1024;
 pub const API_LIMIT: usize = efferian_protocol::MAX_API_BODY_BYTES;
@@ -90,14 +90,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ApiJson<T> {
     }
 }
 
-impl<S, T> FromRequest<S> for ApiJson<T>
+impl<T> FromRequest<AppState> for ApiJson<T>
 where
-    S: Send + Sync,
-    T: DeserializeOwned,
+    T: DeserializeOwned + Send + 'static,
 {
     type Rejection = ApiError;
 
-    async fn from_request(request: Request, _: &S) -> ApiResult<Self> {
+    async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
         let limit = body_limit(&request);
         check_json_content_type(request.headers())?;
         let declared = declared_length(request.headers(), limit)?;
@@ -116,21 +115,29 @@ where
                 bytes.extend_from_slice(data);
             }
         }
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        let value: Self = match serde_path_to_error::deserialize(&mut decoder) {
-            Ok(value) => value,
-            Err(error) => return Err(refine_json_rejection::<Self>(&bytes, &error)),
-        };
-        decoder.end().map_err(|error| json_rejection(&error))?;
-        if let Some(path) = efferian_protocol::find_lossy_json_number_path(
-            &bytes,
-            efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES,
-            Some("/secret"),
-        ) {
-            return Err(ApiError::bad_input().with_extension("path", path.into()));
+        if bytes.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
+            decode_api_json(bytes)
+        } else {
+            state.run_cpu(move || decode_api_json(bytes)).await?
         }
-        Ok(value)
     }
+}
+
+fn decode_api_json<T: DeserializeOwned>(bytes: Zeroizing<Vec<u8>>) -> ApiResult<ApiJson<T>> {
+    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+    let value: ApiJson<T> = match serde_path_to_error::deserialize(&mut decoder) {
+        Ok(value) => value,
+        Err(error) => return Err(refine_json_rejection::<ApiJson<T>>(&bytes, &error)),
+    };
+    decoder.end().map_err(|error| json_rejection(&error))?;
+    if let Some(path) = efferian_protocol::find_lossy_json_number_path(
+        &bytes,
+        efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES,
+        Some("/secret"),
+    ) {
+        return Err(ApiError::bad_input().with_extension("path", path.into()));
+    }
+    Ok(value)
 }
 
 fn check_json_content_type(headers: &HeaderMap) -> ApiResult<()> {
@@ -285,7 +292,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for EnvelopeSeed {
     type Value = serde_json::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(EnvelopeVisitor(self.0))
+        deserializer.deserialize_map(EnvelopeVisitor(self.0))
     }
 }
 
@@ -295,41 +302,7 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any valid JSON value")
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::Bool(v))
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::Number(v.into()))
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::Number(v.into()))
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        serde_json::Number::from_f64(v)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::String(v))
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::Null)
-    }
-
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(serde_json::Value::Null)
+        f.write_str("a JSON object")
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -407,18 +380,13 @@ fn refine_json_rejection<T: DeserializeOwned>(
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
     let (primary_path, primary_truncated) = extract_json_path(primary);
-    let excess_strict_depth = (primary.inner().is_syntax() || primary.inner().is_eof())
-        && primary.path().iter().count() > efferian_protocol::MAX_JSON_DEPTH;
+    let syntax_or_eof = primary.inner().is_syntax() || primary.inner().is_eof();
     // Strict JSON payload fields already validate duplicate keys and the exact
     // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
-    // non-kind-first tagged enum exceeded `MAX_JSON_DEPTH` before hitting a
-    // syntax error, serde_json's recursion limit (128), or premature EOF.
+    // non-kind-first tagged enum skipped an earlier strict-JSON violation before
+    // hitting a syntax error, serde_json's recursion limit (128), or premature EOF.
     if primary_path == "/secret"
-        || (!excess_strict_depth
-            && (primary.inner().is_eof()
-                || primary_truncated
-                || is_strict_value_path(&primary_path)
-                || primary.inner().is_syntax()))
+        || (!syntax_or_eof && (primary_truncated || is_strict_value_path(&primary_path)))
     {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
@@ -445,7 +413,11 @@ fn refine_json_rejection<T: DeserializeOwned>(
         }
         Err(strict_error) => {
             let (strict_path, _) = extract_json_path(&strict_error);
-            if excess_strict_depth
+            let strict_pos = (strict_error.inner().line(), strict_error.inner().column());
+            let primary_pos = (primary.inner().line(), primary.inner().column());
+            let earlier_strict_violation =
+                syntax_or_eof && strict_error.inner().is_data() && strict_pos <= primary_pos;
+            if earlier_strict_violation
                 || (!primary_truncated && is_descendant_path(&strict_path, &primary_path))
             {
                 strict_path
