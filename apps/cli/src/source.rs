@@ -17,8 +17,9 @@ use efferian_protocol::{
     json_fits_byte_limit, truncate_json_pointer, validate_slug,
 };
 use regex_automata::{
+    MatchKind,
     dfa::{StartKind, dense},
-    nfa::thompson,
+    nfa::thompson::{self, WhichCaptures},
 };
 use serde::Deserializer;
 use serde_json::{Map, Value};
@@ -309,28 +310,47 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
     if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
         return Err(());
     }
-    let dfa = dense::Builder::new()
-        .thompson(thompson::Config::new().nfa_size_limit(Some(
+    let check_dfa = |nfa: &thompson::NFA, match_kind: MatchKind| -> std::result::Result<(), ()> {
+        let dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .match_kind(match_kind)
+                    .start_kind(StartKind::Both)
+                    .starts_for_each_pattern(true)
+                    .dfa_size_limit(Some(
+                        efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+                    ))
+                    .determinize_size_limit(Some(
+                        efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+                    )),
+            )
+            .build_from_nfa(nfa)
+            .map_err(|_| ())?;
+        let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
+        if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+            return Err(());
+        }
+        Ok(())
+    };
+    let fwd_nfa = thompson::Compiler::new()
+        .configure(thompson::Config::new().nfa_size_limit(Some(
             efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
         )))
+        .build(&translated)
+        .map_err(|_| ())?;
+    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst)?;
+    let rev_nfa = thompson::Compiler::new()
         .configure(
-            dense::Config::new()
-                .start_kind(StartKind::Both)
-                .starts_for_each_pattern(true)
-                .dfa_size_limit(Some(
-                    efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
-                ))
-                .determinize_size_limit(Some(
-                    efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
+            thompson::Config::new()
+                .reverse(true)
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(
+                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
                 )),
         )
         .build(&translated)
         .map_err(|_| ())?;
-    let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
-    if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
-        return Err(());
-    }
-    Ok(())
+    check_dfa(&rev_nfa, MatchKind::All)
 }
 
 fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
@@ -419,7 +439,7 @@ fn invalid(path: &str, error: impl fmt::Display) -> CliError {
 fn sanitize_pointer(pointer: &str) -> String {
     let mut clean = String::with_capacity(pointer.len());
     for ch in pointer.chars() {
-        if ch.is_control() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             clean.extend(ch.escape_default());
         } else {
             clean.push(ch);

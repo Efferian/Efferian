@@ -1302,3 +1302,57 @@ async fn active_execution_reserve_keeps_node_revocation_within_page_budget() -> 
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+#[tokio::test]
+async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let mut stopped = false;
+    for _ in 0..512 {
+        match handle.invoke(f.request(RequestId::new())).await {
+            Ok(_) => {}
+            Err(WriteError::Storage(StorageError::StoragePressure)) => {
+                stopped = true;
+                break;
+            }
+            Err(other) => return Err(format!("unexpected invoke error: {other}").into()),
+        }
+    }
+    assert!(stopped, "expected admission to hit StoragePressure");
+
+    let wal_path = f.dir.join("hub.sqlite3-wal");
+    let wal_len = || -> u64 { std::fs::metadata(&wal_path).map_or(0, |m| m.len()) };
+    let data_version = || async {
+        handle
+            .read_snapshot(|conn| {
+                Ok::<_, StorageError>(
+                    conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?,
+                )
+            })
+            .await
+    };
+
+    let wal_before = wal_len();
+    let ver_before = data_version().await?;
+    for _ in 0..8 {
+        assert!(matches!(
+            handle.invoke(f.request(RequestId::new())).await,
+            Err(WriteError::Storage(StorageError::StoragePressure))
+        ));
+    }
+    assert_eq!(
+        wal_len(),
+        wal_before,
+        "rejected pressure retries must not append pages to WAL"
+    );
+    assert_eq!(
+        data_version().await?,
+        ver_before,
+        "rejected pressure retries must not bump PRAGMA data_version"
+    );
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

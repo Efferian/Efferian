@@ -471,12 +471,22 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         assert_eq!(body["detail"], "example violates the input schema");
     }
 
-    // 4. Oversized raw regexes and >16 ECMA escapes fail structurally before
-    //    `to_rust_regex`.
-    for bad_pat in [
-        format!("[{}]", r"\S".repeat(20_000)),
-        r"\s".repeat(17),
-        "a".repeat(513),
+    // 4. Oversized raw regexes, >16 ECMA escapes, inline flags, and
+    //    reverse-DFA PikeVM fallback patterns fail `/plan` cleanly.
+    for (bad_pat, expected_detail) in [
+        (
+            format!("[{}]", r"\S".repeat(20_000)),
+            "invalid input schema pattern size",
+        ),
+        (r"\s".repeat(17), "invalid input schema pattern size"),
+        (r"\p{L}".repeat(17), "invalid input schema pattern size"),
+        ("a".repeat(513), "invalid input schema pattern size"),
+        (
+            r"(?i:[\x01-\U0010ffff])".into(),
+            "invalid input schema pattern",
+        ),
+        ("[c-y][ab]{16}a[ab]*ZZZZ".into(), "invalid JSON schema"),
+        ("c[ab]{14}a[ab]*$".into(), "invalid JSON schema"),
     ] {
         let (status, body) = hub
             .request_admin(
@@ -496,7 +506,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             body["extensions"]["path"],
             "/candidate/definition/input_schema/properties/s/pattern"
         );
-        assert_eq!(body["detail"], "invalid input schema pattern size");
+        assert_eq!(body["detail"], expected_detail);
     }
 
     // 5. Disallowed IPv4/IPv6 egress literals never echo into `ProblemDetails.detail`
@@ -548,8 +558,10 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         }
     }
 
-    // 6. Strict JSON nesting >= 69 inside `example` or `input_schema` keeps
-    //    the exact depth-64 pointer (matching CLI).
+    // 6. Strict JSON nesting >= 69 inside `example`, `input_schema`, or
+    //    `spec.body.value` (both `kind`-first and `value`-first, including
+    //    depth 130 beyond serde_json's recursion limit) keeps the exact
+    //    depth-64 pointer (matching CLI), and sibling errors are never hijacked.
     let deep_68 = format!("{}{}", "[".repeat(68), "]".repeat(68));
     let expected_depth_64 = format!("/candidate/example/a{}", "/0".repeat(63));
     let raw_plan_body = format!(
@@ -566,6 +578,52 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], error_codes::INVALID_INPUT);
     assert_eq!(body["extensions"]["path"], expected_depth_64);
+
+    let expected_body_value_64 =
+        format!("/candidate/definition/spec/body/value{}", "/0".repeat(64));
+    for depth in [69usize, 130usize] {
+        let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let kind_first = format!(r#"{{"kind":"literal_json","value":{nested}}}"#);
+        let value_first = format!(r#"{{"value":{nested},"kind":"literal_json"}}"#);
+        for body_json in [&kind_first, &value_first] {
+            let candidate_json = format!(
+                r#"{{"definition":{{"description":"Deep body","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}"#
+            );
+            let plan_raw = format!(r#"{{"candidate":{candidate_json}}}"#);
+            let put_raw = format!(
+                r#"{{"candidate":{candidate_json},"expected":{{"kind":"absent"}},"pins":{{"node_ids":["{node}"]}}}}"#
+            );
+            for (method, path, raw) in [
+                (Method::POST, PLAN, plan_raw),
+                (Method::PUT, "/v1/tools/deep-body-val", put_raw),
+            ] {
+                let (status, body) = hub
+                    .request_bytes(method, path, &hub.admin_token, raw.into_bytes())
+                    .await?;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "depth={depth}: {body}");
+                assert_eq!(body["code"], error_codes::INVALID_INPUT);
+                assert_eq!(
+                    body["extensions"]["path"], expected_body_value_64,
+                    "depth={depth}: {body}"
+                );
+            }
+        }
+    }
+
+    // Sibling error `/request_id` is not hijacked by a deeper sibling `/arguments`.
+    let deep_80 = format!("{}{}", "[".repeat(80), "]".repeat(80));
+    let test_raw = format!(r#"{{"request_id":123,"arguments":{{"a":{deep_80}}}}}"#);
+    let (status, body) = hub
+        .request_bytes(
+            Method::POST,
+            "/v1/tools/deep-sibling/test",
+            &hub.admin_token,
+            test_raw.into_bytes(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "/request_id");
 
     // 7. Example binding errors (`http-path-parent`, `argv-nul`) attach safe
     //    static `ProblemDetails.detail`.
@@ -606,6 +664,44 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         "/candidate/definition/spec/path_segments/0"
     );
     assert_eq!(body["detail"], "invalid HTTP path segment");
+
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": {
+                    "definition": {
+                        "description": "Command argv NUL",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"arg": {"type": "string"}},
+                            "required": ["arg"]
+                        },
+                        "spec": {
+                            "kind": "command",
+                            "program": "echo",
+                            "cwd": "/work",
+                            "args": [{"kind": "arg", "name": "arg"}],
+                            "io": "text",
+                            "env": {},
+                            "target_selector": {"kind": "fixed", "node_ids": [node]},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 4096
+                        }
+                    },
+                    "example": {"arg": "bad\u{0000}value"}
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
+    assert_eq!(
+        body["extensions"]["path"],
+        "/candidate/definition/spec/args/0"
+    );
+    assert_eq!(body["detail"], "invalid process argument");
 
     hub.shutdown().await;
     Ok(())

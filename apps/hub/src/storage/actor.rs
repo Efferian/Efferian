@@ -564,15 +564,30 @@ fn run_transaction(
     let Ok(mut tx) = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate) else {
         return (BatchOutcome::Aborted, None);
     };
+    let mut committed_writes = false;
     for command in commands {
-        if tx.is_autocommit()
-            || run_command(db, &mut tx, command.as_mut(), effects, waiters, probe).is_err()
-        {
-            if !tx.is_autocommit() {
-                let _ = tx.rollback();
-            }
+        if tx.is_autocommit() {
             return (BatchOutcome::Aborted, None);
         }
+        let before_changes = tx.total_changes();
+        match run_command(db, &mut tx, command.as_mut(), effects, waiters, probe) {
+            Ok(true) if tx.total_changes() != before_changes => committed_writes = true,
+            Ok(_) => {}
+            Err(()) => {
+                if !tx.is_autocommit() {
+                    let _ = tx.rollback();
+                }
+                return (BatchOutcome::Aborted, None);
+            }
+        }
+    }
+    if !committed_writes {
+        // Every command in the batch either left the database untouched or
+        // rolled back its savepoint on a local error (e.g. storage pressure).
+        // Roll back the outer transaction so SQLite does not flush restored
+        // dirty pages to the WAL or bump `PRAGMA data_version`.
+        let _ = tx.rollback();
+        return (BatchOutcome::Committed, None);
     }
     match tx.execute_batch("COMMIT") {
         Ok(()) => (BatchOutcome::Committed, None),
@@ -590,16 +605,21 @@ fn run_command(
     effects: &mut Effects,
     waiters: &Waiters,
     probe: &mut PressureProbe,
-) -> Result<(), ()> {
+) -> Result<bool, ()> {
     let mut write = WriteTx::begin(db, tx, effects, waiters, probe).map_err(|_| ())?;
     let succeeded = command.run(&mut write);
     if write.conn().is_autocommit() {
         return Err(());
     }
+    let committed = matches!(succeeded, CommandResult::Success);
     if let Some(staged) = write.finish(succeeded)? {
         effects.extend(staged);
     }
-    if tx.is_autocommit() { Err(()) } else { Ok(()) }
+    if tx.is_autocommit() {
+        Err(())
+    } else {
+        Ok(committed)
+    }
 }
 
 // Most rows share one origin. Scan only active executions at startup.

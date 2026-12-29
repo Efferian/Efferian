@@ -1118,9 +1118,11 @@ fn has_bounded_max_items(map: &serde_json::Map<String, Value>) -> bool {
         })
 }
 
-// Bound raw pattern byte length and ECMA-262 shorthand/control escapes before
-// `jsonschema-regex` translates the pattern (avoiding quadratic re-parsing and
-// 72x `\s`/`\S` expansion in `Ecma262Translator`).
+// Bound raw pattern byte length, ECMA-262 shorthand/property/control escapes,
+// and non-ECMA-262 Rust inline flag groups (`(?i)`, `(?i:...)`, `(?m:...)`)
+// before `jsonschema-regex` translates the pattern (avoiding quadratic
+// re-parsing, 72x `\s`/`\S` expansion, and Unicode `case_fold_simple` HIR
+// blowup in `regex-syntax`).
 fn check_pattern_budget(pattern: &str) -> Result<(), ToolValidationError> {
     if pattern.len() > MAX_INPUT_SCHEMA_PATTERN_BYTES {
         return Err(schema_issue("input schema pattern size"));
@@ -1128,18 +1130,33 @@ fn check_pattern_budget(pattern: &str) -> Result<(), ToolValidationError> {
     let bytes = pattern.as_bytes();
     let mut i = 0;
     let mut escapes = 0usize;
+    let mut in_class = false;
     while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && let Some(&next) = bytes.get(i + 1)
-        {
-            if matches!(next, b's' | b'S' | b'd' | b'D' | b'w' | b'W' | b'c') {
-                escapes += 1;
-                if escapes > MAX_INPUT_SCHEMA_PATTERN_ESCAPES {
-                    return Err(schema_issue("input schema pattern size"));
+        match bytes[i] {
+            b'\\' => {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if matches!(
+                        next,
+                        b's' | b'S' | b'd' | b'D' | b'w' | b'W' | b'c' | b'p' | b'P'
+                    ) {
+                        escapes += 1;
+                        if escapes > MAX_INPUT_SCHEMA_PATTERN_ESCAPES {
+                            return Err(schema_issue("input schema pattern size"));
+                        }
+                    }
+                    i += 2;
+                    continue;
                 }
             }
-            i += 2;
-            continue;
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class
+                && bytes.get(i + 1) == Some(&b'?')
+                && !matches!(bytes.get(i + 2), Some(b':' | b'<')) =>
+            {
+                return Err(schema_issue("input schema pattern"));
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -1206,6 +1223,102 @@ fn check_schema_complexity(
         }
     }
 
+    trait BandValue: Copy + Default {
+        fn band_add(self, other: Self) -> Self;
+        fn band_max(self, other: Self) -> Self;
+    }
+
+    impl BandValue for usize {
+        fn band_add(self, other: Self) -> Self {
+            self.saturating_add(other)
+        }
+
+        fn band_max(self, other: Self) -> Self {
+            Ord::max(self, other)
+        }
+    }
+
+    impl BandValue for CostlyWeights {
+        fn band_add(self, other: Self) -> Self {
+            CostlyWeights::add(self, other)
+        }
+
+        fn band_max(self, other: Self) -> Self {
+            CostlyWeights::max(self, other)
+        }
+    }
+
+    // Coupled `(V, M, V+M)` triple so mutually exclusive `if`/`then`/`else`
+    // branches under `unevaluatedProperties` / `unevaluatedItems` never sum
+    // `V` from one branch with `M` from the opposite branch.
+    #[derive(Clone, Copy, Default)]
+    struct EvalBand<T> {
+        val: T,
+        mark: T,
+        combined: T,
+    }
+
+    impl<T: BandValue> EvalBand<T> {
+        fn leaf(val: T, mark: T) -> Self {
+            Self {
+                val,
+                mark,
+                combined: val.band_add(mark),
+            }
+        }
+
+        fn add_direct(&mut self, val: T, mark: T) {
+            self.val = self.val.band_add(val);
+            self.mark = self.mark.band_add(mark);
+            self.combined = self.combined.band_add(val).band_add(mark);
+        }
+
+        fn add_eval_and_mark(&mut self, child: Self, mark_active: bool) {
+            self.val = self.val.band_add(child.val);
+            if mark_active {
+                self.mark = self.mark.band_add(child.combined);
+                self.combined = self.combined.band_add(child.val).band_add(child.combined);
+            } else {
+                self.combined = self.combined.band_add(child.val);
+            }
+        }
+
+        fn add_mark_only(&mut self, child: Self, mark_active: bool) {
+            self.val = self.val.band_add(child.val);
+            if mark_active {
+                self.mark = self.mark.band_add(child.mark);
+                self.combined = self.combined.band_add(child.combined);
+            } else {
+                self.combined = self.combined.band_add(child.val);
+            }
+        }
+
+        fn add_cond(&mut self, if_b: Self, then_b: Self, else_b: Self, mark_active: bool) {
+            let branch_val = then_b.val.band_max(else_b.val);
+            self.val = self.val.band_add(if_b.val).band_add(branch_val);
+            if mark_active {
+                let m_t = if_b.combined.band_add(then_b.mark);
+                let m_f = if_b.val.band_add(else_b.mark);
+                self.mark = self.mark.band_add(m_t.band_max(m_f));
+                let c_t = if_b.val.band_add(if_b.combined).band_add(then_b.combined);
+                let c_f = if_b.val.band_add(if_b.val).band_add(else_b.combined);
+                self.combined = self.combined.band_add(c_t.band_max(c_f));
+            } else {
+                self.combined = self.combined.band_add(if_b.val).band_add(branch_val);
+            }
+        }
+
+        fn add_not(&mut self, child_val: T) {
+            self.val = self.val.band_add(child_val);
+            self.combined = self.combined.band_add(child_val);
+        }
+
+        fn apply_reval(&mut self) {
+            self.val = self.combined;
+            self.combined = self.combined.band_add(self.mark);
+        }
+    }
+
     #[derive(Default)]
     struct NodeEdges {
         // Same-instance combinators where `mark_evaluated_*` invokes both
@@ -1214,9 +1327,6 @@ fn check_schema_complexity(
         // Same-instance applicators where `mark_evaluated_*` invokes ONLY
         // `child.mark_evaluated_*` (`$ref`, `$dynamicRef`).
         mark_only_any: Vec<Option<usize>>,
-        // Local `$ref` / `$dynamicRef` targets (subset of `mark_only_any`,
-        // kept for `PropertyValidators::collect_static` detection).
-        ref_same_any: Vec<Option<usize>>,
         // Active `if` with optional mutually-exclusive `then`/`else` branches
         // (standalone `then`/`else` without `if` are inactive in Draft 2020-12).
         cond: Option<ConditionalEdge>,
@@ -1335,7 +1445,6 @@ fn check_schema_complexity(
                         walk.anchors.get(fragment).map(|&target| idx_of(target))
                     };
                     if let Some(target_idx) = resolved {
-                        e.ref_same_any.push(target_idx);
                         e.mark_only_any.push(target_idx);
                     }
                 }
@@ -1526,15 +1635,46 @@ fn check_schema_complexity(
                 .any(|v| descendant_nonstatic_props[v]);
         reval_props[u] = e.unevaluated_properties.is_some()
             && (own_nonstatic_props
-                || e.ref_same_any
+                || e.mark_only_any
                     .iter()
                     .copied()
                     .flatten()
                     .any(|v| descendant_nonstatic_props[v]));
     }
 
-    // Step 3: Exact-depth two-component `(V, M)` DP over `0..=MAX_JSON_DEPTH`
-    // tracking:
+    // Compute reachability from root `0` across active evaluation edges so
+    // inactive subschemas (unused `$defs`, standalone `then`/`else` without
+    // `if`) still undergo structural/negation/regex checks without tripping
+    // runtime evaluation budgets.
+    let mut reachable = vec![false; node_count];
+    if node_count > 0 {
+        reachable[0] = true;
+        let mut work = vec![0usize];
+        while let Some(u) = work.pop() {
+            let e = &edges[u];
+            let next_edges = e
+                .all_same_any()
+                .chain(e.same_obj.iter().copied())
+                .chain(e.properties.iter().copied())
+                .chain(e.pattern_properties.iter().copied())
+                .chain(e.additional_properties)
+                .chain(e.unevaluated_properties)
+                .chain(e.property_names)
+                .chain(e.prefix_items.iter().copied())
+                .chain(e.items)
+                .chain(e.unevaluated_items)
+                .chain(e.contains);
+            for v in next_edges.flatten() {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    work.push(v);
+                }
+            }
+        }
+    }
+
+    // Step 3: Exact-depth coupled `(V, M, V+M)` DP over `0..=MAX_JSON_DEPTH`
+    // tracking on reachable nodes:
     // - leaf-visit fan-out (`<= 32` at every depth so linear recursive trees
     //   stay O(1)),
     // - `unevaluatedProperties`/`unevaluatedItems` evaluations across container
@@ -1545,52 +1685,45 @@ fn check_schema_complexity(
     //   `uniqueItems`, `contains`).
     let mut r_val_str = vec![0usize; node_count];
     let mut r_val_num = vec![0usize; node_count];
-    let mut r_val_obj = vec![0usize; node_count];
-    let mut m_r_val_obj = vec![0usize; node_count];
-    let mut r_val_arr = vec![0usize; node_count];
-    let mut m_r_val_arr = vec![0usize; node_count];
-    let mut r_obj_key = vec![0usize; node_count];
-    let mut m_r_obj_key = vec![0usize; node_count];
+    let mut r_val_obj = vec![EvalBand::<usize>::default(); node_count];
+    let mut r_val_arr = vec![EvalBand::<usize>::default(); node_count];
+    let mut r_obj_key = vec![EvalBand::<usize>::default(); node_count];
     let mut base_scalar = vec![1usize; node_count];
 
     for &u in &topo {
+        if !reachable[u] {
+            continue;
+        }
         let e = &edges[u];
+        let arr_mark_active = e.items.is_none();
 
         let mut str_r = e.costly_str.saturating_add(e.costly_any);
         let mut num_r = e.costly_num.saturating_add(e.costly_any);
         let own_contains = usize::from(e.contains.is_some());
-        let mut vo_r = e.costly_obj.saturating_add(e.costly_any);
-        let mut mo_r = 0usize;
-        let mut va_r = e.costly_arr.saturating_add(e.costly_any);
-        let mut ma_r = if e.items.is_none() { own_contains } else { 0 };
+        let mut obj_r = EvalBand::leaf(e.costly_obj.saturating_add(e.costly_any), 0);
+        let mut arr_r = EvalBand::leaf(
+            e.costly_arr.saturating_add(e.costly_any),
+            if arr_mark_active { own_contains } else { 0 },
+        );
 
         for v in e.eval_and_mark.iter().copied().flatten() {
             str_r = str_r.saturating_add(r_val_str[v]);
             num_r = num_r.saturating_add(r_val_num[v]);
-            vo_r = vo_r.saturating_add(r_val_obj[v]);
-            mo_r = mo_r
-                .saturating_add(r_val_obj[v])
-                .saturating_add(m_r_val_obj[v]);
-            va_r = va_r.saturating_add(r_val_arr[v]);
-            if e.items.is_none() {
-                ma_r = ma_r
-                    .saturating_add(r_val_arr[v])
-                    .saturating_add(m_r_val_arr[v]);
-            }
+            obj_r.add_eval_and_mark(r_val_obj[v], true);
+            arr_r.add_eval_and_mark(r_val_arr[v], arr_mark_active);
         }
         for v in e.mark_only_any.iter().copied().flatten() {
             str_r = str_r.saturating_add(r_val_str[v]);
             num_r = num_r.saturating_add(r_val_num[v]);
-            vo_r = vo_r.saturating_add(r_val_obj[v]);
-            mo_r = mo_r.saturating_add(m_r_val_obj[v]);
-            va_r = va_r.saturating_add(r_val_arr[v]);
-            if e.items.is_none() {
-                ma_r = ma_r.saturating_add(m_r_val_arr[v]);
-            }
+            obj_r.add_mark_only(r_val_obj[v], true);
+            arr_r.add_mark_only(r_val_arr[v], arr_mark_active);
         }
         if let Some(cond) = e.cond {
             let v_branch = |branch: Option<Option<usize>>, arr: &[usize]| {
                 branch.flatten().map_or(0, |v| arr[v])
+            };
+            let b_branch = |branch: Option<Option<usize>>, arr: &[EvalBand<usize>]| {
+                branch.flatten().map_or_else(EvalBand::default, |v| arr[v])
             };
             let if_str = cond.if_child.map_or(0, |v| r_val_str[v]);
             str_r = str_r.saturating_add(if_str).saturating_add(
@@ -1600,58 +1733,45 @@ fn check_schema_complexity(
             num_r = num_r.saturating_add(if_num).saturating_add(
                 v_branch(cond.then_child, &r_val_num).max(v_branch(cond.else_child, &r_val_num)),
             );
-            let if_vo = cond.if_child.map_or(0, |v| r_val_obj[v]);
-            let if_mo = cond.if_child.map_or(0, |v| m_r_val_obj[v]);
-            vo_r = vo_r.saturating_add(if_vo).saturating_add(
-                v_branch(cond.then_child, &r_val_obj).max(v_branch(cond.else_child, &r_val_obj)),
+            obj_r.add_cond(
+                b_branch(Some(cond.if_child), &r_val_obj),
+                b_branch(cond.then_child, &r_val_obj),
+                b_branch(cond.else_child, &r_val_obj),
+                true,
             );
-            mo_r = mo_r.saturating_add(if_vo).saturating_add(
-                if_mo
-                    .saturating_add(v_branch(cond.then_child, &m_r_val_obj))
-                    .max(v_branch(cond.else_child, &m_r_val_obj)),
+            arr_r.add_cond(
+                b_branch(Some(cond.if_child), &r_val_arr),
+                b_branch(cond.then_child, &r_val_arr),
+                b_branch(cond.else_child, &r_val_arr),
+                arr_mark_active,
             );
-            let if_va = cond.if_child.map_or(0, |v| r_val_arr[v]);
-            let if_ma = cond.if_child.map_or(0, |v| m_r_val_arr[v]);
-            va_r = va_r.saturating_add(if_va).saturating_add(
-                v_branch(cond.then_child, &r_val_arr).max(v_branch(cond.else_child, &r_val_arr)),
-            );
-            if e.items.is_none() {
-                ma_r = ma_r.saturating_add(if_va).saturating_add(
-                    if_ma
-                        .saturating_add(v_branch(cond.then_child, &m_r_val_arr))
-                        .max(v_branch(cond.else_child, &m_r_val_arr)),
-                );
-            }
         }
         for v in e.same_obj.iter().copied().flatten() {
-            vo_r = vo_r.saturating_add(r_val_obj[v]);
-            mo_r = mo_r.saturating_add(m_r_val_obj[v]);
+            obj_r.add_mark_only(r_val_obj[v], true);
         }
         if let Some(Some(v)) = e.not_child {
             str_r = str_r.saturating_add(r_val_str[v]);
             num_r = num_r.saturating_add(r_val_num[v]);
-            vo_r = vo_r.saturating_add(r_val_obj[v]);
-            va_r = va_r.saturating_add(r_val_arr[v]);
+            obj_r.add_not(r_val_obj[v].val);
+            arr_r.add_not(r_val_arr[v].val);
         }
         if reval_props[u] {
-            vo_r = vo_r.saturating_add(mo_r);
+            obj_r.apply_reval();
         }
-        if e.unevaluated_items.is_some() && e.items.is_none() {
-            va_r = va_r.saturating_add(ma_r);
+        if e.unevaluated_items.is_some() && arr_mark_active {
+            arr_r.apply_reval();
         }
         if str_r > MAX_INPUT_SCHEMA_COSTLY_EVALS
             || num_r > MAX_INPUT_SCHEMA_COSTLY_EVALS
-            || vo_r > MAX_INPUT_SCHEMA_COSTLY_EVALS
-            || va_r > MAX_INPUT_SCHEMA_COSTLY_EVALS
+            || obj_r.val > MAX_INPUT_SCHEMA_COSTLY_EVALS
+            || arr_r.val > MAX_INPUT_SCHEMA_COSTLY_EVALS
         {
             return Err(schema_issue("input schema costly evaluation count"));
         }
         r_val_str[u] = str_r;
         r_val_num[u] = num_r;
-        r_val_obj[u] = vo_r;
-        m_r_val_obj[u] = mo_r;
-        r_val_arr[u] = va_r;
-        m_r_val_arr[u] = ma_r;
+        r_val_obj[u] = obj_r;
+        r_val_arr[u] = arr_r;
 
         let mut scalar = 1usize;
         for child in e
@@ -1685,18 +1805,15 @@ fn check_schema_complexity(
     // after `r_val_str` is fully populated so container-edge `propertyNames`
     // targets are always initialized regardless of topological order.
     for &u in &topo {
+        if !reachable[u] {
+            continue;
+        }
         let e = &edges[u];
         let pat_cost = e.pattern_properties.len().saturating_mul(3);
-        let mut mk_r = pat_cost;
-        let mut vk_r = pat_cost;
-        if let Some(Some(v)) = e.property_names {
-            vk_r = vk_r.saturating_add(r_val_str[v]);
-        }
+        let prop_names_cost = e.property_names.flatten().map_or(0, |v| r_val_str[v]);
+        let mut key_r = EvalBand::leaf(pat_cost.saturating_add(prop_names_cost), pat_cost);
         for v in e.eval_and_mark.iter().copied().flatten() {
-            vk_r = vk_r.saturating_add(r_obj_key[v]);
-            mk_r = mk_r
-                .saturating_add(r_obj_key[v])
-                .saturating_add(m_r_obj_key[v]);
+            key_r.add_eval_and_mark(r_obj_key[v], true);
         }
         for v in e
             .mark_only_any
@@ -1705,25 +1822,23 @@ fn check_schema_complexity(
             .chain(e.same_obj.iter().copied())
             .flatten()
         {
-            vk_r = vk_r.saturating_add(r_obj_key[v]);
-            mk_r = mk_r.saturating_add(m_r_obj_key[v]);
+            key_r.add_mark_only(r_obj_key[v], true);
         }
         if let Some(cond) = e.cond {
-            let if_vk = cond.if_child.map_or(0, |v| r_obj_key[v]);
-            let if_mk = cond.if_child.map_or(0, |v| m_r_obj_key[v]);
-            let then_vk = cond.then_child.flatten().map_or(0, |v| r_obj_key[v]);
-            let else_vk = cond.else_child.flatten().map_or(0, |v| r_obj_key[v]);
-            let then_mk = cond.then_child.flatten().map_or(0, |v| m_r_obj_key[v]);
-            let else_mk = cond.else_child.flatten().map_or(0, |v| m_r_obj_key[v]);
-            vk_r = vk_r
-                .saturating_add(if_vk)
-                .saturating_add(then_vk.max(else_vk));
-            mk_r = mk_r
-                .saturating_add(if_vk)
-                .saturating_add(if_mk.saturating_add(then_mk).max(else_mk));
+            let b_branch = |branch: Option<Option<usize>>| {
+                branch
+                    .flatten()
+                    .map_or_else(EvalBand::default, |v| r_obj_key[v])
+            };
+            key_r.add_cond(
+                b_branch(Some(cond.if_child)),
+                b_branch(cond.then_child),
+                b_branch(cond.else_child),
+                true,
+            );
         }
         if let Some(Some(v)) = e.not_child {
-            vk_r = vk_r.saturating_add(r_obj_key[v]);
+            key_r.add_not(r_obj_key[v].val);
         }
         // `UnevaluatedPropertiesValidator` re-matches `patternProperties` even
         // on the static fast path (`StaticEvaluated::covers`) unless
@@ -1731,226 +1846,152 @@ fn check_schema_complexity(
         if reval_props[u]
             || (e.unevaluated_properties.is_some() && e.additional_properties.is_none())
         {
-            vk_r = vk_r.saturating_add(mk_r);
+            key_r.apply_reval();
         }
-        if vk_r > MAX_INPUT_SCHEMA_COSTLY_EVALS {
+        if key_r.val > MAX_INPUT_SCHEMA_COSTLY_EVALS {
             return Err(schema_issue("input schema costly evaluation count"));
         }
-        r_obj_key[u] = vk_r;
-        m_r_obj_key[u] = mk_r;
+        r_obj_key[u] = key_r;
     }
 
     let mut prev_any = vec![1usize; node_count];
-    let mut curr_obj = vec![1usize; node_count];
-    let mut m_obj = vec![0usize; node_count];
-    let mut curr_arr = vec![1usize; node_count];
-    let mut m_arr = vec![0usize; node_count];
+    let mut curr_obj = vec![EvalBand::<usize>::default(); node_count];
+    let mut curr_arr = vec![EvalBand::<usize>::default(); node_count];
     let mut prev_r_any = vec![CostlyWeights::default(); node_count];
-    let mut curr_r_obj_val = vec![CostlyWeights::default(); node_count];
-    let mut m_r_obj_val = vec![CostlyWeights::default(); node_count];
-    let mut curr_r_arr = vec![CostlyWeights::default(); node_count];
-    let mut m_r_arr = vec![CostlyWeights::default(); node_count];
+    let mut curr_r_obj = vec![EvalBand::<CostlyWeights>::default(); node_count];
+    let mut curr_r_arr = vec![EvalBand::<CostlyWeights>::default(); node_count];
     let mut prev_u_any = vec![0usize; node_count];
-    let mut curr_u_obj = vec![0usize; node_count];
-    let mut m_u_obj_arr = vec![0usize; node_count];
-    let mut curr_u_arr = vec![0usize; node_count];
-    let mut m_u_arr_vec = vec![0usize; node_count];
+    let mut curr_u_obj = vec![EvalBand::<usize>::default(); node_count];
+    let mut curr_u_arr = vec![EvalBand::<usize>::default(); node_count];
 
     for depth in 0..=crate::MAX_JSON_DEPTH {
         let bool_same = usize::from(depth == 0);
+        let bool_band = EvalBand::leaf(bool_same, 0);
         for &u in &topo {
+            if !reachable[u] {
+                continue;
+            }
             let e = &edges[u];
-            let mut obj = bool_same;
-            let mut mo = 0usize;
-            let mut arr = bool_same;
-            let mut ma = 0usize;
-            let mut r_ov = CostlyWeights::default();
-            let mut m_rov = CostlyWeights::default();
-            let mut r_ar = CostlyWeights::default();
-            let mut m_rar = CostlyWeights::default();
-            let mut u_obj = usize::from(depth == 0 && e.unevaluated_properties.is_some());
-            let mut mu_obj = 0usize;
-            let mut u_arr = usize::from(depth == 0 && e.unevaluated_items.is_some());
-            let mut mu_arr = 0usize;
+            let arr_mark_active = e.items.is_none();
+            let mut obj = bool_band;
+            let mut arr = bool_band;
+            let mut r_ov = EvalBand::<CostlyWeights>::default();
+            let mut r_ar = EvalBand::<CostlyWeights>::default();
+            let mut u_obj = EvalBand::leaf(
+                usize::from(depth == 0 && e.unevaluated_properties.is_some()),
+                0,
+            );
+            let mut u_arr =
+                EvalBand::leaf(usize::from(depth == 0 && e.unevaluated_items.is_some()), 0);
 
             for &child in &e.eval_and_mark {
                 match child {
                     Some(v) => {
-                        obj = obj.saturating_add(curr_obj[v]);
-                        mo = mo.saturating_add(curr_obj[v]).saturating_add(m_obj[v]);
-                        arr = arr.saturating_add(curr_arr[v]);
-                        if e.items.is_none() {
-                            ma = ma.saturating_add(curr_arr[v]).saturating_add(m_arr[v]);
-                        }
-                        r_ov = r_ov.add(curr_r_obj_val[v]);
-                        m_rov = m_rov.add(curr_r_obj_val[v]).add(m_r_obj_val[v]);
-                        r_ar = r_ar.add(curr_r_arr[v]);
-                        if e.items.is_none() {
-                            m_rar = m_rar.add(curr_r_arr[v]).add(m_r_arr[v]);
-                        }
-                        u_obj = u_obj.saturating_add(curr_u_obj[v]);
-                        mu_obj = mu_obj
-                            .saturating_add(curr_u_obj[v])
-                            .saturating_add(m_u_obj_arr[v]);
-                        u_arr = u_arr.saturating_add(curr_u_arr[v]);
-                        if e.items.is_none() {
-                            mu_arr = mu_arr
-                                .saturating_add(curr_u_arr[v])
-                                .saturating_add(m_u_arr_vec[v]);
-                        }
+                        obj.add_eval_and_mark(curr_obj[v], true);
+                        arr.add_eval_and_mark(curr_arr[v], arr_mark_active);
+                        r_ov.add_eval_and_mark(curr_r_obj[v], true);
+                        r_ar.add_eval_and_mark(curr_r_arr[v], arr_mark_active);
+                        u_obj.add_eval_and_mark(curr_u_obj[v], true);
+                        u_arr.add_eval_and_mark(curr_u_arr[v], arr_mark_active);
                     }
                     None => {
-                        obj = obj.saturating_add(bool_same);
-                        mo = mo.saturating_add(bool_same);
-                        arr = arr.saturating_add(bool_same);
-                        if e.items.is_none() {
-                            ma = ma.saturating_add(bool_same);
-                        }
+                        obj.add_eval_and_mark(bool_band, true);
+                        arr.add_eval_and_mark(bool_band, arr_mark_active);
                     }
                 }
             }
             for &child in &e.mark_only_any {
                 match child {
                     Some(v) => {
-                        obj = obj.saturating_add(curr_obj[v]);
-                        mo = mo.saturating_add(m_obj[v]);
-                        arr = arr.saturating_add(curr_arr[v]);
-                        if e.items.is_none() {
-                            ma = ma.saturating_add(m_arr[v]);
-                        }
-                        r_ov = r_ov.add(curr_r_obj_val[v]);
-                        m_rov = m_rov.add(m_r_obj_val[v]);
-                        r_ar = r_ar.add(curr_r_arr[v]);
-                        if e.items.is_none() {
-                            m_rar = m_rar.add(m_r_arr[v]);
-                        }
-                        u_obj = u_obj.saturating_add(curr_u_obj[v]);
-                        mu_obj = mu_obj.saturating_add(m_u_obj_arr[v]);
-                        u_arr = u_arr.saturating_add(curr_u_arr[v]);
-                        if e.items.is_none() {
-                            mu_arr = mu_arr.saturating_add(m_u_arr_vec[v]);
-                        }
+                        obj.add_mark_only(curr_obj[v], true);
+                        arr.add_mark_only(curr_arr[v], arr_mark_active);
+                        r_ov.add_mark_only(curr_r_obj[v], true);
+                        r_ar.add_mark_only(curr_r_arr[v], arr_mark_active);
+                        u_obj.add_mark_only(curr_u_obj[v], true);
+                        u_arr.add_mark_only(curr_u_arr[v], arr_mark_active);
                     }
                     None => {
-                        obj = obj.saturating_add(bool_same);
-                        arr = arr.saturating_add(bool_same);
+                        obj.add_mark_only(bool_band, true);
+                        arr.add_mark_only(bool_band, arr_mark_active);
                     }
                 }
             }
             if let Some(cond) = e.cond {
-                let eval_cnt = |child: Option<Option<usize>>, arr: &[usize]| {
-                    child.map_or(0, |c| c.map_or(bool_same, |v| arr[v]))
+                let eval_band = |child: Option<Option<usize>>, arr: &[EvalBand<usize>]| match child
+                {
+                    None => EvalBand::default(),
+                    Some(None) => bool_band,
+                    Some(Some(v)) => arr[v],
                 };
-                let mark_cnt = |child: Option<Option<usize>>, arr: &[usize]| {
-                    child.flatten().map_or(0, |v| arr[v])
+                let zero_band = |child: Option<Option<usize>>, arr: &[EvalBand<usize>]| {
+                    child.flatten().map_or_else(EvalBand::default, |v| arr[v])
                 };
-                let w_of = |child: Option<Option<usize>>, arr: &[CostlyWeights]| {
-                    child.flatten().map_or(CostlyWeights::default(), |v| arr[v])
+                let w_band = |child: Option<Option<usize>>, arr: &[EvalBand<CostlyWeights>]| {
+                    child.flatten().map_or_else(EvalBand::default, |v| arr[v])
                 };
 
-                let if_obj = cond.if_child.map_or(bool_same, |v| curr_obj[v]);
-                let if_mo = cond.if_child.map_or(0, |v| m_obj[v]);
-                obj = obj.saturating_add(if_obj).saturating_add(
-                    eval_cnt(cond.then_child, &curr_obj).max(eval_cnt(cond.else_child, &curr_obj)),
+                obj.add_cond(
+                    eval_band(Some(cond.if_child), &curr_obj),
+                    eval_band(cond.then_child, &curr_obj),
+                    eval_band(cond.else_child, &curr_obj),
+                    true,
                 );
-                mo = mo.saturating_add(if_obj).saturating_add(
-                    if_mo
-                        .saturating_add(mark_cnt(cond.then_child, &m_obj))
-                        .max(mark_cnt(cond.else_child, &m_obj)),
+                arr.add_cond(
+                    eval_band(Some(cond.if_child), &curr_arr),
+                    eval_band(cond.then_child, &curr_arr),
+                    eval_band(cond.else_child, &curr_arr),
+                    arr_mark_active,
                 );
-
-                let if_arr = cond.if_child.map_or(bool_same, |v| curr_arr[v]);
-                let if_ma = cond.if_child.map_or(0, |v| m_arr[v]);
-                arr = arr.saturating_add(if_arr).saturating_add(
-                    eval_cnt(cond.then_child, &curr_arr).max(eval_cnt(cond.else_child, &curr_arr)),
+                r_ov.add_cond(
+                    w_band(Some(cond.if_child), &curr_r_obj),
+                    w_band(cond.then_child, &curr_r_obj),
+                    w_band(cond.else_child, &curr_r_obj),
+                    true,
                 );
-                if e.items.is_none() {
-                    ma = ma.saturating_add(if_arr).saturating_add(
-                        if_ma
-                            .saturating_add(mark_cnt(cond.then_child, &m_arr))
-                            .max(mark_cnt(cond.else_child, &m_arr)),
-                    );
-                }
-
-                let if_rov = w_of(Some(cond.if_child), &curr_r_obj_val);
-                let if_mrov = w_of(Some(cond.if_child), &m_r_obj_val);
-                r_ov = r_ov.add(if_rov).add(
-                    w_of(cond.then_child, &curr_r_obj_val)
-                        .max(w_of(cond.else_child, &curr_r_obj_val)),
+                r_ar.add_cond(
+                    w_band(Some(cond.if_child), &curr_r_arr),
+                    w_band(cond.then_child, &curr_r_arr),
+                    w_band(cond.else_child, &curr_r_arr),
+                    arr_mark_active,
                 );
-                m_rov = m_rov.add(if_rov).add(
-                    if_mrov
-                        .add(w_of(cond.then_child, &m_r_obj_val))
-                        .max(w_of(cond.else_child, &m_r_obj_val)),
+                u_obj.add_cond(
+                    zero_band(Some(cond.if_child), &curr_u_obj),
+                    zero_band(cond.then_child, &curr_u_obj),
+                    zero_band(cond.else_child, &curr_u_obj),
+                    true,
                 );
-
-                let if_rar = w_of(Some(cond.if_child), &curr_r_arr);
-                let if_mrar = w_of(Some(cond.if_child), &m_r_arr);
-                r_ar = r_ar.add(if_rar).add(
-                    w_of(cond.then_child, &curr_r_arr).max(w_of(cond.else_child, &curr_r_arr)),
+                u_arr.add_cond(
+                    zero_band(Some(cond.if_child), &curr_u_arr),
+                    zero_band(cond.then_child, &curr_u_arr),
+                    zero_band(cond.else_child, &curr_u_arr),
+                    arr_mark_active,
                 );
-                if e.items.is_none() {
-                    m_rar = m_rar.add(if_rar).add(
-                        if_mrar
-                            .add(w_of(cond.then_child, &m_r_arr))
-                            .max(w_of(cond.else_child, &m_r_arr)),
-                    );
-                }
-
-                let if_uo = cond.if_child.map_or(0, |v| curr_u_obj[v]);
-                let if_muo = cond.if_child.map_or(0, |v| m_u_obj_arr[v]);
-                u_obj = u_obj.saturating_add(if_uo).saturating_add(
-                    mark_cnt(cond.then_child, &curr_u_obj)
-                        .max(mark_cnt(cond.else_child, &curr_u_obj)),
-                );
-                mu_obj = mu_obj.saturating_add(if_uo).saturating_add(
-                    if_muo
-                        .saturating_add(mark_cnt(cond.then_child, &m_u_obj_arr))
-                        .max(mark_cnt(cond.else_child, &m_u_obj_arr)),
-                );
-
-                let if_ua = cond.if_child.map_or(0, |v| curr_u_arr[v]);
-                let if_mua = cond.if_child.map_or(0, |v| m_u_arr_vec[v]);
-                u_arr = u_arr.saturating_add(if_ua).saturating_add(
-                    mark_cnt(cond.then_child, &curr_u_arr)
-                        .max(mark_cnt(cond.else_child, &curr_u_arr)),
-                );
-                if e.items.is_none() {
-                    mu_arr = mu_arr.saturating_add(if_ua).saturating_add(
-                        if_mua
-                            .saturating_add(mark_cnt(cond.then_child, &m_u_arr_vec))
-                            .max(mark_cnt(cond.else_child, &m_u_arr_vec)),
-                    );
-                }
             }
             if let Some(child) = e.not_child {
                 match child {
                     Some(v) => {
-                        obj = obj.saturating_add(curr_obj[v]);
-                        arr = arr.saturating_add(curr_arr[v]);
-                        r_ov = r_ov.add(curr_r_obj_val[v]);
-                        r_ar = r_ar.add(curr_r_arr[v]);
-                        u_obj = u_obj.saturating_add(curr_u_obj[v]);
-                        u_arr = u_arr.saturating_add(curr_u_arr[v]);
+                        obj.add_not(curr_obj[v].val);
+                        arr.add_not(curr_arr[v].val);
+                        r_ov.add_not(curr_r_obj[v].val);
+                        r_ar.add_not(curr_r_arr[v].val);
+                        u_obj.add_not(curr_u_obj[v].val);
+                        u_arr.add_not(curr_u_arr[v].val);
                     }
                     None => {
-                        obj = obj.saturating_add(bool_same);
-                        arr = arr.saturating_add(bool_same);
+                        obj.add_not(bool_same);
+                        arr.add_not(bool_same);
                     }
                 }
             }
             for &child in &e.same_obj {
                 match child {
                     Some(v) => {
-                        obj = obj.saturating_add(curr_obj[v]);
-                        mo = mo.saturating_add(m_obj[v]);
-                        r_ov = r_ov.add(curr_r_obj_val[v]);
-                        m_rov = m_rov.add(m_r_obj_val[v]);
-                        u_obj = u_obj.saturating_add(curr_u_obj[v]);
-                        mu_obj = mu_obj.saturating_add(m_u_obj_arr[v]);
+                        obj.add_mark_only(curr_obj[v], true);
+                        r_ov.add_mark_only(curr_r_obj[v], true);
+                        u_obj.add_mark_only(curr_u_obj[v], true);
                     }
                     None => {
-                        obj = obj.saturating_add(bool_same);
+                        obj.add_mark_only(bool_band, true);
                     }
                 }
             }
@@ -1987,10 +2028,14 @@ fn check_schema_complexity(
                     .max(addl_props)
                     .max(uneval_props)
                     .saturating_add(prop_names);
-                obj = obj.saturating_add(obj_child);
-                if matches!(e.unevaluated_properties, Some(Some(_))) {
-                    mo = mo.saturating_add(uneval_props);
-                }
+                obj.add_direct(
+                    obj_child,
+                    if matches!(e.unevaluated_properties, Some(Some(_))) {
+                        uneval_props
+                    } else {
+                        0
+                    },
+                );
 
                 let max_r_prop = e
                     .properties
@@ -2008,10 +2053,14 @@ fn check_schema_complexity(
                 let uneval_r = e
                     .unevaluated_properties
                     .map_or(CostlyWeights::default(), prev_r);
-                r_ov = r_ov.add(max_r_prop.add(sum_r_pat).max(addl_r).max(uneval_r));
-                if matches!(e.unevaluated_properties, Some(Some(_))) {
-                    m_rov = m_rov.add(uneval_r);
-                }
+                r_ov.add_direct(
+                    max_r_prop.add(sum_r_pat).max(addl_r).max(uneval_r),
+                    if matches!(e.unevaluated_properties, Some(Some(_))) {
+                        uneval_r
+                    } else {
+                        CostlyWeights::default()
+                    },
+                );
 
                 let max_u_prop = e.properties.iter().copied().map(prev_u).max().unwrap_or(0);
                 let mut sum_u_pat: usize = 0;
@@ -2020,15 +2069,17 @@ fn check_schema_complexity(
                 }
                 let addl_u = e.additional_properties.map_or(0, prev_u);
                 let uneval_u = e.unevaluated_properties.map_or(0, prev_u);
-                u_obj = u_obj.saturating_add(
+                u_obj.add_direct(
                     max_u_prop
                         .saturating_add(sum_u_pat)
                         .max(addl_u)
                         .max(uneval_u),
+                    if matches!(e.unevaluated_properties, Some(Some(_))) {
+                        uneval_u
+                    } else {
+                        0
+                    },
                 );
-                if matches!(e.unevaluated_properties, Some(Some(_))) {
-                    mu_obj = mu_obj.saturating_add(uneval_u);
-                }
 
                 let max_prefix = e
                     .prefix_items
@@ -2044,13 +2095,16 @@ fn check_schema_complexity(
                     .max(items)
                     .max(uneval_items)
                     .saturating_add(contains);
-                arr = arr.saturating_add(arr_child);
-                if e.items.is_none() {
-                    if matches!(e.unevaluated_items, Some(Some(_))) {
-                        ma = ma.saturating_add(uneval_items);
-                    }
-                    ma = ma.saturating_add(contains);
-                }
+                let arr_mark = if arr_mark_active {
+                    contains.saturating_add(if matches!(e.unevaluated_items, Some(Some(_))) {
+                        uneval_items
+                    } else {
+                        0
+                    })
+                } else {
+                    0
+                };
+                arr.add_direct(arr_child, arr_mark);
 
                 let max_r_prefix = e
                     .prefix_items
@@ -2065,13 +2119,17 @@ fn check_schema_complexity(
                     .max(items_r)
                     .max(uneval_items_r)
                     .add(contains_r);
-                r_ar = r_ar.add(arr_child_r);
-                if e.items.is_none() {
-                    if matches!(e.unevaluated_items, Some(Some(_))) {
-                        m_rar = m_rar.add(uneval_items_r);
-                    }
-                    m_rar = m_rar.add(contains_r);
-                }
+                let arr_mark_r = if arr_mark_active {
+                    let base = if matches!(e.unevaluated_items, Some(Some(_))) {
+                        uneval_items_r
+                    } else {
+                        CostlyWeights::default()
+                    };
+                    base.add(contains_r)
+                } else {
+                    CostlyWeights::default()
+                };
+                r_ar.add_direct(arr_child_r, arr_mark_r);
 
                 let max_u_prefix = e
                     .prefix_items
@@ -2083,71 +2141,70 @@ fn check_schema_complexity(
                 let items_u = e.items.map_or(0, prev_u);
                 let uneval_items_u = e.unevaluated_items.map_or(0, prev_u);
                 let contains_u = e.contains.map_or(0, prev_u);
-                u_arr = u_arr.saturating_add(
-                    max_u_prefix
-                        .max(items_u)
-                        .max(uneval_items_u)
-                        .saturating_add(contains_u),
-                );
-                if e.items.is_none() {
-                    if matches!(e.unevaluated_items, Some(Some(_))) {
-                        mu_arr = mu_arr.saturating_add(uneval_items_u);
-                    }
-                    mu_arr = mu_arr.saturating_add(contains_u);
-                }
+                let arr_child_u = max_u_prefix
+                    .max(items_u)
+                    .max(uneval_items_u)
+                    .saturating_add(contains_u);
+                let arr_mark_u = if arr_mark_active {
+                    contains_u.saturating_add(if matches!(e.unevaluated_items, Some(Some(_))) {
+                        uneval_items_u
+                    } else {
+                        0
+                    })
+                } else {
+                    0
+                };
+                u_arr.add_direct(arr_child_u, arr_mark_u);
             }
 
             if reval_props[u] {
-                obj = obj.saturating_add(mo);
-                r_ov = r_ov.add(m_rov);
-                u_obj = u_obj.saturating_add(mu_obj);
+                obj.apply_reval();
+                r_ov.apply_reval();
+                u_obj.apply_reval();
             }
-            if e.unevaluated_items.is_some() && e.items.is_none() {
-                arr = arr.saturating_add(ma);
-                r_ar = r_ar.add(m_rar);
-                u_arr = u_arr.saturating_add(mu_arr);
+            if e.unevaluated_items.is_some() && arr_mark_active {
+                arr.apply_reval();
+                r_ar.apply_reval();
+                u_arr.apply_reval();
             }
 
-            if obj > MAX_INPUT_SCHEMA_EVAL_FANOUT || arr > MAX_INPUT_SCHEMA_EVAL_FANOUT {
+            if obj.val > MAX_INPUT_SCHEMA_EVAL_FANOUT || arr.val > MAX_INPUT_SCHEMA_EVAL_FANOUT {
                 return Err(schema_issue("input schema complexity"));
             }
-            if u_obj > MAX_INPUT_SCHEMA_UNEVALUATED_EVALS
-                || u_arr > MAX_INPUT_SCHEMA_UNEVALUATED_EVALS
+            if u_obj.val > MAX_INPUT_SCHEMA_UNEVALUATED_EVALS
+                || u_arr.val > MAX_INPUT_SCHEMA_UNEVALUATED_EVALS
             {
                 return Err(schema_issue("input schema unevaluated complexity"));
             }
-            if r_ov.exceeds(MAX_INPUT_SCHEMA_COSTLY_EVALS)
-                || r_ar.exceeds(MAX_INPUT_SCHEMA_COSTLY_EVALS)
+            if r_ov.val.exceeds(MAX_INPUT_SCHEMA_COSTLY_EVALS)
+                || r_ar.val.exceeds(MAX_INPUT_SCHEMA_COSTLY_EVALS)
             {
                 return Err(schema_issue("input schema costly evaluation count"));
             }
             curr_obj[u] = obj;
-            m_obj[u] = mo;
             curr_arr[u] = arr;
-            m_arr[u] = ma;
-            curr_r_obj_val[u] = r_ov;
-            m_r_obj_val[u] = m_rov;
+            curr_r_obj[u] = r_ov;
             curr_r_arr[u] = r_ar;
-            m_r_arr[u] = m_rar;
             curr_u_obj[u] = u_obj;
-            m_u_obj_arr[u] = mu_obj;
             curr_u_arr[u] = u_arr;
-            m_u_arr_vec[u] = mu_arr;
         }
         for i in 0..node_count {
-            prev_any[i] = curr_obj[i].max(curr_arr[i]);
+            if !reachable[i] {
+                continue;
+            }
+            prev_any[i] = curr_obj[i].val.max(curr_arr[i].val);
             prev_r_any[i] = if depth == 0 {
                 CostlyWeights {
                     str: r_val_str[i],
                     num: r_val_num[i],
-                    obj: r_val_obj[i],
-                    arr: r_val_arr[i],
-                    key: r_obj_key[i],
+                    obj: r_val_obj[i].val,
+                    arr: r_val_arr[i].val,
+                    key: r_obj_key[i].val,
                 }
             } else {
-                curr_r_obj_val[i].max(curr_r_arr[i])
+                curr_r_obj[i].val.max(curr_r_arr[i].val)
             };
-            prev_u_any[i] = curr_u_obj[i].max(curr_u_arr[i]);
+            prev_u_any[i] = curr_u_obj[i].val.max(curr_u_arr[i].val);
         }
     }
     Ok(max_not_depth)

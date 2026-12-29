@@ -8,7 +8,7 @@ use std::{
 use clap::{Args, ValueEnum};
 use efferian_client::{ClientError, Page, PageQuery};
 use efferian_platform::{PlatformError, PrivateFs};
-use efferian_protocol::{SecretString, deserialize_object};
+use efferian_protocol::{SecretString, deserialize_object, error_codes};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
@@ -234,13 +234,12 @@ const MAX_PROBLEM_TEXT_BYTES: usize = 256;
 fn sanitize_problem_text(raw: &str) -> String {
     let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
     for ch in raw.chars() {
-        if ch.is_control() {
-            for escaped in ch.escape_default() {
-                if clean.len() + escaped.len_utf8() > MAX_PROBLEM_TEXT_BYTES {
-                    return clean;
-                }
-                clean.push(escaped);
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            let escaped_len: usize = ch.escape_default().map(char::len_utf8).sum();
+            if clean.len() + escaped_len > MAX_PROBLEM_TEXT_BYTES {
+                return clean;
             }
+            clean.extend(ch.escape_default());
         } else {
             if clean.len() + ch.len_utf8() > MAX_PROBLEM_TEXT_BYTES {
                 return clean;
@@ -252,7 +251,7 @@ fn sanitize_problem_text(raw: &str) -> String {
 }
 
 /// Format a Hub client error with any safe single-line `extensions.path` and
-/// `detail` carried by a `ProblemDetails` body.
+/// `detail` carried by a 400 validation `ProblemDetails` body.
 pub(crate) fn format_client_error(error: &ClientError) -> String {
     let base = error.to_string();
     match error.problem() {
@@ -262,6 +261,14 @@ pub(crate) fn format_client_error(error: &ClientError) -> String {
 }
 
 fn format_problem_error(base: &str, problem: &efferian_protocol::ProblemDetails) -> String {
+    if problem.status != 400
+        || !matches!(
+            problem.code.as_str(),
+            error_codes::INVALID_INPUT | error_codes::INVALID_ARGUMENTS
+        )
+    {
+        return base.to_owned();
+    }
     let path = problem
         .extensions
         .get("path")
@@ -291,7 +298,7 @@ mod tests {
     fn format_client_error_surfaces_sanitized_path_and_detail() {
         let mut problem =
             ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
-                .with_detail("invalid runtime limit\x1b[31m");
+                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3");
         problem.extensions.insert(
             "path".into(),
             json!("/candidate/definition/spec/runtime_ms"),
@@ -307,5 +314,24 @@ mod tests {
         );
         assert!(formatted.contains("invalid runtime limit"), "{formatted}");
         assert!(!formatted.contains('\x1b'), "{formatted}");
+        assert!(!formatted.contains('\u{2028}'), "{formatted}");
+        assert!(!formatted.contains('\u{2029}'), "{formatted}");
+        assert!(formatted.contains("\\u{2028}"), "{formatted}");
+        assert!(formatted.contains("\\u{2029}"), "{formatted}");
+
+        // Atomic truncation never splits an escape sequence across the 256-byte cap.
+        let boundary = format!("{}\x1b", "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2));
+        assert_eq!(
+            sanitize_problem_text(&boundary),
+            "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2)
+        );
+
+        // Non-400 or non-validation problems keep only the base error summary.
+        let mut conflict =
+            ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new())
+                .with_detail("spoofed server hint");
+        conflict.extensions.insert("path".into(), json!("/spoofed"));
+        let base = "Hub returned HTTP 409 Conflict: revision_conflict (trace req_2)";
+        assert_eq!(format_problem_error(base, &conflict), base);
     }
 }

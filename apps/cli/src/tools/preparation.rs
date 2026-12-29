@@ -247,8 +247,25 @@ impl StageArgs {
                 Ok(entry) => prepared.entries.push(entry),
                 Err(error) => {
                     report_saved(&prepared.entries);
+                    let conflict = matches!(
+                        &error,
+                        CliError::Client(client_error)
+                            if client_error.diagnostic_code()
+                                == Some(efferian_protocol::error_codes::REVISION_CONFLICT)
+                    );
+                    let detail = match &error {
+                        CliError::Client(client_error) => {
+                            crate::support::format_client_error(client_error)
+                        }
+                        other => other.to_string(),
+                    };
+                    let guidance = if conflict {
+                        "Run plan again and review the changes."
+                    } else {
+                        "Retry with the original plan."
+                    };
                     return Err(CliError::message(format!(
-                        "stage failed at position {} ({}). Retry with the original plan. {error}",
+                        "stage failed at position {} ({}). {guidance} {detail}",
                         index + 1,
                         write.observed.slug
                     )));

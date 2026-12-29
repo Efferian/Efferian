@@ -253,83 +253,171 @@ fn valid_media_parameters(raw: &str) -> bool {
     }
 }
 
-// Account for up to 5 fixed wrapper containers around 64-deep user payloads
-// (`candidate -> definition -> spec -> body -> value`), and stream any
-// top-level `"secret"` field via `IgnoredAny` so plaintext secrets are never
-// copied into a non-zeroized `serde_json::Value`.
-const MAX_ENVELOPE_DEPTH: usize = efferian_protocol::MAX_JSON_DEPTH + 6;
-
 struct StrictDoc(serde_json::Value);
 
-impl<'de> Deserialize<'de> for StrictDoc {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RootVisitor;
+#[derive(Clone, Copy)]
+enum EnvelopePos {
+    Root,
+    Candidate,
+    Definition,
+    Spec,
+    Body,
+}
 
-        struct NestedValue;
+struct StrictValueSeed;
 
-        impl<'de> serde::de::DeserializeSeed<'de> for NestedValue {
-            type Value = serde_json::Value;
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+    type Value = serde_json::Value;
 
-            fn deserialize<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                efferian_protocol::deserialize_strict_json_with_depth(
-                    deserializer,
-                    MAX_ENVELOPE_DEPTH,
-                )
-            }
-        }
-
-        impl<'de> serde::de::Visitor<'de> for RootVisitor {
-            type Value = StrictDoc;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut entries = serde_json::Map::new();
-                let mut saw_secret = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "secret" {
-                        if saw_secret {
-                            return Err(serde::de::Error::custom("duplicate object key"));
-                        }
-                        saw_secret = true;
-                        let _: serde::de::IgnoredAny = map.next_value()?;
-                    } else {
-                        if entries.contains_key(&key) {
-                            return Err(serde::de::Error::custom("duplicate object key"));
-                        }
-                        let value = map.next_value_seed(NestedValue)?;
-                        entries.insert(key, value);
-                    }
-                }
-                Ok(StrictDoc(serde_json::Value::Object(entries)))
-            }
-        }
-
-        deserializer.deserialize_map(RootVisitor)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        efferian_protocol::deserialize_strict_json_with_depth(
+            deserializer,
+            efferian_protocol::MAX_JSON_DEPTH,
+        )
     }
 }
 
-fn is_strict_value_path(path: &str) -> bool {
-    const PREFIXES: [&str; 4] = [
-        "/candidate/example",
-        "/candidate/definition/input_schema",
-        "/candidate/definition/spec/body/value",
-        "/arguments",
-    ];
-    PREFIXES.iter().any(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
+struct EnvelopeSeed(EnvelopePos);
+
+impl<'de> serde::de::DeserializeSeed<'de> for EnvelopeSeed {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(EnvelopeVisitor(self.0))
+    }
+}
+
+struct EnvelopeVisitor(EnvelopePos);
+
+impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValueSeed)? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = serde_json::Map::new();
+        let mut saw_secret = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if matches!(self.0, EnvelopePos::Root) && key == "secret" {
+                if saw_secret {
+                    return Err(serde::de::Error::custom("duplicate object key"));
+                }
+                saw_secret = true;
+                let _: serde::de::IgnoredAny = map.next_value()?;
+                continue;
+            }
+            if entries.contains_key(&key) {
+                return Err(serde::de::Error::custom("duplicate object key"));
+            }
+            let value = match (self.0, key.as_str()) {
+                (EnvelopePos::Root, "candidate") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Candidate))?
+                }
+                (EnvelopePos::Candidate, "definition") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Definition))?
+                }
+                (EnvelopePos::Definition, "spec") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Spec))?
+                }
+                (EnvelopePos::Spec, "body") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Body))?
+                }
+                _ => map.next_value_seed(StrictValueSeed)?,
+            };
+            entries.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(entries))
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(EnvelopeVisitor(EnvelopePos::Root))
+            .map(Self)
+    }
+}
+
+const STRICT_VALUE_PREFIXES: [&str; 4] = [
+    "/candidate/example",
+    "/candidate/definition/input_schema",
+    "/candidate/definition/spec/body/value",
+    "/arguments",
+];
+
+fn strict_value_suffix(path: &str) -> Option<&str> {
+    STRICT_VALUE_PREFIXES.iter().find_map(|prefix| {
+        if path == *prefix {
+            Some("")
+        } else {
+            path.strip_prefix(prefix)
+                .filter(|rest| rest.starts_with('/'))
+        }
     })
+}
+
+fn is_strict_value_path(path: &str) -> bool {
+    strict_value_suffix(path).is_some()
+}
+
+fn strict_value_exceeds_depth(path: &str) -> bool {
+    strict_value_suffix(path).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix[1..].split('/').count() > efferian_protocol::MAX_JSON_DEPTH
+    })
+}
+
+fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    if ancestor.is_empty() {
+        !candidate.is_empty()
+    } else {
+        candidate
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 fn refine_json_rejection<T: DeserializeOwned>(
@@ -337,13 +425,15 @@ fn refine_json_rejection<T: DeserializeOwned>(
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
     let primary_path = extract_json_path(primary);
+    let excess_strict_depth =
+        primary.inner().is_syntax() && strict_value_exceeds_depth(&primary_path);
     // Strict JSON payload fields already validate duplicate keys and the exact
-    // `MAX_JSON_DEPTH` limit during primary deserialization, so re-parsing them
-    // with the deeper `StrictDoc` envelope would only drift nesting pointers.
+    // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
+    // non-kind-first tagged enum hit serde_json's recursion limit (128).
     if primary_path == "/secret"
-        || is_strict_value_path(&primary_path)
-        || primary.inner().is_syntax()
         || primary.inner().is_eof()
+        || (!excess_strict_depth
+            && (is_strict_value_path(&primary_path) || primary.inner().is_syntax()))
     {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
@@ -358,7 +448,7 @@ fn refine_json_rejection<T: DeserializeOwned>(
                 )) {
                     Err(refined) => {
                         let refined_path = extract_json_path(&refined);
-                        if refined_path.len() > primary_path.len() {
+                        if is_descendant_path(&refined_path, &primary_path) {
                             refined_path
                         } else {
                             primary_path
@@ -370,7 +460,9 @@ fn refine_json_rejection<T: DeserializeOwned>(
         }
         Err(strict_error) => {
             let strict_path = extract_json_path(&strict_error);
-            if strict_path.len() > primary_path.len() {
+            if (excess_strict_depth && is_descendant_path(&primary_path, &strict_path))
+                || is_descendant_path(&strict_path, &primary_path)
+            {
                 strict_path
             } else {
                 primary_path

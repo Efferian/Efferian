@@ -65,9 +65,14 @@ impl AccountCommand {
                     expected,
                     secret: read_secret(&secret_from)?,
                 };
-                runtime
-                    .output
-                    .print(&runtime.client.put_shared_account(&slug, &request).await?)
+                let response = runtime
+                    .client
+                    .put_shared_account(&slug, &request)
+                    .await
+                    .map_err(|error| {
+                        CliError::message(crate::support::format_client_error(&error))
+                    })?;
+                runtime.output.print(&response)
             }
         }
     }

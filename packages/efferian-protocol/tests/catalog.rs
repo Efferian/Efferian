@@ -1651,7 +1651,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     // Cascading `allOf` chain of length 3 under one `unevaluatedProperties`
     // stays below `32` fan-out (`15 <= 32`) at depth 0, while executing the
     // inner weight-4 `enum` 5x (`20 > 8` -> costly evaluation count). A length-10
-    // cascade hits complexity directly (`91 > 32`).
+    // cascade hits complexity directly (`78 > 32`).
     let mut cascade_costly = json!({"properties": {"n": {"enum": int_enum_9}}});
     for _ in 0..3 {
         cascade_costly = json!({"allOf": [cascade_costly]});
@@ -2494,8 +2494,12 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
         )
         .is_err()
     );
+    Ok(())
+}
 
-    // Raw pattern length and ECMA-262 shorthand/control escape bounds.
+#[test]
+fn input_schema_pattern_budget_bounds_length_escapes_and_inline_flags() -> Result {
+    // Raw pattern length and ECMA-262 shorthand/property/control escape bounds.
     let pat_512 = "a".repeat(MAX_INPUT_SCHEMA_PATTERN_BYTES);
     let pat_513 = "a".repeat(MAX_INPUT_SCHEMA_PATTERN_BYTES + 1);
     assert!(
@@ -2531,7 +2535,13 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
             "type": "object",
             "properties": {
                 "ok_esc": {"type": "string", "pattern": esc_16},
-                "ok_lit": {"type": "string", "pattern": literal_backslash_s}
+                "ok_lit": {"type": "string", "pattern": literal_backslash_s},
+                "ok_prop": {"type": "string", "pattern": r"\p{L}".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES)},
+                "ok_noncap": {"type": "string", "pattern": "^(?:foo|bar)$"},
+                "ok_named": {"type": "string", "pattern": "^(?<id>[a-z]+)$"},
+                "ok_class_literal": {"type": "string", "pattern": r"^[(?i:a)]+$"},
+                "ok_class_escaped_bracket": {"type": "string", "pattern": r"^[\](?i:a)]+$"},
+                "ok_escaped_paren": {"type": "string", "pattern": r"^\(?i:a\)$"}
             }
         }))
         .is_ok()
@@ -2541,6 +2551,8 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
         r"\d".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
         r"\w".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
         r"\cA".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
+        r"\p{L}".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
+        r"\P{L}".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
     ] {
         let err = summarize_input_schema(&json!({
             "type": "object",
@@ -2549,8 +2561,40 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
         .err()
         .ok_or("expected >16 escapes rejection")?;
         assert_eq!(err.path, "/$defs/p/pattern");
+        assert_eq!(
+            err.error,
+            ValidationError::InvalidField("input schema pattern size")
+        );
     }
 
+    // Inline flag groups outside character classes are forbidden upfront.
+    let case_fold_bomb = format!("(?i:{})", vec![r"[\x01-\U0010ffff]"; 16].join("|"));
+    for bad_flag_pat in [
+        case_fold_bomb.as_str(),
+        "(?i)abc",
+        "(?m:^abc$)",
+        "(?-u:abc)",
+        r"[\\](?i:a)",
+        "[[a](?i:a)",
+        r"\\(?i:a)",
+    ] {
+        let err = summarize_input_schema(&json!({
+            "type": "object",
+            "properties": {"s": {"type": "string", "pattern": bad_flag_pat}}
+        }))
+        .err()
+        .ok_or_else(|| format!("expected inline flag rejection for {bad_flag_pat}"))?;
+        assert_eq!(err.path, "/properties/s/pattern");
+        assert_eq!(
+            err.error,
+            ValidationError::InvalidField("input schema pattern")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budgets() -> Result {
     // Per-type costly weights across container boundaries & mutually-exclusive
     // `if`/`then`/`else` branches.
     assert!(
@@ -2598,7 +2642,46 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
         }))
         .is_err()
     );
-    // Standalone `then`/`else` without `if` are inactive in Draft 2020-12.
+
+    // Coupled `if`/`then`/`else` under `unevaluatedProperties: false`:
+    // one branch has V=5, M=0 (combined=5) and the opposite branch has V=4, M=4
+    // (combined=8). Neither execution path exceeds 8, regardless of branch order.
+    for (then_branch, else_branch) in [
+        (
+            json!({"properties": {"n": {"multipleOf": 0.5}}}),
+            json!({"allOf": [{"properties": {"n": {"multipleOf": 2}}}]}),
+        ),
+        (
+            json!({"allOf": [{"properties": {"n": {"multipleOf": 2}}}]}),
+            json!({"properties": {"n": {"multipleOf": 0.5}}}),
+        ),
+    ] {
+        assert!(
+            validate_input_schema_structure(&json!({
+                "type": "object",
+                "unevaluatedProperties": false,
+                "if": {"properties": {"kind": {"const": "a"}}},
+                "then": then_branch,
+                "else": else_branch
+            }))
+            .is_ok()
+        );
+    }
+    // When a single branch exceeds 8 on V+M (5+5=10 > 8), it is still rejected.
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "unevaluatedProperties": false,
+            "if": {"properties": {"kind": {"const": "a"}}},
+            "then": {"properties": {"n": {"multipleOf": 0.5}}},
+            "else": {"allOf": [{"properties": {"n": {"multipleOf": 0.5}}}]}
+        }))
+        .is_err()
+    );
+
+    // Standalone `then`/`else` without `if` and unused `$defs` are unreachable
+    // at runtime and must not trip evaluation-budget caps, even with stacked
+    // costly keywords, while structural/regex/not checks still apply to them.
     assert!(
         validate_input_schema_structure(&json!({
             "type": "object",
@@ -2606,14 +2689,41 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
                 "v": {
                     "uniqueItems": true,
                     "maxItems": 64,
-                    "then": {"uniqueItems": true, "maxItems": 2},
-                    "else": {"uniqueItems": true, "maxItems": 4}
+                    "then": {
+                        "multipleOf": 2,
+                        "allOf": [{"multipleOf": 0.5}]
+                    },
+                    "else": {
+                        "uniqueItems": true,
+                        "maxItems": 4,
+                        "allOf": [{"uniqueItems": true, "maxItems": 4}]
+                    }
+                }
+            },
+            "$defs": {
+                "unused_heavy": {
+                    "multipleOf": 2,
+                    "allOf": [{"multipleOf": 0.5}]
                 }
             }
         }))
         .is_ok()
     );
+    // AST negation depth > 4 in unused `$defs` is still rejected structurally.
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "$defs": {
+                "deep_not": {"not": {"not": {"not": {"not": {"not": {}}}}}}
+            }
+        }))
+        .is_err()
+    );
+    Ok(())
+}
 
+#[test]
+fn public_detail_redacts_egress_ip_literals() -> Result {
     // Public problem details never interpolate IP literals.
     for ip in ["192.0.2.58", "2001:db8::1"] {
         let addr: std::net::IpAddr = ip.parse()?;

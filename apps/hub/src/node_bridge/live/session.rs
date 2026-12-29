@@ -339,38 +339,23 @@ async fn decode_message(
     epoch: u64,
     history_id: HistoryId,
 ) -> Result<BridgeMessage, u16> {
-    match message {
-        Message::Text(text) => {
-            if text.len() >= OFFLOAD_DECODE_BYTES {
-                let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
-                    return Err(CLOSE_INTERNAL);
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _cpu = cpu;
-                    decode(text.as_bytes(), epoch, history_id)
-                })
-                .await
-                .unwrap_or(Err(CLOSE_INTERNAL))
-            } else {
-                decode(text.as_bytes(), epoch, history_id)
-            }
-        }
-        Message::Binary(data) => {
-            if data.len() >= OFFLOAD_DECODE_BYTES {
-                let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
-                    return Err(CLOSE_INTERNAL);
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _cpu = cpu;
-                    decode(&data, epoch, history_id)
-                })
-                .await
-                .unwrap_or(Err(CLOSE_INTERNAL))
-            } else {
-                decode(&data, epoch, history_id)
-            }
-        }
-        _ => Err(CLOSE_PROTOCOL),
+    let payload: Bytes = match message {
+        Message::Text(text) => text.into(),
+        Message::Binary(data) => data,
+        _ => return Err(CLOSE_PROTOCOL),
+    };
+    if payload.len() >= OFFLOAD_DECODE_BYTES {
+        let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
+            return Err(CLOSE_INTERNAL);
+        };
+        tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            decode(&payload, epoch, history_id)
+        })
+        .await
+        .unwrap_or(Err(CLOSE_INTERNAL))
+    } else {
+        decode(&payload, epoch, history_id)
     }
 }
 

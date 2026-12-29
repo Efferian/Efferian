@@ -690,12 +690,30 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.error("/candidate/definition/input_schema/properties:")?;
 
-    // DFA-explosion and oversized regexes (pattern and patternProperties) fail CLI check.
+    // DFA-explosion (forward & reverse), inline flags, and oversized regexes
+    // (pattern and patternProperties) fail CLI check.
     f.file(
         "ops/input.json",
         r#"{"type":"object","properties":{"s":{"type":"string","pattern":"a[ab]{138}c"}}}"#,
     )?;
     f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"s":{"type":"string","pattern":"[c-y][ab]{16}a[ab]*ZZZZ"}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"s":{"type":"string","pattern":"c[ab]{14}a[ab]*$"}}}"#,
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","properties":{"s":{"type":"string","pattern":"(?i:[a-z]+)"}}}"#,
+    )?;
+    f.error(
+        "/candidate/definition/input_schema/properties/s/pattern: invalid input schema pattern",
+    )?;
     f.file(
         "ops/input.json",
         r#"{"type":"object","patternProperties":{"a[ab]{7}c":{"type":"string"}}}"#,
@@ -708,7 +726,15 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
             r"\\s".repeat(17)
         ),
     )?;
-    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern: invalid input schema pattern size")?;
+    f.file(
+        "ops/input.json",
+        format!(
+            r#"{{"type":"object","properties":{{"s":{{"type":"string","pattern":"{}"}}}}}}"#,
+            r"\\p{L}".repeat(17)
+        ),
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern: invalid input schema pattern size")?;
     f.file(
         "ops/input.json",
         format!(
@@ -716,7 +742,7 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
             "a".repeat(513)
         ),
     )?;
-    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern: invalid input schema pattern size")?;
 
     // Union example validation short-circuits via `is_valid` without OOM.
     f.file(
