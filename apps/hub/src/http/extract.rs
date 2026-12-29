@@ -407,15 +407,16 @@ fn refine_json_rejection<T: DeserializeOwned>(
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
     let (primary_path, primary_truncated) = extract_json_path(primary);
-    let excess_strict_depth = primary.inner().is_syntax()
+    let excess_strict_depth = (primary.inner().is_syntax() || primary.inner().is_eof())
         && primary.path().iter().count() > efferian_protocol::MAX_JSON_DEPTH;
     // Strict JSON payload fields already validate duplicate keys and the exact
     // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
-    // non-kind-first tagged enum hit serde_json's recursion limit (128).
+    // non-kind-first tagged enum exceeded `MAX_JSON_DEPTH` before hitting a
+    // syntax error, serde_json's recursion limit (128), or premature EOF.
     if primary_path == "/secret"
-        || primary.inner().is_eof()
         || (!excess_strict_depth
-            && (primary_truncated
+            && (primary.inner().is_eof()
+                || primary_truncated
                 || is_strict_value_path(&primary_path)
                 || primary.inner().is_syntax()))
     {

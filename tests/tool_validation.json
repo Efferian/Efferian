@@ -311,6 +311,33 @@
     "error": "/candidate/definition/input_schema/properties/sku/pattern"
   },
   {
+    "name": "empty-class-dead-tail-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "empty-unicode-property-dead-tail-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"[k-y][a-h]{16}[a-d][a-h]*ZZZZ\\P{Any}"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "empty-bracket-set-dead-tail-regex",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"[k-y][a-h]{16}[a-d][a-h]*ZZZZ[]&&a]"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
+    "name": "valid-anchored-slug-regex",
+    "schema": {"type":"object","properties":{"slug":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"}},"required":["slug"]},
+    "example": {"slug":"stock-item_1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}}
+  },
+  {
     "name": "invalid-schema",
     "schema": {"type":"object","required":42},
     "example": {"sku":"A1"},

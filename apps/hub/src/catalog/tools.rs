@@ -129,7 +129,8 @@ fn check_node_ids(node_ids: &[NodeId], path: &'static str) -> ApiResult<()> {
     if !(1..=MAX_FIXED_TARGET_NODES).contains(&node_ids.len())
         || node_ids.iter().collect::<BTreeSet<_>>().len() != node_ids.len()
     {
-        return Err(invalid_input(path));
+        return Err(invalid_input(path)
+            .with_validation_error(efferian_protocol::ValidationError::InvalidField("node_ids")));
     }
     Ok(())
 }

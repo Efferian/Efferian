@@ -80,8 +80,11 @@ pub(crate) async fn admit(
     if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
         return Err(ApiError::bad_input().with_extension("path", "/wait_ms".into()));
     }
-    validate_slug(&slug)
-        .map_err(|_| ApiError::bad_input().with_extension("path", "/slug".into()))?;
+    validate_slug(&slug).map_err(|_| {
+        ApiError::bad_input()
+            .with_extension("path", "/slug".into())
+            .with_validation_error(ValidationError::InvalidField("slug"))
+    })?;
     if !is_sha256_hex(&request.definition_digest) {
         return Err(ApiError::bad_input().with_extension("path", "/definition_digest".into()));
     }

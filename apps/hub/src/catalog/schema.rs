@@ -333,14 +333,11 @@ impl SchemaCache {
             request.policy.clone(),
         );
         enum RevisionWait {
-            Leader(
-                Box<RevisionCompileRequest>,
-                oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
-                oneshot::Receiver<ApiResult<(Arc<CompiledSchema>, String)>>,
-            ),
+            Leader(oneshot::Receiver<ApiResult<(Arc<CompiledSchema>, String)>>),
             Follower(String, oneshot::Receiver<ApiResult<Arc<CompiledSchema>>>),
         }
 
+        let tx = self.sender()?;
         let wait = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let pending = state
@@ -357,37 +354,29 @@ impl SchemaCache {
                 RevisionWait::Follower(request.raw, rx)
             } else {
                 let (reply, rx) = oneshot::channel();
-                state.in_flight.insert(flight_key.clone(), Vec::new());
-                RevisionWait::Leader(Box::new(request), reply, rx)
+                tx.try_send(CompileJob::CompileRevision {
+                    flight_key: Box::new(flight_key.clone()),
+                    request: Box::new(request),
+                    reply,
+                })
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(_) => ApiError::overloaded(),
+                    mpsc::TrySendError::Disconnected(_) => ApiError::internal(),
+                })?;
+                state.in_flight.insert(flight_key, Vec::new());
+                RevisionWait::Leader(rx)
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.after_enqueue {
+            hook();
+        }
         match wait {
             RevisionWait::Follower(raw, rx) => {
-                #[cfg(test)]
-                if let Some(hook) = &self.after_enqueue {
-                    hook();
-                }
                 let compiled = rx.await.map_err(|_| ApiError::internal())??;
                 Ok((compiled, raw))
             }
-            RevisionWait::Leader(request, reply, rx) => {
-                if let Err(err) = self.enqueue(CompileJob::CompileRevision {
-                    flight_key: Box::new(flight_key.clone()),
-                    request,
-                    reply,
-                }) {
-                    let waiters = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take_in_flight(&flight_key);
-                    for waiter in waiters {
-                        let _ = waiter.send(Err(err.clone()));
-                    }
-                    return Err(err);
-                }
-                rx.await.map_err(|_| ApiError::internal())?
-            }
+            RevisionWait::Leader(rx) => rx.await.map_err(|_| ApiError::internal())?,
         }
     }
 
@@ -632,6 +621,23 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
         )))
         .build(&translated)
         .map_err(|_| ())?;
+    // Reject patterns containing an empty character class (`State::Fail`, e.g.
+    // `[^\s\S]`, `\P{Any}`, `[^\x00-\u{10ffff}]`, `[]&&a]`): their full-pattern
+    // reverse NFA collapses on the dead tail, whereas `regex`'s `ReverseInner`
+    // strips the tail and can fall back to `PikeVM`.
+    if fwd_nfa
+        .states()
+        .iter()
+        .any(|state| matches!(state, thompson::State::Fail))
+    {
+        return Err(());
+    }
+    // Start-anchored patterns never select `ReverseAnchored`, `ReverseSuffix`,
+    // or `ReverseInner` in `regex-automata::meta`; `is_match` runs forward
+    // anchored search only.
+    if fwd_nfa.is_always_start_anchored() {
+        return check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Anchored);
+    }
     let rev_nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
@@ -647,10 +653,7 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     // or `...ZZZZ[e-y]^`): their full-pattern reverse NFA collapses on the
     // unsatisfiable tail, whereas `regex`'s `ReverseInner` strips the tail and
     // can trigger exponential reverse lazy-DFA fallback into `PikeVM`.
-    if !fwd_nfa.is_always_start_anchored()
-        && !rev_nfa.is_always_start_anchored()
-        && !fwd_nfa.look_set_any().is_empty()
-    {
+    if !rev_nfa.is_always_start_anchored() && !fwd_nfa.look_set_any().is_empty() {
         return Err(());
     }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
@@ -1162,52 +1165,114 @@ mod tests {
     async fn schema_cache_recovers_after_compile_panic() -> TestResult {
         let panic_once = Arc::new(AtomicBool::new(false));
         let hook_once = Arc::clone(&panic_once);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let follower_joined = Arc::new(tokio::sync::Notify::new());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        let h_started = Arc::clone(&started);
+        let h_release = Arc::clone(&release);
+        let h_queued = Arc::clone(&queued);
+        let h_joined = Arc::clone(&follower_joined);
+
         let mut cache = SchemaCache::default();
         cache.before_compile = Some(Arc::new(move || {
             if !hook_once.swap(true, Ordering::AcqRel) {
+                h_started.notify_one();
+                h_release.wait();
                 std::panic::resume_unwind(Box::new("simulated compiler panic"));
             }
         }));
+        cache.after_enqueue = Some(Arc::new(move || {
+            if h_queued.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                h_joined.notify_one();
+            }
+        }));
+        let cache = Arc::new(cache);
         let id = ToolId::new();
         let node = NodeId::new();
         let schema = json!({"type": "object", "required": ["sku"]});
         let def_digest = "f".repeat(64);
 
+        // 1. Both leader and concurrent follower fail with 500 on panic and
+        //    leave zero leaked in-flight entries or waiters.
         let (req1, _) =
             make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
-        let err = cache
-            .compile_revision(req1)
-            .await
-            .err()
-            .ok_or("expected simulated compile panic to return error")?;
-        assert_eq!(
-            axum::response::IntoResponse::into_response(err).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        let (req_follower, _) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        let c1 = Arc::clone(&cache);
+        let leader = tokio::spawn(async move { c1.compile_revision(req1).await });
+        started.notified().await;
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
+        let c2 = Arc::clone(&cache);
+        let follower = tokio::spawn(async move { c2.compile_revision(req_follower).await });
+        if queued.load(Ordering::Acquire) < 2 {
+            follower_joined.notified().await;
+        }
+        release_guard.release();
+        for res in [
+            leader.await.map_err(|_| "leader task panicked")?,
+            follower.await.map_err(|_| "follower task panicked")?,
+        ] {
+            let err = res
+                .err()
+                .ok_or("expected simulated compile panic to return error")?;
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
         {
             let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(state.in_flight.is_empty());
             assert_eq!(state.in_flight_waiters, 0);
         }
 
-        // Subsequent compilation on the same cache must succeed cleanly.
-        let (req2, _) = make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema)?;
+        // 2. Subsequent compilation on the same cache succeeds cleanly.
+        let (req2, _) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let (compiled, _) = cache.compile_revision(req2).await?;
         SchemaCache::validate_with(&compiled, &json!({"sku": "A1"}))?;
+
+        // 3. If the compiler thread has exited, `sender()` joins and respawns
+        //    a fresh worker on the next miss.
+        {
+            let mut guard = cache
+                .compiler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old = guard.take();
+            drop(old);
+            let (tx, _rx) = mpsc::sync_channel(1);
+            let exited = std::thread::spawn(|| {});
+            while !exited.is_finished() {
+                std::thread::yield_now();
+            }
+            *guard = Some(CompilerHandle { tx, thread: exited });
+        }
+        let id2 = ToolId::new();
+        let (req3, _) = make_compile_request(id2, NonZeroU64::MIN, &def_digest, node, schema)?;
+        let (compiled2, _) = cache.compile_revision(req3).await?;
+        SchemaCache::validate_with(&compiled2, &json!({"sku": "B2"}))?;
         Ok(())
     }
 
     #[test]
     fn deterministic_pattern_guard_blocks_hybrid_pikevm_fallback() -> TestResult {
         // Capture-bloated forward NFAs, ReverseSuffix/ReverseAnchored blowups,
-        // and unanchored ReverseInner dead-tail patterns must be rejected
-        // upfront at compile time.
+        // and unanchored ReverseInner dead-tail patterns (both look-around and
+        // empty character classes) must be rejected upfront at compile time.
         let nested_caps = format!(
             "{}a{}a{}z{}",
             "(".repeat(120),
             "(([ab]))".repeat(4),
             "(([ab]))".repeat(4),
             ")".repeat(120)
+        );
+        let capture_empty_class = format!(
+            "{}[k-y][a-h]{{16}}[a-d][a-h]*{}ZZZZ[^\\s\\S]",
+            "(".repeat(60),
+            ")".repeat(60)
         );
         for bad_pattern in [
             nested_caps.as_str(),
@@ -1216,6 +1281,14 @@ mod tests {
             "[e-y][a-d]{16}[ab][a-d]*ZZZZ[e-y]^",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$y",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\d\\D]",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\w\\W]",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\x00-\\u{10ffff}]",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ\\P{Any}",
+            "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[]&&a]",
+            "(?:[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]|ZZZZQQQQ)",
+            capture_empty_class.as_str(),
         ] {
             let schema = json!({
                 "type": "object",
@@ -1229,13 +1302,17 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
-        // Practical patterns with bounded forward and reverse DFAs still pass.
+        // Practical patterns (including start-anchored slug patterns whose
+        // reverse DFA is never executed) still pass.
         for good_pattern in [
             "^((?:[a-z]{2})-([0-9]{4}))$",
+            "^[a-z0-9][a-z0-9_-]{0,63}$",
             "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
             "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
             "^a$|^b$",
+            "^$",
+            "",
         ] {
             let schema = json!({
                 "type": "object",

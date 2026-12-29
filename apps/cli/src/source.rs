@@ -341,6 +341,16 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )))
         .build(&translated)
         .map_err(|_| ())?;
+    if fwd_nfa
+        .states()
+        .iter()
+        .any(|state| matches!(state, thompson::State::Fail))
+    {
+        return Err(());
+    }
+    if fwd_nfa.is_always_start_anchored() {
+        return check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Anchored);
+    }
     let rev_nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
@@ -352,10 +362,7 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    if !fwd_nfa.is_always_start_anchored()
-        && !rev_nfa.is_always_start_anchored()
-        && !fwd_nfa.look_set_any().is_empty()
-    {
+    if !rev_nfa.is_always_start_anchored() && !fwd_nfa.look_set_any().is_empty() {
         return Err(());
     }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;

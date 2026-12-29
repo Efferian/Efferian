@@ -1,4 +1,4 @@
-use efferian_protocol::{MAX_FIXED_TARGET_NODES, NodeId, TargetSelector};
+use efferian_protocol::{MAX_FIXED_TARGET_NODES, NodeId, TargetSelector, ValidationError};
 use rusqlite::{Connection, params};
 
 use super::{conflict, invalid_input};
@@ -47,11 +47,13 @@ impl Selection {
             }
             (_, Some(mut ids)) => {
                 if !(1..=MAX_FIXED_TARGET_NODES).contains(&ids.len()) {
-                    return Err(invalid_input("/candidate/pinned_node_ids"));
+                    return Err(invalid_input("/candidate/pinned_node_ids")
+                        .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
                 }
                 ids.sort_unstable();
                 if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return Err(invalid_input("/candidate/pinned_node_ids"));
+                    return Err(invalid_input("/candidate/pinned_node_ids")
+                        .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
                 }
                 if let TargetSelector::Fixed { node_ids } = selector
                     && !ids.iter().all(|id| node_ids.contains(id))

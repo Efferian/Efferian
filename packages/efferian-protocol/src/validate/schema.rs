@@ -1721,7 +1721,7 @@ fn check_schema_complexity(
         }
     }
 
-    // Step 3: Exact-depth coupled `(V, M, V+M)` DP over `0..=MAX_JSON_DEPTH`
+    // Step 3: Exact-depth coupled `(V, M, V+M, 2V+M)` DP over `0..=MAX_JSON_DEPTH`
     // tracking on reachable nodes:
     // - leaf-visit fan-out (`<= 32` at every depth so linear recursive trees
     //   stay O(1)),

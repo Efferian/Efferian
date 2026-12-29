@@ -220,6 +220,7 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], error_codes::INVALID_INPUT);
         assert_eq!(body["extensions"]["path"], "/pins/node_ids");
+        assert_eq!(body["detail"], "invalid node_ids");
     }
 
     // 2. Duplicate pinned_node_ids fails 400 even when outside a Fixed selector.
@@ -231,6 +232,7 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], error_codes::INVALID_INPUT);
     assert_eq!(body["extensions"]["path"], "/candidate/pinned_node_ids");
+    assert_eq!(body["detail"], "invalid pinned_node_ids");
 
     // 3. Incompatible candidate.account.kind returns 400 even with stale/absent account.
     let bogus_account = AccountId::new();
@@ -690,11 +692,40 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             format!(
                 r#"{{"value":{{"a":{nested_69},"b":{{"{long_key}":{nested_130}}}}},"kind":"literal_json"}}"#
             ),
-            exp_a_depth_64,
+            exp_a_depth_64.clone(),
         ),
     ] {
         let raw = format!(
             r#"{{"candidate":{{"definition":{{"description":"Deep sibling","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}}}"#
+        );
+        let (status, body) = hub
+            .request_bytes(Method::POST, PLAN, &hub.admin_token, raw.into_bytes())
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(body["extensions"]["path"], expected_path);
+    }
+
+    // 6b. Truncated (EOF) non-kind-first payloads deeper than MAX_JSON_DEPTH
+    //     also clamp at depth 64 and preserve earlier sibling strict-JSON priority.
+    let open_100 = "[".repeat(100);
+    let exp_val_depth_64 = format!("/candidate/definition/spec/body/value{}", "/0".repeat(64));
+    for (body_prefix, expected_path) in [
+        (
+            format!(r#"{{"value":{open_100}"#),
+            exp_val_depth_64.as_str(),
+        ),
+        (
+            format!(r#"{{"value":{{"a":{{"d":1,"d":2}},"b":{open_100}"#),
+            "/candidate/definition/spec/body/value/a",
+        ),
+        (
+            format!(r#"{{"value":{{"a":{nested_69},"b":{{"{long_key}":{open_100}"#),
+            exp_a_depth_64.as_str(),
+        ),
+    ] {
+        let raw = format!(
+            r#"{{"candidate":{{"definition":{{"description":"EOF deep","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_prefix}"#
         );
         let (status, body) = hub
             .request_bytes(Method::POST, PLAN, &hub.admin_token, raw.into_bytes())

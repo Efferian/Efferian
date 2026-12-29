@@ -1027,19 +1027,41 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     assert!(!err.contains("SPOOFED_PUT_409_DETAIL"), "{err}");
     assert!(!err.contains("/spoofed_put"), "{err}");
 
-    // 3. Unverified `/v1/info` returning 400 `invalid_input` during `plan` must
-    //    not surface server-controlled detail/path.
-    let (output, requests) = f.hub.respond(
-        &[
-            "plan",
-            "-f",
-            &f.path("inputs/deploy.yaml"),
-            "--out",
-            &f.path("review/unverified.json"),
+    // 3. Unverified `/v1/info` returning 400 `invalid_input` during `plan`,
+    //    `stage`, and `account put` must never surface server-controlled
+    //    `detail` or `extensions.path`.
+    let secret_path = f.path("unverified-account.json");
+    fs::write(&secret_path, r#"{"kind":"secret_kv","entries":{"a":"b"}}"#)?;
+    let secret_arg = format!("file:{secret_path}");
+    let unverified_cases: [Vec<String>; 3] = [
+        vec![
+            "plan".into(),
+            "-f".into(),
+            f.path("inputs/deploy.yaml"),
+            "--out".into(),
+            f.path("review/unverified.json"),
         ],
-        &[],
-        Stdio::piped(),
-        |request| {
+        vec![
+            "stage".into(),
+            "-f".into(),
+            f.path("inputs/deploy.yaml"),
+            "--plan".into(),
+            f.path("review/plan.json"),
+            "--out".into(),
+            f.path("staged/unverified.json"),
+        ],
+        vec![
+            "account".into(),
+            "put".into(),
+            "reader".into(),
+            "--shared".into(),
+            "--secret-from".into(),
+            secret_arg,
+        ],
+    ];
+    for args in &unverified_cases {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (output, requests) = f.hub.respond(&arg_refs, &[], Stdio::piped(), |request| {
             assert_eq!(request.url.path(), "/v1/info");
             let mut problem =
                 ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
@@ -1048,12 +1070,13 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                 .extensions
                 .insert("path".into(), json!("/spoofed_info"));
             Reply::problem("400 Bad Request", &problem)
-        },
-    )?;
-    assert!(!output.status.success());
-    assert_eq!(requests.len(), 1);
-    let err = stderr(&output);
-    assert!(!err.contains("SPOOFED_INFO_DETAIL"), "{err}");
-    assert!(!err.contains("/spoofed_info"), "{err}");
+        })?;
+        assert!(!output.status.success());
+        assert_eq!(requests.len(), 1);
+        let err = stderr(&output);
+        assert!(err.contains("invalid_input"), "{err}");
+        assert!(!err.contains("SPOOFED_INFO_DETAIL"), "{err}");
+        assert!(!err.contains("/spoofed_info"), "{err}");
+    }
     Ok(())
 }

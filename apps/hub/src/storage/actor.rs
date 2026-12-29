@@ -577,10 +577,12 @@ fn run_transaction(
             Ok(true) if tx.total_changes() != before_changes => committed_writes = true,
             Ok(_) => {}
             Err(()) => {
-                if !tx.is_autocommit() {
-                    let _ = tx.rollback();
-                }
-                return (BatchOutcome::Aborted, false, None);
+                let error = if tx.is_autocommit() {
+                    None
+                } else {
+                    tx.rollback().err().map(StorageError::from)
+                };
+                return (BatchOutcome::Aborted, false, error);
             }
         }
     }

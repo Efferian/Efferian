@@ -236,6 +236,8 @@ fn both_feeds_report_resync_bounds_and_other_errors_keep_the_cursor() -> TestRes
                 false,
                 TraceId::new(),
             )
+            .with_detail("SPOOFED_EVENTS_DETAIL")
+            .with_extension("path", "/spoofed_events")
             .with_extension("oldest_available_seq", 1)
             .with_extension("latest_seq", 9);
             let (output, requests) = hub.run(
@@ -250,6 +252,8 @@ fn both_feeds_report_resync_bounds_and_other_errors_keep_the_cursor() -> TestRes
             assert_eq!(requests[0].query()["after"], after);
             let message = stderr(&output);
             assert!(message.contains(diagnosis), "{message}");
+            assert!(!message.contains("SPOOFED_EVENTS_DETAIL"), "{message}");
+            assert!(!message.contains("/spoofed_events"), "{message}");
             if code == 410 {
                 assert!(message.contains("oldest_available_seq=1"));
                 assert!(message.contains("latest_seq=9"));

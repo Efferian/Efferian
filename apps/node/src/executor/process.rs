@@ -93,7 +93,9 @@ pub(super) fn prepare(
         } => {
             let known_hosts = local_ssh(executor, &known_hosts_file)?;
             let key = match identity_file {
-                Some(path) if executor.settings.allow_identity_file => local_ssh(executor, &path)?,
+                Some(path) if executor.settings.allow_identity_file => {
+                    local_ssh_private_key(executor, &path)?
+                }
                 Some(_) => return Err(error_codes::NODE_POLICY_DENIED),
                 None => {
                     let source = request
@@ -233,6 +235,12 @@ fn local_ssh(executor: &Executor, path: &str) -> Result<PathBuf, &'static str> {
     )
     .map_err(|_| error_codes::NODE_POLICY_DENIED)?;
     ssh_literal(&canonical)?;
+    Ok(canonical)
+}
+
+fn local_ssh_private_key(executor: &Executor, path: &str) -> Result<PathBuf, &'static str> {
+    let canonical = local_ssh(executor, path)?;
+    PrivateFs::verify_private_file(&canonical).map_err(|_| error_codes::NODE_POLICY_DENIED)?;
     Ok(canonical)
 }
 
@@ -817,6 +825,42 @@ mod tests {
             );
         }
         assert!(!args.contains(&std::ffi::OsStr::new("-i")));
+
+        // An owner-only read-only (0400) private key is accepted, whereas a
+        // world-readable (0644) or group-readable (0640) identity_file is
+        // rejected pre-start with `node_policy_denied`.
+        fs::write(&key, b"test key file")?;
+        for (mode, allowed) in [(0o400, true), (0o644, false), (0o640, false)] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode))?;
+            let req = ExecuteReqPayload {
+                execution_id: ExecutionId::new(),
+                request_key: crate::executor::fixture_key(HistoryId::new()),
+                action: ResolvedAction::Ssh {
+                    host: "localhost".into(),
+                    port: 2222,
+                    user: "runner".into(),
+                    command: "/bin/printf".into(),
+                    args: vec!["ok".into()],
+                    known_hosts_file: known.to_str().ok_or("invalid fixture path")?.into(),
+                    identity_file: Some(key.to_str().ok_or("invalid fixture path")?.into()),
+                },
+                env_secrets: BTreeMap::new(),
+                http_auth_headers: vec![],
+                ssh_key_pem: None,
+                runtime_ms: 3000,
+                max_output_bytes: 1024,
+            };
+            if allowed {
+                prepare(&executor, req)?;
+            } else {
+                assert_eq!(
+                    prepare(&executor, req).err(),
+                    Some(error_codes::NODE_POLICY_DENIED)
+                );
+            }
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        fs::remove_file(&key)?;
         Ok(())
     }
 
