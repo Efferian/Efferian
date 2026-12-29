@@ -9,7 +9,7 @@ usage() {
 # Accept UTF-8 bytes in Rust names independently of the caller's locale.
 export LC_ALL=C
 identifier=$'a-zA-Z0-9_\200-\377'
-[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([^/]+)/(default|process|openapi)/([${identifier}:#]+)$ ]] || usage
+[[ ${TEST_CASE:-} =~ ^(efferian-[a-z0-9-]+)/([^/]+)/(default|process|openapi|schema-regex)/([${identifier}:#]+)$ ]] || usage
 crate=${BASH_REMATCH[1]}
 target=${BASH_REMATCH[2]}
 feature=${BASH_REMATCH[3]}
@@ -27,6 +27,7 @@ case "$crate/$feature" in
     */default) ;;
     efferian-platform/process) selection+=(--features process) ;;
     efferian-protocol/openapi) selection+=(--no-default-features --features openapi) ;;
+    efferian-protocol/schema-regex) selection+=(--no-default-features --features schema-regex) ;;
     *) usage ;;
 esac
 

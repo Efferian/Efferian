@@ -545,7 +545,11 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         loss_reason: None,
         finished_at_ms: small_req.request_id.timestamp_ms(),
     };
-    let small_frame = encode_execute_res_frame(1, &small_meta, Some(b"inline-small"), None)?;
+    // Exact sealed-blob straddle of `JSON_OFFLOAD_BYTES` (4096 B):
+    // 11-byte result header + 46-byte EFS1 envelope = 57 bytes overhead, so
+    // 4038 B stdout seals to 4095 B (inline) and 4039 B seals to 4096 B (offloaded).
+    let small_stdout = vec![b's'; crate::http::JSON_OFFLOAD_BYTES - 58];
+    let small_frame = encode_execute_res_frame(1, &small_meta, Some(&small_stdout), None)?;
     let BridgeMessage::ExecuteRes(small_receipt) =
         decode_bridge_frame(&small_frame, BridgeReceiver::Hub)?.message
     else {
@@ -557,7 +561,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         request_id: RequestId::new(),
         tool_id: tool.tool_id,
         tool_version: tool.tool_version,
-        definition_digest: tool.definition_digest,
+        definition_digest: tool.definition_digest.clone(),
         ..f.request.clone()
     };
     let (status, accepted) = f
@@ -571,7 +575,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let id: ExecutionId = serde_json::from_value(accepted["execution_id"].clone())?;
 
-    let big_stdout = vec![b'z'; 20 * 1024];
+    let big_stdout = vec![b'z'; crate::http::JSON_OFFLOAD_BYTES - 57];
     let receipt_meta = ExecuteResPayload {
         execution_id: id,
         request_key: big_req.request_key(),
@@ -598,9 +602,32 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     };
     f.finish(receipt).await?;
 
-    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: a `< 16 KiB` sensitive read
-    // must complete inline without waiting, while a `>= 16 KiB` sealed blob
-    // must wait on the bulkhead.
+    let (small_sealed_len, big_sealed_len): (usize, usize) = f
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            let small_len: i64 = conn.query_row(
+                "SELECT length(sealed_result_blob) FROM executions WHERE execution_id = ?1",
+                [small_id.to_string()],
+                |r| r.get(0),
+            )?;
+            let big_len: i64 = conn.query_row(
+                "SELECT length(sealed_result_blob) FROM executions WHERE execution_id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )?;
+            Ok::<_, crate::storage::StorageError>((small_len as usize, big_len as usize))
+        })
+        .await?;
+    assert_eq!(small_sealed_len, crate::http::JSON_OFFLOAD_BYTES - 1);
+    assert_eq!(big_sealed_len, crate::http::JSON_OFFLOAD_BYTES);
+
+    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: a `< 4 KiB` (4095 B) sensitive
+    // read must complete inline without touching `cpu_offload`, while a `>= 4 KiB`
+    // (4096 B) sealed blob must enter and wait on `AppState::cpu_offload`.
+    let mut progress = f.hub.state.waiters.subscribe_detail_progress();
+    let (base_off, base_rec) = *progress.borrow_and_update();
     let held = f
         .hub
         .state
@@ -609,21 +636,29 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         .await?;
     let small_body = timeout(SHORT, f.lookup(small_id, "?sensitive=true")).await??;
     assert_eq!(small_body["access"], "available");
-    assert_eq!(small_body["payload"]["stdout"], "inline-small");
+    assert_eq!(
+        small_body["payload"]["stdout"],
+        "s".repeat(small_stdout.len())
+    );
+    assert_eq!(*progress.borrow(), (base_off, base_rec));
     let body = {
         let read_fut = f.lookup(id, "?sensitive=true");
         tokio::pin!(read_fut);
-        assert!(
-            timeout(Duration::from_millis(30), &mut read_fut)
-                .await
-                .is_err(),
-            "sensitive read >= 16 KiB must wait on AppState::cpu_offload"
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("4 KiB read bypassed cpu_offload: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         drop(held);
         timeout(SHORT, read_fut).await??
     };
     assert_eq!(body["access"], "available");
-    assert_eq!(body["payload"]["stdout"], "z".repeat(20 * 1024));
+    assert_eq!(body["payload"]["stdout"], "z".repeat(big_stdout.len()));
+    assert_eq!(*progress.borrow(), (base_off + 1, base_rec + 1));
 
     // Invalid wait_ms query parameter returns 400 with static detail.
     let (status, bad_wait) = f
@@ -642,8 +677,9 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(bad_wait["extensions"]["path"], "/wait_ms");
     assert_eq!(bad_wait["detail"], "invalid wait_ms");
 
-    // Post-decrypt recheck on `>= 16 KiB` must still enforce authorization and
-    // retention even after a concurrent revision bump triggers a retry offload.
+    // Post-decrypt recheck on `>= 4 KiB` must still enforce authorization and
+    // retention even after a concurrent revision bump triggers a retry offload,
+    // and resync mirrored `error_code`/`effect_may_have_occurred` fields.
     let (status, observer_minted) = f
         .hub
         .request_admin(
@@ -665,7 +701,6 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     // 1. Revision bump while offload #1 waits on `cpu_offload` forces a second
     //    offload, which must still run a fresh post-decrypt recheck and return
     //    the updated revision when the caller remains authorized.
-    let mut progress = f.hub.state.waiters.subscribe_detail_progress();
     let (base_off, base_rec) = *progress.borrow_and_update();
     let held = f
         .hub
@@ -701,8 +736,99 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(bumped_body.0, StatusCode::OK, "{}", bumped_body.1);
     assert_eq!(bumped_body.1["access"], "available");
     assert_eq!(bumped_body.1["revision"], 3);
-    assert_eq!(bumped_body.1["payload"]["stdout"], "z".repeat(20 * 1024));
+    assert_eq!(
+        bumped_body.1["payload"]["stdout"],
+        "z".repeat(big_stdout.len())
+    );
     assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 2));
+
+    // 1b. Concurrent storage-pressure reclamation during offload must drop the
+    //     pre-serialized payload and resync `summary`, `error_code`, and
+    //     `effect_may_have_occurred` on post-decrypt recheck.
+    let reclaimed_req = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest,
+        ..f.request.clone()
+    };
+    let (status, accepted_rec) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/big-out/test",
+            Some(serde_json::to_value(&reclaimed_req)?),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted_rec}");
+    let reclaimed_id: ExecutionId = serde_json::from_value(accepted_rec["execution_id"].clone())?;
+    let reclaimed_meta = ExecuteResPayload {
+        execution_id: reclaimed_id,
+        request_key: reclaimed_req.request_key(),
+        ..receipt_meta.clone()
+    };
+    let reclaimed_frame = encode_execute_res_frame(1, &reclaimed_meta, Some(&big_stdout), None)?;
+    let BridgeMessage::ExecuteRes(reclaimed_receipt) =
+        decode_bridge_frame(&reclaimed_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    f.finish(reclaimed_receipt).await?;
+
+    let (base_off, base_rec) = *progress.borrow_and_update();
+    let held = f
+        .hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let reclaimed_body = {
+        let path = format!("/v1/executions/{reclaimed_id}?sensitive=true");
+        let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
+        tokio::pin!(read_fut);
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
+        let updated_summary = serde_json::to_string(&efferian_protocol::ExecutionSummary {
+            effect_may_have_occurred: Some(false),
+            error_code: Some(efferian_protocol::error_codes::OUTPUT_TOO_LARGE.into()),
+            loss_reason: Some(efferian_protocol::ResultLossReason::StoragePressure),
+            ..Default::default()
+        })?;
+        f.hub
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE executions
+                     SET revision = revision + 1,
+                         summary_json = ?2,
+                         result_status = 'lost',
+                         result_bytes = 0,
+                         sealed_result_blob = NULL
+                     WHERE execution_id = ?1",
+                    rusqlite::params![reclaimed_id.to_string(), updated_summary],
+                )?;
+                Ok(())
+            })
+            .await?;
+        drop(held);
+        timeout(SHORT, read_fut).await??
+    };
+    assert_eq!(reclaimed_body.0, StatusCode::OK, "{}", reclaimed_body.1);
+    assert_eq!(reclaimed_body.1["access"], "lost");
+    assert!(reclaimed_body.1.get("payload").is_none());
+    assert_eq!(
+        reclaimed_body.1["summary"]["loss_reason"],
+        "storage_pressure"
+    );
+    assert_eq!(reclaimed_body.1["error_code"], "output_too_large");
+    assert_eq!(reclaimed_body.1["effect_may_have_occurred"], false);
+    assert_eq!(*progress.borrow(), (base_off + 1, base_rec + 1));
 
     // 2. Two consecutive revision bumps (one during offload #1 and one while
     //    offload #2 waits on `cpu_offload`) exhaust the single retry budget and

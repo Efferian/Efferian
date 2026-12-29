@@ -2306,17 +2306,23 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         not4_summary.cache_bytes(16),
         flat_summary.cache_bytes(16)
     );
-    let expected_pat_delta = 3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 16;
+    let expected_pat_delta =
+        3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 2 * (16 + 1);
     assert!(
         four_pats_summary.cache_bytes(16) >= one_pat_summary.cache_bytes(16) + expected_pat_delta,
         "expected repeated patterns estimate ({}) to scale per occurrence from ({})",
         four_pats_summary.cache_bytes(16),
         one_pat_summary.cache_bytes(16)
     );
+    assert!(
+        one_pat_summary.cache_bytes(16) > one_pat_summary.cache_bytes(4),
+        "cache_bytes must scale with caller worker concurrency"
+    );
 
     // 8b. Compile-time uncached DAG expansion inside `unevaluatedProperties` /
-    //     `unevaluatedItems` (`if/then/else` `$ref` diamonds x sibling sites)
-    //     must be rejected before `jsonschema::build` can allocate gigabytes.
+    //     `unevaluatedItems` (same-instance diamonds, cross-container nesting,
+    //     single-level cloned subtrees, and nested `x-*` `$ref` cloning) must
+    //     be rejected before `jsonschema::build` can blow up memory.
     let mut prop_defs = serde_json::Map::new();
     for level in 0..7 {
         let next = format!("#/$defs/d{}", level + 1);
@@ -2342,7 +2348,14 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         "$defs": prop_defs,
         "properties": root_props,
     });
-    assert!(efferian_protocol::summarize_input_schema(&uneval_prop_bomb).is_err());
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&uneval_prop_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
 
     let mut item_defs = serde_json::Map::new();
     for level in 0..7 {
@@ -2365,7 +2378,122 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         "$defs": item_defs,
         "properties": item_root_props,
     });
-    assert!(efferian_protocol::summarize_input_schema(&uneval_item_bomb).is_err());
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&uneval_item_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    // Cross-container `unevaluatedProperties` nesting via `additionalProperties`
+    // and `unevaluatedItems` nesting via `items: true` + `unevaluatedItems`.
+    let mut cross_prop_defs = serde_json::Map::new();
+    for level in 0..10 {
+        let next = format!("#/$defs/l{}", level + 1);
+        cross_prop_defs.insert(
+            format!("l{level}"),
+            json!({
+                "if": {},
+                "then": {"additionalProperties": {"$ref": next, "unevaluatedProperties": false}},
+                "else": {"additionalProperties": {"$ref": next, "unevaluatedProperties": false}}
+            }),
+        );
+    }
+    cross_prop_defs.insert("l10".into(), json!({"type": "object"}));
+    let cross_prop_bomb = json!({
+        "type": "object",
+        "$defs": cross_prop_defs,
+        "$ref": "#/$defs/l0",
+        "unevaluatedProperties": false
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&cross_prop_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    let mut cross_item_defs = serde_json::Map::new();
+    for level in 0..10 {
+        let next = format!("#/$defs/i{}", level + 1);
+        cross_item_defs.insert(
+            format!("i{level}"),
+            json!({
+                "if": {},
+                "then": {"items": true, "unevaluatedItems": {"$ref": next, "unevaluatedItems": false}},
+                "else": {"items": true, "unevaluatedItems": {"$ref": next, "unevaluatedItems": false}}
+            }),
+        );
+    }
+    cross_item_defs.insert("i10".into(), json!({"type": "array"}));
+    let cross_item_bomb = json!({
+        "type": "object",
+        "$defs": cross_item_defs,
+        "properties": {"a": {"$ref": "#/$defs/i0", "unevaluatedItems": false}}
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&cross_item_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    // Single-level `unevaluatedProperties` DAG cloning large `x-pad` subtree.
+    let mut pad_defs = serde_json::Map::new();
+    for level in 0..6 {
+        let next = format!("#/$defs/p{}", level + 1);
+        pad_defs.insert(
+            format!("p{level}"),
+            json!({"if": true, "then": {"$ref": next}, "else": {"$ref": next}}),
+        );
+    }
+    pad_defs.insert(
+        "p6".into(),
+        json!({"additionalProperties": {"x-pad": "X".repeat(128 * 1024)}}),
+    );
+    let uneval_clone_bomb = json!({
+        "type": "object",
+        "$defs": pad_defs,
+        "$ref": "#/$defs/p0",
+        "unevaluatedProperties": false
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&uneval_clone_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+
+    // Nested `x-*` annotation `$ref` chain without `unevaluated*` or `not`.
+    let mut nested_x = json!({"type": "string", "x-pad": "P".repeat(128 * 1024)});
+    for level in (0..20).rev() {
+        nested_x = json!({"type": "object", format!("x-{level}"): nested_x});
+    }
+    let mut x_props = serde_json::Map::new();
+    let mut ptr = String::from("#");
+    for level in 0..20 {
+        ptr.push_str(&format!("/x-{level}"));
+        x_props.insert(format!("p{level}"), json!({"$ref": ptr}));
+    }
+    let x_chain_bomb = json!({
+        "type": "object",
+        "x-0": nested_x["x-0"],
+        "properties": x_props
+    });
+    assert_eq!(
+        efferian_protocol::summarize_input_schema(&x_chain_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
 
     // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate
     //    `ToolValidationError::path` segments to `MAX_ERROR_PATH_SEGMENT_BYTES`.

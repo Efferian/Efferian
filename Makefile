@@ -48,7 +48,8 @@ test/packages/efferian-platform: private export EFFERIAN_REQUIRED_TESTS := \
 	all_members_enforce_the_production_lints platform_has_at_most_ten_unsafe_blocks_across_all_sources \
 	clippy_checks_the_opt_in_library_features production_platform_builds_with_and_without_process_support \
 	default_test_target_runs_the_process_group_suite
-test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := openapi_contracts_pass_with_the_feature_enabled
+test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := \
+	openapi_contracts_pass_with_the_feature_enabled schema_regex_passes_with_the_feature_enabled
 
 test_run := $(shell cat /proc/sys/kernel/random/uuid)
 test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN := $(test_run)

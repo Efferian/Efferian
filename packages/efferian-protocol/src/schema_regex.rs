@@ -9,7 +9,7 @@ use regex_automata::{
     nfa::thompson::{self, WhichCaptures},
     util::{look::Look, primitives::StateID},
 };
-use regex_syntax::hir::{self, Hir, HirKind};
+use regex_syntax::hir::{self, Hir, HirKind, literal};
 
 use crate::{
     INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
@@ -18,6 +18,7 @@ use crate::{
 };
 
 const HIR_NEST_LIMIT: u32 = 250;
+const MAX_AMBIGUOUS_INNER_PREFIX_CHECKS: usize = 8;
 
 /// Reject any regex pattern that cannot be proven to stay inside `regex`'s
 /// 64 KiB lazy DFA cache without clearing or falling back to `PikeVM` across
@@ -67,19 +68,72 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
     let rev_nfa = reverse_nfa(&hir)?;
     check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)?;
-    // `regex-automata::meta::strategy::ReverseInner` strips an inner-literal
-    // suffix and runs `ReverseHybrid` on `rev(prefix)` alone. A satisfiable
+    // `regex-automata::meta::strategy::ReverseInner` strips the first
+    // top-level concatenation element that yields a fast inner-literal
+    // prefilter and runs `ReverseHybrid` on `rev(prefix)` alone. A satisfiable
     // suffix can flood/collapse `rev(prefix · suffix)` while `rev(prefix)`
-    // alone blows past the 64 KiB cache into `PikeVM`. Guard every top-level
-    // concatenation prefix directly.
+    // alone blows past the 64 KiB cache into `PikeVM`. Mirror
+    // `reverse_inner::InnerPrefilter::new` literal extraction so nullable and
+    // non-fast splits are skipped, guaranteed-fast splits (`Memchr`/`Memmem`)
+    // stop immediately after checking their prefix, and ambiguous multi-literal
+    // (`Teddy`) candidates fail closed beyond a small cap.
     if let Some(subs) = top_concat(&hir) {
+        let mut ambiguous_checks = 0usize;
         for split in 1..subs.len() {
+            let Some(kind) = classify_inner_literal_split(&subs[split]) else {
+                continue;
+            };
+            if kind == InnerLiteralKind::AmbiguousFast {
+                ambiguous_checks += 1;
+                if ambiguous_checks > MAX_AMBIGUOUS_INNER_PREFIX_CHECKS {
+                    return Err(());
+                }
+            }
             let prefix = Hir::concat(subs[..split].to_vec());
             let prefix_rev = reverse_nfa(&prefix)?;
             check_dfa(&prefix_rev, MatchKind::All, StartKind::Anchored)?;
+            if kind == InnerLiteralKind::GuaranteedFast {
+                break;
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InnerLiteralKind {
+    // Always produces `Memchr`, `Memchr2`, `Memchr3`, or `Memmem` (`is_fast() == true`),
+    // so `InnerPrefilter::new` unconditionally selects this split and stops.
+    GuaranteedFast,
+    // Multi-literal candidate with `min_len >= 3` that may produce a fast `Teddy`
+    // prefilter depending on needle count and platform SIMD support.
+    AmbiguousFast,
+}
+
+fn classify_inner_literal_split(hir: &Hir) -> Option<InnerLiteralKind> {
+    if hir.properties().minimum_len().is_none_or(|len| len == 0) {
+        return None;
+    }
+    let mut extractor = literal::Extractor::new();
+    extractor.kind(literal::ExtractKind::Prefix);
+    let mut prefixes = extractor.extract(hir);
+    prefixes.make_inexact();
+    prefixes.optimize_for_prefix_by_preference();
+    let lits = prefixes.literals()?;
+    if lits.is_empty() || lits.iter().any(|lit| lit.is_empty()) {
+        return None;
+    }
+    // Mirrors `regex_automata::util::prefilter::Choice::new` + `PrefilterI::is_fast`:
+    // only `Memchr`/`Memchr2`/`Memchr3`/`Memmem` (always fast) and `Teddy`
+    // (`2..=64` needles, `min_len >= 3`) can ever report `is_fast() == true`.
+    // `ByteSet` and `AhoCorasick` always report `is_fast() == false`.
+    if lits.len() == 1 || (lits.len() <= 3 && lits.iter().all(|lit| lit.len() == 1)) {
+        Some(InnerLiteralKind::GuaranteedFast)
+    } else if lits.iter().all(|lit| lit.len() >= 3) {
+        Some(InnerLiteralKind::AmbiguousFast)
+    } else {
+        None
+    }
 }
 
 fn reverse_nfa(hir: &Hir) -> Result<thompson::NFA, ()> {
@@ -312,5 +366,17 @@ mod tests {
         ] {
             assert!(verify_deterministic_pattern(good).is_ok(), "{good}");
         }
+
+        // Long nullable tails and literal-bearing chains must stay fast (no
+        // quadratic O(N^2) prefix-DFA loop), while chains of > 8 ambiguous
+        // multi-literal Teddy candidates fail closed.
+        let nullable_tail = format!("(?:cd|ef|gh|ij)?[01]{{5}}1[01]*{}", "a*".repeat(80));
+        assert!(verify_deterministic_pattern(&nullable_tail).is_ok());
+        let class_opt_tail = format!("01{}", "[a-c]?[d-f]?".repeat(42));
+        assert!(verify_deterministic_pattern(&class_opt_tail).is_ok());
+        let repeated_literal = format!("a[01]{{8}}{}", "0[01]".repeat(60));
+        assert!(verify_deterministic_pattern(&repeated_literal).is_ok());
+        let teddy_chain = format!("a[01]{{4}}{}", "(?:foo|bar)".repeat(12));
+        assert!(verify_deterministic_pattern(&teddy_chain).is_err());
     }
 }

@@ -297,9 +297,9 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     let cpu_offload = Arc::new(Semaphore::new(1));
     let held = Arc::clone(&cpu_offload).acquire_owned().await?;
 
-    // Just below `OFFLOAD_BYTES` (12,285 raw -> 16,380 < 16,384 Base64 bytes)
+    // Just below `OFFLOAD_BYTES` (3,069 raw -> 4,092 < 4,096 Base64 bytes)
     // seals inline even when `cpu_offload` is saturated.
-    let small_bytes = vec![b's'; 12_285];
+    let small_bytes = vec![b's'; 3_069];
     let small_out = command(IoMode::Text, 64 * 1024);
     let small_meta = success();
     let small_aad = ExecutionAad {
@@ -309,29 +309,32 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     let small_receipt = frame(&small_meta, Some(&small_bytes), None)?;
     assert_eq!(
         small_receipt.0.stdout_b64.as_deref().map(str::len),
-        Some(16_380)
+        Some(4_092)
     );
-    let small_sealed = prepare_and_seal_result(
-        small_receipt,
-        Some(small_out),
-        &vault,
-        small_aad,
-        &cpu_offload,
+    let small_sealed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        prepare_and_seal_result(
+            small_receipt,
+            Some(small_out),
+            &vault,
+            small_aad,
+            &cpu_offload,
+        ),
     )
-    .await?
+    .await??
     .ok_or("missing small sealed result")?;
     let small_opened = vault.open_execution(&small_aad, &small_sealed)?;
     assert_eq!(
         decode(&small_opened, small_out, ExecutionState::Succeeded)?,
         StoredResult::TextStreams {
-            stdout: "s".repeat(12_285),
+            stdout: "s".repeat(3_069),
             stderr: String::new(),
         }
     );
 
-    // At `OFFLOAD_BYTES` (12,288 raw -> exactly 16,384 Base64 bytes) waits for
+    // At `OFFLOAD_BYTES` (3,072 raw -> exactly 4,096 Base64 bytes) waits for
     // `cpu_offload`.
-    let big_bytes = vec![b'a'; 12_288];
+    let big_bytes = vec![b'a'; 3_072];
     let big_out = command(IoMode::Text, 64 * 1024);
     let big_meta = success();
     let big_aad = ExecutionAad {
@@ -341,28 +344,24 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     let big_receipt = frame(&big_meta, Some(&big_bytes), None)?;
     assert_eq!(
         big_receipt.0.stdout_b64.as_deref().map(str::len),
-        Some(16_384)
+        Some(4_096)
     );
-    let vault_task = Arc::clone(&vault);
-    let sem_task = Arc::clone(&cpu_offload);
-    let mut task = tokio::spawn(async move {
-        prepare_and_seal_result(big_receipt, Some(big_out), &vault_task, big_aad, &sem_task).await
-    });
+    let big_fut =
+        prepare_and_seal_result(big_receipt, Some(big_out), &vault, big_aad, &cpu_offload);
+    tokio::pin!(big_fut);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(30), &mut task)
-            .await
-            .is_err(),
-        "large prepare_and_seal_result must wait on cpu_offload"
+        futures_util::poll!(&mut big_fut).is_pending(),
+        "4 KiB prepare_and_seal_result must wait on cpu_offload"
     );
     drop(held);
-    let big_sealed = tokio::time::timeout(std::time::Duration::from_secs(3), task)
-        .await???
+    let big_sealed = tokio::time::timeout(std::time::Duration::from_secs(3), big_fut)
+        .await??
         .ok_or("missing large sealed result")?;
     let big_opened = vault.open_execution(&big_aad, &big_sealed)?;
     assert_eq!(
         decode(&big_opened, big_out, ExecutionState::Succeeded)?,
         StoredResult::TextStreams {
-            stdout: "a".repeat(12_288),
+            stdout: "a".repeat(3_072),
             stderr: String::new(),
         }
     );
@@ -516,5 +515,153 @@ fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestResult 
         // Already settled executions use only global wire checks.
         assert!(prepare_result_sync(frame(&metadata, None, None)?, None)?.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> TestResult {
+    use std::num::NonZeroU64;
+
+    use efferian_protocol::{ExecutionSummary, HubId, InvokeKind, ResultAccess, ToolId};
+
+    let base_detail = || ExecutionDetail {
+        hub_id: HubId::new(),
+        history_id: HistoryId::new(),
+        origin_history_id: HistoryId::new(),
+        caller_principal_id: PrincipalId::new_user(),
+        request_id: RequestId::new(),
+        execution_id: ExecutionId::new(),
+        invoke_kind: InvokeKind::ToolTest,
+        tool_id: ToolId::new(),
+        tool_version: NonZeroU64::MIN,
+        definition_digest: "0".repeat(64),
+        public_name: "probe".into(),
+        node_id: NodeId::new(),
+        account_id: None,
+        account_kind: None,
+        credential_version: None,
+        runtime_ms: 1_000,
+        max_output_bytes: 16_384,
+        output_budget: OutputBudget::for_tool(ToolKind::Command, Some(IoMode::Text), 16_384),
+        revision: 2,
+        state: ExecutionState::Succeeded,
+        error_code: None,
+        effect_may_have_occurred: Some(true),
+        cancel_requested_at_ms: None,
+        summary: ExecutionSummary::default(),
+        access: ResultAccess::Available,
+        payload: None,
+        preview_truncated: false,
+    };
+
+    // 1. Guard rejects callers passing an already-populated `detail.payload`.
+    let mut populated = base_detail();
+    populated.payload = Some(StoredResult::Http { body: "dup".into() });
+    let text_spec = command(IoMode::Text, 16_384);
+    let text_blob = encode(Format::Text, false, b"hi", b"");
+    assert!(matches!(
+        serialize_detail_with_payload(&populated, &text_blob, text_spec, ExecutionState::Succeeded),
+        Err(InvalidPayload)
+    ));
+
+    // 2. Text streams with control-char JSON escapes and invalid UTF-8 bytes
+    //    must serialize byte-for-byte identically to `StoredResult` with exact
+    //    single-allocation capacity (zero `Vec` reallocation).
+    let raw_out = b"line1\n\t\"quote\"\\\x00\x08\x0c\x1f\xff\xfeok";
+    let raw_err = b"err\r\n\x01\x80!";
+    let text_blob = encode(Format::Text, false, raw_out, raw_err);
+    let detail = base_detail();
+    let wire =
+        serialize_detail_with_payload(&detail, &text_blob, text_spec, ExecutionState::Succeeded)?;
+    assert_eq!(
+        wire.capacity(),
+        wire.len(),
+        "text buffer must not reallocate"
+    );
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(
+        parsed.payload,
+        Some(StoredResult::TextStreams {
+            stdout: String::from_utf8_lossy(raw_out).into_owned(),
+            stderr: String::from_utf8_lossy(raw_err).into_owned(),
+        })
+    );
+
+    // 3. HTTP body with escaping and invalid UTF-8 bytes.
+    let http_spec = OutputSpec {
+        format: Format::Http,
+        budget: OutputBudget::for_tool(ToolKind::Http, None, 16_384),
+        runtime_ms: 1_000,
+        max_output_bytes: 16_384,
+    };
+    let http_blob = encode(Format::Http, false, raw_out, b"");
+    let wire =
+        serialize_detail_with_payload(&detail, &http_blob, http_spec, ExecutionState::Succeeded)?;
+    assert_eq!(
+        wire.capacity(),
+        wire.len(),
+        "http buffer must not reallocate"
+    );
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(
+        parsed.payload,
+        Some(StoredResult::Http {
+            body: String::from_utf8_lossy(raw_out).into_owned(),
+        })
+    );
+
+    // 4. Successful `IoMode::Json` splices exact value (including explicit null
+    //    and nested objects) and streams lossy stderr with exact capacity.
+    let json_spec = command(IoMode::Json, 16_384);
+    for (raw_json, expected_val) in [
+        (&b"  null \n"[..], Value::Null),
+        (
+            b"{\"a\":-0.0,\"b\":[true,\"\\u2028\"]}",
+            json!({"a": 0, "b": [true, "\u{2028}"]}),
+        ),
+    ] {
+        let blob = encode(Format::Json, true, raw_json, raw_err);
+        let wire =
+            serialize_detail_with_payload(&detail, &blob, json_spec, ExecutionState::Succeeded)?;
+        assert_eq!(
+            wire.capacity(),
+            wire.len(),
+            "json buffer must not reallocate"
+        );
+        let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+        assert_eq!(
+            parsed.payload,
+            Some(StoredResult::JsonValueAndStderr {
+                value: Some(expected_val),
+                stderr: String::from_utf8_lossy(raw_err).into_owned(),
+            })
+        );
+    }
+
+    // 5. Failed `IoMode::Json` omits `"value"` on the wire and keeps exact capacity.
+    let failed_blob = encode(Format::Json, false, b"", raw_err);
+    let mut failed_detail = base_detail();
+    failed_detail.state = ExecutionState::Failed;
+    let wire = serialize_detail_with_payload(
+        &failed_detail,
+        &failed_blob,
+        json_spec,
+        ExecutionState::Failed,
+    )?;
+    assert_eq!(
+        wire.capacity(),
+        wire.len(),
+        "failed json buffer must not reallocate"
+    );
+    let raw_value: Value = serde_json::from_slice(&wire)?;
+    assert!(raw_value["payload"].get("value").is_none());
+    let parsed: ExecutionDetail = serde_json::from_slice(&wire)?;
+    assert_eq!(
+        parsed.payload,
+        Some(StoredResult::JsonValueAndStderr {
+            value: None,
+            stderr: String::from_utf8_lossy(raw_err).into_owned(),
+        })
+    );
     Ok(())
 }

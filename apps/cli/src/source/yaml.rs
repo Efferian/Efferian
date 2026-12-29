@@ -247,7 +247,7 @@ pub(super) struct Deployment {
 
 impl Deployment {
     pub fn validate(&mut self) -> Result<()> {
-        if !(1..=efferian_protocol::MAX_PROFILE_BINDINGS).contains(&self.operations.len()) {
+        if !(1..=super::MAX_DEPLOYMENT_OPERATIONS).contains(&self.operations.len()) {
             return Err(invalid("/operations", "expected 1 to 1024 operations"));
         }
         if let Some(node_ids) = &mut self.node_ids {

@@ -107,6 +107,15 @@ pub fn deserialize_strict_json_with_depth<'de, D: Deserializer<'de>>(
     Json::<true, false>(max_depth).deserialize(d)
 }
 
+/// Streaming strict-JSON validation (`max_depth` and duplicate object keys)
+/// without allocating a `serde_json::Value` tree.
+pub fn validate_strict_json_with_depth<'de, D: Deserializer<'de>>(
+    d: D,
+    max_depth: usize,
+) -> Result<(), D::Error> {
+    Json::<false, false>(max_depth).deserialize(d).map(drop)
+}
+
 /// Deserialize one strict JSON value (`MAX_JSON_DEPTH`, duplicate keys
 /// rejected, `0.0` / `-0.0` normalized to integer `0`). Callers must still
 /// reject lossy numbers via [`find_lossy_json_number_path`] or

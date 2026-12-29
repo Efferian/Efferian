@@ -191,8 +191,8 @@ where
     let limit = body_limit(&request);
     check_json_content_type(request.headers())?;
     let declared = declared_length(request.headers(), limit)?;
-    let capacity = declared.map_or(0, |len| len as usize).min(limit);
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    let cap_ceiling = declared.map_or(limit, |len| (len as usize).min(limit));
+    let mut bytes = Zeroizing::new(Vec::new());
     let mut body = request.into_body();
     while !body.is_end_stream() {
         let Some(frame) = body.frame().await else {
@@ -200,10 +200,7 @@ where
         };
         let frame = frame.map_err(|error| ApiError::body_error(&error))?;
         if let Some(data) = frame.data_ref() {
-            if bytes.len().saturating_add(data.len()) > limit {
-                return Err(ApiError::too_large());
-            }
-            bytes.extend_from_slice(data);
+            append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
         }
     }
     let body_len = bytes.len();
@@ -213,6 +210,34 @@ where
         state.run_cpu(move || decode_api_json(bytes)).await??
     };
     Ok((value, body_len))
+}
+
+/// Append incoming body bytes into a `Zeroizing<Vec<u8>>` without relying on
+/// `Vec`'s unzeroized `realloc` or amortized overshoot past `limit`. Whenever
+/// growth is needed, a fresh `Zeroizing` buffer capped at `limit` receives the
+/// existing prefix and the superseded buffer is scrubbed on drop before free.
+pub(super) fn append_zeroizing_capped(
+    bytes: &mut Zeroizing<Vec<u8>>,
+    data: &[u8],
+    cap_ceiling: usize,
+    limit: usize,
+) -> ApiResult<()> {
+    let needed = bytes.len().saturating_add(data.len());
+    if needed > limit {
+        return Err(ApiError::too_large());
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    if needed > bytes.capacity() {
+        let ceiling = cap_ceiling.max(needed).min(limit);
+        let next_cap = bytes.capacity().saturating_mul(2).max(needed).min(ceiling);
+        let mut next = Zeroizing::new(Vec::with_capacity(next_cap));
+        next.extend_from_slice(bytes);
+        *bytes = next;
+    }
+    bytes.extend_from_slice(data);
+    Ok(())
 }
 
 fn decode_api_json<T: DeserializeOwned>(bytes: Zeroizing<Vec<u8>>) -> ApiResult<ApiJson<T>> {
@@ -354,8 +379,6 @@ fn valid_media_parameters(raw: &str) -> bool {
     }
 }
 
-struct StrictDoc(serde_json::Value);
-
 #[derive(Clone, Copy)]
 enum EnvelopePos {
     Root,
@@ -375,6 +398,151 @@ impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
             deserializer,
             efferian_protocol::MAX_JSON_DEPTH,
         )
+    }
+}
+
+struct StrictDiscardSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictDiscardSeed {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        efferian_protocol::validate_strict_json_with_depth(
+            deserializer,
+            efferian_protocol::MAX_JSON_DEPTH,
+        )
+    }
+}
+
+struct EnvelopeDiscardSeed(EnvelopePos);
+
+impl<'de> serde::de::DeserializeSeed<'de> for EnvelopeDiscardSeed {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(EnvelopeDiscardVisitor(self.0))
+    }
+}
+
+struct EnvelopeDiscardVisitor(EnvelopePos);
+
+impl<'de> serde::de::Visitor<'de> for EnvelopeDiscardVisitor {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom("duplicate object key"));
+            }
+            if matches!(self.0, EnvelopePos::Root) && key == "secret" {
+                let _: serde::de::IgnoredAny = map.next_value()?;
+                continue;
+            }
+            match (self.0, key.as_str()) {
+                (EnvelopePos::Root, "candidate") => {
+                    map.next_value_seed(EnvelopeDiscardSeed(EnvelopePos::Candidate))?
+                }
+                (EnvelopePos::Candidate, "definition") => {
+                    map.next_value_seed(EnvelopeDiscardSeed(EnvelopePos::Definition))?
+                }
+                (EnvelopePos::Definition, "spec") => {
+                    map.next_value_seed(EnvelopeDiscardSeed(EnvelopePos::Spec))?
+                }
+                (EnvelopePos::Spec, "body") => {
+                    map.next_value_seed(EnvelopeDiscardSeed(EnvelopePos::Body))?
+                }
+                _ => map.next_value_seed(StrictDiscardSeed)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+struct StrictDiscard;
+
+impl<'de> Deserialize<'de> for StrictDiscard {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(EnvelopeDiscardVisitor(EnvelopePos::Root))
+            .map(|()| Self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TargetSegment<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+struct KindTagSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KindTagSeed {
+    type Value = Option<serde_json::Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct TagVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TagVisitor {
+            type Value = Option<serde_json::Value>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok((v.len() <= 64).then(|| serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok((v.len() <= 64).then_some(serde_json::Value::String(v)))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(TagVisitor)
     }
 }
 
@@ -399,16 +567,7 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = serde_json::Map::new();
-        let mut saw_secret = false;
         while let Some(key) = map.next_key::<String>()? {
-            if matches!(self.0, EnvelopePos::Root) && key == "secret" {
-                if saw_secret {
-                    return Err(serde::de::Error::custom("duplicate object key"));
-                }
-                saw_secret = true;
-                let _: serde::de::IgnoredAny = map.next_value()?;
-                continue;
-            }
             if entries.contains_key(&key) {
                 return Err(serde::de::Error::custom("duplicate object key"));
             }
@@ -433,12 +592,154 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
     }
 }
 
-impl<'de> Deserialize<'de> for StrictDoc {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer
-            .deserialize_map(EnvelopeVisitor(EnvelopePos::Root))
-            .map(Self)
+/// Materialize only the JSON subtree located at `segments` (plus any short
+/// `"kind"` tag strings on enclosing objects so tagged ancestors still dispatch
+/// to the target field), skipping all unrelated sibling fields with
+/// `IgnoredAny` so rejection refinement never builds a 256 KiB `Value` AST for
+/// discarded siblings.
+struct TargetPathSeed<'a> {
+    segments: &'a [TargetSegment<'a>],
+    depth: usize,
+    target_envelope: Option<EnvelopePos>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for TargetPathSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let Some((&head, rest)) = self.segments.split_first() else {
+            return match self.target_envelope {
+                Some(pos) => EnvelopeSeed(pos).deserialize(deserializer),
+                None => StrictValueSeed.deserialize(deserializer),
+            };
+        };
+        match head {
+            TargetSegment::Key(want_key) => deserializer.deserialize_map(TargetMapVisitor {
+                want_key,
+                rest,
+                depth: self.depth,
+                target_envelope: self.target_envelope,
+            }),
+            TargetSegment::Index(want_idx) => deserializer.deserialize_seq(TargetSeqVisitor {
+                want_idx,
+                rest,
+                depth: self.depth,
+                target_envelope: self.target_envelope,
+            }),
+        }
     }
+}
+
+struct TargetMapVisitor<'a> {
+    want_key: &'a str,
+    rest: &'a [TargetSegment<'a>],
+    depth: usize,
+    target_envelope: Option<EnvelopePos>,
+}
+
+impl<'de> serde::de::Visitor<'de> for TargetMapVisitor<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if self.depth == 0 && key == "secret" {
+                let _: serde::de::IgnoredAny = map.next_value()?;
+                continue;
+            }
+            if key == self.want_key {
+                if entries.contains_key(&key) {
+                    return Err(serde::de::Error::custom("duplicate object key"));
+                }
+                let value = map.next_value_seed(TargetPathSeed {
+                    segments: self.rest,
+                    depth: self.depth + 1,
+                    target_envelope: self.target_envelope,
+                })?;
+                entries.insert(key, value);
+            } else if key == "kind" {
+                if entries.contains_key(&key) {
+                    return Err(serde::de::Error::custom("duplicate object key"));
+                }
+                if let Some(tag) = map.next_value_seed(KindTagSeed)? {
+                    entries.insert(key, tag);
+                }
+            } else {
+                let _: serde::de::IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(serde_json::Value::Object(entries))
+    }
+}
+
+struct TargetSeqVisitor<'a> {
+    want_idx: usize,
+    rest: &'a [TargetSegment<'a>],
+    depth: usize,
+    target_envelope: Option<EnvelopePos>,
+}
+
+impl<'de> serde::de::Visitor<'de> for TargetSeqVisitor<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(self.want_idx.saturating_add(1).min(64));
+        let mut index = 0usize;
+        loop {
+            if index < self.want_idx {
+                let Some(value) = seq.next_element_seed(StrictValueSeed)? else {
+                    break;
+                };
+                items.push(value);
+            } else if index == self.want_idx {
+                let Some(value) = seq.next_element_seed(TargetPathSeed {
+                    segments: self.rest,
+                    depth: self.depth + 1,
+                    target_envelope: self.target_envelope,
+                })?
+                else {
+                    break;
+                };
+                items.push(value);
+            } else if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                break;
+            }
+            index += 1;
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+}
+
+fn byte_offset_of(bytes: &[u8], line: usize, column: usize) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    let mut start_of_line = 0usize;
+    let mut current_line = 1usize;
+    while current_line < line {
+        let rel = bytes[start_of_line..].iter().position(|&b| b == b'\n')?;
+        start_of_line += rel + 1;
+        current_line += 1;
+    }
+    let offset = start_of_line.checked_add(column)?;
+    (offset <= bytes.len()).then_some(offset)
+}
+
+fn prev_non_ws_byte(bytes: &[u8], offset: usize) -> Option<u8> {
+    bytes
+        .get(..offset)?
+        .iter()
+        .rev()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 const STRICT_VALUE_PREFIXES: [&str; 4] = [
@@ -473,32 +774,79 @@ fn refine_json_rejection<T: DeserializeOwned>(
 ) -> ApiError {
     let (primary_path, primary_truncated) = extract_json_path(primary);
     let syntax_or_eof = primary.inner().is_syntax() || primary.inner().is_eof();
-    let unknown_field_at_path = !syntax_or_eof
-        && primary.inner().is_data()
-        && matches!(
-            primary.path().iter().next_back(),
-            Some(serde_path_to_error::Segment::Map { key })
-                if primary
-                    .inner()
-                    .to_string()
-                    .starts_with(&format!("unknown field `{key}`"))
-        );
-    // Strict JSON payload fields already validate duplicate keys and the exact
-    // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
-    // non-kind-first tagged enum skipped an earlier strict-JSON violation before
-    // hitting a syntax error, serde_json's recursion limit (128), or premature EOF.
-    // Struct-level unknown fields already record their exact member path and
-    // need not build a full `StrictDoc` Value AST for their discarded value.
-    if primary_path == "/secret"
-        || unknown_field_at_path
-        || (!syntax_or_eof && (primary_truncated || is_strict_value_path(&primary_path)))
+    if primary_path == "/secret" {
+        return ApiError::bad_input().with_extension("path", primary_path.into());
+    }
+    // For syntax/EOF errors, only check whether a buffered non-kind-first enum
+    // skipped an earlier strict-JSON violation (duplicate key / depth > 64)
+    // using the streaming `StrictDiscard` validator (zero `Value` AST).
+    if syntax_or_eof {
+        let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);
+        let path = match serde_path_to_error::deserialize::<_, StrictDiscard>(&mut strict_decoder) {
+            Ok(StrictDiscard) => primary_path,
+            Err(strict_error) => {
+                let (strict_path, _) = extract_json_path(&strict_error);
+                let strict_pos = (strict_error.inner().line(), strict_error.inner().column());
+                let primary_pos = (primary.inner().line(), primary.inner().column());
+                if strict_error.inner().is_data() && strict_pos <= primary_pos {
+                    strict_path
+                } else {
+                    primary_path
+                }
+            }
+        };
+        return ApiError::bad_input().with_extension("path", path.into());
+    }
+    // `KindFirstValue` can only refine `primary_path` to a strict descendant
+    // when primary deserialization failed after buffering a complete non-kind-first
+    // tagged enum JSON object (`prev_non_ws_byte == Some(b'}')`). Direct
+    // streaming struct unknown fields (failing before `:`), scalar type
+    // mismatches, and map-for-scalar mismatches fail before closing `}` and
+    // already carry their exact member pointer.
+    let ended_object = byte_offset_of(bytes, primary.inner().line(), primary.inner().column())
+        .and_then(|offset| prev_non_ws_byte(bytes, offset))
+        == Some(b'}');
+    if !primary.inner().is_data()
+        || !ended_object
+        || primary_path.is_empty()
+        || primary_truncated
+        || is_strict_value_path(&primary_path)
     {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
-    let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);
-    let path = match serde_path_to_error::deserialize::<_, StrictDoc>(&mut strict_decoder) {
-        Ok(StrictDoc(value)) => {
-            if strict_decoder.end().is_err() || primary_truncated {
+    let mut segments = Vec::new();
+    for part in primary.path() {
+        match part {
+            serde_path_to_error::Segment::Map { key } => segments.push(TargetSegment::Key(key)),
+            serde_path_to_error::Segment::Seq { index } => {
+                segments.push(TargetSegment::Index(*index))
+            }
+            serde_path_to_error::Segment::Enum { .. } => {}
+            serde_path_to_error::Segment::Unknown => {
+                return ApiError::bad_input().with_extension("path", primary_path.into());
+            }
+        }
+    }
+    let target_envelope = match primary_path.as_str() {
+        "/candidate" => Some(EnvelopePos::Candidate),
+        "/candidate/definition" => Some(EnvelopePos::Definition),
+        "/candidate/definition/spec" => Some(EnvelopePos::Spec),
+        "/candidate/definition/spec/body" => Some(EnvelopePos::Body),
+        _ => None,
+    };
+    let mut target_decoder = serde_json::Deserializer::from_slice(bytes);
+    let mut track = serde_path_to_error::Track::new();
+    let seed = TargetPathSeed {
+        segments: &segments,
+        depth: 0,
+        target_envelope,
+    };
+    let path = match serde::de::DeserializeSeed::deserialize(
+        seed,
+        serde_path_to_error::Deserializer::new(&mut target_decoder, &mut track),
+    ) {
+        Ok(value) => {
+            if target_decoder.end().is_err() {
                 primary_path
             } else {
                 match serde_path_to_error::deserialize::<_, T>(efferian_protocol::KindFirstValue(
@@ -516,15 +864,10 @@ fn refine_json_rejection<T: DeserializeOwned>(
                 }
             }
         }
-        Err(strict_error) => {
+        Err(err) => {
+            let strict_error = serde_path_to_error::Error::new(track.path(), err);
             let (strict_path, _) = extract_json_path(&strict_error);
-            let strict_pos = (strict_error.inner().line(), strict_error.inner().column());
-            let primary_pos = (primary.inner().line(), primary.inner().column());
-            let earlier_strict_violation =
-                syntax_or_eof && strict_error.inner().is_data() && strict_pos <= primary_pos;
-            if earlier_strict_violation
-                || (!primary_truncated && is_descendant_path(&strict_path, &primary_path))
-            {
+            if is_descendant_path(&strict_path, &primary_path) {
                 strict_path
             } else {
                 primary_path

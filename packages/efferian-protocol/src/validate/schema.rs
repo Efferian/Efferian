@@ -18,7 +18,8 @@ const MAX_INPUT_SCHEMA_EVAL_FANOUT: usize = 32;
 const MAX_INPUT_SCHEMA_NOT_DEPTH: usize = 4;
 const MAX_INPUT_SCHEMA_UNEVALUATED_EVALS: usize = 4;
 const MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES: usize = 512;
-const MAX_INPUT_SCHEMA_UNEVALUATED_KEY_BYTES: usize = 128 * 1024;
+const MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_BYTES: usize = 256 * 1024;
+const MAX_INPUT_SCHEMA_CLONED_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_SCHEMA_COSTLY_EVALS: usize = 8;
 const MAX_INPUT_SCHEMA_NON_STRING_ENUM_ITEMS: usize = 32;
 const MAX_INPUT_SCHEMA_DEPENDENT_REQUIRED_PAIRS: usize = 128;
@@ -55,8 +56,12 @@ impl InputSchemaSummary {
     /// Conservative compiled-cache weight estimate (in bytes) for a consumer
     /// with `concurrent_workers` regex cache slots.
     pub const fn cache_bytes(&self, concurrent_workers: usize) -> usize {
-        let pattern_weight =
-            INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES.saturating_mul(concurrent_workers);
+        // Unanchored `ReverseSuffix` / `ReverseInner` patterns populate both
+        // forward and reverse 64 KiB lazy DFA caches across up to
+        // `concurrent_workers + 1` pool slots.
+        let pattern_weight = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
+            .saturating_mul(2)
+            .saturating_mul(concurrent_workers.saturating_add(1));
         self.structural_bytes
             .saturating_add(self.pattern_count.saturating_mul(pattern_weight))
     }
@@ -93,6 +98,68 @@ fn classify_keyword(key: &str) -> SchemaKeyword {
     }
 }
 
+fn is_draft_2020_12_known_keyword(key: &str) -> bool {
+    // Mirrors `referencing::Draft::Draft202012.is_known_keyword`. Any keyword
+    // outside this set is deep-cloned verbatim into `SchemaNode.annotations`
+    // by `jsonschema::compiler`.
+    matches!(
+        key,
+        "$ref"
+            | "$schema"
+            | "additionalItems"
+            | "additionalProperties"
+            | "allOf"
+            | "anyOf"
+            | "definitions"
+            | "dependencies"
+            | "enum"
+            | "exclusiveMaximum"
+            | "exclusiveMinimum"
+            | "format"
+            | "items"
+            | "maxItems"
+            | "maxLength"
+            | "maxProperties"
+            | "maximum"
+            | "minItems"
+            | "minLength"
+            | "minProperties"
+            | "minimum"
+            | "multipleOf"
+            | "not"
+            | "oneOf"
+            | "pattern"
+            | "patternProperties"
+            | "properties"
+            | "required"
+            | "type"
+            | "uniqueItems"
+            | "$id"
+            | "const"
+            | "contains"
+            | "propertyNames"
+            | "contentEncoding"
+            | "contentMediaType"
+            | "contentSchema"
+            | "else"
+            | "if"
+            | "then"
+            | "$anchor"
+            | "$defs"
+            | "$recursiveAnchor"
+            | "$recursiveRef"
+            | "dependentRequired"
+            | "dependentSchemas"
+            | "maxContains"
+            | "minContains"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "$dynamicAnchor"
+            | "$dynamicRef"
+            | "prefixItems"
+    )
+}
+
 /// Check Draft 2020-12 schema positions, local references, node/location/regex
 /// budgets, negation depth, and depth-bounded complexity. Consumers compile the
 /// schema separately with external resolution disabled.
@@ -112,12 +179,15 @@ pub fn summarize_input_schema(schema: &Value) -> Result<InputSchemaSummary, Tool
         .saturating_mul(2_048)
         .saturating_add(walk.string_bytes.saturating_mul(3))
         .saturating_mul(not_factor)
+        .saturating_add(walk.extra_clone_bytes.saturating_mul(3))
         .saturating_add(walk.location_bytes.saturating_mul(3))
         .saturating_add(walk.uneval_compile_bytes)
         .max(4 * 1024);
     Ok(InputSchemaSummary {
         structural_bytes,
-        pattern_count: walk.pattern_count,
+        pattern_count: walk
+            .pattern_count
+            .saturating_add(walk.uneval_compile_patterns),
         has_union: walk.has_union,
     })
 }
@@ -499,10 +569,12 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
         }
     }
 
-    let (max_not_depth, has_union, uneval_compile_bytes) = check_schema_complexity(schema, &walk)?;
-    walk.max_not_depth = max_not_depth;
-    walk.has_union = has_union;
-    walk.uneval_compile_bytes = uneval_compile_bytes;
+    let complexity = check_schema_complexity(schema, &walk)?;
+    walk.max_not_depth = complexity.max_not_depth;
+    walk.has_union = complexity.has_union;
+    walk.extra_clone_bytes = complexity.extra_clone_bytes;
+    walk.uneval_compile_bytes = complexity.uneval_compile_bytes;
+    walk.uneval_compile_patterns = complexity.uneval_compile_patterns;
     Ok(walk)
 }
 
@@ -600,7 +672,9 @@ struct SchemaWalk<'a> {
     node_count: usize,
     string_bytes: usize,
     max_not_depth: usize,
+    extra_clone_bytes: usize,
     uneval_compile_bytes: usize,
+    uneval_compile_patterns: usize,
 }
 
 impl SchemaWalk<'_> {
@@ -1213,10 +1287,18 @@ fn check_pattern_budget(pattern: &str) -> Result<(), ToolValidationError> {
 // cascading `unevaluated*` re-walks, negation cloning, and costly evaluation
 // amplification fail upfront. (Callers never enter `jsonschema::collect_errors`
 // because `InputSchemaSummary::has_union` gates union schemas to `is_valid`.)
+struct SchemaComplexity {
+    max_not_depth: usize,
+    has_union: bool,
+    extra_clone_bytes: usize,
+    uneval_compile_bytes: usize,
+    uneval_compile_patterns: usize,
+}
+
 fn check_schema_complexity(
     root: &Value,
     walk: &SchemaWalk<'_>,
-) -> Result<(usize, bool, usize), ToolValidationError> {
+) -> Result<SchemaComplexity, ToolValidationError> {
     #[derive(Clone, Copy)]
     struct ConditionalEdge {
         if_child: Option<usize>,
@@ -1417,9 +1499,19 @@ fn check_schema_complexity(
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
         has_dynamic_ref: bool,
-        // Estimated cloned property-key bytes (`key.len() + 32` per property or
-        // patternProperty key) for uncached `PropertyValidators` compilation.
+        // Estimated cloned property-key bytes (`key.len() + 32` per property,
+        // patternProperty, or dependentSchemas key) for uncached
+        // `PropertyValidators` compilation.
         own_prop_key_bytes: usize,
+        // Number of `patternProperties` entries compiled by `PropertyValidators`.
+        own_pattern_prop_count: usize,
+        // Estimated bytes cloned when `compiler::compile` builds this node
+        // inline under a shifted `ctx.location()` (literals, annotations,
+        // `not`, `contentSchema`, keys).
+        own_compile_bytes: usize,
+        // Number of regex patterns (`pattern` + `patternProperties`) compiled
+        // directly by `compiler::compile` on this node.
+        own_patterns: usize,
         // Own costly evaluation weights split by JSON instance type so
         // mutually exclusive keywords on one node do not double-charge.
         costly_str: usize,
@@ -1447,6 +1539,60 @@ fn check_schema_complexity(
         }
     }
 
+    // Precompute recursive raw JSON byte size for every value in the document
+    // so inline-compiled subschemas under `unevaluated*` account for cloned
+    // literals, `not`, `contentSchema`, and annotation payloads accurately.
+    let mut subtree_bytes: HashMap<*const Value, usize> =
+        HashMap::with_capacity(walk.node_count.max(1));
+    let mut size_stack: Vec<(&Value, bool)> = vec![(root, false)];
+    while let Some((value, exiting)) = size_stack.pop() {
+        if exiting {
+            let total = match value {
+                Value::Null | Value::Bool(_) | Value::Number(_) => 24,
+                Value::String(text) => text.len().saturating_add(32),
+                Value::Array(items) => items.iter().fold(32usize, |acc, item| {
+                    acc.saturating_add(
+                        subtree_bytes
+                            .get(&(item as *const Value))
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                }),
+                Value::Object(map) => map.iter().fold(64usize, |acc, (k, v)| {
+                    acc.saturating_add(k.len().saturating_add(48))
+                        .saturating_add(
+                            subtree_bytes
+                                .get(&(v as *const Value))
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                }),
+            };
+            subtree_bytes.insert(value as *const Value, total);
+            continue;
+        }
+        size_stack.push((value, true));
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    size_stack.push((item, false));
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    size_stack.push((child, false));
+                }
+            }
+            _ => {}
+        }
+    }
+    let value_bytes = |v: &Value| {
+        subtree_bytes
+            .get(&(v as *const Value))
+            .copied()
+            .unwrap_or(24)
+    };
+
     let node_count = walk.schema_nodes.len();
     let mut node_index: HashMap<*const Value, usize> = HashMap::with_capacity(node_count);
     for (idx, &node) in walk.schema_nodes.iter().enumerate() {
@@ -1458,8 +1604,27 @@ fn check_schema_complexity(
     for &node in &walk.schema_nodes {
         let mut e = NodeEdges::default();
         if let Some(map) = node.as_object() {
-            if map.get("pattern").and_then(Value::as_str).is_some() {
+            e.own_compile_bytes = 256;
+            let has_content_media_type = map.contains_key("contentMediaType");
+            for (key, child) in map {
+                let extra = match key.as_str() {
+                    "const" | "enum" | "default" | "examples" | "not" | "required"
+                    | "dependentRequired" => value_bytes(child),
+                    "contentSchema" if has_content_media_type => value_bytes(child),
+                    k if !is_draft_2020_12_known_keyword(k) => k
+                        .len()
+                        .saturating_add(48)
+                        .saturating_add(value_bytes(child)),
+                    _ => 0,
+                };
+                e.own_compile_bytes = e.own_compile_bytes.saturating_add(extra);
+            }
+            if let Some(pat) = map.get("pattern").and_then(Value::as_str) {
                 e.costly_str = e.costly_str.saturating_add(3);
+                e.own_patterns = e.own_patterns.saturating_add(1);
+                e.own_compile_bytes = e
+                    .own_compile_bytes
+                    .saturating_add(pat.len().saturating_add(64));
             }
             if let Some(number) = map.get("multipleOf").and_then(Value::as_number) {
                 let weight = if number.as_f64().is_some_and(|value| value.fract() == 0.0) {
@@ -1541,23 +1706,28 @@ fn check_schema_complexity(
                 e.not_child = Some(idx_of(child));
             }
             if let Some(entries) = map.get("dependentSchemas").and_then(Value::as_object) {
-                for entry in entries.values() {
+                for (key, entry) in entries {
+                    let key_cost = key.len().saturating_add(32);
+                    e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
+                    e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.same_obj.push(idx_of(entry));
                 }
             }
             if let Some(entries) = map.get("properties").and_then(Value::as_object) {
                 for (key, entry) in entries {
-                    e.own_prop_key_bytes = e
-                        .own_prop_key_bytes
-                        .saturating_add(key.len().saturating_add(32));
+                    let key_cost = key.len().saturating_add(32);
+                    e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
+                    e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.properties.push(idx_of(entry));
                 }
             }
             if let Some(entries) = map.get("patternProperties").and_then(Value::as_object) {
                 for (key, entry) in entries {
-                    e.own_prop_key_bytes = e
-                        .own_prop_key_bytes
-                        .saturating_add(key.len().saturating_add(32));
+                    let key_cost = key.len().saturating_add(32);
+                    e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
+                    e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
+                    e.own_pattern_prop_count = e.own_pattern_prop_count.saturating_add(1);
+                    e.own_patterns = e.own_patterns.saturating_add(1);
                     e.pattern_properties.push(idx_of(entry));
                 }
             }
@@ -1655,18 +1825,32 @@ fn check_schema_complexity(
         max_not_depth = max_not_depth.max(depth);
     }
 
-    // Check AST negation nesting across the entire JSON document (including
-    // `$defs`, `definitions`, arrays, and Pass-2 `x-*` subschemas, even when a
-    // second `$ref` enters a literal keyword under a referenced `x-*` parent)
-    // so `NotValidator::original` subschema cloning in `jsonschema::build`
-    // cannot bypass `MAX_INPUT_SCHEMA_NOT_DEPTH`. Unreferenced literals are not
-    // in `walk.checked_schemas` (`is_schema == false`), so they never increment
-    // `anc_nots`.
-    let mut ast_stack: Vec<(&Value, usize)> = vec![(root, 0)];
-    while let Some((value, anc_nots)) = ast_stack.pop() {
+    // Check AST negation nesting and cumulative deep-cloned subtree bytes across
+    // the entire JSON document (`not`, `contentMediaType` + `contentSchema`, and
+    // unknown annotation keywords cloned by `jsonschema::compiler` into
+    // `SchemaNode.annotations`), so nested `$ref` chains into `x-*` or
+    // `contentSchema` cannot bypass `SchemaCache` byte accounting.
+    let mut extra_clone_bytes = 0usize;
+    let mut ast_stack: Vec<(&Value, usize, usize)> = vec![(root, 0, 0)];
+    while let Some((value, anc_nots, anc_clones)) = ast_stack.pop() {
+        let extra_copies = anc_clones.saturating_sub(1);
+        let own_bytes = match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 24,
+            Value::String(text) => text.len().saturating_add(32),
+            Value::Array(_) => 32,
+            Value::Object(_) => 64,
+        };
+        if extra_copies > 0 {
+            extra_clone_bytes =
+                extra_clone_bytes.saturating_add(own_bytes.saturating_mul(extra_copies));
+            if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
+                return Err(schema_issue("input schema size"));
+            }
+        }
         match value {
             Value::Object(map) => {
                 let is_schema = walk.checked_schemas.contains(&(value as *const Value));
+                let has_content_media_type = map.contains_key("contentMediaType");
                 for (key, child) in map {
                     let next_nots = if is_schema && key == "not" {
                         let next = anc_nots.saturating_add(1);
@@ -1678,12 +1862,29 @@ fn check_schema_complexity(
                     } else {
                         anc_nots
                     };
-                    ast_stack.push((child, next_nots));
+                    let clones_child = is_schema
+                        && (key == "not"
+                            || (key == "contentSchema" && has_content_media_type)
+                            || !is_draft_2020_12_known_keyword(key));
+                    let next_clones = if clones_child {
+                        anc_clones.saturating_add(1)
+                    } else {
+                        anc_clones
+                    };
+                    if extra_copies > 0 {
+                        extra_clone_bytes = extra_clone_bytes.saturating_add(
+                            key.len().saturating_add(48).saturating_mul(extra_copies),
+                        );
+                        if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
+                            return Err(schema_issue("input schema size"));
+                        }
+                    }
+                    ast_stack.push((child, next_nots, next_clones));
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    ast_stack.push((item, anc_nots));
+                    ast_stack.push((item, anc_nots, anc_clones));
                 }
             }
             _ => {}
@@ -1747,62 +1948,208 @@ fn check_schema_complexity(
     }
 
     // Bound compile-time uncached DAG expansion inside `jsonschema`'s
-    // `PropertyValidators` and `ItemsValidators` compilers, which expand both
-    // `then` and `else` branches and every `$ref` site independently without
-    // cross-branch or cross-site memoization.
-    let mut prop_compile_nodes = vec![1usize; node_count];
-    let mut prop_compile_key_bytes = vec![0usize; node_count];
-    let mut item_compile_nodes = vec![1usize; node_count];
-    for &u in &topo {
-        let e = &edges[u];
-        let mut p_nodes = 1usize;
-        let mut p_bytes = e.own_prop_key_bytes;
-        let mut i_nodes = 1usize;
-        for v in e
-            .eval_and_mark
-            .iter()
-            .copied()
-            .chain(e.mark_only_any.iter().copied())
-            .chain(e.cond_children())
-            .flatten()
-        {
-            p_nodes = p_nodes.saturating_add(prop_compile_nodes[v]);
-            p_bytes = p_bytes.saturating_add(prop_compile_key_bytes[v]);
-            i_nodes = i_nodes.saturating_add(item_compile_nodes[v]);
-        }
-        for v in e.same_obj.iter().copied().flatten() {
-            p_nodes = p_nodes.saturating_add(prop_compile_nodes[v]);
-            p_bytes = p_bytes.saturating_add(prop_compile_key_bytes[v]);
-        }
-        prop_compile_nodes[u] = p_nodes;
-        prop_compile_key_bytes[u] = p_bytes;
-        item_compile_nodes[u] = i_nodes;
+    // `PropertyValidators` and `ItemsValidators` compilers, mirroring their
+    // exact traversal: both `then`/`else` branches and `$ref` sites expand
+    // under the caller's `ctx.location()`, causing inline container descendants
+    // (`additionalProperties`, `patternProperties`, `unevaluatedProperties`,
+    // `contains`, `unevaluatedItems`, `allOf`/`anyOf`/`oneOf`, `if`) and any
+    // nested `unevaluated*` sites inside them to re-compile uncached. Every
+    // visited step increments `expanded_nodes` and aborts immediately beyond
+    // `MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES`, bounding the simulator
+    // itself to O(512) steps.
+    struct UnevalCompileTracker<'a> {
+        edges: &'a [NodeEdges],
+        prop_active: Vec<bool>,
+        item_active: Vec<bool>,
+        expanded_nodes: usize,
+        expanded_bytes: usize,
+        expanded_patterns: usize,
     }
-    let mut total_uneval_compile_nodes = 0usize;
-    let mut total_uneval_key_bytes = 0usize;
+
+    impl UnevalCompileTracker<'_> {
+        fn charge(
+            &mut self,
+            nodes: usize,
+            bytes: usize,
+            patterns: usize,
+        ) -> Result<(), ToolValidationError> {
+            self.expanded_nodes = self.expanded_nodes.saturating_add(nodes);
+            self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
+            self.expanded_patterns = self.expanded_patterns.saturating_add(patterns);
+            if self.expanded_nodes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES
+                || self.expanded_bytes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_BYTES
+                || self.expanded_patterns > MAX_INPUT_SCHEMA_PATTERNS
+            {
+                return Err(schema_issue("input schema unevaluated complexity"));
+            }
+            Ok(())
+        }
+
+        fn compile_opt_inline(&mut self, child: Option<usize>) -> Result<(), ToolValidationError> {
+            match child {
+                Some(v) => self.compile_inline(v),
+                None => self.charge(1, 0, 0),
+            }
+        }
+
+        fn compile_inline(&mut self, u: usize) -> Result<(), ToolValidationError> {
+            let e = &self.edges[u];
+            self.charge(1, e.own_compile_bytes, e.own_patterns)?;
+            for &child in e
+                .properties
+                .iter()
+                .chain(e.pattern_properties.iter())
+                .chain(e.prefix_items.iter())
+                .chain(e.eval_and_mark.iter())
+                .chain(e.same_obj.iter())
+            {
+                self.compile_opt_inline(child)?;
+            }
+            for child in [
+                e.additional_properties,
+                e.property_names,
+                e.items,
+                e.contains,
+                e.not_child,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.compile_opt_inline(child)?;
+            }
+            if let Some(cond) = e.cond {
+                self.compile_opt_inline(cond.if_child)?;
+                if let Some(then_child) = cond.then_child {
+                    self.compile_opt_inline(then_child)?;
+                }
+                if let Some(else_child) = cond.else_child {
+                    self.compile_opt_inline(else_child)?;
+                }
+            }
+            // Regular `$ref` / `$dynamicRef` hits `alias_nodes` / `location_nodes`
+            // cache in `jsonschema::keywords::ref_`, so inline recursion stops
+            // there — EXCEPT sibling `unevaluatedProperties` / `unevaluatedItems`
+            // on `u` still invoke `compile_props(u)` / `compile_items(u)` which
+            // follow `$ref` under the shifted caller `ctx.location()`.
+            if e.unevaluated_properties.is_some() {
+                self.compile_props(u)?;
+            }
+            if e.unevaluated_items.is_some() {
+                self.compile_items(u)?;
+            }
+            Ok(())
+        }
+
+        fn compile_props(&mut self, u: usize) -> Result<(), ToolValidationError> {
+            if self.prop_active[u] {
+                return Ok(());
+            }
+            let e = &self.edges[u];
+            self.charge(1, e.own_prop_key_bytes, e.own_pattern_prop_count)?;
+            self.prop_active[u] = true;
+            if let Some(child) = e.additional_properties {
+                self.compile_opt_inline(child)?;
+            }
+            for &child in &e.pattern_properties {
+                self.compile_opt_inline(child)?;
+            }
+            if let Some(child) = e.unevaluated_properties {
+                self.compile_opt_inline(child)?;
+            }
+            for &child in &e.eval_and_mark {
+                self.compile_opt_inline(child)?;
+                if let Some(v) = child {
+                    self.compile_props(v)?;
+                }
+            }
+            if let Some(cond) = e.cond {
+                self.compile_opt_inline(cond.if_child)?;
+                if let Some(v) = cond.if_child {
+                    self.compile_props(v)?;
+                }
+                if let Some(Some(v)) = cond.then_child {
+                    self.compile_props(v)?;
+                }
+                if let Some(Some(v)) = cond.else_child {
+                    self.compile_props(v)?;
+                }
+            }
+            for v in e
+                .mark_only_any
+                .iter()
+                .copied()
+                .chain(e.same_obj.iter().copied())
+                .flatten()
+            {
+                self.compile_props(v)?;
+            }
+            self.prop_active[u] = false;
+            Ok(())
+        }
+
+        fn compile_items(&mut self, u: usize) -> Result<(), ToolValidationError> {
+            if self.item_active[u] {
+                return Ok(());
+            }
+            self.charge(1, 0, 0)?;
+            self.item_active[u] = true;
+            let e = &self.edges[u];
+            if let Some(child) = e.unevaluated_items {
+                self.compile_opt_inline(child)?;
+            }
+            if let Some(child) = e.contains {
+                self.compile_opt_inline(child)?;
+            }
+            for v in e.mark_only_any.iter().copied().flatten() {
+                self.compile_items(v)?;
+            }
+            for &child in &e.eval_and_mark {
+                self.compile_opt_inline(child)?;
+                if let Some(v) = child {
+                    self.compile_items(v)?;
+                }
+            }
+            if let Some(cond) = e.cond {
+                self.compile_opt_inline(cond.if_child)?;
+                if let Some(v) = cond.if_child {
+                    self.compile_items(v)?;
+                }
+                if let Some(Some(v)) = cond.then_child {
+                    self.compile_items(v)?;
+                }
+                if let Some(Some(v)) = cond.else_child {
+                    self.compile_items(v)?;
+                }
+            }
+            self.item_active[u] = false;
+            Ok(())
+        }
+    }
+
+    let mut tracker = UnevalCompileTracker {
+        edges: &edges,
+        prop_active: vec![false; node_count],
+        item_active: vec![false; node_count],
+        expanded_nodes: 0,
+        expanded_bytes: 0,
+        expanded_patterns: 0,
+    };
     for i in 0..node_count {
         if !reachable[i] {
             continue;
         }
         if edges[i].unevaluated_properties.is_some() {
-            total_uneval_compile_nodes =
-                total_uneval_compile_nodes.saturating_add(prop_compile_nodes[i]);
-            total_uneval_key_bytes =
-                total_uneval_key_bytes.saturating_add(prop_compile_key_bytes[i]);
+            tracker.compile_props(i)?;
         }
         if edges[i].unevaluated_items.is_some() {
-            total_uneval_compile_nodes =
-                total_uneval_compile_nodes.saturating_add(item_compile_nodes[i]);
-        }
-        if total_uneval_compile_nodes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES
-            || total_uneval_key_bytes > MAX_INPUT_SCHEMA_UNEVALUATED_KEY_BYTES
-        {
-            return Err(schema_issue("input schema unevaluated complexity"));
+            tracker.compile_items(i)?;
         }
     }
-    let uneval_compile_bytes = total_uneval_compile_nodes
-        .saturating_mul(256)
-        .saturating_add(total_uneval_key_bytes.saturating_mul(2));
+    let uneval_compile_bytes = tracker
+        .expanded_nodes
+        .saturating_mul(1_024)
+        .saturating_add(tracker.expanded_bytes.saturating_mul(3));
+    let uneval_compile_patterns = tracker.expanded_patterns;
 
     // Step 3: Exact-depth coupled `(V, M, V+M, 2V+M)` DP over `0..=MAX_JSON_DEPTH`
     // tracking on reachable nodes:
@@ -2344,7 +2691,13 @@ fn check_schema_complexity(
                 .as_object()
                 .is_some_and(|map| map.contains_key("anyOf") || map.contains_key("oneOf"))
     });
-    Ok((max_not_depth, has_union, uneval_compile_bytes))
+    Ok(SchemaComplexity {
+        max_not_depth,
+        has_union,
+        extra_clone_bytes,
+        uneval_compile_bytes,
+        uneval_compile_patterns,
+    })
 }
 
 fn is_valid_root_schema_id(id: &str) -> bool {

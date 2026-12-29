@@ -6,7 +6,7 @@ use crate::http::{
     ApiError, ApiResult, OperatorScope, point_missing, require_unrestricted_operator,
 };
 use crate::node_bridge::{NodeDispatcher, NodeLiveStatus};
-use crate::storage::{access_revision, json};
+use crate::storage::access_revision;
 
 use super::stored_node;
 
@@ -61,11 +61,29 @@ impl Revocation {
     /// Scan only on the read pool. Disabled tools still own their targets.
     pub(super) fn check_revisions(&self, conn: &Connection) -> ApiResult<()> {
         let mut revisions = conn.prepare_cached(
-            "SELECT json_extract(definition_json, '$.spec.target_selector') FROM tool_revisions",
+            "SELECT upstream_id IS NOT NULL,
+                    json_valid(definition_json),
+                    CASE WHEN json_valid(definition_json) THEN definition_json ->> '$.spec.kind' END,
+                    CASE WHEN json_valid(definition_json) THEN definition_json -> '$.spec.target_selector' END
+             FROM tool_revisions",
         )?;
         let mut rows = revisions.query([])?;
-        while let Some(row) = rows.next().map_err(|_| in_use())? {
-            let selector = json::<TargetSelector>(row, 0).map_err(|_| in_use())?;
+        while let Some(row) = rows.next()? {
+            let is_upstream: bool = row.get(0)?;
+            let valid_json: bool = row.get(1)?;
+            if !valid_json {
+                return Err(in_use());
+            }
+            let kind: Option<String> = row.get(2)?;
+            let selector_json: Option<String> = row.get(3)?;
+            if is_upstream && kind.as_deref() == Some("upstream_ref") && selector_json.is_none() {
+                continue;
+            }
+            let Some(raw_selector) = selector_json else {
+                return Err(in_use());
+            };
+            let selector: TargetSelector =
+                serde_json::from_str(&raw_selector).map_err(|_| in_use())?;
             let TargetSelector::Fixed { node_ids } = &selector else {
                 return Err(in_use());
             };

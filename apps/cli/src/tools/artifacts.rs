@@ -7,15 +7,15 @@ use std::{
 };
 
 use efferian_protocol::{
-    API_CONTRACT_VERSION, HistoryId, HubId, MAX_PROFILE_BINDINGS, Outcome, ToolExpected, ToolId,
-    ToolPins, deserialize_object, json_fits_byte_limit,
+    API_CONTRACT_VERSION, HistoryId, HubId, Outcome, ToolExpected, ToolId, ToolPins,
+    deserialize_object, json_fits_byte_limit,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
     CliError, Context, Result,
-    source::{MAX_DEPLOYMENT_BYTES, Source, SourceSummary},
+    source::{MAX_DEPLOYMENT_BYTES, MAX_DEPLOYMENT_OPERATIONS, Source, SourceSummary},
     support::{present, read_regular_file},
 };
 
@@ -45,7 +45,7 @@ fn read_entries<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     struct Object<T>(#[serde(deserialize_with = "deserialize_object")] T);
 
     let entries = Vec::<Object<T>>::deserialize(d)?;
-    if !(1..=MAX_PROFILE_BINDINGS).contains(&entries.len()) {
+    if !(1..=MAX_DEPLOYMENT_OPERATIONS).contains(&entries.len()) {
         return Err(serde::de::Error::custom("invalid number of entries"));
     }
     Ok(entries.into_iter().map(|object| object.0).collect())

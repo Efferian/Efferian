@@ -1027,6 +1027,39 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     assert!(!err.contains("SPOOFED_PUT_409_DETAIL"), "{err}");
     assert!(!err.contains("/spoofed_put"), "{err}");
 
+    // 2b. Retryable PUT errors (e.g. 503 storage_pressure) guide operators to
+    //     retry with the original plan; non-retryable PUT errors (e.g. 403)
+    //     must omit that guidance.
+    let (output, _) = f.stage(move |request| {
+        if request.method == "PUT" {
+            let problem = ProblemDetails::new(
+                503,
+                "storage_pressure",
+                "Service Unavailable",
+                true,
+                TraceId::new(),
+            );
+            Reply::problem("503 Service Unavailable", &problem)
+        } else {
+            plan_reply(request, &[node], None)
+        }
+    })?;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("Retry with the original plan."), "{err}");
+
+    let (output, _) = f.stage(move |request| {
+        if request.method == "PUT" {
+            let problem = ProblemDetails::new(403, "forbidden", "Forbidden", false, TraceId::new());
+            Reply::problem("403 Forbidden", &problem)
+        } else {
+            plan_reply(request, &[node], None)
+        }
+    })?;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(!err.contains("Retry with the original plan."), "{err}");
+
     // 3. Unverified `/v1/info` returning 400 `invalid_input` during `plan`,
     //    `stage`, `test`, and `account put` must never surface server-controlled
     //    `detail` or `extensions.path`.

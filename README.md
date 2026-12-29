@@ -40,11 +40,11 @@ The [two-Node walkthrough](docs/portable-tools.md) uses the same sources with di
 | `efferian-platform` | OS primitives | None |
 | `efferian-authz` | Authorization policy | Protocol |
 | `efferian-client` | Hub API client | Protocol |
-| `apps/hub` | Hub executable | Protocol with `openapi`, Platform, Authz. Tests may use Client. |
+| `apps/hub` | Hub executable | Protocol with `openapi` and `schema-regex`, Platform, Authz. Tests may use Client. |
 | `apps/node` | Node executable | Protocol, Platform with `process` |
-| `apps/cli` | Command-line executable | Protocol, Platform, Client |
+| `apps/cli` | Command-line executable | Protocol with `schema-regex`, Platform, Client |
 
-`make check` runs formatting and Clippy, checks dependency declarations, scans the entire lockfile and inspects the features Cargo actually compiled for each binary. It also checks tracked text for local home paths and private-key headers and enforces the ten-block unsafe budget in Platform. The Rust line-count report is informational. `make test` includes a fresh-process TLS check and an offline MCP transport test, plus end-to-end checks with the real Hub, Node and CLI. Protocol integration tests also run with the Hub’s optional `openapi` feature to check the generated schemas against their wire representations.
+`make check` runs formatting and Clippy, checks dependency declarations, scans the entire lockfile and inspects the features Cargo actually compiled for each binary. It also checks tracked text for local home paths and private-key headers and enforces the ten-block unsafe budget in Platform. The Rust line-count report is informational. `make test` includes a fresh-process TLS check and an offline MCP transport test, plus end-to-end checks with the real Hub, Node and CLI. Protocol tests also run with the optional `openapi` and `schema-regex` features to check generated schemas and deterministic regex verification.
 
 ## Platform primitives
 

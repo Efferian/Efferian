@@ -154,8 +154,8 @@ type CompileHook = Arc<dyn Fn() + Send + Sync>;
 /// cold compilations and LRU evictions serialize on a single OS thread so they
 /// never park Tokio `spawn_blocking` threads used by Control/Auth lanes.
 /// Compiled `regex::Regex` validators keep lazy per-thread `Pool<Cache>`
-/// buffers across concurrent `AppState::run_cpu` workers, accounted for in
-/// `summarize_input_schema`.
+/// buffers across concurrent `AppState::run_cpu` workers, accounted for via
+/// `InputSchemaSummary::cache_bytes(MAX_APP_CPU_OFFLOAD)`.
 pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
@@ -1524,6 +1524,140 @@ mod tests {
                 )
             })?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compile_revision_prunes_closed_followers_before_overload() -> TestResult {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let mut cache = SchemaCache::default();
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let armed_hook = Arc::clone(&armed);
+        cache.before_compile = Some(Arc::new(move || {
+            if armed_hook.swap(false, Ordering::SeqCst) {
+                entered_hook.notify_one();
+                release_hook.wait();
+            }
+        }));
+        let cache = Arc::new(cache);
+
+        let tool_a = ToolId::new();
+        let node_a = NodeId::new();
+        let (req_a, _) = make_compile_request(
+            tool_a,
+            NonZeroU64::MIN,
+            "sha256:follower-prune-a",
+            node_a,
+            json!({"type": "object", "properties": {}}),
+        )?;
+        let entered_wait = entered.notified();
+        let leader = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.compile_revision(req_a).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait).await?;
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
+
+        // Attach `MAX_PENDING_COMPILES - 1` live followers so total pending
+        // waiters equals `MAX_PENDING_COMPILES` and an unrelated revision
+        // receives `503 Service Unavailable`.
+        let mut followers = Vec::with_capacity(MAX_PENDING_COMPILES - 1);
+        for _ in 0..(MAX_PENDING_COMPILES - 1) {
+            let (dup_req, _) = make_compile_request(
+                tool_a,
+                NonZeroU64::MIN,
+                "sha256:follower-prune-a",
+                node_a,
+                json!({"type": "object", "properties": {}}),
+            )?;
+            let cache = Arc::clone(&cache);
+            followers.push(tokio::spawn(async move {
+                cache.compile_revision(dup_req).await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let pending = {
+                    let state = cache.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.in_flight.len() + state.in_flight_waiters
+                };
+                if pending == MAX_PENDING_COMPILES {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        let (req_b, _) = make_compile_request(
+            ToolId::new(),
+            NonZeroU64::MIN,
+            "sha256:follower-prune-b",
+            NodeId::new(),
+            json!({"type": "object", "properties": {}}),
+        )?;
+        let overloaded = cache
+            .compile_revision(req_b)
+            .await
+            .err()
+            .ok_or("expected 503")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(overloaded).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Cancel half of the followers: `compile_revision` must prune their
+        // closed oneshot senders before checking `MAX_PENDING_COMPILES` so an
+        // unrelated cold compile is admitted cleanly.
+        let cancelled = followers.split_off(followers.len() / 2);
+        for handle in cancelled {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let (req_c, _) = make_compile_request(
+            ToolId::new(),
+            NonZeroU64::MIN,
+            "sha256:follower-prune-c",
+            NodeId::new(),
+            json!({"type": "object", "properties": {}}),
+        )?;
+        let admitted = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.compile_revision(req_c).await })
+        };
+        release_guard.release();
+        leader.await?.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        for handle in followers {
+            handle.await?.map_err(|err| {
+                format!(
+                    "{:?}",
+                    axum::response::IntoResponse::into_response(err).status()
+                )
+            })?;
+        }
+        admitted.await?.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        assert_eq!(
+            cache
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_flight_waiters,
+            0
+        );
         Ok(())
     }
 }

@@ -74,7 +74,7 @@ pub use ssrf::*;
 pub use strict_json::{
     MAX_JSON_DEPTH, deserialize_strict_json, deserialize_strict_json_with_depth,
     find_lossy_json_number_path, first_lossy_json_number_offset, is_exact_json_number,
-    parse_strict_json, validate_strict_json,
+    parse_strict_json, validate_strict_json, validate_strict_json_with_depth,
 };
 pub use tool::*;
 pub use tools_api::*;

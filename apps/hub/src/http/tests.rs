@@ -2004,6 +2004,83 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         assert_eq!(polls.load(Ordering::Relaxed), 0, "{path} polled body");
     }
 
+    // 4. Non-kind-first tagged enums containing an unknown field sharing the
+    //    parent key name (directly or nested) must still report the exact
+    //    offending descendant pointer, while streaming struct unknown fields
+    //    and scalar mismatches skip sibling AST materialization.
+    let same_name_expected = br#"{"expected":{"expected":1,"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#;
+    let mut req = fixture.request(
+        Method::PUT,
+        "/v1/accounts/same-name?visibility=shared",
+        Some(&fixture.api),
+        Body::from(same_name_expected.as_slice()),
+    );
+    req.headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let resp = send(prod.clone(), req).await;
+    let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+    assert_eq!(body.extensions["path"], "/expected/expected");
+
+    let nested_spec = br#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"body":{"spec":1,"kind":"literal_json","value":{}},"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
+    let mut req = fixture.request(
+        Method::POST,
+        "/v1/tools/same-name/plan",
+        Some(&fixture.api),
+        Body::from(nested_spec.as_slice()),
+    );
+    req.headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let resp = send(prod.clone(), req).await;
+    let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+    assert_eq!(
+        body.extensions["path"],
+        "/candidate/definition/spec/body/spec"
+    );
+
+    let env_same_name = br#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"command","program":"/bin/echo","cwd":"/tmp","io":"text","env":{"FOO":{"FOO":1,"kind":"literal","value":"x"}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
+    let mut req = fixture.request(
+        Method::POST,
+        "/v1/tools/env-same/plan",
+        Some(&fixture.api),
+        Body::from(env_same_name.as_slice()),
+    );
+    req.headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let resp = send(prod.clone(), req).await;
+    let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+    assert_eq!(
+        body.extensions["path"],
+        "/candidate/definition/spec/env/FOO/FOO"
+    );
+
+    // 5. Chunked growth helper stays strictly capped at `limit` and rejects
+    //    `limit + 1`.
+    let mut chunked_buf = zeroize::Zeroizing::new(Vec::new());
+    for _ in 0..32 {
+        assert!(
+            extract::append_zeroizing_capped(
+                &mut chunked_buf,
+                &[b'a'; 7_000],
+                API_LIMIT,
+                API_LIMIT,
+            )
+            .is_ok()
+        );
+    }
+    assert!(extract::append_zeroizing_capped(&mut chunked_buf, b"b", API_LIMIT, API_LIMIT).is_ok());
+    assert_eq!(chunked_buf.len(), 224_001);
+    assert!(
+        chunked_buf.capacity() <= API_LIMIT,
+        "chunked capacity {} exceeded API_LIMIT {}",
+        chunked_buf.capacity(),
+        API_LIMIT
+    );
+    let overflow = vec![b'c'; API_LIMIT - chunked_buf.len() + 1];
+    assert!(
+        extract::append_zeroizing_capped(&mut chunked_buf, &overflow, API_LIMIT, API_LIMIT)
+            .is_err()
+    );
+
     fixture.finish().await;
 }
 

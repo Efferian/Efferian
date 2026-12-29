@@ -26,6 +26,7 @@ use crate::{CliError, Result, support::read_regular_file};
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_DEPLOYMENT_OPERATIONS: usize = 1_024;
 
 pub(crate) struct Source {
     pub fingerprint: String,

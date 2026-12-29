@@ -22,6 +22,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -1150,93 +1151,124 @@ async fn active_node_can_reconnect_under_admission_reserve_while_idle_node_is_re
 #[tokio::test]
 async fn aborted_registration_records_disconnect_after_commit() -> TestResult {
     let fixture = Fixture::start().await?;
+    let storage = &fixture.hub.state.storage;
     let (node, token) = fixture.enrollment("abort-reg").await?;
     let (mut s1, e1) = fixture.ready_socket(node, &token).await?;
     assert_eq!(e1, 1);
 
-    async fn next_close_code(socket: &mut Socket) -> TestResult<u16> {
-        loop {
-            match tokio::time::timeout(Duration::from_secs(5), socket.next()).await? {
-                Some(Ok(Message::Text(_))) => continue,
-                Some(Ok(Message::Close(Some(frame)))) => return Ok(frame.code.into()),
-                other => return Err(format!("expected Close frame, got {other:?}").into()),
-            }
+    let read_disconnect_state = |expected_events: i64| {
+        let storage = storage.clone();
+        let live = fixture.live.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let offline = live.live_status(node) == NodeLiveStatus::Offline;
+                    let (connected_at, disconnected_at, disconnect_events): (
+                        Option<i64>,
+                        Option<i64>,
+                        i64,
+                    ) = storage
+                        .read_snapshot(move |conn| {
+                            let (conn_ts, disc_ts): (Option<i64>, Option<i64>) = conn.query_row(
+                                "SELECT last_connected_at_ms, last_disconnected_at_ms
+                                 FROM nodes WHERE node_id = ?1",
+                                [node.to_string()],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                            let ev: i64 = conn.query_row(
+                                "SELECT count(*) FROM events
+                                 WHERE aggregate_id = ?1 AND kind = 'node.disconnected'",
+                                [node.to_string()],
+                                |r| r.get(0),
+                            )?;
+                            Ok::<_, StorageError>((conn_ts, disc_ts, ev))
+                        })
+                        .await?;
+                    if offline
+                        && disconnect_events == expected_events
+                        && let (Some(c), Some(d)) = (connected_at, disconnected_at)
+                        && d >= c
+                    {
+                        break Ok::<i64, Box<dyn std::error::Error + Send + Sync>>(d);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?
         }
+    };
+
+    // Window A: abort after SQLite commits `NodeConnected` (epoch 2), BEFORE
+    // `s2`'s `tx.on_commit` runs. Exercises `tx.on_commit`'s aborted `else`
+    // spawn of `disconnect()`.
+    {
+        let (release, writer) = pause_writer(storage).await?;
+        let (ready, committed) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let mut hook = std::pin::pin!(storage.execute_work(0, move |tx| {
+            tx.on_commit(move || {
+                let _ = ready.send(());
+                let _ = wait.blocking_recv();
+            });
+            Ok::<_, WriteTxError<Infallible>>(())
+        }));
+        assert!(poll!(hook.as_mut()).is_pending());
+        let mut s2 = fixture.connect(&token).await?;
+        wait_for_queue(storage, 2).await?;
+        release.send(()).map_err(|_| "writer stopped")?;
+        writer.await?;
+        tokio::time::timeout(Duration::from_secs(3), committed).await??;
+
+        // `s2`'s SQLite commit has finished, but `s2`'s `on_commit` is blocked
+        // behind `hook`. Sending a premature frame now aborts inside `select!`
+        // (`registered_epoch == 0`), so no `HelloAck` is sent before `1002`.
+        s2.send(Message::Text("{\"v\":2}".into())).await?;
+        assert_eq!(close_code(&mut s2).await?, 1002);
+
+        resume.send(()).map_err(|_| "hook skipped")?;
+        hook.await?;
+        assert_eq!(close_code(&mut s1).await?, BRIDGE_CLOSE_SUPERSEDED);
+        assert_eq!(fixture.epoch(node).await?, 2);
+        read_disconnect_state(1).await?;
     }
 
-    // Connect a second socket that supersedes s1 and sends a premature frame
-    // before reading HelloAck: whether before_hello races with register() or
-    // lands right after commit, once the node is offline it must have recorded
-    // `last_disconnected_at_ms` and a `node.disconnected` event.
-    let mut s2 = fixture.connect(&token).await?;
-    assert_eq!(close_code(&mut s1).await?, BRIDGE_CLOSE_SUPERSEDED);
-    s2.send(Message::Text("{\"v\":2}".into())).await?;
-    assert_eq!(next_close_code(&mut s2).await?, 1002);
+    // Window B: abort AFTER `s4`'s `tx.on_commit` registers epoch 4 and closes
+    // `s3`, BEFORE `DbActor` sends `command.reply` to wake `register()`.
+    // Exercises `HandshakeGuard::abort()` returning `Some(epoch)` directly.
+    {
+        let (mut s3, e3) = fixture.ready_socket(node, &token).await?;
+        assert_eq!(e3, 3);
+        let (release, writer) = pause_writer(storage).await?;
+        let mut s4 = fixture.connect(&token).await?;
+        wait_for_queue(storage, 1).await?;
+        let (ready, committed) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let mut hook = std::pin::pin!(storage.execute_work(0, move |tx| {
+            tx.on_commit(move || {
+                let _ = ready.send(());
+                let _ = wait.blocking_recv();
+            });
+            Ok::<_, WriteTxError<Infallible>>(())
+        }));
+        assert!(poll!(hook.as_mut()).is_pending());
+        release.send(()).map_err(|_| "writer stopped")?;
+        writer.await?;
+        tokio::time::timeout(Duration::from_secs(3), committed).await??;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let offline = fixture.live.live_status(node) == NodeLiveStatus::Offline;
-            let (disconnected_at, disconnect_events): (Option<i64>, i64) = fixture
-                .hub
-                .state
-                .storage
-                .read_snapshot(move |conn| {
-                    let ts: Option<i64> = conn.query_row(
-                        "SELECT last_disconnected_at_ms FROM nodes WHERE node_id = ?1",
-                        [node.to_string()],
-                        |r| r.get(0),
-                    )?;
-                    let ev: i64 = conn.query_row(
-                        "SELECT count(*) FROM events WHERE aggregate_id = ?1 AND kind = 'node.disconnected'",
-                        [node.to_string()],
-                        |r| r.get(0),
-                    )?;
-                    Ok::<_, StorageError>((ts, ev))
-                })
-                .await?;
-            if offline && disconnected_at.is_some() && disconnect_events >= 1 {
-                break Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-
-    // Also verify the exact `HandshakeGuard::abort` path when abort wins before
-    // `register()` returns.
-    let (mut s3, e3) = fixture.ready_socket(node, &token).await?;
-    assert_eq!(e3, 3);
-    let mut s4 = fixture.connect(&token).await?;
-    s4.send(Message::Text("{\"v\":2}".into())).await?;
-    assert_eq!(next_close_code(&mut s4).await?, 1002);
-    // If s4 superseded s3 (epoch became 4), s4 must still record a matching
-    // `node.disconnected` event and update `last_disconnected_at_ms`.
-    if fixture.epoch(node).await? > e3 {
+        // `s4`'s `on_commit` has already superseded `s3` and stored
+        // `registered_epoch = 4`, while `register()` is still pending behind
+        // `hook`. Aborting `s4` now returns `Some(4)` from `HandshakeGuard::abort`,
+        // unregisters immediately, sends `1002` with no `HelloAck`, and runs
+        // `disconnect(4)` once the writer resumes.
         assert_eq!(close_code(&mut s3).await?, BRIDGE_CLOSE_SUPERSEDED);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let offline = fixture.live.live_status(node) == NodeLiveStatus::Offline;
-                let disconnect_events: i64 = fixture
-                    .hub
-                    .state
-                    .storage
-                    .read_snapshot(move |conn| {
-                        Ok::<_, StorageError>(conn.query_row(
-                            "SELECT count(*) FROM events WHERE aggregate_id = ?1 AND kind = 'node.disconnected'",
-                            [node.to_string()],
-                            |r| r.get(0),
-                        )?)
-                    })
-                    .await?;
-                if offline && disconnect_events >= 2 {
-                    break Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-    } else {
-        drop(s3);
+        s4.send(Message::Text("{\"v\":2}".into())).await?;
+        assert_eq!(close_code(&mut s4).await?, 1002);
+        assert_eq!(fixture.live.live_status(node), NodeLiveStatus::Offline);
+
+        resume.send(()).map_err(|_| "hook skipped")?;
+        hook.await?;
+        assert_eq!(fixture.epoch(node).await?, 4);
+        read_disconnect_state(2).await?;
     }
     Ok(())
 }

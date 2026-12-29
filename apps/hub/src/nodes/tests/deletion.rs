@@ -408,3 +408,80 @@ async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> Tes
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_selector()
+-> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let free = enroll(&hub, "free").await?;
+    let other = enroll(&hub, "other").await?;
+    let admin = hub.hub.admin_id;
+    let upstream_tool = ToolId::new().to_string();
+    let upstream_id = efferian_protocol::UpstreamId::new().to_string();
+    let upstream_def = json!({
+        "description": "External upstream tool",
+        "spec": {
+            "kind": "upstream_ref",
+            "upstream_tool_name": "ping"
+        }
+    });
+    hub.write(move |conn| {
+        conn.execute(
+            "INSERT INTO upstreams (upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+             VALUES (?1, 'ext', 'https://example.com/mcp', 'static', 1, 1)",
+            params![upstream_id],
+        )?;
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'ext-ping', 'upstream_ref', ?2, 1, 1, 1)",
+            params![upstream_tool, admin.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                         upstream_id, contract_digest, created_at_ms, stage_expires_at_ms, definition_json)
+             VALUES (?1, 1, 'digest', 'schema', ?2, 'contract', 1, 50000, ?3)",
+            params![upstream_tool, upstream_id, upstream_def.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(
+        hub.revoke(free, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(hub.delete(free).await?.0, StatusCode::NO_CONTENT);
+
+    // A corrupted stringified JSON `target_selector` (JSON string rather than
+    // object) must NOT be unquoted by SQLite and must fail closed with 409.
+    let bad_tool = ToolId::new().to_string();
+    let stringified = json!({
+        "description": "Corrupt",
+        "spec": {
+            "kind": "command",
+            "target_selector": json!({"kind": "fixed", "node_ids": [NodeId::new()]}).to_string()
+        }
+    });
+    hub.write(move |conn| {
+        conn.execute(
+            "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+             VALUES (?1, 'corrupt', 'command', ?2, 1, 1, 1)",
+            params![bad_tool, admin.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                         created_at_ms, stage_expires_at_ms, definition_json)
+             VALUES (?1, 1, 'digest', 'schema', 1, 50000, ?2)",
+            params![bad_tool, stringified.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.revoke(other, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_resource_in_use(hub.delete(other).await?);
+    hub.shutdown().await;
+    Ok(())
+}

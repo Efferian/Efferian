@@ -174,12 +174,40 @@ async fn account_selection_requires_shared_visibility_and_active_pins() -> TestR
     let before = counts(&hub).await?;
     let mut invalid = secret("unused", None);
     invalid["secret"]["entries"] = json!({});
-    assert_eq!(
-        hub.request_admin(Method::PUT, ACCOUNT, Some(invalid))
-            .await?
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    let (status, problem) = hub
+        .request_admin(Method::PUT, ACCOUNT, Some(invalid))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["extensions"]["path"], "/secret");
+    assert_eq!(problem["detail"], "invalid secret entries count");
+
+    for (payload, expected_detail, sentinel) in [
+        (
+            json!({
+                "expected": {"kind": "absent"},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "SECRET_BEARER\r\nbad"}}
+            }),
+            "invalid HTTP header value",
+            "SECRET_BEARER",
+        ),
+        (
+            json!({
+                "expected": {"kind": "absent"},
+                "secret": {"kind": "ssh_key", "private_key_pem": "NOT_A_PEM_SECRET_KEY"}
+            }),
+            "invalid SSH private key PEM envelope",
+            "NOT_A_PEM_SECRET_KEY",
+        ),
+    ] {
+        let (status, problem) = hub
+            .request_admin(Method::PUT, ACCOUNT, Some(payload))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["extensions"]["path"], "/secret");
+        assert_eq!(problem["detail"], expected_detail);
+        assert!(!problem.to_string().contains(sentinel), "{problem}");
+    }
+
     let duplicate = br#"{"expected":{"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"t":"secret-one","t":"secret-two"}}}"#;
     let (status, problem) = hub
         .request_bytes(Method::PUT, ACCOUNT, &hub.admin_token, duplicate.to_vec())

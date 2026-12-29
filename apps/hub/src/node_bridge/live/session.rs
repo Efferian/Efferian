@@ -124,6 +124,7 @@ async fn run_socket(
         Err(code) => {
             let disconnected_epoch = handshake.abort();
             drop(outbox);
+            drop(permit);
             close_socket(&mut socket, code).await;
             if let Some(epoch) = disconnected_epoch {
                 disconnect(&shared, node_id, epoch).await;
