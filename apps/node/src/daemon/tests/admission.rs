@@ -2527,7 +2527,7 @@ async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
     fs::create_dir_all(&cwd)?;
     let settings = temp.settings()?;
     // Shrink peer SO_RCVBUF so stopping reads deterministically stalls Link's
-    // writer in sink.send() past Link::close()'s 300ms timeout (outcome == None).
+    // writer in sink.send() past Link::close()'s 550ms close-drain timeout (outcome == None).
     let raw = tokio::net::TcpSocket::new_v4()?;
     raw.set_recv_buffer_size(4096)?;
     raw.bind("127.0.0.1:0".parse()?)?;
@@ -2614,7 +2614,7 @@ async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
         // Feed 11 more duplicate ExecuteReq(A) (total [25..=34] > 24 -> guaranteed
         // link.send() failure exiting session()) followed by ReceiptAck(B) in one
         // flush (12 frames << 24 inbound cap -> zero inbound overflow), so ACK(B)
-        // stays unread in link.inbound while Link::close() hits its 300ms timeout.
+        // stays unread in link.inbound while Link::close() hits its 550ms close-drain timeout.
         let started_close = Instant::now();
         let dup_frame = encode_bridge_frame(&BridgeEnvelope {
             epoch: 1,
@@ -2635,7 +2635,7 @@ async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
             .await?;
         socket.flush().await?;
 
-        // Accept Node's reconnect after the 300ms close timeout, keep the old
+        // Accept Node's reconnect after the 550ms close-drain timeout, keep the old
         // stalled socket alive until reconnect succeeds, then revoke.
         let mut second = enter(&peer, &identity).await?;
         assert!(

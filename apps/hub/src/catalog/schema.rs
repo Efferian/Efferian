@@ -22,7 +22,10 @@ use super::{conflict, invalid_input};
 use crate::http::{ApiError, ApiResult};
 
 const MAX_SCHEMAS: usize = 256;
-const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+// Sized so every valid allowed schema (up to `MAX_INPUT_SCHEMA_PATTERNS = 32`
+// at `cache_bytes(SCHEMA_REGEX_CACHE_THREADS)` ≈ 42.5 MiB worst-case) can occupy
+// a cache slot instead of recompiling on every `/test` request.
+const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 pub(crate) const SCHEMA_REGEX_VALIDATORS: usize = 4;
 /// Distinct threads that can retain per-thread `regex-automata` `Pool<Cache>`
@@ -737,12 +740,56 @@ fn run_compile_revision(
     Ok((compiled, raw))
 }
 
+struct ExactMultipleOf {
+    divisor: serde_json::Number,
+}
+
+impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
+    fn validate(&self, instance: &'i Value) -> Result<(), jsonschema::ValidationError<'i>> {
+        if self.is_valid(instance) {
+            Ok(())
+        } else {
+            Err(jsonschema::ValidationError::custom(
+                "value is not a multiple of divisor",
+            ))
+        }
+    }
+
+    fn is_valid(&self, instance: &'i Value) -> bool {
+        instance
+            .as_number()
+            .is_none_or(|number| efferian_protocol::is_exact_multiple_of(number, &self.divisor))
+    }
+}
+
+fn compile_exact_multiple_of<'a>(
+    _parent: &'a serde_json::Map<String, Value>,
+    schema: &'a Value,
+    _location: jsonschema::paths::Location,
+) -> Result<Box<dyn for<'i> jsonschema::Keyword<'i>>, jsonschema::ValidationError<'a>> {
+    let Some(divisor) = schema.as_number().cloned() else {
+        return Err(jsonschema::ValidationError::custom(
+            "multipleOf must be a number",
+        ));
+    };
+    let positive = divisor.as_u64().is_some_and(|v| v > 0)
+        || divisor.as_i64().is_some_and(|v| v > 0)
+        || divisor.as_f64().is_some_and(|v| v.is_finite() && v > 0.0);
+    if !positive {
+        return Err(jsonschema::ValidationError::custom(
+            "multipleOf must be greater than 0",
+        ));
+    }
+    Ok(Box::new(ExactMultipleOf { divisor }))
+}
+
 fn compile(schema: &Value) -> ApiResult<Validator> {
     let options = || {
         jsonschema::options()
             .with_draft(Draft::Draft202012)
             .offline()
             .should_validate_formats(false)
+            .with_keyword("multipleOf", compile_exact_multiple_of)
             .with_pattern_options(
                 PatternOptions::regex()
                     .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)

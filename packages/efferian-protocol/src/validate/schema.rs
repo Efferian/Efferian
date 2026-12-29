@@ -35,6 +35,7 @@ pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES: usize = 64 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES: usize = 24 * 1024;
 pub const INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES: usize = 24 * 1024;
+pub const INPUT_SCHEMA_PATTERN_ONEPASS_SIZE_LIMIT_BYTES: usize = 48 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_MAX_DFA_STATES: usize = 512;
 
@@ -59,13 +60,14 @@ impl InputSchemaSummary {
     /// long-lived OS threads (including the compiler thread if it evaluates
     /// patterns during build).
     pub const fn cache_bytes(&self, fixed_validator_threads: usize) -> usize {
-        // Fixed read-only per-pattern `Strategy` memory (`OnePass <= 52 KiB` +
-        // full fwd/rev `DFA <= 32 KiB` + fwd/rev/prefix NFAs `<= 48 KiB` +
-        // prefilter DFA / Teddy masks `<= 28 KiB` = `160 KiB`) plus per-thread
-        // `Pool<Cache>` lazy DFA caches: up to three 64 KiB lazy DFA caches
-        // (`hybrid.fwd`, `hybrid.rev`, `revhybrid` under `ReverseInner`) plus
-        // bounded NFA/meta cache overhead (~32 KiB) per thread.
-        let fixed_strategy = INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(10);
+        // Fixed read-only per-pattern `Strategy` memory (`OnePass <= 48 KiB` +
+        // full `Core.dfa` / `ReverseInner.dfa <= 40 KiB` + fwd/rev/prefix NFAs
+        // `<= 48 KiB` + dual `Core.pre` / `ReverseInner.preinner` prefilters
+        // `<= 56 KiB` = `192 KiB`) plus per-thread `Pool<Cache>` lazy DFA
+        // caches: up to three 64 KiB lazy DFA caches (`hybrid.fwd`,
+        // `hybrid.rev`, `revhybrid` under `ReverseInner`) plus bounded NFA/meta
+        // cache overhead (~32 KiB) per thread.
+        let fixed_strategy = INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(12);
         let per_thread_cache = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
             .saturating_mul(3)
             .saturating_add(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(2));
@@ -74,6 +76,137 @@ impl InputSchemaSummary {
         self.structural_bytes
             .saturating_add(self.pattern_count.saturating_mul(pattern_weight))
     }
+}
+
+/// Returns `true` when `value` is an exact mathematical multiple of positive
+/// `divisor` under JSON decimal semantics, without `f64` precision loss on
+/// integers above `2^53` or heap-allocated arbitrary-precision fractions.
+pub fn is_exact_multiple_of(value: &serde_json::Number, divisor: &serde_json::Number) -> bool {
+    let Some((div_mantissa, div_exp)) = canonical_decimal_abs(divisor) else {
+        return false;
+    };
+    if div_mantissa == 0 || is_negative_number(divisor) {
+        return false;
+    }
+    let Some((val_mantissa, val_exp)) = canonical_decimal_abs(value) else {
+        return false;
+    };
+    if val_mantissa == 0 {
+        return true;
+    }
+    // Both mantissas are stripped of trailing base-10 zeros (`10` does not
+    // divide `val_mantissa`), so `(val_mantissa / div_mantissa) * 10^diff`
+    // can never be an integer when `diff < 0`.
+    let Some(diff) = val_exp.checked_sub(div_exp) else {
+        return false;
+    };
+    if diff < 0 {
+        return false;
+    }
+    let d = u128::from(div_mantissa);
+    let rem = ((u128::from(val_mantissa) % d) * pow_mod_u128(10, diff as u32, d)) % d;
+    rem == 0
+}
+
+fn is_negative_number(number: &serde_json::Number) -> bool {
+    number.as_i64().is_some_and(|v| v < 0)
+        || (number.as_u64().is_none() && number.as_f64().is_some_and(|v| v < 0.0))
+}
+
+fn canonical_decimal_abs(number: &serde_json::Number) -> Option<(u64, i32)> {
+    if let Some(u) = number.as_u64() {
+        return Some(strip_trailing_zeros(u, 0));
+    }
+    if let Some(i) = number.as_i64() {
+        return Some(strip_trailing_zeros(i.unsigned_abs(), 0));
+    }
+    let f = number.as_f64()?;
+    if !f.is_finite() {
+        return None;
+    }
+    if f == 0.0 {
+        return Some((0, 0));
+    }
+    struct StackStr {
+        buf: [u8; 40],
+        len: usize,
+    }
+    impl std::fmt::Write for StackStr {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+            if end > self.buf.len() {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..end].copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut stack = StackStr {
+        buf: [0; 40],
+        len: 0,
+    };
+    std::fmt::Write::write_fmt(&mut stack, format_args!("{number}")).ok()?;
+    let text = std::str::from_utf8(&stack.buf[..stack.len]).ok()?;
+    parse_canonical_decimal_str(text)
+}
+
+fn strip_trailing_zeros(mut mantissa: u64, mut exp: i32) -> (u64, i32) {
+    if mantissa == 0 {
+        return (0, 0);
+    }
+    while mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        exp = exp.saturating_add(1);
+    }
+    (mantissa, exp)
+}
+
+fn parse_canonical_decimal_str(text: &str) -> Option<(u64, i32)> {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let (sig, exp_part) = match text.split_once(['e', 'E']) {
+        Some((sig, exp)) => (sig, Some(exp)),
+        None => (text, None),
+    };
+    let mut exp: i32 = match exp_part {
+        Some(raw) => raw.parse().ok()?,
+        None => 0,
+    };
+    let (int_part, frac_part) = match sig.split_once('.') {
+        Some((i, f)) => (i, f.trim_end_matches('0')),
+        None => (sig, ""),
+    };
+    let mut mantissa = 0u64;
+    for b in int_part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        mantissa = mantissa.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    for b in frac_part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        mantissa = mantissa.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        exp = exp.checked_sub(1)?;
+    }
+    Some(strip_trailing_zeros(mantissa, exp))
+}
+
+fn pow_mod_u128(mut base: u128, mut exp: u32, modulus: u128) -> u128 {
+    if modulus == 1 {
+        return 0;
+    }
+    let mut acc = 1u128;
+    base %= modulus;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * base) % modulus;
+        }
+        base = (base * base) % modulus;
+        exp >>= 1;
+    }
+    acc
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

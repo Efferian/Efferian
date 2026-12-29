@@ -220,10 +220,27 @@ fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
     }
 
     assert!(schemas.get("IoMode").is_none());
-    assert_eq!(
-        schemas["ToolDefinition"]["properties"]["description"]["pattern"],
-        "\\S"
-    );
+    let desc_schema = &schemas["ToolDefinition"]["properties"]["description"];
+    assert_eq!(desc_schema["pattern"], "[^\\s\\u0085]");
+    let desc_validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .offline()
+        .build(desc_schema)?;
+    for (sample, expected) in [
+        ("", false),
+        ("   \t\n", false),
+        ("\u{0085}", false),
+        ("\u{FEFF}", false),
+        ("\u{0085}\u{FEFF} ", false),
+        ("ok", true),
+        ("\u{FEFF}ok", true),
+    ] {
+        assert_eq!(
+            desc_validator.is_valid(&json!(sample)),
+            expected,
+            "ToolDefinition.description schema parity for {sample:?}"
+        );
+    }
     let spec_variants = schemas["ToolSpec"]["oneOf"]
         .as_array()
         .ok_or("ToolSpec.oneOf missing")?;

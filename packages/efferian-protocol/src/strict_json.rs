@@ -984,7 +984,8 @@ mod tests {
             r#"{"s":"\u000B"}"#,
             r#"{"s":"\u0041"}"#,
             r#"{"s":"raw	tab"}"#,
-            r#"{"a":0,"b":-1,"c":-9223372036854775808,"d":18446744073709551615,"e":1.0,"f":1.5,"g":1e21}"#,
+            r#"{"a":0,"b":-1,"c":-9223372036854775808,"d":18446744073709551615,"e":1.0,"f":1.5,"g":1e+21,"h":5e-324}"#,
+            r#"{"z":1e21}"#,
             r#"{"z":-0}"#,
             r#"{"z":0.0}"#,
             r#"{"z":-0.0}"#,
@@ -1011,6 +1012,19 @@ mod tests {
                 validate_canonical_json_object(case.as_bytes()),
                 legacy_check(case.as_bytes()),
                 "mismatch for {case:?}"
+            );
+        }
+        for valid in [
+            "{}",
+            r#"{"a":1,"b":"ok","c":true,"d":false,"e":null,"f":[]}"#,
+            r#"{"a":0,"b":-1,"c":-9223372036854775808,"d":18446744073709551615,"e":1.0,"f":1.5,"g":1e+21,"h":5e-324}"#,
+            &d64_empty,
+            &d64_scalar,
+        ] {
+            assert_eq!(
+                validate_canonical_json_object(valid.as_bytes()),
+                Ok(()),
+                "expected canonical acceptance for {valid:?}"
             );
         }
         assert_eq!(

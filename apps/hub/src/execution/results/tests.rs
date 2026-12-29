@@ -250,6 +250,90 @@ fn binary_result_requires_exact_discriminators_lengths_and_no_surplus_bytes() ->
         assert!(decode(&malformed, output, ExecutionState::Succeeded).is_err());
     }
     assert!(decode(&bytes, command(IoMode::Json, 12), ExecutionState::Succeeded).is_err());
+
+    // Exercise the same truncated, surplus, and corrupted buffers through the
+    // production detail serializer so discriminator/length regressions cannot
+    // hide behind the test-only `decode` helper.
+    use std::num::NonZeroU64;
+
+    use efferian_protocol::{ExecutionSummary, HubId, InvokeKind, ResultAccess, ToolId};
+
+    let detail = ExecutionDetail {
+        hub_id: HubId::new(),
+        history_id: HistoryId::new(),
+        origin_history_id: HistoryId::new(),
+        caller_principal_id: PrincipalId::new_user(),
+        request_id: RequestId::new(),
+        execution_id: ExecutionId::new(),
+        invoke_kind: InvokeKind::ToolTest,
+        tool_id: ToolId::new(),
+        tool_version: NonZeroU64::MIN,
+        definition_digest: "a".repeat(64),
+        public_name: "bin-neg".into(),
+        node_id: NodeId::new(),
+        account_id: None,
+        account_kind: None,
+        credential_version: None,
+        runtime_ms: 5_000,
+        max_output_bytes: 16,
+        output_budget: output.budget,
+        revision: 1,
+        state: ExecutionState::Succeeded,
+        error_code: None,
+        effect_may_have_occurred: Some(true),
+        cancel_requested_at_ms: None,
+        summary: ExecutionSummary {
+            exit_code: Some(0),
+            effect_may_have_occurred: Some(true),
+            ..ExecutionSummary::default()
+        },
+        access: ResultAccess::Available,
+        preview_truncated: false,
+        payload: None,
+    };
+    assert!(
+        serialize_detail_with_payload(&detail, &bytes, output, ExecutionState::Succeeded).is_ok()
+    );
+    for end in 0..bytes.len() {
+        assert!(
+            serialize_detail_with_payload(
+                &detail,
+                &bytes[..end],
+                output,
+                ExecutionState::Succeeded
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        serialize_detail_with_payload(&detail, &excess, output, ExecutionState::Succeeded).is_err()
+    );
+    for (offset, replacement) in [
+        (0, 1),
+        (1, 0),
+        (1, b'T'),
+        (2, 0),
+        (2, 2),
+        (3, 0xff),
+        (7, b'x'),
+        (11, 0xff),
+    ] {
+        let mut malformed = bytes.clone();
+        malformed[offset] = replacement;
+        assert!(
+            serialize_detail_with_payload(&detail, &malformed, output, ExecutionState::Succeeded)
+                .is_err()
+        );
+    }
+    assert!(
+        serialize_detail_with_payload(
+            &detail,
+            &bytes,
+            command(IoMode::Json, 12),
+            ExecutionState::Succeeded
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -702,6 +786,9 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         b"[1,]",
         b"[}",
         b"{]",
+        b"[1}",
+        b"{\"a\":1]",
+        b"{\"a\":[1,{\"b\":2]}",
         b"01",
         b"\"unterminated",
         b"\"\\uD800\"",

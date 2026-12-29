@@ -25,6 +25,10 @@ use super::{
 
 const GRACE: Duration = Duration::from_secs(5);
 const POST_REAP_FLUSH: Duration = Duration::from_millis(300);
+// Bounded wait for `SIGCHLD` after stdin delivery fails (`EPIPE`): lets a
+// fast-exiting child finish reaping in milliseconds instead of sleeping the
+// full 5s `GRACE` window, while still escalating live children to `SIGTERM`.
+const DELIVERY_EXIT_GRACE: Duration = Duration::from_millis(100);
 
 pub(super) struct PreparedProcess {
     command: Command,
@@ -316,7 +320,9 @@ pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Compl
             let signal = stopped(&mut stop, &mut control);
             let expired = deadline(start, runtime);
             let wait = handle.wait_and_cleanup();
-            tokio::pin!(signal, expired, wait, input);
+            let delivery_wait = tokio::time::sleep(Duration::MAX);
+            let mut delivery_failed = false;
+            tokio::pin!(signal, expired, wait, input, delivery_wait);
             loop {
                 tokio::select! {
                     biased;
@@ -365,11 +371,18 @@ pub(super) async fn run(mut prepared: PreparedProcess, ctx: RunContext) -> Compl
                         }
                         break LoopEnd::Exited(status);
                     }
-                    written = &mut input, if !delivered => {
+                    () = &mut delivery_wait, if delivery_failed => {
+                        break LoopEnd::Interrupted(Interrupted::Delivery);
+                    }
+                    written = &mut input, if !delivered && !delivery_failed => {
                         if written.is_err() {
-                            break LoopEnd::Interrupted(Interrupted::Delivery);
+                            delivery_failed = true;
+                            delivery_wait
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + DELIVERY_EXIT_GRACE);
+                        } else {
+                            delivered = true;
                         }
-                        delivered = true;
                     }
                     () = &mut drains, if !drained => drained = true,
                 }
@@ -905,6 +918,71 @@ mod tests {
         drop(one);
         let _two = Executor::new(settings(&b, &shared, &fixture.0), &b)?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broken_stdin_on_fast_exiting_child_reaps_without_waiting_full_grace() -> TestResult {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = Directory::new()?;
+        let state = PrivateFs::ensure_private_dir(&fixture.0.join("state"))?;
+        let shared = fixture.0.join("ephemeral");
+        let work = fixture.0.join("work");
+        fs::create_dir_all(&work)?;
+        let mut cfg = settings(&state, &shared, &work);
+        cfg.allowed_cwd_roots.push(work.clone());
+        let executor = Executor::new(cfg, &state)?;
+        let big_payload = format!("{{\"data\":\"{}\"}}", "x".repeat(200 * 1024));
+        let execution_id = ExecutionId::new();
+        let request_key = crate::executor::fixture_key(HistoryId::new());
+        let req = ExecuteReqPayload {
+            execution_id,
+            request_key,
+            action: ResolvedAction::Script {
+                interpreter: "/bin/sh".into(),
+                code: "echo early-stderr >&2; exit 0".into(),
+                io: ProcessInput::Json {
+                    stdin_json: SecretString::new(big_payload),
+                },
+                cwd: work.to_str().ok_or("invalid work dir")?.into(),
+                env: BTreeMap::new(),
+            },
+            env_secrets: BTreeMap::new(),
+            http_auth_headers: vec![],
+            ssh_key_pem: None,
+            runtime_ms: 4_000,
+            max_output_bytes: 4_096,
+        };
+        req.validate_resolved(60_000, &efferian_protocol::EgressPolicy::default())?;
+        let budget = req.action.output_budget(req.max_output_bytes);
+        let prepared = prepare(&executor, req).map_err(|code| format!("prepare failed: {code}"))?;
+        let (_stop_tx, stop) = watch::channel(Stop::Running);
+        let (_control_tx, control) = watch::channel(Stop::Running);
+        let (started, _rx) = tokio::sync::oneshot::channel();
+        let ctx = RunContext {
+            execution: ExecutionIdentity {
+                id: execution_id,
+                key: request_key,
+            },
+            runtime: Duration::from_secs(4),
+            budget,
+            stop,
+            control,
+            started,
+        };
+        let started_at = std::time::Instant::now();
+        let completed = run(prepared, ctx).await;
+        let elapsed = started_at.elapsed();
+        assert_eq!(completed.metadata.state, TerminalExecutionState::Failed);
+        assert_eq!(
+            completed.metadata.error_code.as_deref(),
+            Some(error_codes::INPUT_DELIVERY_FAILED)
+        );
+        assert_eq!(completed.metadata.exit_code, Some(0));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "broken stdin on fast-exiting child took {elapsed:?} (should not sleep 5s GRACE)"
+        );
         Ok(())
     }
 }

@@ -2,9 +2,9 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use efferian_protocol::{
-    ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_WAIT_MS, Outcome, ResultAccess,
-    StoredResult, TerminalExecutionState, ValidationError, encode_api_body, validate_slug,
-    validate_terminal_summary,
+    ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_OUTPUT_BYTES, MAX_RUNTIME_MS,
+    MAX_WAIT_MS, Outcome, ResultAccess, StoredResult, TerminalExecutionState, ValidationError,
+    encode_api_body, validate_slug, validate_terminal_summary,
 };
 use reqwest::{Method, RequestBuilder, StatusCode as Status, header::CONTENT_TYPE};
 use serde::Serialize;
@@ -103,10 +103,29 @@ impl HubClient {
             .tool_request(Method::PUT, &["tools", slug], body)
             .await?;
         let result: ToolPutResponse = self.json(request, UPSERT).await?;
-        if result.slug != slug
-            || result.pins != body.pins
-            || matches!(body.expected, ToolExpected::Existing {tool_id, ..} if tool_id != result.tool_id)
-        {
+        let transition_ok = match body.expected {
+            ToolExpected::Absent {} => {
+                matches!(result.outcome, Outcome::Created | Outcome::Unchanged)
+                    && result.tool_version == NonZeroU64::MIN
+            }
+            ToolExpected::Existing {
+                tool_id,
+                last_version,
+            } => {
+                result.tool_id == tool_id
+                    && match result.outcome {
+                        Outcome::Unchanged => {
+                            result.tool_version == last_version
+                                || last_version.checked_add(1) == Some(result.tool_version)
+                        }
+                        Outcome::Updated => {
+                            last_version.checked_add(1) == Some(result.tool_version)
+                        }
+                        Outcome::Created => false,
+                    }
+            }
+        };
+        if result.slug != slug || result.pins != body.pins || !transition_ok {
             return Err(ClientError::ResponseMismatch);
         }
         Ok(result)
@@ -180,8 +199,20 @@ impl HubClient {
         sensitive: bool,
     ) -> Result<(), ClientError> {
         self.check_identity(detail.hub_id, detail.history_id)?;
+        let account_metadata_consistent = (detail.account_id.is_some()
+            == detail.account_kind.is_some())
+            && (detail.account_id.is_some() == detail.credential_version.is_some());
+        let budget_valid = (1..=MAX_RUNTIME_MS).contains(&detail.runtime_ms)
+            && detail.max_output_bytes <= MAX_OUTPUT_BYTES
+            && detail
+                .output_budget
+                .stdout_bytes
+                .checked_add(detail.output_budget.stderr_bytes)
+                == Some(detail.max_output_bytes);
         if detail.invoke_kind != InvokeKind::ToolTest
             || detail.preview_truncated
+            || !account_metadata_consistent
+            || !budget_valid
             || detail.payload.is_some() != (detail.access == ResultAccess::Available)
             || (!sensitive && detail.payload.is_some())
             || (sensitive && detail.access == ResultAccess::Withheld)
@@ -209,6 +240,15 @@ impl HubClient {
             if validate_terminal_summary(terminal_state, &detail.summary, has_result).is_err() {
                 return Err(ClientError::ResponseMismatch);
             }
+            // A succeeded tool test must carry an explicit process exit code 0
+            // or HTTP 2xx confirmation (`validate_terminal_summary` already
+            // forbids setting both or non-zero/non-2xx values on Succeeded).
+            if terminal_state == TerminalExecutionState::Succeeded
+                && detail.summary.exit_code.is_none()
+                && detail.summary.http_status.is_none()
+            {
+                return Err(ClientError::ResponseMismatch);
+            }
         } else if detail.access != ResultAccess::None
             || detail.summary != ExecutionSummary::default()
         {
@@ -220,11 +260,17 @@ impl HubClient {
             {
                 return Err(ClientError::ResponseMismatch);
             }
-            Some(StoredResult::TextStreams { .. }) if detail.summary.http_status.is_some() => {
+            Some(StoredResult::TextStreams { .. })
+                if detail.summary.http_status.is_some()
+                    || (detail.state == ExecutionState::Succeeded
+                        && detail.summary.exit_code != Some(0)) =>
+            {
                 return Err(ClientError::ResponseMismatch);
             }
             Some(StoredResult::JsonValueAndStderr { value, .. })
                 if detail.summary.http_status.is_some()
+                    || (detail.state == ExecutionState::Succeeded
+                        && detail.summary.exit_code != Some(0))
                     || value.is_some() != (detail.state == ExecutionState::Succeeded)
                     || (value.is_some() && detail.summary.stdout_truncated) =>
             {

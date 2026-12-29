@@ -3,9 +3,11 @@
 //! Shared by both `efferian-hub` and `efferian-cli` so offline `check` and
 //! live Hub `/plan` / `PUT` apply the exact same regex safety boundary.
 
+use std::collections::HashSet;
+
 use regex_automata::{
     MatchKind,
-    dfa::{StartKind, dense},
+    dfa::{StartKind, dense, onepass},
     nfa::thompson::{self, WhichCaptures},
     util::{look::Look, primitives::StateID},
 };
@@ -14,12 +16,15 @@ use regex_syntax::hir::{self, Hir, HirKind, literal};
 use crate::{
     INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
     INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES,
-    INPUT_SCHEMA_PATTERN_MAX_DFA_STATES, INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES,
-    INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES, ValidationError,
+    INPUT_SCHEMA_PATTERN_MAX_DFA_STATES, INPUT_SCHEMA_PATTERN_ONEPASS_SIZE_LIMIT_BYTES,
+    INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+    ValidationError,
 };
 
 const HIR_NEST_LIMIT: u32 = 250;
 const MAX_AMBIGUOUS_INNER_PREFIX_CHECKS: usize = 4;
+const REGEX_DEFAULT_ONEPASS_SIZE_LIMIT_BYTES: usize = 1024 * 1024;
+const ONEPASS_MAX_EXPLICIT_SLOTS: usize = 32;
 
 /// Reject any regex pattern that cannot be proven to stay inside `regex`'s
 /// 64 KiB lazy DFA cache without clearing or falling back to `PikeVM` across
@@ -60,6 +65,10 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
     if has_internal_look_around(&fwd_nfa) {
         return Err(());
     }
+    // `regex::Regex` (`Core::new`) attempts `OnePass` for both anchored and
+    // unanchored patterns with `1..=32` explicit capture slots using `regex`'s
+    // 1 MiB default limit. Bound it explicitly before the start-anchored exit.
+    check_onepass(&fwd_nfa)?;
     // Start-anchored patterns never select `ReverseAnchored`, `ReverseSuffix`,
     // or `ReverseInner` in `regex-automata::meta`; `is_match` runs forward
     // anchored search only.
@@ -145,32 +154,108 @@ fn check_prefilter_literals(prefixes: &literal::Seq) -> Result<(), ()> {
     // each present byte `b` inserts class boundaries at `b - 1` (if `b > 0`)
     // and `b`, without merging separated absent-byte intervals.
     let mut boundaries = [false; 256];
-    let mut total_bytes = 0usize;
+    let mut sorted: Vec<&[u8]> = Vec::with_capacity(lits.len());
     for lit in lits {
-        total_bytes = total_bytes.saturating_add(lit.len());
-        for &b in lit.as_bytes() {
+        let bytes = lit.as_bytes();
+        sorted.push(bytes);
+        for &b in bytes {
             if b > 0 {
                 boundaries[usize::from(b - 1)] = true;
             }
             boundaries[usize::from(b)] = true;
         }
     }
+    sorted.sort_unstable();
+    // Exact non-root trie node count equals the number of distinct non-empty
+    // prefixes across all literals (`sum(len(s_i) - lcp(s_{i-1}, s_i))`),
+    // avoiding false rejections on prefix-sharing sets like `[0-9]{2}` / `\d\d`.
+    let mut unique_prefixes = 0usize;
+    for (idx, bytes) in sorted.iter().enumerate() {
+        let lcp = if idx == 0 {
+            0
+        } else {
+            sorted[idx - 1]
+                .iter()
+                .zip(bytes.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        unique_prefixes = unique_prefixes.saturating_add(bytes.len() - lcp);
+    }
     let alphabet_len = 1 + boundaries[..255].iter().filter(|&&split| split).count();
     let stride = alphabet_len.next_power_of_two().min(256);
-    // `nnfa.states().len() <= total_bytes + 4`; `StartKind::Both` duplicates
-    // the trie (`2 * nnfa.states().len() - 4 <= 2 * (total_bytes + 4)`). Charge
-    // `StartKind::Both` uniformly so non-SIMD hosts falling back from `Teddy`
-    // to `AhoCorasick` stay bounded identically.
-    let max_dfa_states = total_bytes.saturating_add(4).saturating_mul(2);
+    // `nnfa.states().len() <= unique_prefixes + 4`; `StartKind::Both`
+    // duplicates the trie (`2 * nnfa.states().len() - 4 <= 2 * (unique_prefixes + 4)`).
+    // Charge `StartKind::Both` uniformly so non-SIMD hosts falling back from
+    // `Teddy` to `AhoCorasick` stay bounded identically.
+    let max_dfa_states = unique_prefixes.saturating_add(4).saturating_mul(2);
     let trans_bytes = max_dfa_states
         .saturating_mul(stride)
         .saturating_mul(size_of::<u32>());
-    let match_bytes = lits.len().saturating_mul(size_of::<u32>() * 2);
+    // Under `StartKind::Both`, `aho_corasick::dfa::DFA::memory_usage()` charges
+    // `2 * size_of::<Vec<PatternID>>()` per match state plus match-ID buffers
+    // and `pattern_lens` (~64 bytes per literal on 64-bit targets).
+    let match_bytes = lits
+        .len()
+        .saturating_mul(size_of::<Vec<u32>>() * 2 + size_of::<u32>() * 4);
     if trans_bytes.saturating_add(match_bytes) > INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES
     {
         return Err(());
     }
     Ok(())
+}
+
+fn check_onepass(fwd_nfa: &thompson::NFA) -> Result<(), ()> {
+    let explicit_slots = fwd_nfa.group_info().explicit_slot_len();
+    if explicit_slots == 0 || explicit_slots > ONEPASS_MAX_EXPLICIT_SLOTS {
+        return Ok(());
+    }
+    let mut distinct_nexts = HashSet::new();
+    for state in fwd_nfa.states() {
+        match state {
+            thompson::State::ByteRange { trans } => {
+                distinct_nexts.insert(trans.next);
+            }
+            thompson::State::Sparse(sparse) => {
+                for trans in sparse.transitions.iter() {
+                    distinct_nexts.insert(trans.next);
+                }
+            }
+            thompson::State::Dense(dense) => {
+                for &next in dense.transitions.iter() {
+                    if next != StateID::ZERO {
+                        distinct_nexts.insert(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let stride = fwd_nfa.byte_classes().alphabet_len().next_power_of_two();
+    let upper_bound = distinct_nexts
+        .len()
+        .saturating_add(4)
+        .saturating_mul(stride)
+        .saturating_mul(size_of::<u64>())
+        .saturating_add(1024);
+    if upper_bound <= INPUT_SCHEMA_PATTERN_ONEPASS_SIZE_LIMIT_BYTES {
+        return Ok(());
+    }
+    // Only build the exact `OnePass` DFA when the static NFA upper bound
+    // exceeds 48 KiB: if `OnePass` declines (non-one-pass or > 1 MiB), `regex`
+    // also skips it (0 bytes); if it builds over 48 KiB, reject.
+    match onepass::Builder::new()
+        .configure(
+            onepass::Config::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .starts_for_each_pattern(true)
+                .size_limit(Some(REGEX_DEFAULT_ONEPASS_SIZE_LIMIT_BYTES)),
+        )
+        .build_from_nfa(fwd_nfa.clone())
+    {
+        Ok(dfa) if dfa.memory_usage() > INPUT_SCHEMA_PATTERN_ONEPASS_SIZE_LIMIT_BYTES => Err(()),
+        Ok(_) | Err(_) => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,11 +566,26 @@ mod tests {
         );
         assert!(verify_deterministic_pattern(&reverse_inner_suffix).is_err());
         for good_alt in [
+            "[0-9]{2}",
+            "\\d\\d",
             "(?:GET|POST|PUT|DELETE|PATCH)",
             "(?:http|https|ssh|ftp|ws|wss)",
             "^(?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)$",
         ] {
             assert!(verify_deterministic_pattern(good_alt).is_ok(), "{good_alt}");
         }
+
+        // Capturing one-pass amplification (~340 KiB `OnePass` DFA on a small
+        // `dense::DFA`) must be rejected above 48 KiB, while compact capturing
+        // patterns stay accepted.
+        let high_stride_tail: String = (0u8..23)
+            .map(|i| char::from(b'!' + i * 4))
+            .chain((0u32..27).map(|i| char::from_u32(0x00C0 + i * 2).unwrap_or('a')))
+            .collect();
+        let onepass_bomb = format!(
+            "^aa(?:(a)|(c)|(e)|(g)|(i)|(k)|(m)|(o)|(q)|(s)|(u)|(w)|(y)|(0)|(2)){{10}}[{high_stride_tail}]"
+        );
+        assert!(verify_deterministic_pattern(&onepass_bomb).is_err());
+        assert!(verify_deterministic_pattern("^([a-z0-9]+)-([0-9]{2})$").is_ok());
     }
 }

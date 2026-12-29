@@ -37,7 +37,7 @@ impl ToolDefinition {
         if self
             .description
             .as_ref()
-            .is_none_or(|s| s.trim().is_empty())
+            .is_none_or(|s| !s.chars().any(|ch| !ch.is_whitespace() && ch != '\u{FEFF}'))
         {
             return Err(ToolValidationError::new(
                 "/description",

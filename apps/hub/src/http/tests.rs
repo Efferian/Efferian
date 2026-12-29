@@ -2195,4 +2195,175 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     fixture.finish().await;
 }
 
+#[test]
+fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
+    let doc = openapi_doc();
+    let public_or_other = [
+        "/v1/health",
+        "/v1/info",
+        "/v1/openapi.json",
+        "/v1/enrollment/exchange",
+        "/v1/bridge/connect",
+    ];
+    for (path, item) in &doc.paths.paths {
+        if public_or_other.contains(&path.as_str()) {
+            continue;
+        }
+        let methods = [
+            (Method::GET, item.get.is_some()),
+            (Method::POST, item.post.is_some()),
+            (Method::PUT, item.put.is_some()),
+            (Method::DELETE, item.delete.is_some()),
+            (Method::PATCH, item.patch.is_some()),
+        ];
+        for (method, present) in methods {
+            if present {
+                assert!(
+                    admission::explicit_route_auth(&method, path).is_some(),
+                    "missing pre-slot RouteAuth policy for {method} {path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_segment() {
+    let fixture = Fixture::new();
+    let now = fixture.state.clock.wall_now_ms();
+    let member_id = PrincipalId::new_for_kind(PrincipalKind::Member);
+    let member_tok_id = TokenId::new_for_kind(PrincipalKind::Member);
+    let member_issued = fixture.state.vault.issue_token(member_tok_id).unwrap();
+    let narrowed_tok_id = TokenId::new_for_kind(PrincipalKind::Admin);
+    let narrowed_issued = fixture.state.vault.issue_token(narrowed_tok_id).unwrap();
+    let admin_id = fixture.admin_id;
+    fixture
+        .state
+        .storage
+        .execute_work(0, move |tx| -> Result<(), crate::storage::WriteTxError<ApiError>> {
+            tx.conn().execute(
+                "INSERT INTO principals(principal_id, name, kind, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'member-pre-slot', 'member', ?2, ?2)",
+                params![member_id.to_string(), now],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'member', ?4, ?5)",
+                params![
+                    member_tok_id.to_string(),
+                    member_id.to_string(),
+                    admin_id.to_string(),
+                    member_issued.verifier.as_str(),
+                    now
+                ],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, max_capability, created_at_ms)
+                 VALUES (?1, ?2, ?2, 'narrowed', ?3, 'invoke', ?4)",
+                params![
+                    narrowed_tok_id.to_string(),
+                    admin_id.to_string(),
+                    narrowed_issued.verifier.as_str(),
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let bearer = |secret: efferian_protocol::SecretString| {
+        HeaderValue::from_str(&format!("Bearer {}", secret.expose_secret())).unwrap()
+    };
+    let member_hdr = bearer(member_issued.secret);
+    let narrowed_hdr = bearer(narrowed_issued.secret);
+
+    let gate = Arc::new(Gate::default());
+    let routes = production_routes().merge(RouteGroups {
+        application: OpenApiRouter::new().route(
+            "/test/hold-slot",
+            get(hold).layer(Extension(Arc::clone(&gate))),
+        ),
+        ..RouteGroups::default()
+    });
+    let app = assemble(fixture.state.clone(), 8101, routes).unwrap();
+
+    // Non-existent multi-segment GET path under `/v1/executions/` must not
+    // require pins before routing returns 404.
+    let mut missing_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/executions/by-request/history/caller/request")
+        .header(HOST, "127.0.0.1:8101")
+        .header(CONTRACT, API_CONTRACT_VERSION.to_string())
+        .header(AUTHORIZATION, fixture.api.clone())
+        .body(Body::empty())
+        .unwrap();
+    missing_req.headers_mut().remove(HUB);
+    missing_req.headers_mut().remove(HISTORY);
+    let missing_resp = send(app.clone(), missing_req).await;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Saturate the single Application slot (and single Admin per-principal slot).
+    let hold_req = fixture.request(
+        Method::GET,
+        "/test/hold-slot",
+        Some(&fixture.api),
+        Body::empty(),
+    );
+    let holder = tokio::spawn(send(app.clone(), hold_req));
+    gate.entered.notified().await;
+
+    // Full Admin is legitimately shed with 503 overloaded while the slot is full.
+    let admin_req = fixture.request(
+        Method::GET,
+        "/v1/accounts/reader?visibility=shared",
+        Some(&fixture.api),
+        Body::empty(),
+    );
+    let admin_resp = send(app.clone(), admin_req).await;
+    let _ = problem(
+        admin_resp,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+
+    // Member and narrowed Admin must still get 403 before slot reservation.
+    let member_req = fixture.request(
+        Method::GET,
+        "/v1/accounts/reader?visibility=shared",
+        Some(&member_hdr),
+        Body::empty(),
+    );
+    let member_resp = send(app.clone(), member_req).await;
+    let _ = problem(
+        member_resp,
+        StatusCode::FORBIDDEN,
+        code::ADMIN_HUMAN_REQUIRED,
+    )
+    .await;
+
+    let narrowed_req = fixture.request(
+        Method::GET,
+        "/v1/accounts/reader?visibility=shared",
+        Some(&narrowed_hdr),
+        Body::empty(),
+    );
+    let narrowed_resp = send(app.clone(), narrowed_req).await;
+    let _ = problem(narrowed_resp, StatusCode::FORBIDDEN, code::TOKEN_NARROWED).await;
+
+    let member_node_req = fixture.request(
+        Method::DELETE,
+        &format!("/v1/nodes/{}", NodeId::new()),
+        Some(&member_hdr),
+        Body::empty(),
+    );
+    let member_node_resp = send(app.clone(), member_node_req).await;
+    let _ = problem(member_node_resp, StatusCode::FORBIDDEN, code::FORBIDDEN).await;
+
+    gate.release.notify_one();
+    assert_eq!(holder.await.unwrap().status(), StatusCode::NO_CONTENT);
+    fixture.finish().await;
+}
+
 mod contract;

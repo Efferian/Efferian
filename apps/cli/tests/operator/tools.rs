@@ -192,12 +192,17 @@ fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> 
     if let Some(account) = candidate.get("account") {
         pins["account"] = account.clone();
     }
+    let budget = if definition["spec"]["kind"] == "http" {
+        json!({"stdout_bytes":4096,"stderr_bytes":0})
+    } else {
+        json!({"stdout_bytes":3072,"stderr_bytes":1024})
+    };
     Ok(json!({
         "slug":slug(request)?, "expected":expected, "pins":pins,
         "change": if existing.is_some() {"unchanged"} else {"created"},
         "proposed_version":1, "definition_digest":canonical_json_sha256(&definition)?,
         "runtime_ms":1000, "max_output_bytes":4096,
-        "output_budget":{"stdout_bytes":3072,"stderr_bytes":1024},
+        "output_budget":budget,
     }))
 }
 
@@ -1489,5 +1494,108 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     )?;
     assert!(!output.status.success());
     assert!(stderr(&output).contains("duplicate account_id"));
+
+    // Succeeded `tool_test` responses missing exit/HTTP confirmation or carrying
+    // the wrong confirmation kind (`exit_code` on an HTTP tool with `access: none`)
+    // must be rejected by `efferian test`.
+    let http_files = Files::new(&["probe"])?;
+    let mut http_deploy = http_files.read("inputs/deploy.yaml")?;
+    http_deploy["bindings"]["api"] = json!("https://api.example.test");
+    http_files.write("inputs/deploy.yaml", &http_deploy)?;
+    let mut http_op = http_files.read("inputs/probe.yaml")?;
+    http_op
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("script");
+    http_op["http"] = json!({
+        "method": "GET",
+        "base_url": "api",
+        "path_segments": []
+    });
+    http_files.write("inputs/probe.yaml", &http_op)?;
+    let http_node = http_files.node;
+    let http_tool_id = ToolId::new();
+    let (plan_out, _) = http_files.run(
+        &[
+            "plan",
+            "-f",
+            &http_files.path("inputs/deploy.yaml"),
+            "--out",
+            &http_files.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| plan_reply(request, &[http_node], None),
+    )?;
+    require_success(&plan_out)?;
+    let (staged_out, _) = http_files.stage(move |request| match request.method.as_str() {
+        "POST" => plan_reply(request, &[http_node], None),
+        "PUT" => put_reply(request, http_tool_id, "created"),
+        _ => Err("unexpected method".into()),
+    })?;
+    require_success(&staged_out)?;
+    for (label, expected_err, summary_patch) in [
+        (
+            "http_none_with_exit_code",
+            "has no usable result",
+            json!({"exit_code": 0, "effect_may_have_occurred": true, "truncated": false, "stdout_truncated": false, "stderr_truncated": false}),
+        ),
+        (
+            "http_none_without_confirmation",
+            "the Hub response does not match the request",
+            json!({"effect_may_have_occurred": true, "truncated": false, "stdout_truncated": false, "stderr_truncated": false}),
+        ),
+    ] {
+        let patch = summary_patch.clone();
+        let (out, _) = http_files.run(
+            &[
+                "test",
+                "-f",
+                &http_files.path("staged/ready.json"),
+                "--tool",
+                "probe",
+                "--node",
+                &http_node.to_string(),
+                "-o",
+                "json",
+            ],
+            move |request| {
+                let body: Value = serde_json::from_slice(&request.body)?;
+                let detail = json!({
+                    "hub_id": body["hub_id"],
+                    "history_id": body["history_id"],
+                    "origin_history_id": body["history_id"],
+                    "caller_principal_id": body["caller_principal_id"],
+                    "request_id": body["request_id"],
+                    "execution_id": ExecutionId::new(),
+                    "invoke_kind": "tool_test",
+                    "tool_id": body["tool_id"],
+                    "tool_version": body["tool_version"],
+                    "definition_digest": body["definition_digest"],
+                    "public_name": "probe",
+                    "node_id": body["node_id"],
+                    "runtime_ms": 1000,
+                    "max_output_bytes": 4096,
+                    "output_budget": {"stdout_bytes": 4096, "stderr_bytes": 0},
+                    "revision": 1,
+                    "state": "succeeded",
+                    "effect_may_have_occurred": true,
+                    "summary": patch,
+                    "access": "none",
+                    "preview_truncated": false
+                });
+                Reply::json("200 OK", &detail)
+            },
+        )?;
+        assert!(
+            !out.status.success(),
+            "expected CLI test rejection for {label}"
+        );
+        assert!(
+            stderr(&out).contains(expected_err),
+            "expected {expected_err:?} for {label}, got: {}",
+            stderr(&out)
+        );
+    }
     Ok(())
 }

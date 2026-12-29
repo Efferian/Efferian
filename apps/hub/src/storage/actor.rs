@@ -439,6 +439,7 @@ impl DbActor {
             changed: false,
             catalog: self.catalog,
             catalog_pressure: false,
+            hard_pressure_projected: false,
         };
         let (outcome, mut wrote_wal, fatal_commit) =
             run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
@@ -484,9 +485,11 @@ impl DbActor {
             bytes,
             wrote_result_blob,
             appended,
-            probe.changed || probe.catalog_pressure,
+            probe.changed || probe.catalog_pressure || probe.hard_pressure_projected,
         )?;
-        if probe.catalog_pressure {
+        if probe.hard_pressure_projected {
+            self.maintenance.request_hard_reclamation();
+        } else if probe.catalog_pressure {
             self.maintenance.request_reclamation();
         }
         Ok(wrote_wal)
@@ -700,6 +703,7 @@ struct PressureProbe {
     changed: bool,
     catalog: CatalogUsage,
     catalog_pressure: bool,
+    hard_pressure_projected: bool,
 }
 
 pub(crate) struct WriteTx<'a> {
@@ -779,6 +783,10 @@ impl<'a> WriteTx<'a> {
 
     pub(super) fn note_catalog_pressure(&mut self) {
         self.probe.catalog_pressure = true;
+    }
+
+    pub(super) fn note_hard_pressure_projected(&mut self) {
+        self.probe.hard_pressure_projected = true;
     }
 
     pub(crate) fn note_result_blob_written(&mut self) {

@@ -209,18 +209,30 @@ fn select(
 }
 
 fn complete_result(spec: &ToolSpec, detail: &ExecutionDetail) -> bool {
-    match (detail.access, &detail.payload) {
-        (ResultAccess::None, None) => spec.io_mode() != Some(IoMode::Json),
-        (ResultAccess::Available, Some(StoredResult::Http { .. })) => spec.kind() == ToolKind::Http,
-        (ResultAccess::Available, Some(StoredResult::TextStreams { .. })) => {
-            spec.kind() == ToolKind::Ssh || spec.io_mode() == Some(IoMode::Text)
+    let summary_matches_spec = if spec.kind() == ToolKind::Http {
+        detail
+            .summary
+            .http_status
+            .is_some_and(|status| (200..=299).contains(&status))
+            && detail.summary.exit_code.is_none()
+    } else {
+        detail.summary.exit_code == Some(0) && detail.summary.http_status.is_none()
+    };
+    summary_matches_spec
+        && match (detail.access, &detail.payload) {
+            (ResultAccess::None, None) => spec.io_mode() != Some(IoMode::Json),
+            (ResultAccess::Available, Some(StoredResult::Http { .. })) => {
+                spec.kind() == ToolKind::Http
+            }
+            (ResultAccess::Available, Some(StoredResult::TextStreams { .. })) => {
+                spec.kind() == ToolKind::Ssh || spec.io_mode() == Some(IoMode::Text)
+            }
+            (
+                ResultAccess::Available,
+                Some(StoredResult::JsonValueAndStderr { value: Some(_), .. }),
+            ) => spec.io_mode() == Some(IoMode::Json) && !detail.summary.stdout_truncated,
+            _ => false,
         }
-        (
-            ResultAccess::Available,
-            Some(StoredResult::JsonValueAndStderr { value: Some(_), .. }),
-        ) => spec.io_mode() == Some(IoMode::Json) && !detail.summary.stdout_truncated,
-        _ => false,
-    }
 }
 
 #[derive(Subcommand)]

@@ -993,7 +993,8 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
     assert!(matches!(
         m2.soft,
         SoftState::Active {
-            defer_next_work: true
+            defer_next_work: true,
+            ..
         }
     ));
     m2.run_lane(&db2, GcLane::Soft)?;
@@ -1146,13 +1147,15 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
     m.used_percent = 84;
     m.soft = SoftState::Active {
         defer_next_work: false,
+        force_hard: false,
     };
     m.run_lane(&db, GcLane::Soft)?;
     assert!(m.used_percent >= 85, "{}", m.used_percent);
     assert_eq!(
         m.soft,
         SoftState::Active {
-            defer_next_work: true
+            defer_next_work: true,
+            force_hard: false,
         },
         "crossing >= 85% during graced soft pass must stay Active for immediate hard retry"
     );
@@ -1297,6 +1300,66 @@ fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft
         "periodic GC tick must leave SoftState woken or idle, got {:?}",
         m.soft
     );
+    Ok(())
+}
+
+#[test]
+fn projected_hard_pressure_wakes_grace_bypassing_gc_and_latches_without_spinning() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f.set_wall_ms(30_000);
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 200)?;
+    // Recent blob (`finished_at_ms = 0`, wall `30_000` < 60s grace) in the
+    // 75..85% soft band: normal soft GC respects grace and latches Exhausted.
+    let recent = seed_execution(
+        conn,
+        &f,
+        f.principal,
+        "succeeded",
+        500_000,
+        900_000,
+        140_000,
+    )?;
+    let has_blob = |conn: &Connection| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT sealed_result_blob IS NOT NULL FROM executions WHERE execution_id = ?1",
+            [recent.to_string()],
+            |row| row.get(0),
+        )
+    };
+    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    assert!(has_blob(conn)?);
+
+    // Projected hard rejection (`actual < 85%`, `projected >= 85%`) must wake
+    // Soft with grace bypassed (`force_hard: true`) and reclaim the fresh blob
+    // immediately without waiting 60s.
+    m.request_hard_reclamation();
+    assert_eq!(
+        m.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+    m.run_lane(&db, GcLane::Soft)?;
+    assert!(!has_blob(conn)?);
+
+    // With zero reclaimable blobs left, another projected-hard sweep must
+    // latch `Exhausted { at_hard: true }` so repeated 503 rejections do not
+    // re-wake Soft on every turn.
+    m.request_hard_reclamation();
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
+    m.request_hard_reclamation();
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
     Ok(())
 }
 

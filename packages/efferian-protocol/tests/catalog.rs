@@ -2306,13 +2306,13 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         not4_summary.cache_bytes(16),
         flat_summary.cache_bytes(16)
     );
-    let fixed_strategy = efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 10;
+    let fixed_strategy = efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 12;
     let per_thread_cache = efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 3
         + efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 2;
     assert_eq!(
         one_pat_summary.cache_bytes(5),
         one_pat_summary.structural_bytes + fixed_strategy + per_thread_cache * 5,
-        "cache_bytes must account for fixed Strategy (160 KiB) plus 5 per-thread caches"
+        "cache_bytes must account for fixed Strategy (192 KiB) plus 5 per-thread caches"
     );
     let expected_pat_delta = 3 * (fixed_strategy + per_thread_cache * 4);
     assert!(
@@ -3159,30 +3159,40 @@ fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budge
 
     // 1. Root `$id` + named anchor `$ref`/`$dynamicRef` with percent-encoded
     //    target path must charge per-site target URI bytes and reject amplification.
-    let space_key = " ".repeat(100_000);
-    let mut anchor_props = serde_json::Map::new();
-    for i in 0..100 {
-        anchor_props.insert(format!("p{i}"), json!({"$ref": "#a"}));
-    }
-    let anchor_bomb = json!({
-        "$id": "https://example.test/root",
-        "type": "object",
-        "$defs": { &space_key: {"$anchor": "a", "type": "string"} },
-        "properties": anchor_props
-    });
-    assert!(validate_input_schema_structure(&anchor_bomb).is_err());
-
-    let mut dyn_props = serde_json::Map::new();
-    for i in 0..100 {
-        dyn_props.insert(format!("p{i}"), json!({"$dynamicRef": "#da"}));
-    }
-    let dyn_anchor_bomb = json!({
-        "$id": "https://example.test/root",
-        "type": "object",
-        "$defs": { &space_key: {"$dynamicAnchor": "da", "type": "string"} },
-        "properties": dyn_props
-    });
-    assert!(validate_input_schema_structure(&dyn_anchor_bomb).is_err());
+    //    Use a 10k-space key (~30 KiB percent-encoded) so 15 sites pass while
+    //    16 sites cross the 1 MiB location budget solely via per-reference charging.
+    let space_key = " ".repeat(10_000);
+    let build_anchor_schema = |count: usize, dynamic: bool| {
+        let mut props = serde_json::Map::new();
+        for i in 0..count {
+            if dynamic {
+                props.insert(format!("p{i}"), json!({"$dynamicRef": "#da"}));
+            } else {
+                props.insert(format!("p{i}"), json!({"$ref": "#a"}));
+            }
+        }
+        let anchor_def = if dynamic {
+            json!({"$dynamicAnchor": "da", "type": "string"})
+        } else {
+            json!({"$anchor": "a", "type": "string"})
+        };
+        json!({
+            "$id": "https://example.test/root",
+            "type": "object",
+            "$defs": { &space_key: anchor_def },
+            "properties": props
+        })
+    };
+    assert!(validate_input_schema_structure(&build_anchor_schema(15, false)).is_ok());
+    assert_eq!(
+        validate_input_schema_structure(&build_anchor_schema(16, false)),
+        Err(ValidationError::InvalidField("input schema size"))
+    );
+    assert!(validate_input_schema_structure(&build_anchor_schema(15, true)).is_ok());
+    assert_eq!(
+        validate_input_schema_structure(&build_anchor_schema(16, true)),
+        Err(ValidationError::InvalidField("input schema size"))
+    );
 
     // 2. Deep/wide literal values (`default`/`const`/`examples`/`enum`) must
     //    charge `location_bytes` so `index_anchors` cannot blow up heap on a
@@ -3199,29 +3209,88 @@ fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budge
 
     // 3. `dependentRequired` per-entry `SchemaNode::from_array` location fan-out
     //    inside `unevaluatedProperties` / `unevaluatedItems` must be charged.
-    let mut dep_req = serde_json::Map::new();
-    for i in 0..128 {
-        dep_req.insert(format!("k{i}"), json!([]));
-    }
-    let wide_spaces = " ".repeat(29_000);
-    let dep_req_bomb = json!({
-        "$id": "https://example.test/root",
-        "type": "object",
-        "$defs": {
-            "leaf": {
-                "additionalProperties": {
-                    "dependentRequired": dep_req
+    //    Use a 200-space key so 0 entries pass while 128 entries exceed the
+    //    256 KiB unevaluated compile budget specifically via `dependentRequired`.
+    let wide_spaces = " ".repeat(200);
+    let build_dep_req_schema = |entries: usize| {
+        let mut dep_req = serde_json::Map::new();
+        for i in 0..entries {
+            dep_req.insert(format!("k{i}"), json!([]));
+        }
+        json!({
+            "$id": "https://example.test/root",
+            "type": "object",
+            "$defs": {
+                "leaf": {
+                    "additionalProperties": {
+                        "dependentRequired": dep_req
+                    }
+                }
+            },
+            "properties": {
+                &wide_spaces: {
+                    "$ref": "#/$defs/leaf",
+                    "unevaluatedProperties": false
                 }
             }
-        },
-        "properties": {
-            &wide_spaces: {
-                "$ref": "#/$defs/leaf",
-                "unevaluatedProperties": false
-            }
-        }
-    });
-    assert!(validate_input_schema_structure(&dep_req_bomb).is_err());
+        })
+    };
+    assert!(validate_input_schema_structure(&build_dep_req_schema(0)).is_ok());
+    assert_eq!(
+        validate_input_schema_structure(&build_dep_req_schema(128)),
+        Err(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_multiple_of_avoids_f64_rounding_loss() -> Result {
+    use efferian_protocol::is_exact_multiple_of;
+    use serde_json::Number;
+
+    let num = |raw: &str| -> std::result::Result<Number, Box<dyn std::error::Error>> {
+        let value: Value = serde_json::from_str(raw)?;
+        Ok(value.as_number().cloned().ok_or("expected number")?)
+    };
+
+    // Integers above 2^53 (9007199254740992) must be checked without f64 loss.
+    let big = num("9007199254740993")?;
+    let big_minus_one = num("9007199254740992")?;
+    let big_double = num("18014398509481986")?;
+    assert!(is_exact_multiple_of(&big, &big));
+    assert!(!is_exact_multiple_of(&big_minus_one, &big));
+    assert!(is_exact_multiple_of(&big_double, &big));
+    assert!(is_exact_multiple_of(&num("-9007199254740993")?, &big));
+
+    // Fractional divisors must evaluate against exact integer values too.
+    let zero_point_three = num("0.3")?;
+    assert!(is_exact_multiple_of(&big, &zero_point_three));
+    assert!(!is_exact_multiple_of(&big_minus_one, &zero_point_three));
+    assert!(is_exact_multiple_of(&num("0.9")?, &zero_point_three));
+    assert!(!is_exact_multiple_of(&num("0.1")?, &zero_point_three));
+
+    // Extreme exponents, i64::MIN, u64::MAX, zero, and non-positive divisors.
+    assert!(is_exact_multiple_of(&num("1e308")?, &num("1e-323")?));
+    assert!(is_exact_multiple_of(&num("3e307")?, &num("3")?));
+    assert!(!is_exact_multiple_of(&num("1e308")?, &num("3")?));
+    assert!(is_exact_multiple_of(
+        &num("-9223372036854775808")?,
+        &num("9223372036854775808")?
+    ));
+    assert!(is_exact_multiple_of(
+        &num("18446744073709551615")?,
+        &zero_point_three
+    ));
+    assert!(!is_exact_multiple_of(
+        &num("18446744073709551614")?,
+        &zero_point_three
+    ));
+    assert!(is_exact_multiple_of(&num("0")?, &big));
+    assert!(is_exact_multiple_of(&num("-0.0")?, &zero_point_three));
+    assert!(!is_exact_multiple_of(&num("1")?, &num("0")?));
+    assert!(!is_exact_multiple_of(&num("1")?, &num("-3")?));
     Ok(())
 }
 

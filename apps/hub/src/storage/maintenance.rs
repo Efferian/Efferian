@@ -238,7 +238,7 @@ impl WriteTx<'_> {
         if actual == StoragePressure::Hard || pages.projected_percent(cap, reconnect_reserve) >= 90
         {
             if actual != StoragePressure::Hard {
-                self.note_catalog_pressure();
+                self.note_hard_pressure_projected();
             }
             return Err(WriteTxError::StoragePressure);
         }
@@ -265,7 +265,7 @@ impl WriteTx<'_> {
             || pressure(pages.projected_percent(cap, projected)) == StoragePressure::Hard
         {
             if actual != StoragePressure::Hard {
-                self.note_catalog_pressure();
+                self.note_hard_pressure_projected();
             }
             return Err(WriteTxError::StoragePressure);
         }
@@ -276,8 +276,13 @@ impl WriteTx<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SoftState {
     Idle,
-    Active { defer_next_work: bool },
-    Exhausted { at_hard: bool },
+    Active {
+        defer_next_work: bool,
+        force_hard: bool,
+    },
+    Exhausted {
+        at_hard: bool,
+    },
 }
 
 pub(super) struct Maintenance {
@@ -308,6 +313,7 @@ impl Maintenance {
         let soft = if used_percent >= 75 {
             SoftState::Active {
                 defer_next_work: true,
+                force_hard: false,
             }
         } else {
             SoftState::Idle
@@ -358,6 +364,32 @@ impl Maintenance {
         self.enqueue_scheduled();
     }
 
+    /// A projected hard-pressure rejection (`actual < 85%`, `projected >= 85%`
+    /// via active-execution reserve) must wake result reclamation once with
+    /// recency grace bypassed so fresh blobs are evicted instead of wedging
+    /// execution admission for up to `soft_pressure_grace_ms`. If the pass
+    /// finds nothing to reclaim (`changed == 0`), it latches
+    /// `SoftState::Exhausted { at_hard: true }` so subsequent 503s do not spin.
+    pub(super) fn request_hard_reclamation(&mut self) {
+        self.enqueue_scheduled();
+        match self.soft {
+            SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
+                self.soft = SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: true,
+                };
+            }
+            SoftState::Active {
+                ref mut defer_next_work,
+                ref mut force_hard,
+            } => {
+                *defer_next_work = true;
+                *force_hard = true;
+            }
+            SoftState::Exhausted { at_hard: true } => {}
+        }
+    }
+
     /// Give retention and soft reclamation time to recover capacity between
     /// work batches. Priority and shutdown drain stay available.
     pub(super) fn defer_work(&self) -> bool {
@@ -367,7 +399,8 @@ impl Maintenance {
             && matches!(
                 self.soft,
                 SoftState::Active {
-                    defer_next_work: true
+                    defer_next_work: true,
+                    ..
                 }
             );
         defer_retention || defer_soft
@@ -414,8 +447,13 @@ impl Maintenance {
                 SoftState::Idle | SoftState::Exhausted { at_hard: false }
             )
         {
-            self.soft = SoftState::Active {
-                defer_next_work: true,
+            self.soft = if self.used_percent >= 75 {
+                SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: false,
+                }
+            } else {
+                SoftState::Idle
             };
         }
         Ok(())
@@ -423,8 +461,9 @@ impl Maintenance {
 
     fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<()> {
         self.used_percent = Pages::read(&db.conn)?.percent(db.config.max_page_count);
-        if self.used_percent < 65
-            || (self.used_percent < 75 && matches!(self.soft, SoftState::Exhausted { .. }))
+        if (self.used_percent < 65 && !matches!(self.soft, SoftState::Exhausted { at_hard: true }))
+            || (self.used_percent < 75
+                && matches!(self.soft, SoftState::Exhausted { at_hard: false }))
         {
             self.soft = SoftState::Idle;
         } else if self.used_percent >= 85 {
@@ -432,6 +471,7 @@ impl Maintenance {
                 SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
                     self.soft = SoftState::Active {
                         defer_next_work: true,
+                        force_hard: false,
                     };
                 }
                 SoftState::Active { .. } | SoftState::Exhausted { at_hard: true } => {}
@@ -439,6 +479,7 @@ impl Maintenance {
         } else if self.used_percent >= 75 && matches!(self.soft, SoftState::Idle) {
             self.soft = SoftState::Active {
                 defer_next_work: true,
+                force_hard: false,
             };
         }
         self.unsampled_commits = 0;
@@ -470,8 +511,13 @@ impl Maintenance {
             self.periodic_vacuum_pending = true;
             self.sample(db)?;
             if matches!(self.soft, SoftState::Exhausted { .. }) {
-                self.soft = SoftState::Active {
-                    defer_next_work: false,
+                self.soft = if self.used_percent >= 75 {
+                    SoftState::Active {
+                        defer_next_work: false,
+                        force_hard: false,
+                    }
+                } else {
+                    SoftState::Idle
                 };
             }
         }
@@ -543,7 +589,14 @@ impl Maintenance {
                 }
             }
             GcLane::Soft => {
-                let at_hard = self.used_percent >= 85;
+                let force_hard = matches!(
+                    self.soft,
+                    SoftState::Active {
+                        force_hard: true,
+                        ..
+                    }
+                );
+                let at_hard = self.used_percent >= 85 || force_hard;
                 let grace_ms = db.config.soft_pressure_grace_ms;
                 let finished_before = if at_hard || grace_ms == 0 {
                     i64::MAX
@@ -558,17 +611,18 @@ impl Maintenance {
                 }
                 self.sample(db)?;
                 if changed == 0 {
-                    // If usage has already returned to Normal (< 75%) and no
-                    // reclaimable results remain, clear the hysteresis latch so
-                    // future normal-pressure results are never evicted on commit.
-                    // If an unsampled write crossed >= 85% while this pass used
-                    // the soft recency grace, stay active so the next turn runs
-                    // with grace bypassed.
-                    self.soft = if self.used_percent < 75 {
+                    // If usage has already returned to Normal (< 75%) and this
+                    // was not a projected-hard sweep, clear the hysteresis latch
+                    // so future normal-pressure results are never evicted on
+                    // commit. If an unsampled write crossed >= 85% while this
+                    // pass used the soft recency grace, stay active so the next
+                    // turn runs with grace bypassed.
+                    self.soft = if self.used_percent < 75 && !force_hard {
                         SoftState::Idle
                     } else if !at_hard && self.used_percent >= 85 {
                         SoftState::Active {
                             defer_next_work: true,
+                            force_hard: false,
                         }
                     } else {
                         SoftState::Exhausted { at_hard }
@@ -576,6 +630,7 @@ impl Maintenance {
                 } else if matches!(self.soft, SoftState::Active { .. }) {
                     self.soft = SoftState::Active {
                         defer_next_work: false,
+                        force_hard: force_hard && self.used_percent >= 75,
                     };
                 }
             }

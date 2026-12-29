@@ -301,6 +301,53 @@ fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
     Ok(value)
 }
 
+struct ExactMultipleOf {
+    divisor: serde_json::Number,
+}
+
+impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
+    fn validate(
+        &self,
+        instance: &'i Value,
+    ) -> std::result::Result<(), jsonschema::ValidationError<'i>> {
+        if self.is_valid(instance) {
+            Ok(())
+        } else {
+            Err(jsonschema::ValidationError::custom(
+                "value is not a multiple of divisor",
+            ))
+        }
+    }
+
+    fn is_valid(&self, instance: &'i Value) -> bool {
+        instance
+            .as_number()
+            .is_none_or(|number| efferian_protocol::is_exact_multiple_of(number, &self.divisor))
+    }
+}
+
+fn compile_exact_multiple_of<'a>(
+    _parent: &'a serde_json::Map<String, Value>,
+    schema: &'a Value,
+    _location: jsonschema::paths::Location,
+) -> std::result::Result<Box<dyn for<'i> jsonschema::Keyword<'i>>, jsonschema::ValidationError<'a>>
+{
+    let Some(divisor) = schema.as_number().cloned() else {
+        return Err(jsonschema::ValidationError::custom(
+            "multipleOf must be a number",
+        ));
+    };
+    let positive = divisor.as_u64().is_some_and(|v| v > 0)
+        || divisor.as_i64().is_some_and(|v| v > 0)
+        || divisor.as_f64().is_some_and(|v| v.is_finite() && v > 0.0);
+    if !positive {
+        return Err(jsonschema::ValidationError::custom(
+            "multipleOf must be greater than 0",
+        ));
+    }
+    Ok(Box::new(ExactMultipleOf { divisor }))
+}
+
 fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
     let source_error = |issue: ToolValidationError| {
         invalid(&format!("/candidate/definition{}", issue.path), issue.error)
@@ -317,6 +364,7 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
             .with_draft(jsonschema::Draft::Draft202012)
             .offline()
             .should_validate_formats(false)
+            .with_keyword("multipleOf", compile_exact_multiple_of)
             .with_pattern_options(
                 jsonschema::PatternOptions::regex()
                     .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)

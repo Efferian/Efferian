@@ -199,6 +199,7 @@ fn run(command: Command) -> CommandResult {
                 },
             )?;
             config.validate_listen()?;
+            crate::diagnostics::install();
             tokio::runtime::Builder::new_multi_thread()
                 .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
                 .enable_all()

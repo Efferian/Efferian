@@ -64,6 +64,7 @@ impl AccountCommand {
                     expected,
                     secret: read_secret(&secret_from)?,
                 };
+                super::check_body(&slug, "account", &request)?;
                 runtime.client.verify_identity().await?;
                 let response = runtime
                     .client

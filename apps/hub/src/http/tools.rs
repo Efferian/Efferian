@@ -110,7 +110,7 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
             ObjectBuilder::new()
                 .schema_type(Type::String)
                 .min_length(Some(1))
-                .pattern(Some("\\S"))
+                .pattern(Some("[^\\s\\u0085]"))
                 .into(),
         );
         def.properties.insert(

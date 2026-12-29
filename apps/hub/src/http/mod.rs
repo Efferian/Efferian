@@ -210,7 +210,7 @@ pub(crate) fn point_missing(ctx: &AuthContext, mutating: bool) -> ApiError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperatorScope {
     /// Global admin, Member, or Orchestrator (principal and token-revoke mutations).
     SubjectOperator,

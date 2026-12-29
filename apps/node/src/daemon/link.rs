@@ -30,6 +30,9 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+// Covers both the writer's `CLOSE_TIMEOUT` frame-send window and the reader's
+// `CLOSE_TIMEOUT` fatal-close drain window plus scheduling headroom.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(550);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -282,7 +285,7 @@ impl Link {
     pub async fn finish_if_closed(&mut self) -> Option<Error> {
         self.outcome()?;
         if !self.task.is_finished() {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut self.task).await;
+            let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, &mut self.task).await;
         }
         self.outcome()?.error()
     }
@@ -293,12 +296,9 @@ impl Link {
             return;
         }
         self.close.send_replace(Some(CloseRequest::Initiate(code)));
-        if tokio::time::timeout(
-            CLOSE_TIMEOUT * 2 + Duration::from_millis(50),
-            &mut self.task,
-        )
-        .await
-        .is_err()
+        if tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, &mut self.task)
+            .await
+            .is_err()
         {
             self.inbound.close();
             self.task.abort();

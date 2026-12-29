@@ -350,12 +350,42 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     http_with_exit_code["payload"] = json!({"kind": "http", "body": "ok"});
 
     let mut text_with_http_status = detail.clone();
+    text_with_http_status["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
     text_with_http_status["summary"]["http_status"] = json!(200);
     text_with_http_status["payload"] =
         json!({"kind": "text_streams", "stdout": "ok", "stderr": ""});
 
     let mut json_with_http_status = detail.clone();
+    json_with_http_status["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
     json_with_http_status["summary"]["http_status"] = json!(200);
+
+    let mut succeeded_without_confirmation = detail.clone();
+    succeeded_without_confirmation["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
+
+    let mut succeeded_none_without_confirmation = succeeded_without_confirmation.clone();
+    succeeded_none_without_confirmation["access"] = json!("none");
+    succeeded_none_without_confirmation
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+
+    let mut partial_account = detail.clone();
+    partial_account["account_id"] = json!(efferian_protocol::AccountId::new());
+
+    let mut bad_runtime = detail.clone();
+    bad_runtime["runtime_ms"] = json!(0);
+
+    let mut bad_budget = detail.clone();
+    bad_budget["output_budget"]["stdout_bytes"] = json!(1);
 
     for (label, bad) in [
         ("sensitive_withheld", sensitive_withheld),
@@ -366,6 +396,17 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         ("http_with_exit_code", http_with_exit_code),
         ("text_with_http_status", text_with_http_status),
         ("json_with_http_status", json_with_http_status),
+        (
+            "succeeded_without_confirmation",
+            succeeded_without_confirmation,
+        ),
+        (
+            "succeeded_none_without_confirmation",
+            succeeded_none_without_confirmation,
+        ),
+        ("partial_account", partial_account),
+        ("bad_runtime", bad_runtime),
+        ("bad_budget", bad_budget),
     ] {
         let serve = respond(&listener, "200 OK", "GET /v1/executions/", bad);
         assert!(
