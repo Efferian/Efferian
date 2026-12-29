@@ -10,7 +10,7 @@ use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Credential, check_account, check_slug, conflict, decrypt_account, invalid_input, next_version,
+    Credential, check_account, conflict, decrypt_account, invalid_input, next_version,
     read_sealed_account, targets::Selection,
 };
 use crate::{
@@ -28,10 +28,6 @@ pub(crate) async fn plan_tool(
     request: ToolPlanRequest,
     body_bytes: usize,
 ) -> ApiResult<ToolPlan> {
-    if let Err(error) = check_slug(&slug) {
-        state.drop_cpu(request, body_bytes).await;
-        return Err(error);
-    }
     let (tool, _, current) =
         prepare_tool(state, credential, slug, request.candidate, body_bytes, true).await?;
     let decision = tool.decide(current, None)?;
@@ -56,10 +52,6 @@ pub(crate) async fn put_tool(
     request: ToolPutRequest,
     body_bytes: usize,
 ) -> ApiResult<ToolPutResponse> {
-    if let Err(error) = check_slug(&slug) {
-        state.drop_cpu(request, body_bytes).await;
-        return Err(error);
-    }
     let ToolPutRequest {
         candidate,
         expected,

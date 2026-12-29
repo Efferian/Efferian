@@ -100,6 +100,37 @@ where
     }
 }
 
+/// Pre-body path slug validator so malformed slugs fail before polling JSON or
+/// `EmptyBody` request bodies.
+pub(crate) struct ApiSlug(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ApiSlug {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let ApiPath(slug) = ApiPath::<String>::from_request_parts(parts, state).await?;
+        efferian_protocol::validate_slug(&slug).map_err(|error| {
+            ApiError::bad_input()
+                .with_extension("path", "/slug".into())
+                .with_validation_error(error)
+        })?;
+        Ok(Self(slug))
+    }
+}
+
+/// Pre-body resource name validator for named principal mutations.
+pub(crate) struct ApiResourceName(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ApiResourceName {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let ApiPath(name) = ApiPath::<String>::from_request_parts(parts, state).await?;
+        efferian_protocol::validate_resource_name(&name).map_err(|_| ApiError::bad_input())?;
+        Ok(Self(name))
+    }
+}
+
 pub struct ApiQuery<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for ApiQuery<T>
@@ -176,7 +207,7 @@ where
         }
     }
     let body_len = bytes.len();
-    let value = if body_len < crate::vault::CRYPTO_OFFLOAD_BYTES {
+    let value = if body_len < super::JSON_OFFLOAD_BYTES {
         decode_api_json(bytes)?
     } else {
         state.run_cpu(move || decode_api_json(bytes)).await??
@@ -442,11 +473,24 @@ fn refine_json_rejection<T: DeserializeOwned>(
 ) -> ApiError {
     let (primary_path, primary_truncated) = extract_json_path(primary);
     let syntax_or_eof = primary.inner().is_syntax() || primary.inner().is_eof();
+    let unknown_field_at_path = !syntax_or_eof
+        && primary.inner().is_data()
+        && matches!(
+            primary.path().iter().next_back(),
+            Some(serde_path_to_error::Segment::Map { key })
+                if primary
+                    .inner()
+                    .to_string()
+                    .starts_with(&format!("unknown field `{key}`"))
+        );
     // Strict JSON payload fields already validate duplicate keys and the exact
     // `MAX_JSON_DEPTH` limit during primary deserialization, unless buffering a
     // non-kind-first tagged enum skipped an earlier strict-JSON violation before
     // hitting a syntax error, serde_json's recursion limit (128), or premature EOF.
+    // Struct-level unknown fields already record their exact member path and
+    // need not build a full `StrictDoc` Value AST for their discarded value.
     if primary_path == "/secret"
+        || unknown_field_at_path
         || (!syntax_or_eof && (primary_truncated || is_strict_value_path(&primary_path)))
     {
         return ApiError::bad_input().with_extension("path", primary_path.into());

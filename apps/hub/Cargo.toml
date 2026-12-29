@@ -13,7 +13,7 @@ chacha20poly1305 = { workspace = true }
 clap = { workspace = true }
 efferian-authz = { workspace = true }
 efferian-platform = { workspace = true }
-efferian-protocol = { workspace = true, features = ["openapi"] }
+efferian-protocol = { workspace = true, features = ["openapi", "schema-regex"] }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
 hashlink = { workspace = true }
@@ -23,8 +23,6 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 jsonschema = { workspace = true }
-jsonschema-regex = { workspace = true }
-regex-automata = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 rusqlite = { workspace = true }

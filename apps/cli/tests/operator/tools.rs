@@ -1162,45 +1162,47 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     let caller_id = f.hub.principal_id;
     let base_detail = move |state: &str, h: HubId, hist: HistoryId, runtime_ms: u64| {
         json!({
-            "execution_id": ExecutionId::new(),
             "hub_id": h,
             "history_id": hist,
+            "origin_history_id": hist,
             "caller_principal_id": caller_id,
             "request_id": RequestId::new(),
+            "execution_id": ExecutionId::new(),
             "invoke_kind": "tool_test",
             "tool_id": tool_id,
             "tool_version": 1,
-            "public_name": "first",
             "definition_digest": digest,
-            "executor_kind": "node",
+            "public_name": "first",
             "node_id": node,
             "runtime_ms": runtime_ms,
             "max_output_bytes": 4096,
             "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
-            "state": state,
             "revision": 1,
-            "created_at_ms": 1,
-            "deadline_at_ms": 5001,
+            "state": state,
             "summary": {
                 "truncated": false,
                 "stdout_truncated": false,
                 "stderr_truncated": false
             },
-            "access": "none"
+            "access": "none",
+            "preview_truncated": false
         })
     };
-    for (status_line, body) in [
+    for (status_line, body, expected_reason) in [
         (
             "202 Accepted",
-            base_detail("running", HubId::new(), history_id, 5000),
+            base_detail("running", HubId::new(), history_id, 1000),
+            "the Hub ID does not match the pinned identity",
         ),
         (
             "200 OK",
-            base_detail("succeeded", hub_id, HistoryId::new(), 5000),
+            base_detail("succeeded", hub_id, HistoryId::new(), 1000),
+            "the Hub history does not match the pinned history",
         ),
         (
             "202 Accepted",
             base_detail("running", hub_id, history_id, 9999),
+            "returned inconsistent limits",
         ),
     ] {
         let (output, requests) = f.run(
@@ -1221,6 +1223,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             },
         )?;
         assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "expected empty stdout");
         let post_req = requests
             .iter()
             .find(|r| r.method == "POST")
@@ -1229,6 +1232,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
         let req_id = sent["request_id"].as_str().ok_or("missing request_id")?;
         let err = stderr(&output);
         assert!(err.contains(req_id), "{err}");
+        assert!(err.contains(expected_reason), "{err}");
         assert!(
             err.contains("The outcome may be unknown. Do not retry automatically."),
             "{err}"

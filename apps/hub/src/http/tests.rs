@@ -1740,8 +1740,8 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     let fixture = Fixture::new();
     let test_router = fixture.router(Arc::new(Gate::default()));
 
-    // 1. Saturating `AppState::cpu_offload` lets `< 16 KiB` `ApiJson` decode
-    //    inline while blocking `>= 16 KiB` decoding until a permit is freed.
+    // 1. Saturating `AppState::cpu_offload` lets `< 4 KiB` `ApiJson` decode
+    //    inline while blocking `>= 4 KiB` decoding until a permit is freed.
     let held = fixture
         .state
         .cpu_offload
@@ -1752,7 +1752,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         Method::POST,
         "/v1/test/json",
         Some(&fixture.api),
-        json_body(crate::vault::CRYPTO_OFFLOAD_BYTES - 1, false),
+        json_body(JSON_OFFLOAD_BYTES - 1, false),
     );
     small_req
         .headers_mut()
@@ -1768,7 +1768,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         Method::POST,
         "/v1/test/json",
         Some(&fixture.api),
-        json_body(crate::vault::CRYPTO_OFFLOAD_BYTES, false),
+        json_body(JSON_OFFLOAD_BYTES, false),
     );
     large_req
         .headers_mut()
@@ -1780,7 +1780,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
             tokio::time::timeout(Duration::from_millis(30), &mut fut)
                 .await
                 .is_err(),
-            "ApiJson >= 16 KiB must wait on AppState::cpu_offload"
+            "ApiJson >= 4 KiB must wait on AppState::cpu_offload"
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(2), fut)
@@ -1972,13 +1972,37 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     oversized_tokens_req
         .headers_mut()
         .insert(CONTENT_TYPE, value("application/json"));
-    let oversized_tokens_resp = send(prod, oversized_tokens_req).await;
+    let oversized_tokens_resp = send(prod.clone(), oversized_tokens_req).await;
     problem(
         oversized_tokens_resp,
         StatusCode::PAYLOAD_TOO_LARGE,
         code::BODY_TOO_LARGE,
     )
     .await;
+
+    // 3. Pre-body path/query validators (`ApiSlug`, `ApiResourceName`,
+    //    `ValidatedExecutionQuery`) reject malformed slugs, resource names,
+    //    and `wait_ms > MAX_WAIT_MS` with 0 body polls ahead of `ApiJson`/`EmptyBody`.
+    let bad_wait_path = format!(
+        "/v1/executions/{}?wait_ms=25001",
+        efferian_protocol::ExecutionId::new()
+    );
+    for (method, path) in [
+        (Method::GET, "/v1/accounts/BAD_SLUG?visibility=shared"),
+        (Method::PUT, "/v1/accounts/BAD_SLUG?visibility=shared"),
+        (Method::POST, "/v1/tools/BAD_SLUG/plan"),
+        (Method::PUT, "/v1/tools/BAD_SLUG"),
+        (Method::POST, "/v1/tools/BAD_SLUG/test"),
+        (Method::PUT, "/v1/principals/BAD..NAME!"),
+        (Method::GET, bad_wait_path.as_str()),
+    ] {
+        let (polls, body) = counted_body();
+        let mut req = fixture.request(method, path, Some(&fixture.api), body);
+        req.headers_mut().insert(CONTENT_TYPE, value("text/plain"));
+        let response = send(prod.clone(), req).await;
+        problem(response, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0, "{path} polled body");
+    }
 
     fixture.finish().await;
 }

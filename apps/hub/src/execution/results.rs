@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+#[cfg(test)]
+use efferian_protocol::parse_strict_json;
 use efferian_protocol::{
-    BodyTruncationReason, ExecuteResPayload, ExecutionState, HubMode, IoMode, MAX_OUTPUT_BYTES,
-    NodeId, OutputBudget, StoredResult, TerminalExecutionState, ToolKind, error_codes as code,
-    parse_strict_json, validate_strict_json,
+    BodyTruncationReason, ExecuteResPayload, ExecutionDetail, ExecutionState, HubMode, IoMode,
+    MAX_OUTPUT_BYTES, NodeId, OutputBudget, StoredResult, TerminalExecutionState, ToolKind,
+    error_codes as code, validate_strict_json,
 };
 use rusqlite::{Row, params};
 use tokio::sync::Semaphore;
@@ -385,6 +387,74 @@ fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zero
     bytes
 }
 
+/// Validate and serialize an `ExecutionDetail` (whose `payload` is `None`)
+/// together with its decrypted `StoredResult` directly into a `Zeroizing` JSON
+/// buffer. For `IoMode::Json` outputs, `stdout` is validated via streaming
+/// `validate_strict_json` and spliced directly so large JSON payloads never
+/// allocate a multi-megabyte `serde_json::Value` AST only to re-serialize it.
+pub(super) fn serialize_detail_with_payload(
+    detail: &ExecutionDetail,
+    bytes: &[u8],
+    output: OutputSpec,
+    state: ExecutionState,
+) -> Result<Zeroizing<Vec<u8>>, NodeReceiptError> {
+    let has_value = output.format == Format::Json && state == ExecutionState::Succeeded;
+    let mut input = bytes
+        .strip_prefix(&[RESULT_FORMAT, output.format as u8, u8::from(has_value)])
+        .ok_or(InvalidPayload)?;
+    let stdout = read_stream(&mut input)?;
+    let stderr = read_stream(&mut input)?;
+    if !input.is_empty() || !output.fits(stdout, stderr) {
+        return Err(InvalidPayload);
+    }
+
+    let mut buf = Zeroizing::new(Vec::with_capacity(512 + stdout.len() + stderr.len()));
+    serde_json::to_writer(&mut *buf, detail).map_err(|_| InvalidPayload)?;
+    if buf.pop() != Some(b'}') {
+        return Err(InvalidPayload);
+    }
+
+    if output.format == Format::Json && has_value {
+        validate_strict_json(stdout).map_err(|_| InvalidPayload)?;
+        let raw_json = std::str::from_utf8(stdout)
+            .map_err(|_| InvalidPayload)?
+            .trim_ascii();
+        if raw_json.is_empty() {
+            return Err(InvalidPayload);
+        }
+        buf.extend_from_slice(br#","payload":{"kind":"json_value_and_stderr","value":"#);
+        buf.extend_from_slice(raw_json.as_bytes());
+        buf.extend_from_slice(b",\"stderr\":");
+        let stderr_text = String::from_utf8_lossy(stderr);
+        serde_json::to_writer(&mut *buf, stderr_text.as_ref()).map_err(|_| InvalidPayload)?;
+        buf.extend_from_slice(b"}}");
+        return Ok(buf);
+    }
+
+    let text = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+    let payload = match output.format {
+        Format::Text => StoredResult::TextStreams {
+            stdout: text(stdout),
+            stderr: text(stderr),
+        },
+        Format::Http => StoredResult::Http { body: text(stdout) },
+        Format::Json => {
+            if !stdout.is_empty() {
+                return Err(InvalidPayload);
+            }
+            StoredResult::JsonValueAndStderr {
+                value: None,
+                stderr: text(stderr),
+            }
+        }
+    };
+    buf.extend_from_slice(br#","payload":"#);
+    serde_json::to_writer(&mut *buf, &payload).map_err(|_| InvalidPayload)?;
+    buf.push(b'}');
+    Ok(buf)
+}
+
+#[cfg(test)]
 pub(super) fn decode(
     bytes: &[u8],
     output: OutputSpec,

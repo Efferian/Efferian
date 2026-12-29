@@ -36,7 +36,8 @@ pub use extract::{
     EnrollmentCaller, NodeCaller,
 };
 pub(crate) use extract::{
-    Admin, NodeOperatorCaller, SizedApiJson, SubjectOperatorCaller, TokenMintCaller,
+    Admin, ApiResourceName, ApiSlug, NodeOperatorCaller, SizedApiJson, SubjectOperatorCaller,
+    TokenMintCaller,
 };
 pub(crate) use pagination::{
     Page, PagePosition, PageQuery, PageScope, checked_page_limit, cursor_schema,
@@ -47,6 +48,11 @@ pub(crate) use pagination::{
 /// total blocking tasks stay strictly below `HUB_MAX_BLOCKING_THREADS` (64),
 /// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
 pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
+
+/// Offload JSON parsing, sensitive detail serialization, and large JSON AST
+/// drops to `cpu_offload` once a payload reaches 4 KiB so dense sub-16 KiB
+/// bursts never stall Tokio workers on 2-vCPU hosts.
+pub(crate) const JSON_OFFLOAD_BYTES: usize = 4 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -107,7 +113,7 @@ impl AppState {
     /// reaches the offload threshold so Tokio workers do not stall freeing
     /// thousands of heap allocations.
     pub(crate) async fn drop_cpu<T: Send + 'static>(&self, value: T, size_hint: usize) {
-        if size_hint < crate::vault::CRYPTO_OFFLOAD_BYTES {
+        if size_hint < JSON_OFFLOAD_BYTES {
             drop(value);
         } else {
             let _ = self.run_cpu(move || drop(value)).await;

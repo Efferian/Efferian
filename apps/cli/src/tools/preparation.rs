@@ -70,6 +70,19 @@ fn is_revision_conflict(error: &CliError) -> bool {
     )
 }
 
+fn is_retryable_stage_error(error: &CliError) -> bool {
+    matches!(
+        error,
+        CliError::Client(client_error)
+            if client_error.is_transport()
+                || client_error.problem().is_some_and(|problem| problem.retryable)
+                || (client_error.problem().is_none()
+                    && client_error.status().is_some_and(|status| {
+                        status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+                    }))
+    )
+}
+
 fn format_cli_detail(error: &CliError) -> String {
     match error {
         CliError::Client(client_error) => crate::support::format_client_error(client_error),
@@ -272,12 +285,14 @@ impl StageArgs {
                     report_saved(&prepared.entries);
                     let detail = format_cli_detail(&error);
                     let guidance = if is_revision_conflict(&error) {
-                        "Run plan again and review the changes."
+                        " Run plan again and review the changes."
+                    } else if is_retryable_stage_error(&error) {
+                        " Retry with the original plan."
                     } else {
-                        "Retry with the original plan."
+                        ""
                     };
                     return Err(CliError::message(format!(
-                        "stage failed at position {} ({}). {guidance} {detail}",
+                        "stage failed at position {} ({}).{guidance} {detail}",
                         index + 1,
                         write.observed.slug
                     )));

@@ -137,6 +137,27 @@ struct HandshakeGuard {
     armed: bool,
 }
 
+impl HandshakeGuard {
+    /// Atomically abort an in-flight or just-committed registration under the
+    /// registry lock. Returns `Some(epoch)` when a committed live session was
+    /// removed and the caller must run `disconnect()`, ensuring every
+    /// committed `node.connected` pairs with `node.disconnected`.
+    fn abort(mut self) -> Option<u64> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let mut registry = self.shared.registry();
+        self.slot.aborted.store(true, Ordering::Relaxed);
+        let epoch = self.slot.registered_epoch.load(Ordering::Relaxed);
+        if epoch != 0 && registry.unregister(self.node_id, epoch) && !registry.shutting_down {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+}
+
 impl Drop for HandshakeGuard {
     fn drop(&mut self) {
         if self.armed {

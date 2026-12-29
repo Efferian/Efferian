@@ -8,7 +8,7 @@ use efferian_protocol::{
     InvokeKind, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, ManagedAccount, NodeId,
     PreparedArgumentsDigest, RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId,
     ToolDefinition, ToolId, ToolKind, ToolSpec, ToolTestRequest, ValidationError,
-    error_codes as code, is_sha256_hex, sha256_hex, validate_slug,
+    error_codes as code, is_sha256_hex, sha256_hex,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -80,12 +80,6 @@ pub(crate) async fn admit(
             ApiError::bad_input()
                 .with_extension("path", "/wait_ms".into())
                 .with_validation_error(ValidationError::InvalidField("wait_ms")),
-        )
-    } else if let Err(error) = validate_slug(&slug) {
-        Some(
-            ApiError::bad_input()
-                .with_extension("path", "/slug".into())
-                .with_validation_error(error),
         )
     } else if !is_sha256_hex(&request.definition_digest) {
         Some(

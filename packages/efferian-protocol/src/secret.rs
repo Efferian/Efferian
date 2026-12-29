@@ -337,6 +337,28 @@ impl<'de> Deserialize<'de> for AccountSecretPayload {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct UniqueEntries;
 
+        impl<'de> de::Visitor<'de> for UniqueEntries {
+            type Value = BTreeMap<String, SecretString>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object of secret entries")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if entries.len() >= MAX_SECRET_KV_ENTRIES {
+                        return Err(de::Error::custom("too many secret_kv entries"));
+                    }
+                    let value = map.next_value::<SecretString>()?;
+                    if entries.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(entries)
+            }
+        }
+
         impl<'de> de::DeserializeSeed<'de> for UniqueEntries {
             type Value = BTreeMap<String, SecretString>;
 
@@ -344,7 +366,7 @@ impl<'de> Deserialize<'de> for AccountSecretPayload {
                 self,
                 deserializer: D,
             ) -> Result<Self::Value, D::Error> {
-                crate::wire::deserialize_unique_map(deserializer)
+                deserializer.deserialize_map(self)
             }
         }
 

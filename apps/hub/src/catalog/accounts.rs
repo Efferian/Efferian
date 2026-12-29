@@ -6,7 +6,7 @@ use efferian_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Credential, check_slug, conflict, invalid_input, next_version};
+use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
     http::{ApiError, ApiResult, AppState, refresh_admin},
     storage::{CatalogWrite, WriteTxError, id, scalar, scalar_text},
@@ -18,7 +18,6 @@ pub(crate) async fn get_account(
     credential: &Credential,
     slug: String,
 ) -> ApiResult<SharedAccount> {
-    check_slug(&slug)?;
     let credential = credential.clone();
     let clock = state.clock.clone();
     state
@@ -191,10 +190,6 @@ pub(crate) async fn put_account(
     request: AccountPutRequest,
     body_bytes: usize,
 ) -> ApiResult<AccountPutResponse> {
-    if let Err(error) = check_slug(&slug) {
-        state.drop_cpu(request, body_bytes).await;
-        return Err(error);
-    }
     let AccountPutRequest { expected, secret } = request;
     let kind = secret.kind();
     let clock = state.clock.clone();
@@ -224,7 +219,9 @@ pub(crate) async fn put_account(
     let vault = state.vault.clone();
     let prepared = state
         .run_cpu(move || {
-            secret.validate().map_err(|_| invalid_input("/secret"))?;
+            secret
+                .validate()
+                .map_err(|error| invalid_input("/secret").with_validation_error(error))?;
             let snapshot = snapshot?;
             PreparedAccount::finish(&vault, slug, secret, snapshot)
         })

@@ -7,7 +7,7 @@ mod tools;
 
 use std::num::NonZeroU64;
 
-use efferian_protocol::{TokenId, error_codes, validate_slug};
+use efferian_protocol::{TokenId, error_codes};
 
 use crate::{
     http::{ApiError, ApiResult},
@@ -21,10 +21,6 @@ pub(crate) use schema::{RevisionCompileRequest, SchemaCache};
 pub(crate) use tools::{plan_tool, put_tool};
 
 type Credential = VerifiedCredential<TokenId>;
-
-fn check_slug(slug: &str) -> ApiResult<()> {
-    validate_slug(slug).map_err(|error| invalid_input("/slug").with_validation_error(error))
-}
 
 fn invalid_input(path: impl Into<String>) -> ApiError {
     ApiError::bad_input().with_extension("path", path.into().into())

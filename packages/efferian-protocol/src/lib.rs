@@ -47,6 +47,8 @@ pub mod event;
 pub mod mcp_headers;
 pub mod profile;
 pub mod result;
+#[cfg(feature = "schema-regex")]
+mod schema_regex;
 pub mod secret;
 pub mod ssh_key;
 pub mod ssrf;
@@ -64,6 +66,8 @@ pub use bridge::*;
 pub use event::*;
 pub use profile::*;
 pub use result::*;
+#[cfg(feature = "schema-regex")]
+pub use schema_regex::verify_deterministic_pattern;
 pub use secret::*;
 pub use ssh_key::*;
 pub use ssrf::*;

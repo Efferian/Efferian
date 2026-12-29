@@ -87,6 +87,9 @@ pub fn is_exact_json_number(token: &str) -> bool {
     let Ok(rendered) = std::str::from_utf8(rendered.as_bytes()) else {
         return false;
     };
+    if token == rendered {
+        return true;
+    }
     DecimalRepr::parse(token)
         .zip(DecimalRepr::parse(rendered))
         .is_some_and(|(a, b)| a == b)

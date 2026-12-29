@@ -1,18 +1,23 @@
 //! Administrative routes for one managed revision and one explicit test.
 
-use axum::{Json, extract::State, response::Response};
-use efferian_protocol::{
-    AccountPutRequest, AccountPutResponse, ExecutionDetail, ExecutionId, ProblemDetails,
-    SharedAccount, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolTestRequest,
+use axum::{
+    Json,
+    extract::{FromRequestParts, State},
+    response::Response,
 };
-use http::StatusCode;
+use efferian_protocol::{
+    AccountPutRequest, AccountPutResponse, ExecutionDetail, ExecutionId, MAX_WAIT_MS,
+    ProblemDetails, RequestId, SharedAccount, ToolPlan, ToolPlanRequest, ToolPutRequest,
+    ToolPutResponse, ToolTestRequest, ValidationError,
+};
+use http::{StatusCode, request::Parts};
 use serde::Deserialize;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
-    Admin, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, RouteGroups, SizedApiJson,
-    outcome_status,
+    Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, EmptyBody, RouteGroups,
+    SizedApiJson, outcome_status,
 };
 use crate::{
     catalog,
@@ -79,6 +84,9 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
         );
     }
     if let Some(RefOr::T(Schema::Object(detail))) = schemas.get_mut("ExecutionDetail") {
+        detail
+            .properties
+            .insert("request_id".into(), RequestId::canonical_schema());
         detail.properties.insert(
             "invoke_kind".into(),
             ObjectBuilder::new()
@@ -199,6 +207,22 @@ struct ExecutionQuery {
     sensitive: bool,
 }
 
+struct ValidatedExecutionQuery(ExecutionQuery);
+
+impl<S: Send + Sync> FromRequestParts<S> for ValidatedExecutionQuery {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let ApiQuery(query) = ApiQuery::<ExecutionQuery>::from_request_parts(parts, state).await?;
+        if query.wait_ms > MAX_WAIT_MS {
+            return Err(ApiError::bad_input()
+                .with_extension("path", "/wait_ms".into())
+                .with_validation_error(ValidationError::InvalidField("wait_ms")));
+        }
+        Ok(Self(query))
+    }
+}
+
 /// Read shared account metadata without opening the secret.
 #[utoipa::path(
     get, path = "/v1/accounts/{slug}", tag = "Accounts",
@@ -212,7 +236,7 @@ struct ExecutionQuery {
 async fn get_account(
     State(state): State<AppState>,
     Admin(credential): Admin,
-    ApiPath(slug): ApiPath<String>,
+    ApiSlug(slug): ApiSlug,
     _: ApiQuery<AccountQuery>,
     _: EmptyBody,
 ) -> ApiResult<Json<SharedAccount>> {
@@ -229,15 +253,16 @@ async fn get_account(
     responses(
         (status = 200, description = "Updated or unchanged account", body = AccountPutResponse),
         (status = 201, description = "Created account", body = AccountPutResponse),
-        (status = 409, description = "Account identity, kind or secret version conflict", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "Insufficient storage budget", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "revision_conflict for account identity, kind or secret version mismatch", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "storage_pressure when storage budget is insufficient", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
 )]
 async fn put_account(
     State(state): State<AppState>,
     Admin(credential): Admin,
-    ApiPath(slug): ApiPath<String>,
+    ApiSlug(slug): ApiSlug,
     _: ApiQuery<AccountQuery>,
     SizedApiJson(request, body_bytes): SizedApiJson<AccountPutRequest>,
 ) -> ApiResult<(StatusCode, Json<AccountPutResponse>)> {
@@ -260,7 +285,7 @@ async fn put_account(
 async fn plan_tool(
     State(state): State<AppState>,
     Admin(credential): Admin,
-    ApiPath(slug): ApiPath<String>,
+    ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
     SizedApiJson(request, body_bytes): SizedApiJson<ToolPlanRequest>,
 ) -> ApiResult<Json<ToolPlan>> {
@@ -279,14 +304,14 @@ async fn plan_tool(
         (status = 201, description = "First revision", body = ToolPutResponse),
         (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for an unavailable target, stale account or incompatible tool", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "Insufficient storage budget or contention while resolving the target set", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "storage_pressure or overloaded while resolving the target set", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
 )]
 async fn put_tool(
     State(state): State<AppState>,
     Admin(credential): Admin,
-    ApiPath(slug): ApiPath<String>,
+    ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
     SizedApiJson(request, body_bytes): SizedApiJson<ToolPutRequest>,
 ) -> ApiResult<(StatusCode, Json<ToolPutResponse>)> {
@@ -302,18 +327,18 @@ async fn put_tool(
     responses(
         (status = 200, description = "Terminal test, including failures and any available output", body = ExecutionDetail),
         (status = 202, description = "Active test with its execution ID", body = ExecutionDetail),
-        (status = 400, description = "Invalid arguments or expired request ID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "invalid_input, invalid_arguments or request_id_expired with extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "Tool or revision not found", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "Revision or request identity conflict", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 429, description = "Node execution capacity exhausted", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "Node is offline or storage is under pressure", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "revision_conflict or request_id_conflict", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 429, description = "node_busy when Node execution capacity is exhausted", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "node_offline, storage_pressure or admission_closed", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
 )]
 async fn test_tool(
     State(state): State<AppState>,
     Admin(credential): Admin,
-    ApiPath(slug): ApiPath<String>,
+    ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
     SizedApiJson(request, body_bytes): SizedApiJson<ToolTestRequest>,
 ) -> ApiResult<Response> {
@@ -342,7 +367,7 @@ async fn get_execution(
     State(state): State<AppState>,
     Admin(credential): Admin,
     ApiPath(id): ApiPath<ExecutionId>,
-    ApiQuery(query): ApiQuery<ExecutionQuery>,
+    ValidatedExecutionQuery(query): ValidatedExecutionQuery,
     _: EmptyBody,
 ) -> ApiResult<Response> {
     detail::get(&state, &credential, id, query.wait_ms, query.sensitive)

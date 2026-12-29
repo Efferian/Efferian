@@ -14,11 +14,9 @@ path = "src/main.rs"
 clap = { workspace = true }
 efferian-client = { workspace = true }
 efferian-platform = { workspace = true }
-efferian-protocol = { workspace = true }
+efferian-protocol = { workspace = true, features = ["schema-regex"] }
 jsonschema = { workspace = true }
-jsonschema-regex = { workspace = true }
 libc = { workspace = true }
-regex-automata = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

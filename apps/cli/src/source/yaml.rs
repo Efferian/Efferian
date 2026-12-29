@@ -89,7 +89,7 @@ fn check_yaml_number_precision(text: &str, path: &str) -> Result<()> {
                 ));
             }
             TokenType::Scalar(ScalarStyle::Plain, raw) => {
-                let trimmed = raw.trim();
+                let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
                 if let Some(normalized) = yaml_decimal_number(trimmed)
                     && !is_exact_json_number(&normalized)
                 {

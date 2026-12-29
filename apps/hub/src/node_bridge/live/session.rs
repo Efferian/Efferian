@@ -122,8 +122,12 @@ async fn run_socket(
     let epoch = match epoch {
         Ok(epoch) => epoch,
         Err(code) => {
-            drop(handshake);
+            let disconnected_epoch = handshake.abort();
+            drop(outbox);
             close_socket(&mut socket, code).await;
+            if let Some(epoch) = disconnected_epoch {
+                disconnect(&shared, node_id, epoch).await;
+            }
             return;
         }
     };
@@ -158,7 +162,10 @@ async fn run_socket(
             };
             session.serve(socket, stop, outbox, roster).await;
         }
-        Err(code) => close_socket(&mut socket, code).await,
+        Err(code) => {
+            drop(outbox);
+            close_socket(&mut socket, code).await;
+        }
     }
 
     let disconnected = {
@@ -199,6 +206,7 @@ async fn register(
     let node_id = credential.id();
     let state = Arc::clone(shared);
     let writer_slot = Arc::clone(&slot);
+    let rt = tokio::runtime::Handle::current();
     let result = shared.storage.execute_work(0, move |tx| {
         {
             let registry = state.registry();
@@ -244,11 +252,16 @@ async fn register(
         tx.on_commit(move || {
             let mut registry = state.registry();
             registry.close_through(node_id, epoch - 1, BRIDGE_CLOSE_SUPERSEDED);
-            if !registry.shutting_down && !writer_slot.aborted.load(Ordering::Relaxed)
-                && !registry.nodes.contains_key(&node_id)
-            {
-                registry.nodes.insert(node_id, Session { epoch, socket: io, ready: None });
-                writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
+            if !registry.shutting_down && !registry.nodes.contains_key(&node_id) {
+                if !writer_slot.aborted.load(Ordering::Relaxed) {
+                    registry.nodes.insert(node_id, Session { epoch, socket: io, ready: None });
+                    writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
+                } else {
+                    let shared = Arc::clone(&state);
+                    rt.spawn(async move {
+                        disconnect(&shared, node_id, epoch).await;
+                    });
+                }
             }
         });
         Ok::<_, WriteTxError<CredentialError>>(Some(epoch))

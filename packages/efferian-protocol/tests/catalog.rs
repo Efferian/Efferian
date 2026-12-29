@@ -2301,18 +2301,71 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         .has_union
     );
     assert!(
-        not4_summary.cache_bytes >= flat_summary.cache_bytes * 4,
+        not4_summary.cache_bytes(16) >= flat_summary.cache_bytes(16) * 4,
         "expected not=4 const estimate ({}) >= 4x flat ({})",
-        not4_summary.cache_bytes,
-        flat_summary.cache_bytes
+        not4_summary.cache_bytes(16),
+        flat_summary.cache_bytes(16)
     );
     let expected_pat_delta = 3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 16;
     assert!(
-        four_pats_summary.cache_bytes >= one_pat_summary.cache_bytes + expected_pat_delta,
+        four_pats_summary.cache_bytes(16) >= one_pat_summary.cache_bytes(16) + expected_pat_delta,
         "expected repeated patterns estimate ({}) to scale per occurrence from ({})",
-        four_pats_summary.cache_bytes,
-        one_pat_summary.cache_bytes
+        four_pats_summary.cache_bytes(16),
+        one_pat_summary.cache_bytes(16)
     );
+
+    // 8b. Compile-time uncached DAG expansion inside `unevaluatedProperties` /
+    //     `unevaluatedItems` (`if/then/else` `$ref` diamonds x sibling sites)
+    //     must be rejected before `jsonschema::build` can allocate gigabytes.
+    let mut prop_defs = serde_json::Map::new();
+    for level in 0..7 {
+        let next = format!("#/$defs/d{}", level + 1);
+        prop_defs.insert(
+            format!("d{level}"),
+            json!({"if": true, "then": {"$ref": next}, "else": {"$ref": next}}),
+        );
+    }
+    let mut leaf_props = serde_json::Map::new();
+    for idx in 0..40 {
+        leaf_props.insert(format!("k{idx:02}_{}", "a".repeat(500)), json!(true));
+    }
+    prop_defs.insert("d7".into(), json!({"properties": leaf_props}));
+    let mut root_props = serde_json::Map::new();
+    for idx in 0..30 {
+        root_props.insert(
+            format!("p{idx}"),
+            json!({"$ref": "#/$defs/d0", "unevaluatedProperties": false}),
+        );
+    }
+    let uneval_prop_bomb = json!({
+        "type": "object",
+        "$defs": prop_defs,
+        "properties": root_props,
+    });
+    assert!(efferian_protocol::summarize_input_schema(&uneval_prop_bomb).is_err());
+
+    let mut item_defs = serde_json::Map::new();
+    for level in 0..7 {
+        let next = format!("#/$defs/d{}", level + 1);
+        item_defs.insert(
+            format!("d{level}"),
+            json!({"if": true, "then": {"$ref": next}, "else": {"$ref": next}}),
+        );
+    }
+    item_defs.insert("d7".into(), json!({"prefixItems": vec![json!(true); 20]}));
+    let mut item_root_props = serde_json::Map::new();
+    for idx in 0..10 {
+        item_root_props.insert(
+            format!("a{idx}"),
+            json!({"$ref": "#/$defs/d0", "unevaluatedItems": false}),
+        );
+    }
+    let uneval_item_bomb = json!({
+        "type": "object",
+        "$defs": item_defs,
+        "properties": item_root_props,
+    });
+    assert!(efferian_protocol::summarize_input_schema(&uneval_item_bomb).is_err());
 
     // 9. Oversized `spec.env` / `spec.query` / `spec.headers` keys truncate
     //    `ToolValidationError::path` segments to `MAX_ERROR_PATH_SEGMENT_BYTES`.

@@ -339,20 +339,33 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
 async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     use crate::storage::StorageClock;
     use axum::response::IntoResponse;
-    use efferian_protocol::{AccountPutRequest, ToolPlanRequest};
+    use efferian_protocol::{AccountPutRequest, ToolPutRequest};
     use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
     use std::time::Duration;
 
     let (hub, node) = fixture(Config::default()).await?;
+
+    // Mint and revoke a secondary admin token so `put_account`'s `read_snapshot`
+    // fails cleanly and must offload dropping `AccountSecretPayload`.
+    let (status, minted) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"principal_id": hub.admin_id, "label": "drop-test"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let revoked_id = minted["token_id"].as_str().ok_or("missing token_id")?;
+    let revoked_token = minted["token"].as_str().ok_or("missing token")?;
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", hub.admin_token))?,
+        HeaderValue::from_str(&format!("Bearer {revoked_token}"))?,
     );
     let bearer = crate::vault::auth::ParsedBearer::from_headers(&headers)?;
     let vault = hub.state.vault.clone();
     let now_ms = hub.clock.wall_now_ms();
-    let credential = hub
+    let revoked_cred = hub
         .state
         .storage
         .read_snapshot(move |conn| {
@@ -360,9 +373,17 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
         })
         .await?
         .credential;
+    let (status, _) = hub
+        .request_admin(
+            Method::POST,
+            &format!("/v1/tokens/{revoked_id}/revoke"),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // 1. `put_account` with a large body hint offloads dropping `AccountPutRequest`
-    //    on `cpu_offload` when slug validation fails before touching storage.
+    // 1. `put_account` with a large body hint offloads dropping `secret`
+    //    on `cpu_offload` when `read_snapshot` rejects the caller.
     let account_req: AccountPutRequest = serde_json::from_value(json!({
         "expected": {"kind": "absent"},
         "secret": {"kind": "secret_kv", "entries": {"k": "v"}}
@@ -375,62 +396,66 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     let account_err = {
         let fut = crate::catalog::put_account(
             &hub.state,
-            &credential,
-            "BAD_SLUG".to_owned(),
+            &revoked_cred,
+            "good-slug".to_owned(),
             account_req,
-            crate::vault::CRYPTO_OFFLOAD_BYTES,
+            crate::http::JSON_OFFLOAD_BYTES,
         );
         tokio::pin!(fut);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut fut)
                 .await
                 .is_err(),
-            "large rejected put_account must wait on AppState::cpu_offload to drop payload"
+            "large rejected put_account must wait on AppState::cpu_offload to drop secret"
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(3), fut)
             .await?
             .err()
-            .ok_or("invalid slug must fail")?
+            .ok_or("revoked token must fail")?
     };
     assert_eq!(
         account_err.into_response().status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::UNAUTHORIZED
     );
 
-    // 2. `plan_tool` with a large body hint offloads dropping `ToolPlanRequest`
-    //    on `cpu_offload` on early slug rejection.
+    // 2. `put_tool` with a large body hint offloads dropping `ToolCandidate`
+    //    on `cpu_offload` when `pins.node_ids` fails validation.
     let mut candidate = script("print(1)");
     candidate["definition"]["spec"]["target_selector"] =
         json!({"kind": "fixed", "node_ids": [node]});
-    let plan_req: ToolPlanRequest = serde_json::from_value(json!({"candidate": candidate}))?;
+    let put_req: ToolPutRequest = serde_json::from_value(json!({
+        "candidate": candidate,
+        "expected": {"kind": "absent"},
+        "pins": {"node_ids": []}
+    }))?;
     let held = hub
         .state
         .cpu_offload
         .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
-    let plan_err = {
-        let fut = crate::catalog::plan_tool(
+    let put_err = {
+        let fut = crate::catalog::put_tool(
             &hub.state,
-            &credential,
-            "BAD_SLUG".to_owned(),
-            plan_req,
-            crate::vault::CRYPTO_OFFLOAD_BYTES,
+            &revoked_cred,
+            "good-slug".to_owned(),
+            put_req,
+            crate::http::JSON_OFFLOAD_BYTES,
         );
         tokio::pin!(fut);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut fut)
                 .await
                 .is_err(),
-            "large rejected plan_tool must wait on AppState::cpu_offload to drop payload"
+            "large rejected put_tool must wait on AppState::cpu_offload to drop candidate"
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(3), fut)
             .await?
             .err()
-            .ok_or("invalid slug must fail")?
+            .ok_or("empty pins.node_ids must fail")?
     };
-    assert_eq!(plan_err.into_response().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(put_err.into_response().status(), StatusCode::BAD_REQUEST);
 
     hub.shutdown().await;
     Ok(())

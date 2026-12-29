@@ -286,6 +286,24 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
                             .enum_values(Some(protocols)),
                     ),
                 );
+            } else if status == Status::UNAUTHORIZED {
+                response.headers.insert(
+                    "WWW-Authenticate".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["Bearer"])),
+                    ),
+                );
+            } else if status == Status::REQUEST_TIMEOUT {
+                response.headers.insert(
+                    "Connection".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["close"])),
+                    ),
+                );
             }
         }
     }

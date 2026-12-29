@@ -10,17 +10,11 @@ use std::{
 
 use efferian_protocol::{
     AccountId, EgressPolicy, NodeId, TargetSelector, ToolCandidate, ToolDefinition, ToolId,
-    ToolKind, compute_input_schema_sha256, error_codes,
+    ToolKind, compute_input_schema_sha256, error_codes, verify_deterministic_pattern,
 };
 use hashlink::LruCache;
 use http::StatusCode;
 use jsonschema::{Draft, PatternOptions, Validator};
-use regex_automata::{
-    MatchKind,
-    dfa::{StartKind, dense},
-    nfa::thompson::{self, WhichCaptures},
-    util::{look::Look, primitives::StateID},
-};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -351,10 +345,24 @@ impl SchemaCache {
         let tx = self.sender()?;
         let wait = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let pending = state
+            let mut pending = state
                 .in_flight
                 .len()
                 .saturating_add(state.in_flight_waiters);
+            if pending >= MAX_PENDING_COMPILES {
+                // Reclaim follower slots whose callers already disconnected
+                // before rejecting unrelated cold compiles as overloaded.
+                let mut live_waiters = 0usize;
+                for waiters in state.in_flight.values_mut() {
+                    waiters.retain(|waiter| !waiter.is_closed());
+                    live_waiters = live_waiters.saturating_add(waiters.len());
+                }
+                state.in_flight_waiters = live_waiters;
+                pending = state
+                    .in_flight
+                    .len()
+                    .saturating_add(state.in_flight_waiters);
+            }
             if pending >= MAX_PENDING_COMPILES {
                 return Err(ApiError::overloaded());
             }
@@ -592,210 +600,11 @@ fn run_compile_revision(
     let evicted = state.lock().unwrap_or_else(PoisonError::into_inner).insert(
         key,
         compiled.clone(),
-        summary.cache_bytes,
+        summary.cache_bytes(crate::http::MAX_APP_CPU_OFFLOAD),
     );
     drop(evicted);
     drop(definition);
     Ok((compiled, raw))
-}
-
-fn has_internal_look_around(nfa: &thompson::NFA) -> bool {
-    if nfa.look_set_any().is_empty() {
-        return false;
-    }
-    let states = nfa.states();
-    let mut has_look_start = false;
-    let mut look_ends = Vec::new();
-    for state in states {
-        if let thompson::State::Look { look, next } = state {
-            match *look {
-                Look::Start => has_look_start = true,
-                Look::End => look_ends.push(*next),
-                _ => return true,
-            }
-        }
-    }
-    // Reject any `Look::Start` reachable after consuming at least one byte.
-    if has_look_start {
-        let mut visited = vec![0u8; states.len()];
-        let start = nfa.start_anchored().as_usize();
-        visited[start] = 1;
-        let mut work = vec![(start, false)];
-        while let Some((id, consumed)) = work.pop() {
-            let mut push = |next: StateID, next_consumed: bool| {
-                let idx = next.as_usize();
-                let bit = if next_consumed { 2 } else { 1 };
-                if visited[idx] & bit == 0 {
-                    visited[idx] |= bit;
-                    work.push((idx, next_consumed));
-                }
-            };
-            match &states[id] {
-                thompson::State::ByteRange { trans } => push(trans.next, true),
-                thompson::State::Sparse(sparse) => {
-                    for trans in sparse.transitions.iter() {
-                        push(trans.next, true);
-                    }
-                }
-                thompson::State::Dense(dense) => {
-                    for &next in dense.transitions.iter() {
-                        if next != StateID::ZERO {
-                            push(next, true);
-                        }
-                    }
-                }
-                thompson::State::Look { look, next } => {
-                    if consumed && *look == Look::Start {
-                        return true;
-                    }
-                    push(*next, consumed);
-                }
-                thompson::State::Union { alternates } => {
-                    for &alt in alternates.iter() {
-                        push(alt, consumed);
-                    }
-                }
-                thompson::State::BinaryUnion { alt1, alt2 } => {
-                    push(*alt1, consumed);
-                    push(*alt2, consumed);
-                }
-                thompson::State::Capture { next, .. } => push(*next, consumed),
-                thompson::State::Fail | thompson::State::Match { .. } => {}
-            }
-        }
-    }
-    // Reject any `Look::End` that can still reach a consuming transition.
-    if !look_ends.is_empty() {
-        let mut seen = vec![false; states.len()];
-        let mut stack = Vec::with_capacity(look_ends.len());
-        for next in look_ends {
-            let idx = next.as_usize();
-            if !seen[idx] {
-                seen[idx] = true;
-                stack.push(idx);
-            }
-        }
-        while let Some(id) = stack.pop() {
-            match &states[id] {
-                thompson::State::ByteRange { .. }
-                | thompson::State::Sparse(_)
-                | thompson::State::Dense(_) => return true,
-                thompson::State::Look { next, .. } | thompson::State::Capture { next, .. } => {
-                    let idx = next.as_usize();
-                    if !seen[idx] {
-                        seen[idx] = true;
-                        stack.push(idx);
-                    }
-                }
-                thompson::State::Union { alternates } => {
-                    for &alt in alternates.iter() {
-                        let idx = alt.as_usize();
-                        if !seen[idx] {
-                            seen[idx] = true;
-                            stack.push(idx);
-                        }
-                    }
-                }
-                thompson::State::BinaryUnion { alt1, alt2 } => {
-                    for alt in [alt1.as_usize(), alt2.as_usize()] {
-                        if !seen[alt] {
-                            seen[alt] = true;
-                            stack.push(alt);
-                        }
-                    }
-                }
-                thompson::State::Fail | thompson::State::Match { .. } => {}
-            }
-        }
-    }
-    false
-}
-
-fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
-    let translated = jsonschema_regex::to_rust_regex(pattern)?;
-    if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
-        return Err(());
-    }
-    let check_dfa = |nfa: &thompson::NFA,
-                     match_kind: MatchKind,
-                     start_kind: StartKind|
-     -> Result<(), ()> {
-        let dfa = dense::Builder::new()
-            .configure(
-                dense::Config::new()
-                    .match_kind(match_kind)
-                    .start_kind(start_kind)
-                    .starts_for_each_pattern(false)
-                    .dfa_size_limit(Some(
-                        efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
-                    ))
-                    .determinize_size_limit(Some(
-                        efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES,
-                    )),
-            )
-            .build_from_nfa(nfa)
-            .map_err(|_| ())?;
-        let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
-        if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
-            return Err(());
-        }
-        // Guarantee the runtime lazy DFA cache (64 KiB) never clears or
-        // falls back to `PikeVM`, accounting for transition table, subset
-        // states, NFA sparse sets, sentinel unknown state, and Vec slack.
-        let hybrid_cache_bound = dfa
-            .memory_usage()
-            .saturating_add(efferian_protocol::INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES)
-            .saturating_add(nfa.states().len().saturating_mul(16))
-            .saturating_add(dfa.stride().saturating_mul(size_of::<u32>()))
-            .saturating_add(8 * 1024);
-        if hybrid_cache_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES {
-            return Err(());
-        }
-        Ok(())
-    };
-    let fwd_nfa = thompson::Compiler::new()
-        .configure(thompson::Config::new().nfa_size_limit(Some(
-            efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
-        )))
-        .build(&translated)
-        .map_err(|_| ())?;
-    // Reject patterns containing an empty character class (`State::Fail`, e.g.
-    // `[^\s\S]`, `\P{Any}`, `[^\x00-\u{10ffff}]`, `[]&&a]`): their full-pattern
-    // reverse NFA collapses on the dead tail, whereas `regex`'s `ReverseInner`
-    // strips the tail and can fall back to `PikeVM`.
-    if fwd_nfa
-        .states()
-        .iter()
-        .any(|state| matches!(state, thompson::State::Fail))
-    {
-        return Err(());
-    }
-    // Reject internal anchors and non-boundary look-arounds everywhere (for
-    // example `...ZZZZ$[k-y]`, `...ZZZZ[e-y]^`, `^a$b$`, or `a^b$`) while
-    // allowing boundary-only anchors such as `^a$`, `^x-|_id$`, and `^a$|^b$`.
-    // Keep this guard in lockstep with `apps/cli/src/source.rs`.
-    if has_internal_look_around(&fwd_nfa) {
-        return Err(());
-    }
-    // Start-anchored patterns never select `ReverseAnchored`, `ReverseSuffix`,
-    // or `ReverseInner` in `regex-automata::meta`; `is_match` runs forward
-    // anchored search only.
-    if fwd_nfa.is_always_start_anchored() {
-        return check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Anchored);
-    }
-    let rev_nfa = thompson::Compiler::new()
-        .configure(
-            thompson::Config::new()
-                .reverse(true)
-                .which_captures(WhichCaptures::None)
-                .nfa_size_limit(Some(
-                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
-                )),
-        )
-        .build(&translated)
-        .map_err(|_| ())?;
-    check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
-    check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -818,7 +627,7 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
         schema,
         |target| jsonschema::meta::validate(target).map_err(|_| ()),
         |pattern, is_eager| {
-            verify_deterministic_pattern(pattern)?;
+            verify_deterministic_pattern(pattern).map_err(|_| ())?;
             if is_eager {
                 return Ok(());
             }
@@ -1029,7 +838,8 @@ mod tests {
     async fn schema_cache_evicts_lru_entries_when_byte_budget_is_reached() -> TestResult {
         let schema =
             json!({"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z0-9]+$"}}});
-        let weight = efferian_protocol::summarize_input_schema(&schema)?.cache_bytes;
+        let weight = efferian_protocol::summarize_input_schema(&schema)?
+            .cache_bytes(crate::http::MAX_APP_CPU_OFFLOAD);
         // Budget fits two entries comfortably, but inserting a third must evict the LRU entry.
         let cache = SchemaCache::with_limits(16, weight * 2 + 1);
         let node = NodeId::new();
@@ -1535,6 +1345,11 @@ mod tests {
             "(".repeat(60),
             ")".repeat(60)
         );
+        let reverse_inner_flood = format!(
+            "{}[k-s]{}[a-h]{{18}}(?:[a-d][a-h]*t|[a-h]*)(?:ttt+ZZ[01]+|ttZZ[01]+|tZZ(?:[01]?){{8}}[01]+)",
+            "(".repeat(140),
+            ")".repeat(140)
+        );
         for bad_pattern in [
             nested_caps.as_str(),
             "[c-y][ab]{16}a[ab]*ZZZZ",
@@ -1557,6 +1372,8 @@ mod tests {
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[]&&a]",
             "(?:[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]|ZZZZQQQQ)",
             capture_empty_class.as_str(),
+            reverse_inner_flood.as_str(),
+            "[k-s][a-h]{18}(?:[a-d][a-h]*t|[a-h]*)(?:ttt+ZZ[01]+|ttZZ[01]+|tZZ(?:[01]?){8}[01]+)",
         ] {
             let schema = json!({
                 "type": "object",
@@ -1601,7 +1418,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_candidate_returns_rejected_candidate_when_queue_is_full() -> TestResult {
-        let entered = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(std::sync::Barrier::new(2));
         let armed = Arc::new(AtomicBool::new(true));
         let enqueued = Arc::new(AtomicUsize::new(0));
@@ -1611,7 +1428,7 @@ mod tests {
         let armed_hook = Arc::clone(&armed);
         cache.before_compile = Some(Arc::new(move || {
             if armed_hook.swap(false, Ordering::SeqCst) {
-                entered_hook.wait();
+                entered_hook.notify_one();
                 release_hook.wait();
             }
         }));
@@ -1620,7 +1437,6 @@ mod tests {
             enqueued_hook.fetch_add(1, Ordering::SeqCst);
         }));
         let cache = Arc::new(cache);
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         let make_candidate = |desc: &str| -> TestResult<ToolCandidate> {
             Ok(serde_json::from_value(json!({
@@ -1651,11 +1467,13 @@ mod tests {
             NodeId::new(),
             json!({"type": "object", "properties": {}}),
         )?;
+        let entered_wait = entered.notified();
         let blocking = {
             let cache = Arc::clone(&cache);
             tokio::spawn(async move { cache.compile_revision(blocking_req).await })
         };
-        tokio::task::spawn_blocking(move || entered.wait()).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait).await?;
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         // Fill all `MAX_PENDING_COMPILES` channel slots so the next enqueue fails with Full.
         let mut queued = Vec::with_capacity(MAX_PENDING_COMPILES);
@@ -1674,11 +1492,13 @@ mod tests {
         .await?;
 
         let overflow = make_candidate("overflow-candidate")?;
-        let (error, returned) = cache
-            .check_candidate(overflow)
-            .await
-            .err()
-            .ok_or("expected Full queue rejection")?;
+        let (error, returned) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            cache.check_candidate(overflow),
+        )
+        .await?
+        .err()
+        .ok_or("expected Full queue rejection")?;
         assert_eq!(
             axum::response::IntoResponse::into_response(error).status(),
             StatusCode::SERVICE_UNAVAILABLE

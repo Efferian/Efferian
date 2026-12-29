@@ -16,9 +16,8 @@ use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, sleep_until},
 };
-use zeroize::Zeroizing;
 
-use super::results::{OutputSpec, decode as decode_result};
+use super::results::{OutputSpec, serialize_detail_with_payload};
 use crate::{
     config::Config,
     http::{ApiError, ApiResult, AppState, SlotMap, refresh_admin},
@@ -36,6 +35,8 @@ type Waiter = watch::Receiver<ExecutionSnapshot>;
 pub(crate) struct WaiterLimits {
     global: Arc<Semaphore>,
     per_principal: Arc<SlotMap<PrincipalId>>,
+    #[cfg(test)]
+    detail_progress: watch::Sender<(usize, usize)>,
 }
 
 impl WaiterLimits {
@@ -44,10 +45,17 @@ impl WaiterLimits {
         self.global.available_permits()
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscribe_detail_progress(&self) -> watch::Receiver<(usize, usize)> {
+        self.detail_progress.subscribe()
+    }
+
     pub(crate) fn new(config: &Config) -> Self {
         Self {
             global: Arc::new(Semaphore::new(config.max_concurrent_waiters)),
             per_principal: Arc::new(SlotMap::new(config.max_concurrent_waiters_per_principal)),
+            #[cfg(test)]
+            detail_progress: watch::channel((0, 0)).0,
         }
     }
 }
@@ -215,7 +223,7 @@ async fn read(
     let clock = Arc::clone(&state.clock);
     let hub_id = *state.storage.hub_id();
     let history_id = *state.storage.history_id();
-    let (mut detail, output, sealed) = state.storage.read_snapshot(move |conn| {
+    let (detail, output, sealed) = state.storage.read_snapshot(move |conn| {
         let now = clock.wall_now_ms();
         refresh_admin(conn, &proof, now)?;
         let key = execution_id.to_string();
@@ -307,52 +315,48 @@ async fn read(
             })
         };
 
-        if sealed.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
-            let plaintext = state.vault.open_execution(&aad, &sealed)?;
-            let payload =
-                decode_result(&plaintext, output, state_flag).map_err(|_| ApiError::internal())?;
-            let (revision, summary, current) = recheck().await?;
-            detail.access = current;
-            detail.revision = revision;
-            detail.summary = summary;
-            if current == ResultAccess::Available {
-                detail.payload = Some(payload);
-            }
-            let body = serde_json::to_vec(&detail).map_err(|_| ApiError::internal())?;
-            return Ok(DetailResponse {
-                state: detail.state,
-                body: Bytes::from(body),
-            });
-        }
-
-        // Decrypt, decode, serialize to JSON bytes, and drop the `Value` AST
-        // inside a single CPU-offload closure so large payloads never serialize
-        // or recursively drop on Tokio worker threads (even on cancellation or
-        // revocation during the post-decrypt recheck).
+        // Decrypt, validate/serialize directly into a `Zeroizing<Vec<u8>>`
+        // (avoiding a multi-megabyte `serde_json::Value` AST for JSON outputs),
+        // and drop plaintext before the post-decrypt recheck on BOTH inline
+        // (< 4 KiB) and CPU-offloaded (>= 4 KiB) paths.
+        let offload = sealed.len() >= crate::http::JSON_OFFLOAD_BYTES;
         let sealed = Arc::new(sealed);
-        let serialize_offload = |mut target: ExecutionDetail, sealed_ref: Arc<Vec<u8>>| {
-            let vault = Arc::clone(&state.vault);
-            state.run_cpu(move || {
-                let plaintext = vault.open_execution(&aad, &sealed_ref)?;
-                let payload = decode_result(&plaintext, output, state_flag)
-                    .map_err(|_| ApiError::internal())?;
-                target.payload = Some(payload);
-                let bytes =
-                    Zeroizing::new(serde_json::to_vec(&target).map_err(|_| ApiError::internal())?);
-                drop(target);
-                Ok::<_, ApiError>(bytes)
-            })
-        };
         let mut metadata = detail.clone();
         let mut candidate = detail;
         for attempt in 0..2 {
             let expected_revision = candidate.revision;
-            let pre_serialized = serialize_offload(candidate, Arc::clone(&sealed)).await??;
+            let vault = Arc::clone(&state.vault);
+            let sealed_ref = Arc::clone(&sealed);
+            let build = move || {
+                let plaintext = vault.open_execution(&aad, &sealed_ref)?;
+                let bytes =
+                    serialize_detail_with_payload(&candidate, &plaintext, output, state_flag)
+                        .map_err(|_| ApiError::internal())?;
+                drop(plaintext);
+                Ok::<_, ApiError>(bytes)
+            };
+            let pre_serialized = if offload {
+                #[cfg(test)]
+                state
+                    .waiters
+                    .detail_progress
+                    .send_modify(|(offloads, _)| *offloads += 1);
+                state.run_cpu(build).await??
+            } else {
+                build()?
+            };
 
             // Opening and parsing can yield. Recheck both the caller and
-            // retention after every offload before disclosure, including TTL
+            // retention after every attempt before disclosure, including TTL
             // expiry before the next GC pass.
             let (revision, summary, current) = recheck().await?;
+            #[cfg(test)]
+            if offload {
+                state
+                    .waiters
+                    .detail_progress
+                    .send_modify(|(_, rechecks)| *rechecks += 1);
+            }
             if current == ResultAccess::Available && revision == expected_revision {
                 return Ok(DetailResponse {
                     state: state_flag,
@@ -362,6 +366,8 @@ async fn read(
             drop(pre_serialized);
             metadata.access = current;
             metadata.revision = revision;
+            metadata.error_code = summary.error_code.clone();
+            metadata.effect_may_have_occurred = summary.effect_may_have_occurred;
             metadata.summary = summary;
             if current != ResultAccess::Available {
                 let body = serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?;

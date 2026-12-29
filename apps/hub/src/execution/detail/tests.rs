@@ -662,9 +662,11 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         .ok_or("missing token")?
         .to_owned();
 
-    // 1. Revision bump while the first offload waits on `cpu_offload` forces a
-    //    second offload, which must still run a fresh post-decrypt recheck and
-    //    return the updated revision when the caller remains authorized.
+    // 1. Revision bump while offload #1 waits on `cpu_offload` forces a second
+    //    offload, which must still run a fresh post-decrypt recheck and return
+    //    the updated revision when the caller remains authorized.
+    let mut progress = f.hub.state.waiters.subscribe_detail_progress();
+    let (base_off, base_rec) = *progress.borrow_and_update();
     let held = f
         .hub
         .state
@@ -675,11 +677,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         let path = format!("/v1/executions/{id}?sensitive=true");
         let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
         tokio::pin!(read_fut);
-        assert!(
-            timeout(Duration::from_millis(30), &mut read_fut)
-                .await
-                .is_err()
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload #1: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         f.hub
             .write(move |conn| {
                 conn.execute(
@@ -696,10 +702,12 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(bumped_body.1["access"], "available");
     assert_eq!(bumped_body.1["revision"], 3);
     assert_eq!(bumped_body.1["payload"]["stdout"], "z".repeat(20 * 1024));
+    assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 2));
 
     // 2. Two consecutive revision bumps (one during offload #1 and one while
     //    offload #2 waits on `cpu_offload`) exhaust the single retry budget and
     //    return a retryable 503 overloaded error with no payload.
+    let (base_off, base_rec) = *progress.borrow_and_update();
     let mut held = Arc::clone(&f.hub.state.cpu_offload)
         .acquire_many_owned(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
@@ -707,11 +715,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         let path = format!("/v1/executions/{id}?sensitive=true");
         let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
         tokio::pin!(read_fut);
-        assert!(
-            timeout(Duration::from_millis(30), &mut read_fut)
-                .await
-                .is_err()
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload #1: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         f.hub
             .write(move |conn| {
                 conn.execute(
@@ -723,11 +735,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
             .await?;
         let reacquire = Arc::clone(&f.hub.state.cpu_offload).acquire_owned();
         tokio::pin!(reacquire);
-        assert!(
-            timeout(Duration::from_millis(5), &mut reacquire)
-                .await
-                .is_err()
-        );
+        assert!(futures_util::poll!(&mut reacquire).is_pending());
         drop(held.split(1).ok_or("missing held permit")?);
         let regained = timeout(SHORT, async {
             tokio::select! {
@@ -738,12 +746,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         })
         .await??;
         held.merge(regained);
-        assert!(
-            timeout(Duration::from_millis(50), &mut read_fut)
-                .await
-                .is_err(),
-            "retry offload #2 must wait on AppState::cpu_offload"
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, r)| *r > base_rec && *o >= base_off + 2) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload #2: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         f.hub
             .write(move |conn| {
                 conn.execute(
@@ -772,10 +783,12 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         "{}",
         overloaded_resp.1
     );
+    assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 2));
 
     // 3. Revision bump during offload #1 followed by caller revocation while
     //    retry offload #2 waits on `cpu_offload` forces the post-2nd-offload
     //    recheck to reject disclosure with 401 and no sensitive payload bytes.
+    let (base_off, base_rec) = *progress.borrow_and_update();
     let mut held = Arc::clone(&f.hub.state.cpu_offload)
         .acquire_many_owned(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
@@ -783,11 +796,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         let path = format!("/v1/executions/{id}?sensitive=true");
         let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
         tokio::pin!(read_fut);
-        assert!(
-            timeout(Duration::from_millis(30), &mut read_fut)
-                .await
-                .is_err()
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload #1: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         f.hub
             .write(move |conn| {
                 conn.execute(
@@ -799,11 +816,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
             .await?;
         let reacquire = Arc::clone(&f.hub.state.cpu_offload).acquire_owned();
         tokio::pin!(reacquire);
-        assert!(
-            timeout(Duration::from_millis(5), &mut reacquire)
-                .await
-                .is_err()
-        );
+        assert!(futures_util::poll!(&mut reacquire).is_pending());
         drop(held.split(1).ok_or("missing held permit")?);
         let regained = timeout(SHORT, async {
             tokio::select! {
@@ -814,12 +827,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         })
         .await??;
         held.merge(regained);
-        assert!(
-            timeout(Duration::from_millis(50), &mut read_fut)
-                .await
-                .is_err(),
-            "retry offload #2 must wait on AppState::cpu_offload"
-        );
+        timeout(SHORT, async {
+            tokio::select! {
+                biased;
+                res = progress.wait_for(|(o, r)| *r > base_rec && *o >= base_off + 2) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+                res = &mut read_fut => Err(format!("read finished before offload #2: {res:?}").into()),
+            }
+        })
+        .await??;
+        assert!(futures_util::poll!(&mut read_fut).is_pending());
         let (revoke_status, _) = f
             .hub
             .request_admin(
@@ -843,6 +859,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         "{}",
         revoked_resp.1
     );
+    assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 1));
 
     f.hub.shutdown().await;
     Ok(())

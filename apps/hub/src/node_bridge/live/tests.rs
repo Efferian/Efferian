@@ -1146,3 +1146,97 @@ async fn active_node_can_reconnect_under_admission_reserve_while_idle_node_is_re
     assert_eq!(new_epoch, epoch + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn aborted_registration_records_disconnect_after_commit() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (node, token) = fixture.enrollment("abort-reg").await?;
+    let (mut s1, e1) = fixture.ready_socket(node, &token).await?;
+    assert_eq!(e1, 1);
+
+    async fn next_close_code(socket: &mut Socket) -> TestResult<u16> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), socket.next()).await? {
+                Some(Ok(Message::Text(_))) => continue,
+                Some(Ok(Message::Close(Some(frame)))) => return Ok(frame.code.into()),
+                other => return Err(format!("expected Close frame, got {other:?}").into()),
+            }
+        }
+    }
+
+    // Connect a second socket that supersedes s1 and sends a premature frame
+    // before reading HelloAck: whether before_hello races with register() or
+    // lands right after commit, once the node is offline it must have recorded
+    // `last_disconnected_at_ms` and a `node.disconnected` event.
+    let mut s2 = fixture.connect(&token).await?;
+    assert_eq!(close_code(&mut s1).await?, BRIDGE_CLOSE_SUPERSEDED);
+    s2.send(Message::Text("{\"v\":2}".into())).await?;
+    assert_eq!(next_close_code(&mut s2).await?, 1002);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let offline = fixture.live.live_status(node) == NodeLiveStatus::Offline;
+            let (disconnected_at, disconnect_events): (Option<i64>, i64) = fixture
+                .hub
+                .state
+                .storage
+                .read_snapshot(move |conn| {
+                    let ts: Option<i64> = conn.query_row(
+                        "SELECT last_disconnected_at_ms FROM nodes WHERE node_id = ?1",
+                        [node.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    let ev: i64 = conn.query_row(
+                        "SELECT count(*) FROM events WHERE aggregate_id = ?1 AND kind = 'node.disconnected'",
+                        [node.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    Ok::<_, StorageError>((ts, ev))
+                })
+                .await?;
+            if offline && disconnected_at.is_some() && disconnect_events >= 1 {
+                break Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    // Also verify the exact `HandshakeGuard::abort` path when abort wins before
+    // `register()` returns.
+    let (mut s3, e3) = fixture.ready_socket(node, &token).await?;
+    assert_eq!(e3, 3);
+    let mut s4 = fixture.connect(&token).await?;
+    s4.send(Message::Text("{\"v\":2}".into())).await?;
+    assert_eq!(next_close_code(&mut s4).await?, 1002);
+    // If s4 superseded s3 (epoch became 4), s4 must still record a matching
+    // `node.disconnected` event and update `last_disconnected_at_ms`.
+    if fixture.epoch(node).await? > e3 {
+        assert_eq!(close_code(&mut s3).await?, BRIDGE_CLOSE_SUPERSEDED);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let offline = fixture.live.live_status(node) == NodeLiveStatus::Offline;
+                let disconnect_events: i64 = fixture
+                    .hub
+                    .state
+                    .storage
+                    .read_snapshot(move |conn| {
+                        Ok::<_, StorageError>(conn.query_row(
+                            "SELECT count(*) FROM events WHERE aggregate_id = ?1 AND kind = 'node.disconnected'",
+                            [node.to_string()],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .await?;
+                if offline && disconnect_events >= 2 {
+                    break Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+    } else {
+        drop(s3);
+    }
+    Ok(())
+}

@@ -10,9 +10,9 @@ use http::StatusCode;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
-    ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageQuery, PageScope, RouteGroups, SubjectOperatorCaller, point_missing, require_live,
-    require_unrestricted_operator,
+    ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResourceName, ApiResult, AppState,
+    EmptyBody, OperatorScope, Page, PageQuery, PageScope, RouteGroups, SubjectOperatorCaller,
+    point_missing, require_live, require_unrestricted_operator,
 };
 use crate::node_bridge::BridgeCloseReason;
 use crate::storage::{PriorityKind, WriteTxError, read_principal};
@@ -112,10 +112,9 @@ async fn get(
 async fn put(
     State(state): State<AppState>,
     SubjectOperatorCaller(credential): SubjectOperatorCaller,
-    ApiPath(name): ApiPath<String>,
+    ApiResourceName(name): ApiResourceName,
     ApiJson(request): ApiJson<PrincipalPut>,
 ) -> ApiResult<(StatusCode, Json<PrincipalPutResponse>)> {
-    validate_resource_name(&name).map_err(|_| ApiError::bad_input())?;
     let new_id = request.new_id();
     let bytes = name.len() + request.work_bytes();
     let config = state.config;

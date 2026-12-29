@@ -1,5 +1,5 @@
 use efferian_authz::{AuthContext, authorize_node_revoke_or_delete};
-use efferian_protocol::{HistoryId, NodeId, TargetSelector, ToolDefinition, error_codes};
+use efferian_protocol::{HistoryId, NodeId, TargetSelector, error_codes};
 use rusqlite::Connection;
 
 use crate::http::{
@@ -60,13 +60,13 @@ impl Revocation {
 
     /// Scan only on the read pool. Disabled tools still own their targets.
     pub(super) fn check_revisions(&self, conn: &Connection) -> ApiResult<()> {
-        let mut revisions = conn.prepare_cached("SELECT definition_json FROM tool_revisions")?;
+        let mut revisions = conn.prepare_cached(
+            "SELECT json_extract(definition_json, '$.spec.target_selector') FROM tool_revisions",
+        )?;
         let mut rows = revisions.query([])?;
-        while let Some(row) = rows.next()? {
-            let definition = json::<ToolDefinition>(row, 0).map_err(|_| in_use())?;
-            let Some(selector @ TargetSelector::Fixed { node_ids }) =
-                definition.spec.target_selector()
-            else {
+        while let Some(row) = rows.next().map_err(|_| in_use())? {
+            let selector = json::<TargetSelector>(row, 0).map_err(|_| in_use())?;
+            let TargetSelector::Fixed { node_ids } = &selector else {
                 return Err(in_use());
             };
             if selector.validate().is_err() || node_ids.contains(&self.node_id) {
