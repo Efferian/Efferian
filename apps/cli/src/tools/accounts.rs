@@ -50,10 +50,15 @@ impl AccountCommand {
             } => {
                 let expected = match (account_id, secret_version) {
                     (None, None) => AccountExpected::Absent {},
-                    (Some(account_id), Some(secret_version)) => AccountExpected::Existing {
-                        account_id,
-                        secret_version,
-                    },
+                    (Some(account_id), Some(secret_version)) => {
+                        if i64::try_from(secret_version.get()).is_err() {
+                            return Err(CliError::message("invalid --secret-version"));
+                        }
+                        AccountExpected::Existing {
+                            account_id,
+                            secret_version,
+                        }
+                    }
                     _ => {
                         return Err(CliError::message(
                             "supply both --account-id and --secret-version",
@@ -81,11 +86,21 @@ impl AccountCommand {
 
 fn read_secret(source: &str) -> Result<AccountSecretPayload> {
     let bytes = match source.split_once(':') {
-        Some(("env", name)) if !name.is_empty() && !name.contains('=') => ZeroizingBytes::from(
-            env::var(name)
-                .map_err(|_| CliError::message("missing or non-UTF-8 secret environment variable"))?
-                .into_bytes(),
-        ),
+        Some(("env", name)) if !name.is_empty() && !name.contains('=') => {
+            let raw = ZeroizingBytes::from(
+                env::var_os(name)
+                    .ok_or_else(|| {
+                        CliError::message("missing or non-UTF-8 secret environment variable")
+                    })?
+                    .into_encoded_bytes(),
+            );
+            if std::str::from_utf8(&raw).is_err() {
+                return Err(CliError::message(
+                    "missing or non-UTF-8 secret environment variable",
+                ));
+            }
+            raw
+        }
         Some(("file", path)) if !path.is_empty() => {
             read_regular_file(Path::new(path), MAX_API_BODY_BYTES as u64)?
         }

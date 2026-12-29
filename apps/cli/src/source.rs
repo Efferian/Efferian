@@ -302,7 +302,7 @@ fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
 }
 
 struct ExactMultipleOf {
-    divisor: serde_json::Number,
+    divisor: efferian_protocol::ExactMultipleOfDivisor,
 }
 
 impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
@@ -322,7 +322,7 @@ impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
     fn is_valid(&self, instance: &'i Value) -> bool {
         instance
             .as_number()
-            .is_none_or(|number| efferian_protocol::is_exact_multiple_of(number, &self.divisor))
+            .is_none_or(|number| self.divisor.divides(number))
     }
 }
 
@@ -332,19 +332,16 @@ fn compile_exact_multiple_of<'a>(
     _location: jsonschema::paths::Location,
 ) -> std::result::Result<Box<dyn for<'i> jsonschema::Keyword<'i>>, jsonschema::ValidationError<'a>>
 {
-    let Some(divisor) = schema.as_number().cloned() else {
+    let Some(number) = schema.as_number() else {
         return Err(jsonschema::ValidationError::custom(
             "multipleOf must be a number",
         ));
     };
-    let positive = divisor.as_u64().is_some_and(|v| v > 0)
-        || divisor.as_i64().is_some_and(|v| v > 0)
-        || divisor.as_f64().is_some_and(|v| v.is_finite() && v > 0.0);
-    if !positive {
+    let Some(divisor) = efferian_protocol::ExactMultipleOfDivisor::from_number(number) else {
         return Err(jsonschema::ValidationError::custom(
             "multipleOf must be greater than 0",
         ));
-    }
+    };
     Ok(Box::new(ExactMultipleOf { divisor }))
 }
 

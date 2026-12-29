@@ -757,6 +757,22 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         format!(r#"{{"a":[{}]}}"#, vec!["0"; 2_000].join(",")),
     )?;
     f.error("/candidate/example: example violates the input schema")?;
+    // Exact `multipleOf` custom keyword wiring on integers above 2^53 and
+    // rejection of lossy scientific-notation integers in `[i64::MIN, 2^64)`.
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","required":["n"],"properties":{"n":{"multipleOf":9007199254740993}}}"#,
+    )?;
+    f.file("ops/example.json", r#"{"n":9007199254740993}"#)?;
+    f.success()?;
+    f.file("ops/example.json", r#"{"n":9007199254740992}"#)?;
+    f.error("/candidate/example/n: example violates the input schema")?;
+    f.file(
+        "ops/input.json",
+        r#"{"type":"object","required":["x"],"properties":{"x":{"const":1000000000000000128,"multipleOf":1000000000000000100}}}"#,
+    )?;
+    f.file("ops/example.json", r#"{"x":1.0000000000000001e18}"#)?;
+    f.error("/candidate/example/x:")?;
     f.file("ops/example.json", r#"{}"#)?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
 

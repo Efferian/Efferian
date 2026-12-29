@@ -244,7 +244,7 @@ fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
     let spec_variants = schemas["ToolSpec"]["oneOf"]
         .as_array()
         .ok_or("ToolSpec.oneOf missing")?;
-    assert_eq!(spec_variants.len(), 6);
+    assert_eq!(spec_variants.len(), 7);
     for kind in ["command", "script"] {
         for (io, expected_max_items, expected_min_output) in
             [("text", None, 0i64), ("json", Some(0i64), 1i64)]
@@ -816,6 +816,36 @@ fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes()
     assert!(ssh_tool.is_valid(&make_ssh(22)));
     assert!(ssh_tool.is_valid(&make_ssh(65_535)));
     assert!(!ssh_tool.is_valid(&make_ssh(65_536)));
+    let mut ssh_neither = make_ssh(22);
+    ssh_neither["spec"]
+        .as_object_mut()
+        .ok_or("spec")?
+        .remove("identity_file");
+    assert!(
+        !ssh_tool.is_valid(&ssh_neither),
+        "SSH spec with neither identity_file nor account_id must be rejected"
+    );
+    let mut ssh_account_only = ssh_neither.clone();
+    ssh_account_only["spec"]
+        .as_object_mut()
+        .ok_or("spec")?
+        .insert(
+            "account_id".into(),
+            json!(efferian_protocol::AccountId::new()),
+        );
+    assert!(
+        ssh_tool.is_valid(&ssh_account_only),
+        "SSH spec with account_id only must be accepted"
+    );
+    let mut ssh_both = make_ssh(22);
+    ssh_both["spec"].as_object_mut().ok_or("spec")?.insert(
+        "account_id".into(),
+        json!(efferian_protocol::AccountId::new()),
+    );
+    assert!(
+        !ssh_tool.is_valid(&ssh_both),
+        "SSH spec with both identity_file and account_id must be rejected"
+    );
     assert!(doc["components"]["schemas"].get("InvokeKind").is_none());
 
     let fake_open_obj = json!({

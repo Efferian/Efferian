@@ -281,7 +281,11 @@ fn pressure_classifies_each_result_against_real_time_and_preserves_outcomes() ->
             "UPDATE executions SET summary_json = json_set(summary_json, '$.exit_code', 42, '$.error_code', 'test_failure')",
             [],
         )?;
-        let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+        let mut maintenance = Maintenance::new(
+            &db,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )?;
         assert_eq!(maintenance.level(), level);
         let before = conn.total_changes();
         maintenance.run_lane(&db, GcLane::Soft)?;
@@ -414,7 +418,11 @@ fn soft_pressure_uses_result_order_hysteresis_and_preserves_events() -> TestResu
          VALUES ('one', 'auth.revoked', 'principal', 'a', 'a', 0, 0, ?1)",
         [f.history_id.to_string()],
     )?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(matches!(maintenance.soft, SoftState::Active { .. }));
     assert!(
         (75..85).contains(&maintenance.used_percent),
@@ -749,7 +757,11 @@ fn later_ttl_passes_vacuum_an_existing_freelist_without_new_deletions() -> TestR
     drop(db);
 
     let db = f.open(OpenMode::Offline)?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     for turn in 1..=2 {
         let now = turn * db.config.gc_interval;
         maintenance.tick(&db, now, false)?;
@@ -782,7 +794,11 @@ fn periodic_token_gc_makes_progress_while_soft_pressure_remains_active() -> Test
         "UPDATE auth_tokens SET revoked_at_ms = ?1",
         [-db.config.token_gc_grace_ms],
     )?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(matches!(maintenance.soft, SoftState::Active { .. }));
     for _ in 0..20 {
         seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 1024)?;
@@ -832,7 +848,8 @@ fn failing_purge_lane_does_not_starve_other_gc_lanes() -> TestResult {
     )?;
 
     let gc_errors = Arc::new(AtomicU64::new(0));
-    let mut maintenance = Maintenance::new(&db, Arc::clone(&gc_errors))?;
+    let mut maintenance =
+        Maintenance::new(&db, Arc::new(AtomicUsize::new(0)), Arc::clone(&gc_errors))?;
     let now = db.config.gc_interval;
     for _ in 0..16 {
         maintenance.tick(&db, now, false)?;
@@ -864,7 +881,11 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
     let conn = &db.conn;
     fill_pages(conn, &f, 210)?;
     let old = seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 140_000)?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(
         maintenance.used_percent >= 75,
         "{}",
@@ -944,7 +965,11 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
             |row| row.get::<_, bool>(0),
         )
     };
-    let mut m2 = Maintenance::new(&db2, Arc::new(AtomicU64::new(0)))?;
+    let mut m2 = Maintenance::new(
+        &db2,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m2.used_percent), "{}", m2.used_percent);
     m2.run_lane(&db2, GcLane::Soft)?;
     assert!(
@@ -1022,7 +1047,11 @@ fn reactive_vacuum_batches_small_freelists_and_wal_truncate_clears_cooldown() ->
         "{free_small}"
     );
 
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     maintenance.reactive_vacuum_pending = true;
     maintenance.run_lane(&db, GcLane::Vacuum)?;
     assert_eq!(
@@ -1141,7 +1170,11 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
         "UPDATE executions SET finished_at_ms = 90000 WHERE execution_id = ?1",
         [fresh.to_string()],
     )?;
-    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(m.used_percent >= 85, "{}", m.used_percent);
     // Simulate a cached 84% reading before an unsampled write pushed into >= 85%.
     m.used_percent = 84;
@@ -1182,7 +1215,11 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
          VALUES ('temp', 'temp', ?1, 'private', 'secret_kv', zeroblob(140000), 0, 0)",
         [f2.principal.to_string()],
     )?;
-    let mut m2 = Maintenance::new(&db2, Arc::new(AtomicU64::new(0)))?;
+    let mut m2 = Maintenance::new(
+        &db2,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m2.used_percent), "{}", m2.used_percent);
     m2.run_lane(&db2, GcLane::Soft)?;
     assert_eq!(m2.soft, SoftState::Exhausted { at_hard: false });
@@ -1252,7 +1289,11 @@ fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft
         900_000,
         140_000,
     )?;
-    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
     m.run_lane(&db, GcLane::Soft)?;
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
@@ -1332,7 +1373,11 @@ fn projected_hard_pressure_wakes_grace_bypassing_gc_and_latches_without_spinning
             |row| row.get(0),
         )
     };
-    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
     m.run_lane(&db, GcLane::Soft)?;
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
@@ -1352,14 +1397,195 @@ fn projected_hard_pressure_wakes_grace_bypassing_gc_and_latches_without_spinning
     m.run_lane(&db, GcLane::Soft)?;
     assert!(!has_blob(conn)?);
 
-    // With zero reclaimable blobs left, another projected-hard sweep must
-    // latch `Exhausted { at_hard: true }` so repeated 503 rejections do not
-    // re-wake Soft on every turn.
+    // With zero reclaimable blobs left while projected usage remains >= 85%,
+    // another projected-hard sweep must latch `Exhausted { at_hard: true }` so
+    // repeated 503 rejections do not re-wake Soft or re-enqueue scheduled
+    // sweeps on every turn.
+    let active_waiters = Arc::new(AtomicUsize::new(60));
+    m.active_waiters = Arc::clone(&active_waiters);
     m.request_hard_reclamation();
+    m.scheduled_steps.clear();
     m.run_lane(&db, GcLane::Soft)?;
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
     m.request_hard_reclamation();
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
+    assert!(
+        m.scheduled_steps.is_empty(),
+        "Exhausted(at_hard=true) must not re-enqueue scheduled steps on 503 storms"
+    );
+    Ok(())
+}
+
+#[test]
+fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestResult {
+    // 1. `sample()` below 65% must NOT cancel an armed `Active { force_hard: true }`
+    //    before `GcLane::Soft` runs, and an interleaved `wrote_result_blob`
+    //    must preserve `force_hard: true`.
+    let f_low = Fixture::create(StorageConfig {
+        max_page_count: 400,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_low.set_wall_ms(100_000);
+    let db_low = f_low.open(OpenMode::Offline)?;
+    let active_low = Arc::new(AtomicUsize::new(220));
+    let mut m_low = Maintenance::new(
+        &db_low,
+        Arc::clone(&active_low),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(m_low.used_percent < 65, "{}", m_low.used_percent);
+    m_low.request_hard_reclamation();
+    m_low.sample(&db_low)?;
+    assert_eq!(
+        m_low.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+    m_low.after_write(&db_low, true, 4_096, true, 0, false)?;
+    assert_eq!(
+        m_low.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+
+    // 2. Multi-batch `force_hard` continuation:
+    //    - stops at `Idle` in 65..74% once projected hard pressure clears (does
+    //      not evict remaining Normal-band blobs);
+    //    - keeps `force_hard: true` below 75% while projected hard persists.
+    let f_mid = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_mid.set_wall_ms(200_000);
+    let db_mid = f_mid.open(OpenMode::Offline)?;
+    fill_pages(&db_mid.conn, &f_mid, 385)?;
+    for _ in 0..35 {
+        seed_execution(
+            &db_mid.conn,
+            &f_mid,
+            f_mid.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    let active_mid = Arc::new(AtomicUsize::new(10));
+    let mut m_mid = Maintenance::new(
+        &db_mid,
+        Arc::clone(&active_mid),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (68..75).contains(&m_mid.used_percent),
+        "expected 68..75% before batch 1, got {}%",
+        m_mid.used_percent
+    );
+    active_mid.store(10, Ordering::Release);
+    m_mid.request_hard_reclamation();
+    m_mid.run_lane(&db_mid, GcLane::Soft)?;
+    assert!(
+        (65..75).contains(&m_mid.used_percent),
+        "expected 65..74% after batch 1, got {}%",
+        m_mid.used_percent
+    );
+    assert_eq!(
+        m_mid.soft,
+        SoftState::Idle,
+        "after projected hard clears in 65..74%, Soft must transition to Idle (used={}%)",
+        m_mid.used_percent
+    );
+    let remaining: i64 = db_mid.conn.query_row(
+        "SELECT COUNT(*) FROM executions WHERE sealed_result_blob IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        remaining, 3,
+        "remaining Normal-band blobs must be preserved"
+    );
+
+    // When `active_waiters` still projects >= 85% below 75% after batch 1,
+    // `force_hard` must remain `true` for batch 2.
+    for _ in 0..33 {
+        seed_execution(
+            &db_mid.conn,
+            &f_mid,
+            f_mid.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            100,
+        )?;
+    }
+    m_mid.sample(&db_mid)?;
+    assert!(m_mid.used_percent < 75, "{}", m_mid.used_percent);
+    active_mid.store(500, Ordering::Release);
+    m_mid.request_hard_reclamation();
+    m_mid.run_lane(&db_mid, GcLane::Soft)?;
+    assert_eq!(
+        m_mid.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "multi-batch projected-hard must keep force_hard=true below 75% while still projected hard"
+    );
+
+    // 3. In Soft band (75..84%) once projected hard clears after batch 1,
+    //    `force_hard` must drop to `false` so remaining fresh blobs keep 60s grace.
+    let f_soft = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_soft.set_wall_ms(200_000);
+    let db_soft = f_soft.open(OpenMode::Offline)?;
+    fill_pages(&db_soft.conn, &f_soft, 455)?;
+    for _ in 0..35 {
+        seed_execution(
+            &db_soft.conn,
+            &f_soft,
+            f_soft.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    let active_soft = Arc::new(AtomicUsize::new(10));
+    let mut m_soft = Maintenance::new(
+        &db_soft,
+        Arc::clone(&active_soft),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (80..85).contains(&m_soft.used_percent),
+        "expected 80..85% before batch 1, got {}%",
+        m_soft.used_percent
+    );
+    active_soft.store(10, Ordering::Release);
+    m_soft.request_hard_reclamation();
+    m_soft.run_lane(&db_soft, GcLane::Soft)?;
+    assert!(
+        (75..85).contains(&m_soft.used_percent),
+        "expected 75..84% after batch 1, got {}%",
+        m_soft.used_percent
+    );
+    assert_eq!(
+        m_soft.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: false,
+        },
+        "projected-hard cleared in Soft band must restore recency grace"
+    );
     Ok(())
 }
 

@@ -219,10 +219,6 @@ impl<'de> Deserialize<'de> for ExecuteResPayload {
 
         impl Drop for ScrubString {
             fn drop(&mut self) {
-                #[cfg(test)]
-                if !self.0.is_empty() {
-                    SCRUBBED_NON_EMPTY_STRINGS.with(|count| count.set(count.get() + 1));
-                }
                 zeroize_string(&mut self.0);
             }
         }
@@ -608,14 +604,12 @@ pub fn decode_bridge_frame(
 }
 
 #[cfg(test)]
-thread_local! {
-    static SCRUBBED_NON_EMPTY_STRINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExecutionId, HistoryId, PrincipalId, PrincipalKind, RequestId};
+    use crate::{
+        ExecutionId, HistoryId, PrincipalId, PrincipalKind, RequestId,
+        wire::ZEROIZED_NON_EMPTY_STRINGS,
+    };
 
     #[test]
     fn partial_execute_res_deserialization_scrubs_all_three_sensitive_fields() {
@@ -639,13 +633,13 @@ mod tests {
             "unexpected_trailing_field": true
         });
         let raw = serde_json::to_vec(&payload).unwrap_or_default();
-        SCRUBBED_NON_EMPTY_STRINGS.with(|count| count.set(0));
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
         let result: Result<ExecuteResPayload, _> = serde_json::from_slice(&raw);
         assert!(result.is_err());
-        let scrubbed = SCRUBBED_NON_EMPTY_STRINGS.with(std::cell::Cell::get);
+        let scrubbed = ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get);
         assert_eq!(
             scrubbed, 3,
-            "error_message, stdout_b64, and stderr_b64 must all be scrubbed on partial failure"
+            "error_message, stdout_b64, and stderr_b64 must all be zeroized on partial failure"
         );
     }
 }

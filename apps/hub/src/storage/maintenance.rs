@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use efferian_protocol::{
@@ -237,9 +237,7 @@ impl WriteTx<'_> {
         let reconnect_reserve = self.active_execution_count().div_ceil(2) as u64;
         if actual == StoragePressure::Hard || pages.projected_percent(cap, reconnect_reserve) >= 90
         {
-            if actual != StoragePressure::Hard {
-                self.note_hard_pressure_projected();
-            }
+            self.note_hard_pressure_projected();
             return Err(WriteTxError::StoragePressure);
         }
         Ok(())
@@ -264,9 +262,10 @@ impl WriteTx<'_> {
         if actual == StoragePressure::Hard
             || pressure(pages.projected_percent(cap, projected)) == StoragePressure::Hard
         {
-            if actual != StoragePressure::Hard {
-                self.note_hard_pressure_projected();
-            }
+            // Always signal hard reclamation, even when uncommitted writes inside
+            // this savepoint pushed `actual >= 85%` (which will roll back below
+            // 85% after returning `StoragePressure`).
+            self.note_hard_pressure_projected();
             return Err(WriteTxError::StoragePressure);
         }
         Ok(())
@@ -300,11 +299,16 @@ pub(super) struct Maintenance {
     event_write_debt: usize,
     next_lane: usize,
     unsampled_commits: usize,
+    active_waiters: Arc<AtomicUsize>,
     gc_errors: Arc<AtomicU64>,
 }
 
 impl Maintenance {
-    pub(super) fn new(db: &OpenedDb, gc_errors: Arc<AtomicU64>) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        db: &OpenedDb,
+        active_waiters: Arc<AtomicUsize>,
+        gc_errors: Arc<AtomicU64>,
+    ) -> Result<Self, StorageError> {
         let live_events_count = db
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
@@ -336,6 +340,7 @@ impl Maintenance {
             event_write_debt: 0,
             next_lane: 0,
             unsampled_commits: 0,
+            active_waiters,
             gc_errors,
         })
     }
@@ -371,20 +376,22 @@ impl Maintenance {
     /// finds nothing to reclaim (`changed == 0`), it latches
     /// `SoftState::Exhausted { at_hard: true }` so subsequent 503s do not spin.
     pub(super) fn request_hard_reclamation(&mut self) {
-        self.enqueue_scheduled();
         match self.soft {
             SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
+                self.enqueue_scheduled();
                 self.soft = SoftState::Active {
                     defer_next_work: true,
                     force_hard: true,
                 };
             }
-            SoftState::Active {
-                ref mut defer_next_work,
-                ref mut force_hard,
-            } => {
-                *defer_next_work = true;
-                *force_hard = true;
+            SoftState::Active { force_hard, .. } => {
+                if !force_hard {
+                    self.enqueue_scheduled();
+                }
+                self.soft = SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: true,
+                };
             }
             SoftState::Exhausted { at_hard: true } => {}
         }
@@ -447,7 +454,19 @@ impl Maintenance {
                 SoftState::Idle | SoftState::Exhausted { at_hard: false }
             )
         {
-            self.soft = if self.used_percent >= 75 {
+            let keep_force_hard = matches!(
+                self.soft,
+                SoftState::Active {
+                    force_hard: true,
+                    ..
+                }
+            );
+            self.soft = if keep_force_hard {
+                SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: true,
+                }
+            } else if self.used_percent >= 75 {
                 SoftState::Active {
                     defer_next_work: true,
                     force_hard: false,
@@ -459,9 +478,18 @@ impl Maintenance {
         Ok(())
     }
 
-    fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<()> {
-        self.used_percent = Pages::read(&db.conn)?.percent(db.config.max_page_count);
-        if (self.used_percent < 65 && !matches!(self.soft, SoftState::Exhausted { at_hard: true }))
+    fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<Pages> {
+        let pages = Pages::read(&db.conn)?;
+        self.used_percent = pages.percent(db.config.max_page_count);
+        if (self.used_percent < 65
+            && !matches!(
+                self.soft,
+                SoftState::Exhausted { at_hard: true }
+                    | SoftState::Active {
+                        force_hard: true,
+                        ..
+                    }
+            ))
             || (self.used_percent < 75
                 && matches!(self.soft, SoftState::Exhausted { at_hard: false }))
         {
@@ -483,7 +511,7 @@ impl Maintenance {
             };
         }
         self.unsampled_commits = 0;
-        Ok(())
+        Ok(pages)
     }
 
     pub(super) fn wait_for(&self, db: &OpenedDb, now: Duration) -> Duration {
@@ -609,15 +637,23 @@ impl Maintenance {
                 if changed != 0 {
                     self.reactive_vacuum_pending = true;
                 }
-                self.sample(db)?;
+                let pages = self.sample(db)?;
+                let still_projected_hard = force_hard && {
+                    let active = self.active_waiters.load(Ordering::Acquire) as u64;
+                    let reserve = active
+                        .saturating_add(1)
+                        .saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES);
+                    pressure(pages.projected_percent(db.config.max_page_count, reserve))
+                        == StoragePressure::Hard
+                };
                 if changed == 0 {
-                    // If usage has already returned to Normal (< 75%) and this
-                    // was not a projected-hard sweep, clear the hysteresis latch
-                    // so future normal-pressure results are never evicted on
-                    // commit. If an unsampled write crossed >= 85% while this
-                    // pass used the soft recency grace, stay active so the next
-                    // turn runs with grace bypassed.
-                    self.soft = if self.used_percent < 75 && !force_hard {
+                    // If usage has already returned to Normal (< 75%) and
+                    // projected hard pressure is no longer active, clear the
+                    // hysteresis latch so future normal-pressure results are
+                    // never evicted on commit. If an unsampled write crossed
+                    // >= 85% while this pass used the soft recency grace, stay
+                    // active so the next turn runs with grace bypassed.
+                    self.soft = if self.used_percent < 75 && !still_projected_hard {
                         SoftState::Idle
                     } else if !at_hard && self.used_percent >= 85 {
                         SoftState::Active {
@@ -627,10 +663,29 @@ impl Maintenance {
                     } else {
                         SoftState::Exhausted { at_hard }
                     };
+                } else if force_hard {
+                    self.soft = if self.used_percent >= 85 {
+                        SoftState::Active {
+                            defer_next_work: false,
+                            force_hard: false,
+                        }
+                    } else if still_projected_hard {
+                        SoftState::Active {
+                            defer_next_work: false,
+                            force_hard: true,
+                        }
+                    } else if self.used_percent >= 75 {
+                        SoftState::Active {
+                            defer_next_work: false,
+                            force_hard: false,
+                        }
+                    } else {
+                        SoftState::Idle
+                    };
                 } else if matches!(self.soft, SoftState::Active { .. }) {
                     self.soft = SoftState::Active {
                         defer_next_work: false,
-                        force_hard: force_hard && self.used_percent >= 75,
+                        force_hard: false,
                     };
                 }
             }

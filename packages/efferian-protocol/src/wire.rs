@@ -182,12 +182,24 @@ impl io::Write for ZeroizingBytes {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ZEROIZED_NON_EMPTY_STRINGS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Scrub a `String`'s entire heap allocation using bulk `<[u8] as Zeroize>`
 /// (`memset` + barrier) instead of `zeroize`'s byte-by-byte volatile loop.
 pub fn zeroize_string(text: &mut String) {
     let mut bytes = std::mem::take(text).into_bytes();
+    #[cfg(test)]
+    let had_bytes = !bytes.is_empty();
     bytes.as_mut_slice().zeroize();
     bytes.spare_capacity_mut().zeroize();
+    #[cfg(test)]
+    if had_bytes && bytes.iter().all(|&b| b == 0) {
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(count.get() + 1));
+    }
     bytes.clear();
 }
 

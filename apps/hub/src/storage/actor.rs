@@ -327,8 +327,8 @@ impl OpenedDb {
         let mut actor = DbActor {
             catalog: CatalogUsage::read(&self.conn)?,
             waiters,
-            active_waiters,
-            maintenance: Maintenance::new(&self, gc_errors)?,
+            active_waiters: Arc::clone(&active_waiters),
+            maintenance: Maintenance::new(&self, active_waiters, gc_errors)?,
             events,
             revocations,
         };

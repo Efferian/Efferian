@@ -185,19 +185,21 @@ fn check_prefilter_literals(prefixes: &literal::Seq) -> Result<(), ()> {
     let alphabet_len = 1 + boundaries[..255].iter().filter(|&&split| split).count();
     let stride = alphabet_len.next_power_of_two().min(256);
     // `nnfa.states().len() <= unique_prefixes + 4`; `StartKind::Both`
-    // duplicates the trie (`2 * nnfa.states().len() - 4 <= 2 * (unique_prefixes + 4)`).
+    // duplicates the trie (`2 * nnfa.states().len() - 4 <= 2 * unique_prefixes + 4`).
     // Charge `StartKind::Both` uniformly so non-SIMD hosts falling back from
     // `Teddy` to `AhoCorasick` stay bounded identically.
-    let max_dfa_states = unique_prefixes.saturating_add(4).saturating_mul(2);
+    let max_dfa_states = unique_prefixes.saturating_mul(2).saturating_add(4);
     let trans_bytes = max_dfa_states
         .saturating_mul(stride)
         .saturating_mul(size_of::<u32>());
-    // Under `StartKind::Both`, `aho_corasick::dfa::DFA::memory_usage()` charges
-    // `2 * size_of::<Vec<PatternID>>()` per match state plus match-ID buffers
-    // and `pattern_lens` (~64 bytes per literal on 64-bit targets).
-    let match_bytes = lits
-        .len()
-        .saturating_mul(size_of::<Vec<u32>>() * 2 + size_of::<u32>() * 4);
+    // Under `StartKind::Both`, failure-transition match copying can turn up to
+    // `unique_prefixes` non-root trie nodes into match states (2 per node in
+    // the DFA), each owning a `Vec<PatternID>` header plus a min-cap-4 ID
+    // buffer, alongside `pattern_lens`.
+    let per_match_state_bytes = size_of::<Vec<u32>>() + size_of::<u32>() * 4;
+    let match_bytes = unique_prefixes
+        .saturating_mul(per_match_state_bytes * 2)
+        .saturating_add(lits.len().saturating_mul(size_of::<u32>()));
     if trans_bytes.saturating_add(match_bytes) > INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES
     {
         return Err(());
@@ -575,17 +577,52 @@ mod tests {
             assert!(verify_deterministic_pattern(good_alt).is_ok(), "{good_alt}");
         }
 
-        // Capturing one-pass amplification (~340 KiB `OnePass` DFA on a small
-        // `dense::DFA`) must be rejected above 48 KiB, while compact capturing
-        // patterns stay accepted.
+        // Overlapping-suffix literal alternations can multiply Aho-Corasick
+        // match states up to `unique_prefixes` via failure transitions and must
+        // be rejected above the 24 KiB prefilter budget.
+        let nested_rep = |ch: char, count: usize| {
+            let mut out = String::new();
+            for _ in 0..count {
+                out.push_str("(?:");
+                out.push(ch);
+            }
+            for _ in 0..count {
+                out.push_str(")?");
+            }
+            out
+        };
+        let overlapping_suffix_bomb = format!(
+            "(?:b{}{}b|a{})",
+            nested_rep('b', 21),
+            "a".repeat(27),
+            nested_rep('a', 26),
+        );
+        assert!(verify_deterministic_pattern(&overlapping_suffix_bomb).is_err());
+
+        // Capturing one-pass amplification (~260 KiB `OnePass` DFA on a small
+        // `dense::DFA`) must be rejected above 48 KiB, while non-capturing,
+        // non-one-pass capturing, >32-slot capturing, and compact capturing
+        // controls all stay accepted.
         let high_stride_tail: String = (0u8..23)
             .map(|i| char::from(b'!' + i * 4))
+            .filter(|ch| !matches!(ch, '-' | '[' | ']' | '\\' | '^'))
             .chain((0u32..27).map(|i| char::from_u32(0x00C0 + i * 2).unwrap_or('a')))
             .collect();
         let onepass_bomb = format!(
-            "^aa(?:(a)|(c)|(e)|(g)|(i)|(k)|(m)|(o)|(q)|(s)|(u)|(w)|(y)|(0)|(2)){{10}}[{high_stride_tail}]"
+            "^aa(?:(a)|(c)|(e)|(g)|(i)|(k)|(m)|(o)|(q)|(s)|(u)|(w)|(y)|(0)|(2)){{8}}[{high_stride_tail}]"
+        );
+        let non_capturing_control =
+            format!("^aa(?:a|c|e|g|i|k|m|o|q|s|u|w|y|0|2){{8}}[{high_stride_tail}]");
+        let non_onepass_control = format!(
+            "^a?(?:(a)|(c)|(e)|(g)|(i)|(k)|(m)|(o)|(q)|(s)|(u)|(w)|(y)|(0)|(2)){{8}}[{high_stride_tail}]"
+        );
+        let over_slot_limit_control = format!(
+            "^aa(?:(a)|(c)|(e)|(g)|(i)|(k)|(m)|(o)|(q)|(s)|(u)|(w)|(y)|(0)|(2)|(4)|(6)){{8}}[{high_stride_tail}]"
         );
         assert!(verify_deterministic_pattern(&onepass_bomb).is_err());
+        assert!(verify_deterministic_pattern(&non_capturing_control).is_ok());
+        assert!(verify_deterministic_pattern(&non_onepass_control).is_ok());
+        assert!(verify_deterministic_pattern(&over_slot_limit_control).is_ok());
         assert!(verify_deterministic_pattern("^([a-z0-9]+)-([0-9]{2})$").is_ok());
     }
 }

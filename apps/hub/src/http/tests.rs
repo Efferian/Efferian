@@ -2197,6 +2197,8 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
 
 #[test]
 fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
+    use admission::RouteAuth;
+
     let doc = openapi_doc();
     let public_or_other = [
         "/v1/health",
@@ -2205,12 +2207,60 @@ fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
         "/v1/enrollment/exchange",
         "/v1/bridge/connect",
     ];
+    let expected_policy = |method: &Method, path: &str| -> Option<RouteAuth> {
+        let is_get = matches!(*method, Method::GET | Method::HEAD);
+        match (method, path) {
+            (_, "/v1/admin/status") if is_get => Some(RouteAuth::Admin),
+            (_, "/v1/accounts/{slug}") if is_get || *method == Method::PUT => {
+                Some(RouteAuth::Admin)
+            }
+            (m, "/v1/tools/{slug}/plan" | "/v1/tools/{slug}/test") if *m == Method::POST => {
+                Some(RouteAuth::Admin)
+            }
+            (m, "/v1/tools/{slug}") if *m == Method::PUT => Some(RouteAuth::Admin),
+            (_, "/v1/executions/{id}") if is_get => Some(RouteAuth::Admin),
+            (m, "/v1/nodes/{id}/reenroll-tokens") if *m == Method::POST => Some(RouteAuth::Admin),
+            (_, "/v1/nodes") if is_get => Some(RouteAuth::NodeList),
+            (_, "/v1/nodes/{id}") if is_get => Some(RouteAuth::NodeRead),
+            (m, "/v1/tokens") if *m == Method::POST => {
+                Some(RouteAuth::Operator(OperatorScope::TokenMint))
+            }
+            (m, "/v1/tokens/{id}/revoke") if *m == Method::POST => {
+                Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+            }
+            (m, "/v1/principals/{principal_ref}") if matches!(*m, Method::PUT | Method::DELETE) => {
+                Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+            }
+            (m, "/v1/principals/{id}/disable" | "/v1/principals/{id}/enable")
+                if *m == Method::POST =>
+            {
+                Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+            }
+            (m, "/v1/nodes/{id}") if *m == Method::DELETE => {
+                Some(RouteAuth::Operator(OperatorScope::NodeOperator))
+            }
+            (m, "/v1/nodes/{id}/revoke" | "/v1/enrollment/tokens") if *m == Method::POST => {
+                Some(RouteAuth::Operator(OperatorScope::NodeOperator))
+            }
+            (
+                _,
+                "/v1/me"
+                | "/v1/principals"
+                | "/v1/principals/{principal_ref}"
+                | "/v1/tokens"
+                | "/v1/events"
+                | "/v1/events/stream",
+            ) if is_get => Some(RouteAuth::Any),
+            _ => None,
+        }
+    };
     for (path, item) in &doc.paths.paths {
         if public_or_other.contains(&path.as_str()) {
             continue;
         }
         let methods = [
             (Method::GET, item.get.is_some()),
+            (Method::HEAD, item.get.is_some()),
             (Method::POST, item.post.is_some()),
             (Method::PUT, item.put.is_some()),
             (Method::DELETE, item.delete.is_some()),
@@ -2218,9 +2268,15 @@ fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
         ];
         for (method, present) in methods {
             if present {
+                let expected = expected_policy(&method, path);
                 assert!(
-                    admission::explicit_route_auth(&method, path).is_some(),
-                    "missing pre-slot RouteAuth policy for {method} {path}"
+                    expected.is_some(),
+                    "unexpected OpenAPI api_bearer operation: {method} {path}"
+                );
+                assert_eq!(
+                    admission::explicit_route_auth(&method, path),
+                    expected,
+                    "unexpected pre-slot RouteAuth policy for {method} {path}"
                 );
             }
         }
@@ -2236,6 +2292,13 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
     let member_issued = fixture.state.vault.issue_token(member_tok_id).unwrap();
     let narrowed_tok_id = TokenId::new_for_kind(PrincipalKind::Admin);
     let narrowed_issued = fixture.state.vault.issue_token(narrowed_tok_id).unwrap();
+    let orch_id = PrincipalId::new_for_kind(PrincipalKind::Service);
+    let orch_empty_limits_tok_id = TokenId::new_for_kind(PrincipalKind::Service);
+    let orch_empty_limits_issued = fixture
+        .state
+        .vault
+        .issue_token(orch_empty_limits_tok_id)
+        .unwrap();
     let admin_id = fixture.admin_id;
     fixture
         .state
@@ -2267,6 +2330,22 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
                     now
                 ],
             )?;
+            tx.conn().execute(
+                "INSERT INTO principals(principal_id, name, kind, is_orchestrator, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'orch-pre-slot', 'service', 1, ?2, ?2)",
+                params![orch_id.to_string(), now],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, limits_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'orch-empty', ?4, '[]', ?5)",
+                params![
+                    orch_empty_limits_tok_id.to_string(),
+                    orch_id.to_string(),
+                    admin_id.to_string(),
+                    orch_empty_limits_issued.verifier.as_str(),
+                    now
+                ],
+            )?;
             Ok(())
         })
         .await
@@ -2277,12 +2356,18 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
     };
     let member_hdr = bearer(member_issued.secret);
     let narrowed_hdr = bearer(narrowed_issued.secret);
+    let orch_empty_hdr = bearer(orch_empty_limits_issued.secret);
 
     let gate = Arc::new(Gate::default());
+    let control_gate = Arc::new(Gate::default());
     let routes = production_routes().merge(RouteGroups {
         application: OpenApiRouter::new().route(
             "/test/hold-slot",
             get(hold).layer(Extension(Arc::clone(&gate))),
+        ),
+        control: OpenApiRouter::new().route(
+            "/test/hold-control",
+            get(hold).layer(Extension(Arc::clone(&control_gate))),
         ),
         ..RouteGroups::default()
     });
@@ -2361,8 +2446,88 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
     let member_node_resp = send(app.clone(), member_node_req).await;
     let _ = problem(member_node_resp, StatusCode::FORBIDDEN, code::FORBIDDEN).await;
 
+    // Node list and point-read routes must also reject unconditionally
+    // forbidden callers pre-slot (GET and HEAD), while an Orchestrator with
+    // `limits: []` still reaches list (shed with 503 under saturation) and is
+    // rejected pre-slot on point-read (`403 forbidden`).
+    let sample_node_path = format!("/v1/nodes/{}", NodeId::new());
+    for (method, path, auth_hdr) in [
+        (Method::GET, "/v1/nodes", &member_hdr),
+        (Method::HEAD, "/v1/nodes", &member_hdr),
+        (Method::GET, "/v1/nodes", &narrowed_hdr),
+        (Method::HEAD, "/v1/nodes", &narrowed_hdr),
+        (Method::GET, sample_node_path.as_str(), &member_hdr),
+        (Method::HEAD, sample_node_path.as_str(), &member_hdr),
+        (Method::GET, sample_node_path.as_str(), &narrowed_hdr),
+        (Method::HEAD, sample_node_path.as_str(), &narrowed_hdr),
+        (Method::GET, sample_node_path.as_str(), &orch_empty_hdr),
+        (Method::HEAD, sample_node_path.as_str(), &orch_empty_hdr),
+    ] {
+        let req = fixture.request(method.clone(), path, Some(auth_hdr), Body::empty());
+        let resp = send(app.clone(), req).await;
+        if method == Method::HEAD {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "HEAD {path}");
+        } else {
+            let _ = problem(resp, StatusCode::FORBIDDEN, code::FORBIDDEN).await;
+        }
+    }
+    let orch_list_req = fixture.request(
+        Method::GET,
+        "/v1/nodes",
+        Some(&orch_empty_hdr),
+        Body::empty(),
+    );
+    let orch_list_resp = send(app.clone(), orch_list_req).await;
+    let _ = problem(
+        orch_list_resp,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+
     gate.release.notify_one();
     assert_eq!(holder.await.unwrap().status(), StatusCode::NO_CONTENT);
+
+    // Also verify Control-lane saturation rejects forbidden/narrowed callers
+    // pre-slot with 403 ahead of 503 overloaded.
+    let ctrl_hold_req = fixture.request(
+        Method::GET,
+        "/test/hold-control",
+        Some(&fixture.api),
+        Body::empty(),
+    );
+    let ctrl_holder = tokio::spawn(send(app.clone(), ctrl_hold_req));
+    control_gate.entered.notified().await;
+    let member_revoke_node = fixture.request(
+        Method::POST,
+        &format!("/v1/nodes/{}/revoke", NodeId::new()),
+        Some(&member_hdr),
+        Body::empty(),
+    );
+    let _ = problem(
+        send(app.clone(), member_revoke_node).await,
+        StatusCode::FORBIDDEN,
+        code::FORBIDDEN,
+    )
+    .await;
+    let narrowed_revoke_tok = fixture.request(
+        Method::POST,
+        &format!(
+            "/v1/tokens/{}/revoke",
+            TokenId::new_for_kind(PrincipalKind::Admin)
+        ),
+        Some(&narrowed_hdr),
+        Body::empty(),
+    );
+    let _ = problem(
+        send(app.clone(), narrowed_revoke_tok).await,
+        StatusCode::FORBIDDEN,
+        code::TOKEN_NARROWED,
+    )
+    .await;
+    control_gate.release.notify_one();
+    assert_eq!(ctrl_holder.await.unwrap().status(), StatusCode::NO_CONTENT);
+
     fixture.finish().await;
 }
 

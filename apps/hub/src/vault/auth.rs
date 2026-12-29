@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use efferian_authz::{AuthContext, AuthzError, TokenScope, authorize_admin, check_active};
+use efferian_authz::{
+    AuthContext, AuthzError, NodeReadScope, TokenScope, authorize_admin, authorize_node_list,
+    check_active,
+};
 use efferian_protocol::{
     AccessCapability, Capability, EditionSelector, EnrollmentId, GrantEntry, Limit, NodeId,
     PrincipalId, PrincipalKind, Target, TokenId,
@@ -82,6 +85,7 @@ pub struct AuthenticatedApi {
     pub is_orchestrator: bool,
     pub unrestricted_token: bool,
     pub admin_authz: Result<(), efferian_authz::AuthzError>,
+    pub node_list_scope: Result<NodeReadScope, efferian_authz::AuthzError>,
     pub credential: VerifiedCredential<TokenId>,
 }
 
@@ -167,12 +171,14 @@ pub fn authenticate_api(
     )?;
     let context = api_context(conn, token_id, &row, now_ms)?;
     let admin_authz = authorize_admin(&context);
+    let node_list_scope = authorize_node_list(&context);
     Ok(AuthenticatedApi {
         principal_id: context.caller.principal_id,
         caller_kind: context.caller.kind,
         is_orchestrator: context.caller.is_orchestrator,
         unrestricted_token: context.token.is_unrestricted(),
         admin_authz,
+        node_list_scope,
         credential: VerifiedCredential {
             id: token_id,
             key_id: ACTIVE_KEY_ID,

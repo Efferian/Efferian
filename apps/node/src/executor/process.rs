@@ -940,7 +940,7 @@ mod tests {
             request_key,
             action: ResolvedAction::Script {
                 interpreter: "/bin/sh".into(),
-                code: "echo early-stderr >&2; exit 0".into(),
+                code: "exec <&-; echo early-stderr >&2; sleep 0.02; exit 0".into(),
                 io: ProcessInput::Json {
                     stdin_json: SecretString::new(big_payload),
                 },

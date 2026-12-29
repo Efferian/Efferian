@@ -78,34 +78,52 @@ impl InputSchemaSummary {
     }
 }
 
+/// Precomputed canonical positive decimal divisor for exact `multipleOf`
+/// validation (`divisor = mantissa * 10^exp`, `mantissa > 0`, `10 ∤ mantissa`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactMultipleOfDivisor {
+    mantissa: u64,
+    exp: i32,
+}
+
+impl ExactMultipleOfDivisor {
+    /// Parse a positive finite JSON number divisor once at schema compile time.
+    pub fn from_number(divisor: &serde_json::Number) -> Option<Self> {
+        let (mantissa, exp) = canonical_decimal_abs(divisor)?;
+        if mantissa == 0 || is_negative_number(divisor) {
+            return None;
+        }
+        Some(Self { mantissa, exp })
+    }
+
+    /// Returns `true` when `value` is an exact mathematical multiple of `self`.
+    pub fn divides(&self, value: &serde_json::Number) -> bool {
+        let Some((val_mantissa, val_exp)) = canonical_decimal_abs(value) else {
+            return false;
+        };
+        if val_mantissa == 0 {
+            return true;
+        }
+        // Both mantissas are stripped of trailing base-10 zeros (`10` does not
+        // divide `val_mantissa`), so `(val_mantissa / div_mantissa) * 10^diff`
+        // can never be an integer when `diff < 0`.
+        let Some(diff) = val_exp.checked_sub(self.exp) else {
+            return false;
+        };
+        if diff < 0 {
+            return false;
+        }
+        let d = u128::from(self.mantissa);
+        let rem = ((u128::from(val_mantissa) % d) * pow_mod_u128(10, diff as u32, d)) % d;
+        rem == 0
+    }
+}
+
 /// Returns `true` when `value` is an exact mathematical multiple of positive
 /// `divisor` under JSON decimal semantics, without `f64` precision loss on
 /// integers above `2^53` or heap-allocated arbitrary-precision fractions.
 pub fn is_exact_multiple_of(value: &serde_json::Number, divisor: &serde_json::Number) -> bool {
-    let Some((div_mantissa, div_exp)) = canonical_decimal_abs(divisor) else {
-        return false;
-    };
-    if div_mantissa == 0 || is_negative_number(divisor) {
-        return false;
-    }
-    let Some((val_mantissa, val_exp)) = canonical_decimal_abs(value) else {
-        return false;
-    };
-    if val_mantissa == 0 {
-        return true;
-    }
-    // Both mantissas are stripped of trailing base-10 zeros (`10` does not
-    // divide `val_mantissa`), so `(val_mantissa / div_mantissa) * 10^diff`
-    // can never be an integer when `diff < 0`.
-    let Some(diff) = val_exp.checked_sub(div_exp) else {
-        return false;
-    };
-    if diff < 0 {
-        return false;
-    }
-    let d = u128::from(div_mantissa);
-    let rem = ((u128::from(val_mantissa) % d) * pow_mod_u128(10, diff as u32, d)) % d;
-    rem == 0
+    ExactMultipleOfDivisor::from_number(divisor).is_some_and(|div| div.divides(value))
 }
 
 fn is_negative_number(number: &serde_json::Number) -> bool {
@@ -113,6 +131,7 @@ fn is_negative_number(number: &serde_json::Number) -> bool {
         || (number.as_u64().is_none() && number.as_f64().is_some_and(|v| v < 0.0))
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn canonical_decimal_abs(number: &serde_json::Number) -> Option<(u64, i32)> {
     if let Some(u) = number.as_u64() {
         return Some(strip_trailing_zeros(u, 0));
@@ -126,6 +145,18 @@ fn canonical_decimal_abs(number: &serde_json::Number) -> Option<(u64, i32)> {
     }
     if f == 0.0 {
         return Some((0, 0));
+    }
+    // Match `jsonschema`'s exact `i64`/`u64` semantics for integer-valued floats
+    // within `[i64::MIN, 2^64)` directly without decimal formatting.
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63
+    const U64_UPPER_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    if f.fract() == 0.0 && (I64_MIN_F64..U64_UPPER_F64).contains(&f) {
+        let mag = if f >= 0.0 {
+            f as u64
+        } else {
+            (f as i64).unsigned_abs()
+        };
+        return Some(strip_trailing_zeros(mag, 0));
     }
     struct StackStr {
         buf: [u8; 40],
@@ -325,11 +356,12 @@ pub fn summarize_input_schema(schema: &Value) -> Result<InputSchemaSummary, Tool
         .saturating_add(walk.location_bytes.saturating_mul(3))
         .saturating_add(walk.uneval_compile_bytes)
         .max(4 * 1024);
+    // `jsonschema` deduplicates compiled `Arc<regex::Regex>` entries in its
+    // shared pattern cache across inline `unevaluated*` re-walks, so only the
+    // schema's own pattern entries contribute regex engine and cache memory.
     Ok(InputSchemaSummary {
         structural_bytes,
-        pattern_count: walk
-            .pattern_count
-            .saturating_add(walk.uneval_compile_patterns),
+        pattern_count: walk.pattern_count,
         has_union: walk.has_union,
     })
 }

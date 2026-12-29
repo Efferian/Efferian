@@ -61,7 +61,9 @@ pub fn find_lossy_json_number_path(
 }
 
 /// Verify that a valid RFC 8259 JSON number token preserves its exact value
-/// when represented as `i64`, `u64`, or IEEE 754 `f64` shortest roundtrip.
+/// when represented as `i64`, `u64`, or IEEE 754 `f64` shortest roundtrip,
+/// without silently rounding an `i64`/`u64`-range integer into a different
+/// binary64 integer.
 pub fn is_exact_json_number(token: &str) -> bool {
     if token.is_empty() {
         return false;
@@ -87,11 +89,41 @@ pub fn is_exact_json_number(token: &str) -> bool {
     let Ok(rendered) = std::str::from_utf8(rendered.as_bytes()) else {
         return false;
     };
-    if token == rendered {
+    let exact_roundtrip = token == rendered
+        || DecimalRepr::parse(token)
+            .zip(DecimalRepr::parse(rendered))
+            .is_some_and(|(a, b)| a == b);
+    exact_roundtrip && is_exact_f64_in_int_range(normalized, rendered)
+}
+
+/// For float tokens that parse to an integer `f64` in `[i64::MIN, 2^64)` with
+/// `|f| >= 2^53`, `serde_json` stores the binary64 integer (`f as i64` / `f as u64`),
+/// while shortest-roundtrip formatting may emit a different decimal integer
+/// (e.g. `1.0000000000000001e18` parses as `1_000_000_000_000_000_128.0` while
+/// formatting back as `1.0000000000000001e18`). Require exact equality with the
+/// stored 64-bit integer so all JSON Schema keywords and wire JSON agree.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn is_exact_f64_in_int_range(value: f64, rendered: &str) -> bool {
+    const SAFE_INT_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63
+    const U64_UPPER_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    if value.abs() < SAFE_INT_F64 || !(I64_MIN_F64..U64_UPPER_F64).contains(&value) {
         return true;
     }
-    DecimalRepr::parse(token)
-        .zip(DecimalRepr::parse(rendered))
+    let mut exact_int = StackBuf::new();
+    let ok = if value >= 0.0 {
+        serde_json::to_writer(&mut exact_int, &(value as u64)).is_ok()
+    } else {
+        serde_json::to_writer(&mut exact_int, &(value as i64)).is_ok()
+    };
+    let Some(exact_int) = ok
+        .then(|| std::str::from_utf8(exact_int.as_bytes()).ok())
+        .flatten()
+    else {
+        return false;
+    };
+    DecimalRepr::parse(rendered)
+        .zip(DecimalRepr::parse(exact_int))
         .is_some_and(|(a, b)| a == b)
 }
 
@@ -453,6 +485,7 @@ fn is_canonical_json_object_no_alloc(bytes: &[u8]) -> bool {
         let mut rendered = StackBuf::new();
         serde_json::to_writer(&mut rendered, &number).is_ok()
             && rendered.as_bytes() == token.as_bytes()
+            && is_exact_f64_in_int_range(raw_f, token)
     }
 
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -994,6 +1027,13 @@ mod tests {
             r#"{"z":1E21}"#,
             r#"{"z":18446744073709551616}"#,
             r#"{"z":9007199254740993.5}"#,
+            r#"{"z":1.0000000000000001e18}"#,
+            r#"{"z":-9.223372036854776e18}"#,
+            r#"{"z":1.844674407370955e19}"#,
+            r#"{"z":1e18}"#,
+            r#"{"z":1e+18}"#,
+            r#"{"z":9007199254740992.0}"#,
+            r#"{"z":1.8e19}"#,
             r#" {"a":1}"#,
             r#"{"a": 1}"#,
             r#"{"a":1} "#,
@@ -1031,5 +1071,36 @@ mod tests {
             validate_canonical_json_object(b"\xff"),
             Err(ValidationError::InvalidJson)
         );
+        // Float tokens in `[i64::MIN, 2^64)` whose shortest-roundtrip decimal
+        // differs from their binary64 integer must be rejected as lossy, while
+        // exact powers/multiples and plain `u64`/`i64` literals remain accepted.
+        for lossy in [
+            "1.0000000000000001e18",
+            "-9.223372036854776e18",
+            "1.844674407370955e19",
+            "1.0000000000000002e17",
+            "1.000000000000000128e18",
+        ] {
+            assert!(!is_exact_json_number(lossy), "expected lossy: {lossy}");
+        }
+        for exact in [
+            "1000000000000000100",
+            "1000000000000000128",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "1e16",
+            "1e18",
+            "1e19",
+            "-1e18",
+            "9007199254740992.0",
+            "9007199254740994.0",
+            "1.8e19",
+            "1e20",
+            "1e308",
+            "5e-324",
+            "0.3",
+        ] {
+            assert!(is_exact_json_number(exact), "expected exact: {exact}");
+        }
     }
 }

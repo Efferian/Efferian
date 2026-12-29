@@ -94,7 +94,35 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
                     expanded.push(RefOr::T(Schema::Object(text_variant)));
                     expanded.push(RefOr::T(Schema::Object(json_variant)));
                 }
-                "http" | "ssh" => expanded.push(RefOr::T(Schema::Object(object))),
+                "http" => expanded.push(RefOr::T(Schema::Object(object))),
+                "ssh" => {
+                    let mut identity_variant = object.clone();
+                    identity_variant.properties.remove("account_id");
+                    identity_variant
+                        .required
+                        .retain(|field| field != "account_id");
+                    if !identity_variant
+                        .required
+                        .iter()
+                        .any(|field| field == "identity_file")
+                    {
+                        identity_variant.required.push("identity_file".into());
+                    }
+                    let mut account_variant = object;
+                    account_variant.properties.remove("identity_file");
+                    account_variant
+                        .required
+                        .retain(|field| field != "identity_file");
+                    if !account_variant
+                        .required
+                        .iter()
+                        .any(|field| field == "account_id")
+                    {
+                        account_variant.required.push("account_id".into());
+                    }
+                    expanded.push(RefOr::T(Schema::Object(identity_variant)));
+                    expanded.push(RefOr::T(Schema::Object(account_variant)));
+                }
                 _ => {}
             }
         }

@@ -22,9 +22,10 @@ use super::{conflict, invalid_input};
 use crate::http::{ApiError, ApiResult};
 
 const MAX_SCHEMAS: usize = 256;
-// Sized so every valid allowed schema (up to `MAX_INPUT_SCHEMA_PATTERNS = 32`
-// at `cache_bytes(SCHEMA_REGEX_CACHE_THREADS)` ≈ 42.5 MiB worst-case) can occupy
-// a cache slot instead of recompiling on every `/test` request.
+// Sized so every practical regex-heavy schema (up to
+// `MAX_INPUT_SCHEMA_PATTERNS = 32` at `cache_bytes(SCHEMA_REGEX_CACHE_THREADS)`
+// ≈ 41 MiB of regex engines + caches, plus typical structural weight) can
+// occupy a cache slot instead of recompiling on every `/test` request.
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 pub(crate) const SCHEMA_REGEX_VALIDATORS: usize = 4;
@@ -741,7 +742,7 @@ fn run_compile_revision(
 }
 
 struct ExactMultipleOf {
-    divisor: serde_json::Number,
+    divisor: efferian_protocol::ExactMultipleOfDivisor,
 }
 
 impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
@@ -758,7 +759,7 @@ impl<'i> jsonschema::Keyword<'i> for ExactMultipleOf {
     fn is_valid(&self, instance: &'i Value) -> bool {
         instance
             .as_number()
-            .is_none_or(|number| efferian_protocol::is_exact_multiple_of(number, &self.divisor))
+            .is_none_or(|number| self.divisor.divides(number))
     }
 }
 
@@ -767,19 +768,16 @@ fn compile_exact_multiple_of<'a>(
     schema: &'a Value,
     _location: jsonschema::paths::Location,
 ) -> Result<Box<dyn for<'i> jsonschema::Keyword<'i>>, jsonschema::ValidationError<'a>> {
-    let Some(divisor) = schema.as_number().cloned() else {
+    let Some(number) = schema.as_number() else {
         return Err(jsonschema::ValidationError::custom(
             "multipleOf must be a number",
         ));
     };
-    let positive = divisor.as_u64().is_some_and(|v| v > 0)
-        || divisor.as_i64().is_some_and(|v| v > 0)
-        || divisor.as_f64().is_some_and(|v| v.is_finite() && v > 0.0);
-    if !positive {
+    let Some(divisor) = efferian_protocol::ExactMultipleOfDivisor::from_number(number) else {
         return Err(jsonschema::ValidationError::custom(
             "multipleOf must be greater than 0",
         ));
-    }
+    };
     Ok(Box::new(ExactMultipleOf { divisor }))
 }
 
@@ -2021,6 +2019,44 @@ mod tests {
         drop(cache);
         let _ = release_tx.send(());
         tokio::time::timeout(std::time::Duration::from_secs(3), dropped_rx).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unevaluated_properties_with_19_patterns_stays_cached() -> TestResult {
+        let mut props = serde_json::Map::new();
+        for i in 0..19 {
+            props.insert(
+                format!("p{i:02}"),
+                json!({ "type": "string", "pattern": format!("^[a-z]{{{},64}}$", i + 1) }),
+            );
+        }
+        let schema = json!({
+            "type": "object",
+            "allOf": [{ "properties": props }],
+            "unevaluatedProperties": false,
+        });
+        let summary = efferian_protocol::summarize_input_schema(&schema)?;
+        assert_eq!(summary.pattern_count, 19);
+        assert!(
+            summary.cache_bytes(SCHEMA_REGEX_CACHE_THREADS) <= MAX_CACHE_BYTES,
+            "19-pattern unevaluatedProperties schema should fit SchemaCache"
+        );
+        let cache = SchemaCache::with_limits(MAX_SCHEMAS, MAX_CACHE_BYTES);
+        let tool_id = ToolId::new();
+        let version = NonZeroU64::MIN;
+        let node = NodeId::new();
+        let (request, schema_digest) = make_compile_request(tool_id, version, "def", node, schema)?;
+        let (first, _) = cache.compile_revision(request).await.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        let cached = cache
+            .get(tool_id, version, "def", &schema_digest)
+            .ok_or("expected 19-pattern unevaluatedProperties schema to stay cached")?;
+        assert!(Arc::ptr_eq(&first, &cached));
         Ok(())
     }
 }

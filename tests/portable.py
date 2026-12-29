@@ -20,6 +20,7 @@ from http.server import HTTPServer
 from pathlib import Path
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "docs/examples/portable"
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(EXAMPLES))
 from stock_server import Inventory
 

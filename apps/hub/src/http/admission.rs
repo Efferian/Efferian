@@ -81,6 +81,8 @@ pub(super) enum ApiLane {
 pub(super) enum RouteAuth {
     Any,
     Admin,
+    NodeList,
+    NodeRead,
     Operator(OperatorScope),
 }
 
@@ -89,6 +91,21 @@ impl RouteAuth {
         match self {
             Self::Any => Ok(()),
             Self::Admin => caller.admin_authz.clone().map_err(ApiError::from),
+            Self::NodeList => caller
+                .node_list_scope
+                .clone()
+                .map(|_| ())
+                .map_err(ApiError::from),
+            Self::NodeRead => match &caller.node_list_scope {
+                Ok(
+                    efferian_authz::NodeReadScope::All
+                    | efferian_authz::NodeReadScope::ManagedBy(_),
+                ) => Ok(()),
+                Ok(efferian_authz::NodeReadScope::None) => {
+                    Err(efferian_authz::AuthzError::ScopeNarrowedOut.into())
+                }
+                Err(error) => Err(error.clone().into()),
+            },
             Self::Operator(scope) => require_authenticated_operator(caller, scope),
         }
     }
@@ -115,7 +132,8 @@ pub(super) fn explicit_route_auth(method: &Method, path: &str) -> Option<RouteAu
         ("nodes", Some(_), Some("reenroll-tokens")) if *method == Method::POST => {
             Some(RouteAuth::Admin)
         }
-        ("me" | "principals" | "nodes" | "events", None, None) if is_get => Some(RouteAuth::Any),
+        ("me" | "principals" | "events", None, None) if is_get => Some(RouteAuth::Any),
+        ("nodes", None, None) if is_get => Some(RouteAuth::NodeList),
         ("events", Some("stream"), None) if is_get => Some(RouteAuth::Any),
         ("tokens", None, None) if is_get => Some(RouteAuth::Any),
         ("tokens", None, None) if *method == Method::POST => {
@@ -131,7 +149,7 @@ pub(super) fn explicit_route_auth(method: &Method, path: &str) -> Option<RouteAu
         ("principals", Some(_), Some("disable" | "enable")) if *method == Method::POST => {
             Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
         }
-        ("nodes", Some(_), None) if is_get => Some(RouteAuth::Any),
+        ("nodes", Some(_), None) if is_get => Some(RouteAuth::NodeRead),
         ("nodes", Some(_), None) if *method == Method::DELETE => {
             Some(RouteAuth::Operator(OperatorScope::NodeOperator))
         }

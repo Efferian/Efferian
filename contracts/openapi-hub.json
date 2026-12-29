@@ -9462,7 +9462,75 @@
               "target_selector",
               "runtime_ms",
               "max_output_bytes",
-              "kind"
+              "kind",
+              "identity_file"
+            ],
+            "properties": {
+              "args": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ArgBinding"
+                }
+              },
+              "command": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "identity_file": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ssh"
+                ]
+              },
+              "known_hosts_file": {
+                "type": "string"
+              },
+              "max_output_bytes": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 1048576,
+                "minimum": 0
+              },
+              "port": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              "runtime_ms": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 86400000,
+                "minimum": 1
+              },
+              "target_selector": {
+                "$ref": "#/components/schemas/TargetSelector"
+              },
+              "user": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "host",
+              "port",
+              "user",
+              "command",
+              "args",
+              "known_hosts_file",
+              "target_selector",
+              "runtime_ms",
+              "max_output_bytes",
+              "kind",
+              "account_id"
             ],
             "properties": {
               "account_id": {
@@ -9478,9 +9546,6 @@
                 "type": "string"
               },
               "host": {
-                "type": "string"
-              },
-              "identity_file": {
                 "type": "string"
               },
               "kind": {

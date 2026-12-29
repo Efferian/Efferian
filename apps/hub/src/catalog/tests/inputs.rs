@@ -988,6 +988,99 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     );
     assert_eq!(body["detail"], "invalid process argument");
 
+    // Exact `multipleOf` wiring on >2^53 integers and lossy scientific-notation
+    // integer rejection (`const` vs `multipleOf` consistency).
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": {
+                    "definition": {
+                        "description": "Exact multipleOf",
+                        "input_schema": {
+                            "type": "object",
+                            "required": ["n"],
+                            "properties": {"n": {"multipleOf": 9007199254740993u64}}
+                        },
+                        "spec": {
+                            "kind": "command",
+                            "program": "echo",
+                            "cwd": "/work",
+                            "args": [],
+                            "io": "text",
+                            "env": {},
+                            "target_selector": {"kind": "fixed", "node_ids": [node]},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 4096
+                        }
+                    },
+                    "example": {"n": 9007199254740992u64}
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
+    assert_eq!(body["extensions"]["path"], "/candidate/example/n");
+
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": {
+                    "definition": {
+                        "description": "Exact multipleOf ok",
+                        "input_schema": {
+                            "type": "object",
+                            "required": ["n"],
+                            "properties": {"n": {"multipleOf": 9007199254740993u64}}
+                        },
+                        "spec": {
+                            "kind": "command",
+                            "program": "echo",
+                            "cwd": "/work",
+                            "args": [],
+                            "io": "text",
+                            "env": {},
+                            "target_selector": {"kind": "fixed", "node_ids": [node]},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 4096
+                        }
+                    },
+                    "example": {"n": 9007199254740993u64}
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let lossy_raw = format!(
+        r#"{{"candidate":{{"definition":{{"description":"Lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":1000000000000000128,"multipleOf":1000000000000000100}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":1.0000000000000001e18}}}}}}"#
+    );
+    let (status, body) = hub
+        .request_bytes(Method::POST, PLAN, &hub.admin_token, lossy_raw.into_bytes())
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "/candidate/example/x");
+
+    let neg_lossy_raw = format!(
+        r#"{{"candidate":{{"definition":{{"description":"Neg lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":-9223372036854775808,"multipleOf":1000}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":-9.223372036854776e18}}}}}}"#
+    );
+    let (status, body) = hub
+        .request_bytes(
+            Method::POST,
+            PLAN,
+            &hub.admin_token,
+            neg_lossy_raw.into_bytes(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], "/candidate/example/x");
+
     hub.shutdown().await;
     Ok(())
 }

@@ -476,3 +476,141 @@ async fn maximum_escaped_http_output_fits_the_response_budget() -> TestResult {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestResult {
+    use efferian_protocol::{
+        IoMode, NodeId, TargetSelector, ToolCandidate, ToolDefinition, ToolExpected, ToolPins,
+        ToolPutRequest, ToolSpec,
+    };
+    use std::collections::BTreeMap;
+
+    let hub_pins = Pins::new();
+    let (listener, client) = setup(hub_pins).await?;
+    let tool_id = ToolId::new();
+    let other_tool_id = ToolId::new();
+    let node_id = NodeId::new();
+    let v1 = NonZeroU64::new(1).ok_or("v1")?;
+    let v2 = NonZeroU64::new(2).ok_or("v2")?;
+    let v3 = NonZeroU64::new(3).ok_or("v3")?;
+    let candidate = ToolCandidate {
+        definition: ToolDefinition {
+            description: Some("put transition test".into()),
+            input_schema: Some(json!({ "type": "object" })),
+            spec: ToolSpec::Command {
+                program: "echo".into(),
+                cwd: "/tmp".into(),
+                args: Vec::new(),
+                io: IoMode::Text,
+                env: BTreeMap::new(),
+                account_id: None,
+                target_selector: TargetSelector::Fixed {
+                    node_ids: vec![node_id],
+                },
+                runtime_ms: 1_000,
+                max_output_bytes: 1_024,
+            },
+            annotations: None,
+        },
+        example: serde_json::Map::new(),
+        account: None,
+        pinned_node_ids: None,
+    };
+    let pins = ToolPins {
+        node_ids: vec![node_id],
+        account: None,
+    };
+    let pins_json = json!({ "node_ids": [node_id] });
+
+    // Absent -> Created/Unchanged requires tool_version == 1; Updated or v2 must fail.
+    for (idx, (outcome, version, status)) in [
+        ("updated", 1u64, "200 OK"),
+        ("created", 2u64, "201 Created"),
+        ("unchanged", 2u64, "200 OK"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = ToolPutRequest {
+            candidate: candidate.clone(),
+            expected: ToolExpected::Absent {},
+            pins: pins.clone(),
+        };
+        let body = json!({
+            "outcome": outcome,
+            "tool_id": tool_id,
+            "slug": "demo",
+            "tool_version": version,
+            "definition_digest": "a".repeat(64),
+            "pins": pins_json,
+        });
+        let serve = async {
+            if idx == 0 {
+                preflight(&listener, &hub_pins.info()).await?;
+            }
+            respond(&listener, status, "PUT /v1/tools/demo", body).await
+        };
+        let Err(err) = exchange(serve, client.put_tool("demo", &request)).await? else {
+            return Err("invalid Absent transition must fail".into());
+        };
+        assert!(
+            matches!(err, ClientError::ResponseMismatch),
+            "unexpected error for Absent->{outcome}@v{version}: {err:?}"
+        );
+    }
+
+    // Existing(tool_id, v1) -> mismatched tool_id, Created, Unchanged@v3, or
+    // Updated@v1 must all be rejected; Updated@v2 succeeds.
+    for (resp_id, outcome, version) in [
+        (other_tool_id, "updated", 2u64),
+        (tool_id, "created", 1u64),
+        (tool_id, "unchanged", v3.get()),
+        (tool_id, "updated", 1u64),
+    ] {
+        let request = ToolPutRequest {
+            candidate: candidate.clone(),
+            expected: ToolExpected::Existing {
+                tool_id,
+                last_version: v1,
+            },
+            pins: pins.clone(),
+        };
+        let body = json!({
+            "outcome": outcome,
+            "tool_id": resp_id,
+            "slug": "demo",
+            "tool_version": version,
+            "definition_digest": "a".repeat(64),
+            "pins": pins_json,
+        });
+        let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", body);
+        let Err(err) = exchange(serve, client.put_tool("demo", &request)).await? else {
+            return Err("invalid Existing transition must fail".into());
+        };
+        assert!(
+            matches!(err, ClientError::ResponseMismatch),
+            "unexpected error for Existing->{outcome}@v{version}: {err:?}"
+        );
+    }
+
+    let ok_req = ToolPutRequest {
+        candidate,
+        expected: ToolExpected::Existing {
+            tool_id,
+            last_version: v1,
+        },
+        pins,
+    };
+    let ok_body = json!({
+        "outcome": "updated",
+        "tool_id": tool_id,
+        "slug": "demo",
+        "tool_version": v2,
+        "definition_digest": "a".repeat(64),
+        "pins": pins_json,
+    });
+    let ok_serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", ok_body);
+    let resp = exchange(ok_serve, client.put_tool("demo", &ok_req)).await??;
+    assert_eq!(resp.tool_version, v2);
+    Ok(())
+}

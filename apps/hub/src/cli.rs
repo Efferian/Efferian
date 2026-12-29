@@ -281,9 +281,9 @@ async fn serve(config: Config) -> CommandResult {
             log,
             checkpointed,
         } => {
-            eprintln!(
+            crate::diagnostics::emit_raw(&format!(
                 "warning: Hub stopped with an incomplete WAL checkpoint (busy={busy}, log={log}, checkpointed={checkpointed})"
-            );
+            ));
         }
         ShutdownReport::Failed(error) => return Err(error.into()),
     }
@@ -304,7 +304,7 @@ async fn serve_running(
         let _ = http_stop.await;
     });
     tokio::pin!(server);
-    eprintln!("Hub listening on {bound}");
+    crate::diagnostics::emit_raw(&format!("Hub listening on {bound}"));
 
     let (writer_healthy, already_stopped) = tokio::select! {
         biased;
