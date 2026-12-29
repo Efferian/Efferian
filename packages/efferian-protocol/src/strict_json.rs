@@ -1028,8 +1028,11 @@ mod tests {
             r#"{"z":18446744073709551616}"#,
             r#"{"z":9007199254740993.5}"#,
             r#"{"z":1.0000000000000001e18}"#,
+            r#"{"z":1.0000000000000001e+18}"#,
             r#"{"z":-9.223372036854776e18}"#,
+            r#"{"z":-9.223372036854776e+18}"#,
             r#"{"z":1.844674407370955e19}"#,
+            r#"{"z":1.844674407370955e+19}"#,
             r#"{"z":1e18}"#,
             r#"{"z":1e+18}"#,
             r#"{"z":9007199254740992.0}"#,
@@ -1065,6 +1068,17 @@ mod tests {
                 validate_canonical_json_object(valid.as_bytes()),
                 Ok(()),
                 "expected canonical acceptance for {valid:?}"
+            );
+        }
+        for lossy_canonical in [
+            r#"{"z":1.0000000000000001e+18}"#,
+            r#"{"z":-9.223372036854776e+18}"#,
+            r#"{"z":1.844674407370955e+19}"#,
+        ] {
+            assert_eq!(
+                validate_canonical_json_object(lossy_canonical.as_bytes()),
+                Err(ValidationError::InvalidJson),
+                "expected InvalidJson for lossy canonical float {lossy_canonical}"
             );
         }
         assert_eq!(

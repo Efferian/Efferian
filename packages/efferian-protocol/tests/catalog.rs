@@ -3247,8 +3247,12 @@ fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budge
 
 #[test]
 fn exact_multiple_of_avoids_f64_rounding_loss() -> Result {
-    use efferian_protocol::is_exact_multiple_of;
+    use efferian_protocol::ExactMultipleOfDivisor;
     use serde_json::Number;
+
+    let is_exact_multiple_of = |value: &Number, divisor: &Number| {
+        ExactMultipleOfDivisor::from_number(divisor).is_some_and(|div| div.divides(value))
+    };
 
     let num = |raw: &str| -> std::result::Result<Number, Box<dyn std::error::Error>> {
         let value: Value = serde_json::from_str(raw)?;

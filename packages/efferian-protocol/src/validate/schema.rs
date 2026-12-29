@@ -119,13 +119,6 @@ impl ExactMultipleOfDivisor {
     }
 }
 
-/// Returns `true` when `value` is an exact mathematical multiple of positive
-/// `divisor` under JSON decimal semantics, without `f64` precision loss on
-/// integers above `2^53` or heap-allocated arbitrary-precision fractions.
-pub fn is_exact_multiple_of(value: &serde_json::Number, divisor: &serde_json::Number) -> bool {
-    ExactMultipleOfDivisor::from_number(divisor).is_some_and(|div| div.divides(value))
-}
-
 fn is_negative_number(number: &serde_json::Number) -> bool {
     number.as_i64().is_some_and(|v| v < 0)
         || (number.as_u64().is_none() && number.as_f64().is_some_and(|v| v < 0.0))
@@ -766,7 +759,6 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
     walk.has_union = complexity.has_union;
     walk.extra_clone_bytes = complexity.extra_clone_bytes;
     walk.uneval_compile_bytes = complexity.uneval_compile_bytes;
-    walk.uneval_compile_patterns = complexity.uneval_compile_patterns;
     Ok(walk)
 }
 
@@ -868,7 +860,6 @@ struct SchemaWalk<'a> {
     max_not_depth: usize,
     extra_clone_bytes: usize,
     uneval_compile_bytes: usize,
-    uneval_compile_patterns: usize,
 }
 
 impl SchemaWalk<'_> {
@@ -1529,7 +1520,6 @@ struct SchemaComplexity {
     has_union: bool,
     extra_clone_bytes: usize,
     uneval_compile_bytes: usize,
-    uneval_compile_patterns: usize,
 }
 
 fn check_schema_complexity(
@@ -2662,7 +2652,6 @@ fn check_schema_complexity(
         .expanded_nodes
         .saturating_mul(1_024)
         .saturating_add(tracker.expanded_bytes.saturating_mul(3));
-    let uneval_compile_patterns = tracker.expanded_patterns;
 
     // Step 3: Exact-depth coupled `(V, M, V+M, 2V+M)` DP over `0..=MAX_JSON_DEPTH`
     // tracking on reachable nodes:
@@ -3212,7 +3201,6 @@ fn check_schema_complexity(
         has_union,
         extra_clone_bytes,
         uneval_compile_bytes,
-        uneval_compile_patterns,
     })
 }
 

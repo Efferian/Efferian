@@ -447,32 +447,24 @@ impl Maintenance {
         {
             self.sample(db)?;
         }
-        if committed
-            && wrote_result_blob
-            && !matches!(
-                self.soft,
-                SoftState::Idle | SoftState::Exhausted { at_hard: false }
-            )
-        {
-            let keep_force_hard = matches!(
-                self.soft,
-                SoftState::Active {
-                    force_hard: true,
-                    ..
-                }
-            );
-            self.soft = if keep_force_hard {
-                SoftState::Active {
+        if committed && wrote_result_blob {
+            self.soft = match self.soft {
+                SoftState::Idle => SoftState::Idle,
+                SoftState::Exhausted { at_hard: false } => SoftState::Exhausted { at_hard: false },
+                SoftState::Active { force_hard, .. } => SoftState::Active {
                     defer_next_work: true,
-                    force_hard: true,
+                    force_hard,
+                },
+                SoftState::Exhausted { at_hard: true } => {
+                    if self.used_percent >= 75 {
+                        SoftState::Active {
+                            defer_next_work: true,
+                            force_hard: false,
+                        }
+                    } else {
+                        SoftState::Idle
+                    }
                 }
-            } else if self.used_percent >= 75 {
-                SoftState::Active {
-                    defer_next_work: true,
-                    force_hard: false,
-                }
-            } else {
-                SoftState::Idle
             };
         }
         Ok(())
@@ -647,13 +639,16 @@ impl Maintenance {
                         == StoragePressure::Hard
                 };
                 if changed == 0 {
-                    // If usage has already returned to Normal (< 75%) and
-                    // projected hard pressure is no longer active, clear the
-                    // hysteresis latch so future normal-pressure results are
-                    // never evicted on commit. If an unsampled write crossed
+                    // If usage has already returned to Normal (< 75%) and this
+                    // was not a projected-hard sweep, clear the hysteresis latch
+                    // so future normal-pressure results are never evicted on
+                    // commit. When `force_hard` found zero reclaimable blobs
+                    // (including after a rolled-back savepoint B-tree split),
+                    // latch `Exhausted { at_hard: true }` so repeated 503s do
+                    // not spin GC or defer work. If an unsampled write crossed
                     // >= 85% while this pass used the soft recency grace, stay
                     // active so the next turn runs with grace bypassed.
-                    self.soft = if self.used_percent < 75 && !still_projected_hard {
+                    self.soft = if self.used_percent < 75 && !force_hard {
                         SoftState::Idle
                     } else if !at_hard && self.used_percent >= 85 {
                         SoftState::Active {

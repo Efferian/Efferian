@@ -281,9 +281,12 @@ async fn serve(config: Config) -> CommandResult {
             log,
             checkpointed,
         } => {
-            crate::diagnostics::emit_raw(&format!(
-                "warning: Hub stopped with an incomplete WAL checkpoint (busy={busy}, log={log}, checkpointed={checkpointed})"
-            ));
+            crate::diagnostics::emit_raw_flushed(
+                &format!(
+                    "warning: Hub stopped with an incomplete WAL checkpoint (busy={busy}, log={log}, checkpointed={checkpointed})"
+                ),
+                Duration::from_millis(100),
+            );
         }
         ShutdownReport::Failed(error) => return Err(error.into()),
     }

@@ -599,6 +599,20 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
         assert_eq!(allowed, &json!(["efferian-v2"]));
         assert!(upgrade["headers"].get("Sec-WebSocket-Version").is_none());
     }
+    if let Some(unauth) = responses.get("401") {
+        assert_eq!(
+            unauth["headers"]["WWW-Authenticate"]["schema"]["enum"],
+            json!(["Bearer"]),
+            "{method} {path}: 401 WWW-Authenticate header"
+        );
+    }
+    if let Some(timeout) = responses.get("408") {
+        assert_eq!(
+            timeout["headers"]["Connection"]["schema"]["enum"],
+            json!(["close"]),
+            "{method} {path}: 408 Connection header"
+        );
+    }
     let live_only = pins && !matches!(path, "/v1/tokens" | "/v1/tokens/{id}/revoke");
     assert_eq!(
         responses["503"]["description"]

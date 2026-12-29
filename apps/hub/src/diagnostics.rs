@@ -10,6 +10,7 @@ use std::sync::{
     OnceLock,
     mpsc::{self, SyncSender},
 };
+use std::time::Duration;
 
 use tracing::{
     Event, Level, Metadata, Subscriber,
@@ -22,19 +23,28 @@ const MAX_QUEUED_LINES: usize = 64;
 const MAX_LOG_LINE_BYTES: usize = 512;
 const ALLOWED_FIELDS: &[&str] = &["node_id", "execution_id", "error", "timeout"];
 
+struct LogItem {
+    line: String,
+    flushed: Option<SyncSender<()>>,
+}
+
 static INSTALLED: OnceLock<()> = OnceLock::new();
-static LOG_TX: OnceLock<SyncSender<String>> = OnceLock::new();
+static LOG_TX: OnceLock<SyncSender<LogItem>> = OnceLock::new();
 
 pub(crate) fn install() {
     INSTALLED.get_or_init(|| {
         let filter = TargetFilter::parse(std::env::var("RUST_LOG").ok().as_deref());
-        let (tx, rx) = mpsc::sync_channel::<String>(MAX_QUEUED_LINES);
+        let (tx, rx) = mpsc::sync_channel::<LogItem>(MAX_QUEUED_LINES);
         let spawned = std::thread::Builder::new()
             .name("efferian-hub-log".into())
             .spawn(move || {
                 let mut stderr = std::io::stderr();
-                while let Ok(line) = rx.recv() {
-                    let _ = writeln!(stderr, "{line}");
+                while let Ok(item) = rx.recv() {
+                    let _ = writeln!(stderr, "{}", item.line);
+                    if let Some(ack) = item.flushed {
+                        let _ = stderr.flush();
+                        let _ = ack.send(());
+                    }
                 }
             });
         if spawned.is_ok() {
@@ -45,15 +55,44 @@ pub(crate) fn install() {
 }
 
 /// Emit a lifecycle notice on stderr without blocking the caller or respecting
-/// `RUST_LOG` filtering (used for startup address announcement and shutdown
-/// warnings). Falls back to direct stderr only when `install()` was not called.
+/// `RUST_LOG` filtering (used for startup address announcement). Falls back to
+/// direct stderr only when `install()` was not called.
 pub(crate) fn emit_raw(message: &str) {
     let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
     push_bounded_sanitized(&mut line, message);
     if let Some(tx) = LOG_TX.get() {
-        let _ = tx.try_send(line);
+        let _ = tx.try_send(LogItem {
+            line,
+            flushed: None,
+        });
     } else {
         eprintln!("{line}");
+    }
+}
+
+/// Emit a final shutdown notice on stderr and wait up to `timeout` for the
+/// background writer thread to flush it before process exit, while staying
+/// strictly bounded when stderr is blocked.
+pub(crate) fn emit_raw_flushed(message: &str, timeout: Duration) {
+    let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
+    push_bounded_sanitized(&mut line, message);
+    if let Some(tx) = LOG_TX.get() {
+        send_flushed(tx, line, timeout);
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+fn send_flushed(tx: &SyncSender<LogItem>, line: String, timeout: Duration) {
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if tx
+        .try_send(LogItem {
+            line,
+            flushed: Some(ack_tx),
+        })
+        .is_ok()
+    {
+        let _ = ack_rx.recv_timeout(timeout);
     }
 }
 
@@ -163,12 +202,12 @@ fn target_matches(target: &str, prefix: &str) -> bool {
 
 struct HubLogSubscriber {
     filter: TargetFilter,
-    tx: SyncSender<String>,
+    tx: SyncSender<LogItem>,
 }
 
 impl HubLogSubscriber {
     #[cfg(test)]
-    fn new(filter: TargetFilter, tx: SyncSender<String>) -> Self {
+    fn new(filter: TargetFilter, tx: SyncSender<LogItem>) -> Self {
         Self { filter, tx }
     }
 }
@@ -219,7 +258,10 @@ impl Subscriber for HubLogSubscriber {
         if !visitor.fields.is_empty() {
             push_bounded_sanitized(&mut line, &visitor.fields);
         }
-        let _ = self.tx.try_send(line);
+        let _ = self.tx.try_send(LogItem {
+            line,
+            flushed: None,
+        });
     }
 
     fn enter(&self, _span: &Id) {}
@@ -240,17 +282,9 @@ struct BoundedSanitizedWriter<'a> {
 
 impl fmt::Write for BoundedSanitizedWriter<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for ch in text.chars() {
-            let safe = if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                ch
-            };
-            if self.out.len() + safe.len_utf8() > MAX_LOG_LINE_BYTES {
-                self.truncated = true;
-                return Err(fmt::Error);
-            }
-            self.out.push(safe);
+        if push_bounded_sanitized(self.out, text) {
+            self.truncated = true;
+            return Err(fmt::Error);
         }
         Ok(())
     }
@@ -379,9 +413,9 @@ mod tests {
             );
             tracing::warn!("dropped when channel full");
         });
-        let first = rx.try_recv().ok();
-        let second = rx.try_recv().ok();
-        let third = rx.try_recv().ok();
+        let first = rx.try_recv().ok().map(|item| item.line);
+        let second = rx.try_recv().ok().map(|item| item.line);
+        let third = rx.try_recv().ok().map(|item| item.line);
         assert!(
             first
                 .as_deref()
@@ -405,16 +439,43 @@ mod tests {
             second
                 .as_deref()
                 .is_some_and(|line| line.contains("line break")
+                    && line.contains("error=0123456789abcdef")
                     && !line.contains('\n')
                     && line.len() <= MAX_LOG_LINE_BYTES),
             "unexpected second line: {second:?}"
         );
         assert!(
-            chunks.load(Ordering::Relaxed) <= 35,
-            "bounded Debug writer must stop at MAX_LOG_LINE_BYTES, wrote {} chunks",
+            (1..=35).contains(&chunks.load(Ordering::Relaxed)),
+            "bounded Debug writer must write and stop at MAX_LOG_LINE_BYTES, wrote {} chunks",
             chunks.load(Ordering::Relaxed)
         );
         assert!(third.is_none());
+    }
+
+    #[test]
+    fn send_flushed_waits_for_writer_ack_and_bounds_stalled_pipe() {
+        let (tx, rx) = mpsc::sync_channel::<LogItem>(2);
+        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drained_worker = std::sync::Arc::clone(&drained);
+        let worker = std::thread::spawn(move || {
+            if let Ok(item) = rx.recv() {
+                assert_eq!(item.line, "final warning");
+                drained_worker.store(true, Ordering::Release);
+                if let Some(ack) = item.flushed {
+                    let _ = ack.send(());
+                }
+            }
+        });
+        send_flushed(&tx, "final warning".into(), Duration::from_secs(1));
+        assert!(drained.load(Ordering::Acquire));
+        let _ = worker.join();
+
+        // When no writer drains the queue (simulating a blocked stderr pipe),
+        // `send_flushed` returns promptly at the timeout bound.
+        let (stalled_tx, _stalled_rx) = mpsc::sync_channel(2);
+        let started = std::time::Instant::now();
+        send_flushed(&stalled_tx, "blocked".into(), Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 
     #[test]

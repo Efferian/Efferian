@@ -50,6 +50,9 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
         )
         .build_from_hir(&hir)
         .map_err(|_| ())?;
+    if fwd_nfa.memory_usage() > INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
+        return Err(());
+    }
     // Reject empty character classes (`State::Fail`, e.g. `[^\s\S]`, `\P{Any}`):
     // dead tails can collapse a full-pattern reverse NFA while inner strategies
     // strip the tail.
@@ -302,7 +305,7 @@ fn classify_inner_literal_split(hir: &Hir) -> Result<Option<InnerLiteralKind>, (
 }
 
 fn reverse_nfa(hir: &Hir) -> Result<thompson::NFA, ()> {
-    thompson::Compiler::new()
+    let nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
                 .reverse(true)
@@ -310,7 +313,11 @@ fn reverse_nfa(hir: &Hir) -> Result<thompson::NFA, ()> {
                 .nfa_size_limit(Some(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)),
         )
         .build_from_hir(hir)
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    if nfa.memory_usage() > INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
+        return Err(());
+    }
+    Ok(nfa)
 }
 
 fn check_dfa(nfa: &thompson::NFA, match_kind: MatchKind, start_kind: StartKind) -> Result<(), ()> {
@@ -325,6 +332,9 @@ fn check_dfa(nfa: &thompson::NFA, match_kind: MatchKind, start_kind: StartKind) 
         )
         .build_from_nfa(nfa)
         .map_err(|_| ())?;
+    if dfa.memory_usage() > INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES {
+        return Err(());
+    }
     let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
     if state_bound > INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
         return Err(());
@@ -599,7 +609,7 @@ mod tests {
         );
         assert!(verify_deterministic_pattern(&overlapping_suffix_bomb).is_err());
 
-        // Capturing one-pass amplification (~260 KiB `OnePass` DFA on a small
+        // Capturing one-pass amplification (~126 KiB `OnePass` DFA on a small
         // `dense::DFA`) must be rejected above 48 KiB, while non-capturing,
         // non-one-pass capturing, >32-slot capturing, and compact capturing
         // controls all stay accepted.
@@ -624,5 +634,13 @@ mod tests {
         assert!(verify_deterministic_pattern(&non_onepass_control).is_ok());
         assert!(verify_deterministic_pattern(&over_slot_limit_control).is_ok());
         assert!(verify_deterministic_pattern("^([a-z0-9]+)-([0-9]{2})$").is_ok());
+
+        // Final built dense DFA and Thompson NFA `memory_usage()` must stay
+        // within 24 KiB and 16 KiB respectively (including match-state tables
+        // and `GroupInfo` overhead added after builder limits).
+        assert!(verify_deterministic_pattern("^[acegikmoqs]a{1,169}").is_ok());
+        assert!(verify_deterministic_pattern("^[acegikmoqs]a{1,170}").is_err());
+        let nested_captures = format!("{}a{}", "(".repeat(250), ")".repeat(250));
+        assert!(verify_deterministic_pattern(&nested_captures).is_err());
     }
 }

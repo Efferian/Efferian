@@ -1586,6 +1586,56 @@ fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestRes
         },
         "projected-hard cleared in Soft band must restore recency grace"
     );
+    // 4. When a post-write savepoint B-tree split rolls back below 75% (leaving
+    //    committed usage + active_waiters < 85%) with zero reclaimable blobs,
+    //    `GcLane::Soft` must still latch `Exhausted { at_hard: true }` so
+    //    repeated 503s do not spin GC, and a later `wrote_result_blob` below
+    //    75% must clear that latch back to `Idle`.
+    let f_split = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_split.set_wall_ms(200_000);
+    let db_split = f_split.open(OpenMode::Offline)?;
+    fill_pages(&db_split.conn, &f_split, 210)?;
+    let active_split = Arc::new(AtomicUsize::new(30));
+    let mut m_split = Maintenance::new(
+        &db_split,
+        Arc::clone(&active_split),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (65..75).contains(&m_split.used_percent),
+        "{}",
+        m_split.used_percent
+    );
+    m_split.request_hard_reclamation();
+    m_split.scheduled_steps.clear();
+    m_split.run_lane(&db_split, GcLane::Soft)?;
+    assert_eq!(m_split.soft, SoftState::Exhausted { at_hard: true });
+    m_split.request_hard_reclamation();
+    assert_eq!(m_split.soft, SoftState::Exhausted { at_hard: true });
+    assert!(m_split.scheduled_steps.is_empty());
+    m_split.after_write(&db_split, true, 4_096, true, 0, false)?;
+    assert_eq!(m_split.soft, SoftState::Idle);
+
+    // 5. During an active 75% -> 65% soft hysteresis sweep (`65..74%`,
+    //    `force_hard: false`), an interleaved `wrote_result_blob` must preserve
+    //    `Active { defer_next_work: true, force_hard: false }` rather than
+    //    resetting prematurely to `Idle`.
+    m_split.soft = SoftState::Active {
+        defer_next_work: false,
+        force_hard: false,
+    };
+    m_split.after_write(&db_split, true, 4_096, true, 0, false)?;
+    assert_eq!(
+        m_split.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: false,
+        }
+    );
     Ok(())
 }
 

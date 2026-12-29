@@ -232,7 +232,11 @@ impl Server {
         format!("http://{}/v1/{resource}", self.addr)
     }
 
-    fn stop(mut self, signal: &str) {
+    fn stop(self, signal: &str) {
+        let _ = self.stop_with_diagnostics(signal);
+    }
+
+    fn stop_with_diagnostics(mut self, signal: &str) -> Vec<String> {
         assert!(
             Command::new("sh")
                 .args([
@@ -252,6 +256,7 @@ impl Server {
         }
         let diagnostics = self.diagnostics.try_iter().collect::<Vec<_>>();
         assert!(status.success(), "{status}: {diagnostics:?}");
+        diagnostics
     }
 }
 
@@ -1009,6 +1014,52 @@ async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
     )
     .await;
     server.stop("TERM");
+}
+
+#[tokio::test]
+async fn incomplete_wal_checkpoint_warning_flushes_before_hub_exits() {
+    use rusqlite::Connection;
+
+    let dir = RunDir::new();
+    let state = dir.path("state");
+    let bootstrap = dir.path("bootstrap");
+    success(
+        hub()
+            .args(["init", "--state-dir"])
+            .arg(&state)
+            .arg("--admin-token-out")
+            .arg(&bootstrap)
+            .output()
+            .unwrap(),
+    );
+    let bearer = token(fs::read(bootstrap).unwrap());
+
+    let mut command = Server::command(&state, "127.0.0.1:0");
+    command
+        .args(["--max-active-tokens-per-principal", "4"])
+        .env("RUST_LOG", "off");
+    let server = Server::spawn(command);
+    let info = server.info().await;
+    let sdk = server.sdk(&info, &bearer);
+
+    let reader = Connection::open(state.join("hub.sqlite3")).unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM hub_meta;")
+        .unwrap();
+
+    // Advance the WAL while an external reader pins an older snapshot so the
+    // shutdown truncate checkpoint returns `busy != 0`.
+    let _ = advance(&sdk, 1).await;
+
+    let diagnostics = server.stop_with_diagnostics("TERM");
+    drop(reader);
+
+    assert!(
+        diagnostics.iter().any(|line| {
+            line.contains("warning: Hub stopped with an incomplete WAL checkpoint")
+        }),
+        "expected incomplete WAL checkpoint warning on stderr before exit, got: {diagnostics:?}"
+    );
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@ pub use schema::{
     INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
     InputSchemaSummary, MAX_INPUT_SCHEMA_PATTERN_BYTES, MAX_INPUT_SCHEMA_PATTERN_ESCAPES,
     MAX_INPUT_SCHEMA_PATTERN_PROPERTIES, MAX_INPUT_SCHEMA_PATTERNS, inspect_input_schema,
-    is_exact_multiple_of, summarize_input_schema, validate_input_schema_structure,
+    summarize_input_schema, validate_input_schema_structure,
 };
 
 /// Parse the origin and optional path prefix of a pinned Hub. A caller allowing

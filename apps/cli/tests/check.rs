@@ -772,7 +772,7 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         r#"{"type":"object","required":["x"],"properties":{"x":{"const":1000000000000000128,"multipleOf":1000000000000000100}}}"#,
     )?;
     f.file("ops/example.json", r#"{"x":1.0000000000000001e18}"#)?;
-    f.error("/candidate/example/x:")?;
+    f.error("/candidate/example/x: invalid JSON encoding")?;
     f.file("ops/example.json", r#"{}"#)?;
     f.file("ops/input.json", r#"{"type":"object"}"#)?;
 

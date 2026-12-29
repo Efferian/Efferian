@@ -34,8 +34,10 @@ impl Output {
     pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
         match self {
             Self::Text => {
-                let text = serde_saphyr::to_string(value)
-                    .map_err(|_| CliError::message("could not encode command output"))?;
+                let text = Zeroizing::new(
+                    serde_saphyr::to_string(value)
+                        .map_err(|_| CliError::message("could not encode command output"))?,
+                );
                 io::stdout().lock().write_all(text.as_bytes())?;
             }
             Self::Json => {

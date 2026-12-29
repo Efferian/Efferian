@@ -955,7 +955,11 @@ mod tests {
         };
         req.validate_resolved(60_000, &efferian_protocol::EgressPolicy::default())?;
         let budget = req.action.output_budget(req.max_output_bytes);
-        let prepared = prepare(&executor, req).map_err(|code| format!("prepare failed: {code}"))?;
+        let mut prepared =
+            prepare(&executor, req).map_err(|code| format!("prepare failed: {code}"))?;
+        // Force a deterministic BrokenPipe on stdin delivery regardless of OS
+        // pipe buffer capacity (e.g. 256 KiB / 1 MiB pipes on ARM64 Linux).
+        prepared.command.stdin(Stdio::null());
         let (_stop_tx, stop) = watch::channel(Stop::Running);
         let (_control_tx, control) = watch::channel(Stop::Running);
         let (started, _rx) = tokio::sync::oneshot::channel();
