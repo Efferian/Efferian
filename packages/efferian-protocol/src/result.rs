@@ -8,7 +8,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    ResultLossReason, TerminalExecutionState, ValidationError, error_codes,
+    ResultLossReason, TerminalExecutionState, ValidationError, ZeroizingBytes, error_codes,
     wire::{deserialize_object, strict_struct},
 };
 
@@ -250,8 +250,8 @@ impl<'de> Deserialize<'de> for UpstreamMcpResult {
 
 /// Raw execution output after both streams have been checked against one byte budget.
 pub struct DecodedOutput {
-    pub stdout: Zeroizing<Vec<u8>>,
-    pub stderr: Zeroizing<Vec<u8>>,
+    pub stdout: ZeroizingBytes,
+    pub stderr: ZeroizingBytes,
 }
 
 impl fmt::Debug for DecodedOutput {
@@ -347,8 +347,8 @@ pub(crate) fn decoded_base64_len(encoded: &str) -> Result<usize, ValidationError
 pub(crate) fn decode_base64(
     encoded: &str,
     decoded_len: usize,
-) -> Result<Zeroizing<Vec<u8>>, ValidationError> {
-    let mut bytes = Zeroizing::new(vec![0; decoded_len]);
+) -> Result<ZeroizingBytes, ValidationError> {
+    let mut bytes = ZeroizingBytes::zeroed(decoded_len);
     let actual = STANDARD
         .decode_slice(encoded, &mut bytes)
         .map_err(|_| ValidationError::InvalidOutputEncoding)?;

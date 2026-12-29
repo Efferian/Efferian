@@ -1993,6 +1993,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         (Method::POST, "/v1/tools/BAD_SLUG/plan"),
         (Method::PUT, "/v1/tools/BAD_SLUG"),
         (Method::POST, "/v1/tools/BAD_SLUG/test"),
+        (Method::GET, "/v1/principals/BAD..NAME!"),
         (Method::PUT, "/v1/principals/BAD..NAME!"),
         (Method::GET, bad_wait_path.as_str()),
     ] {
@@ -2120,6 +2121,15 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
             "/expected_node_id",
         ),
         (r#"{"extra":1,"kind":"new"}"#, "/extra"),
+        (r#"{"secret":1,"kind":"new"}"#, "/secret"),
+        (
+            r#"{"secret":"abc","expected_node_id":"node_01900000000070008000000000000000","kind":"rotate"}"#,
+            "/secret",
+        ),
+        (
+            r#"{"candidate":{"definition":{"spec":123}},"kind":"new"}"#,
+            "/candidate",
+        ),
         (
             r#"{"expected_node_id":"node_01900000000070008000000000000000","kind":"bogus"}"#,
             "/kind",
@@ -2137,6 +2147,33 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
         assert_eq!(body.extensions["path"], expected_path, "body={body_text}");
     }
+
+    // 8. Non-kind-first tail element inside a long sequence skips 0..want_idx
+    //    AST materialization while remapping the refined pointer back to the
+    //    true array index.
+    let mut seq_args = String::from("[");
+    for _ in 0..256 {
+        seq_args.push_str(r#"{"kind":"literal","value":"ok"},"#);
+    }
+    seq_args.push_str(r#"{"value":123,"kind":"literal"}]"#);
+    let seq_body = format!(
+        r#"{{"candidate":{{"definition":{{"spec":{{"kind":"command","program":"echo","args":{seq_args},"env":{{}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{{"kind":"fixed","node_ids":[]}},"output":{{"format":"text"}}}}}},"example":{{}}}}}}"#
+    );
+    let mut seq_req = fixture.request(
+        Method::POST,
+        "/v1/tools/seq-tail/plan",
+        Some(&fixture.api),
+        Body::from(seq_body),
+    );
+    seq_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let seq_resp = send(prod.clone(), seq_req).await;
+    let seq_problem = problem(seq_resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
+    assert_eq!(
+        seq_problem.extensions["path"],
+        "/candidate/definition/spec/args/256/value"
+    );
 
     assert!(!extract::target_is_non_kind_first_enum(
         br#"{"candidate":{"example":{"a":[1,2,3]}}}"#,

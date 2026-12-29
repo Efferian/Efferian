@@ -184,6 +184,10 @@ impl HubClient {
             || detail.preview_truncated
             || detail.payload.is_some() != (detail.access == ResultAccess::Available)
             || (!sensitive && detail.payload.is_some())
+            || (sensitive && detail.access == ResultAccess::Withheld)
+            || (detail.access == ResultAccess::Lost) != detail.summary.loss_reason.is_some()
+            || (detail.effect_may_have_occurred == Some(false)
+                && detail.access != ResultAccess::None)
             || detail.error_code != detail.summary.error_code
             || detail.effect_may_have_occurred != detail.summary.effect_may_have_occurred
         {
@@ -210,11 +214,23 @@ impl HubClient {
         {
             return Err(ClientError::ResponseMismatch);
         }
-        if let Some(StoredResult::JsonValueAndStderr { value, .. }) = &detail.payload
-            && (value.is_some() != (detail.state == ExecutionState::Succeeded)
-                || (value.is_some() && detail.summary.stdout_truncated))
-        {
-            return Err(ClientError::ResponseMismatch);
+        match &detail.payload {
+            Some(StoredResult::Http { .. })
+                if detail.summary.http_status.is_none() || detail.summary.exit_code.is_some() =>
+            {
+                return Err(ClientError::ResponseMismatch);
+            }
+            Some(StoredResult::TextStreams { .. }) if detail.summary.http_status.is_some() => {
+                return Err(ClientError::ResponseMismatch);
+            }
+            Some(StoredResult::JsonValueAndStderr { value, .. })
+                if detail.summary.http_status.is_some()
+                    || value.is_some() != (detail.state == ExecutionState::Succeeded)
+                    || (value.is_some() && detail.summary.stdout_truncated) =>
+            {
+                return Err(ClientError::ResponseMismatch);
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -15,14 +15,21 @@ use crate::{
     },
 };
 
-/// A secret backed by a zeroizing string. Serde explicitly reads and writes its wire value.
+/// A secret backed by a bulk-zeroizing string (`zeroize_string` on drop).
+/// Serde explicitly reads and writes its wire value.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct SecretString(Zeroizing<String>);
+pub struct SecretString(String);
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        crate::wire::zeroize_string(&mut self.0);
+    }
+}
 
 impl SecretString {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(Zeroizing::new(value.into()))
+        Self(value.into())
     }
 
     pub fn expose_secret(&self) -> &str {
@@ -37,8 +44,8 @@ impl SecretString {
         self.0.is_empty()
     }
 
-    pub fn into_zeroizing(self) -> Zeroizing<String> {
-        self.0
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
     }
 
     pub fn ct_eq(&self, other: &Self) -> bool {
@@ -280,11 +287,10 @@ impl HttpAuthSecret {
         let value = match self {
             Self::Bearer { token } => {
                 spend_action_bytes(remaining, "Bearer ".len().saturating_add(token.len()))?;
-                let mut value =
-                    Zeroizing::new(String::with_capacity("Bearer ".len() + token.len()));
-                value.push_str("Bearer ");
-                value.push_str(token.expose_secret());
-                SecretString(value)
+                let mut value = SecretString(String::with_capacity("Bearer ".len() + token.len()));
+                value.0.push_str("Bearer ");
+                value.0.push_str(token.expose_secret());
+                value
             }
             Self::Header { value, .. } => {
                 spend_action_bytes(remaining, value.len())?;
@@ -298,14 +304,14 @@ impl HttpAuthSecret {
                 let encoded_len =
                     base64::encoded_len(raw_len, true).ok_or(ValidationError::ActionLimit)?;
                 spend_action_bytes(remaining, "Basic ".len().saturating_add(encoded_len))?;
-                let mut raw = Zeroizing::new(String::with_capacity(raw_len));
-                raw.push_str(username);
-                raw.push(':');
-                raw.push_str(password.expose_secret());
-                let mut value = Zeroizing::new(String::with_capacity("Basic ".len() + encoded_len));
-                value.push_str("Basic ");
-                STANDARD.encode_string(raw.as_bytes(), &mut value);
-                SecretString(value)
+                let mut raw = SecretString(String::with_capacity(raw_len));
+                raw.0.push_str(username);
+                raw.0.push(':');
+                raw.0.push_str(password.expose_secret());
+                let mut value = SecretString(String::with_capacity("Basic ".len() + encoded_len));
+                value.0.push_str("Basic ");
+                STANDARD.encode_string(raw.0.as_bytes(), &mut value.0);
+                value
             }
         };
         Ok((name.to_owned(), value))

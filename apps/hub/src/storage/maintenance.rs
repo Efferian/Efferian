@@ -350,14 +350,12 @@ impl Maintenance {
     }
 
     /// A rejected forecast can leave actual usage below the soft watermark.
-    /// Recover expired data promptly and wake soft reclamation when at >= 75%.
+    /// Recover expired data promptly via indexed scheduled sweeps, while
+    /// keeping an already-exhausted soft pass asleep until the periodic GC
+    /// interval elapses or actual usage crosses >= 85% so repeated catalog
+    /// rejections cannot force full-index soft scans on every writer turn.
     pub(super) fn request_reclamation(&mut self) {
         self.enqueue_scheduled();
-        if self.used_percent >= 75 && matches!(self.soft, SoftState::Exhausted { .. }) {
-            self.soft = SoftState::Active {
-                defer_next_work: false,
-            };
-        }
     }
 
     /// Give retention and soft reclamation time to recover capacity between

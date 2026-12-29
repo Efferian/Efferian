@@ -221,22 +221,11 @@ pub(super) fn append_zeroizing_capped(
     cap_ceiling: usize,
     limit: usize,
 ) -> ApiResult<()> {
-    let needed = bytes.len().saturating_add(data.len());
-    if needed > limit {
-        return Err(ApiError::too_large());
+    if bytes.append_capped(data, cap_ceiling, limit) {
+        Ok(())
+    } else {
+        Err(ApiError::too_large())
     }
-    if data.is_empty() {
-        return Ok(());
-    }
-    if needed > bytes.capacity() {
-        let ceiling = cap_ceiling.max(needed).min(limit);
-        let next_cap = bytes.capacity().saturating_mul(2).max(needed).min(ceiling);
-        let mut next = ZeroizingBytes::with_capacity(next_cap);
-        next.extend_from_slice(bytes);
-        *bytes = next;
-    }
-    bytes.extend_from_slice(data);
-    Ok(())
 }
 
 fn decode_api_json<T: DeserializeOwned>(bytes: ZeroizingBytes) -> ApiResult<ApiJson<T>> {
@@ -567,23 +556,10 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if self.0 == EnvelopePos::Root && key == "secret" {
-                let _: serde::de::IgnoredAny = map.next_value()?;
-                continue;
-            }
             if entries.contains_key(&key) {
                 return Err(serde::de::Error::custom("duplicate object key"));
             }
             let value = match (self.0, key.as_str()) {
-                (EnvelopePos::Root, "candidate") => {
-                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Candidate))?
-                }
-                (EnvelopePos::Candidate, "definition") => {
-                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Definition))?
-                }
-                (EnvelopePos::Definition, "spec") => {
-                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Spec))?
-                }
                 (EnvelopePos::Spec, "body") => {
                     map.next_value_seed(EnvelopeSeed(EnvelopePos::Body))?
                 }
@@ -834,15 +810,14 @@ impl<'de> serde::de::Visitor<'de> for TargetSeqVisitor<'_> {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::with_capacity(self.want_idx.saturating_add(1).min(64));
+        // Skip all elements before and after `want_idx` with `IgnoredAny` so
+        // refining a tail element in a large array (`args[7500]`) never
+        // materializes 0..want_idx `Value` ASTs. `extract_json_path_remapped`
+        // maps the compressed index `0` back to `want_idx`.
+        let mut items = Vec::with_capacity(1);
         let mut index = 0usize;
         loop {
-            if index < self.want_idx {
-                let Some(value) = seq.next_element_seed(StrictValueSeed)? else {
-                    break;
-                };
-                items.push(value);
-            } else if index == self.want_idx {
+            if index == self.want_idx {
                 let Some(value) = seq.next_element_seed(TargetPathSeed {
                     segments: self.rest,
                     depth: self.depth + 1,
@@ -973,7 +948,6 @@ fn refine_json_rejection<T: DeserializeOwned>(
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let target_envelope = match primary_path.as_str() {
-        "" => Some(EnvelopePos::Root),
         "/candidate/definition/spec" => Some(EnvelopePos::Spec),
         "/candidate/definition/spec/body" => Some(EnvelopePos::Body),
         _ => None,
@@ -997,7 +971,7 @@ fn refine_json_rejection<T: DeserializeOwned>(
                     &value,
                 )) {
                     Err(refined) => {
-                        let (refined_path, _) = extract_json_path(&refined);
+                        let (refined_path, _) = extract_json_path_remapped(&refined, &segments);
                         if is_descendant_path(&refined_path, &primary_path) {
                             refined_path
                         } else {
@@ -1028,16 +1002,43 @@ fn json_rejection(error: &(dyn std::error::Error + 'static)) -> ApiError {
 }
 
 fn extract_json_path(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
+    extract_json_path_remapped(error, &[])
+}
+
+fn extract_json_path_remapped(
+    error: &(dyn std::error::Error + 'static),
+    remap: &[TargetSegment<'_>],
+) -> (String, bool) {
     use serde_path_to_error::Segment;
     let mut current = Some(error);
     let mut path = String::new();
     let mut truncated = false;
     while let Some(cause) = current {
         if let Some(data) = cause.downcast_ref::<serde_path_to_error::Error<serde_json::Error>>() {
+            let mut remap_pos = 0usize;
             for part in data.path() {
                 let key = match part {
-                    Segment::Seq { index } => index.to_string(),
+                    Segment::Seq { index } => {
+                        let resolved = if let Some(&TargetSegment::Index(want_idx)) =
+                            remap.get(remap_pos)
+                            && *index == 0
+                        {
+                            remap_pos += 1;
+                            want_idx
+                        } else {
+                            remap_pos = remap.len();
+                            *index
+                        };
+                        resolved.to_string()
+                    }
                     Segment::Map { key } => {
+                        if let Some(&TargetSegment::Key(want_key)) = remap.get(remap_pos)
+                            && key == want_key
+                        {
+                            remap_pos += 1;
+                        } else {
+                            remap_pos = remap.len();
+                        }
                         let escaped = key.replace('~', "~0").replace('/', "~1");
                         if escaped.len() > efferian_protocol::MAX_ERROR_PATH_SEGMENT_BYTES {
                             truncated = true;

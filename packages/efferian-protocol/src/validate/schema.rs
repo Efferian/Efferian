@@ -55,18 +55,20 @@ pub struct InputSchemaSummary {
 impl InputSchemaSummary {
     /// Conservative compiled-cache weight estimate (in bytes) for a consumer
     /// validating cached schemas exclusively on `fixed_validator_threads`
-    /// long-lived OS threads.
+    /// long-lived OS threads (including the compiler thread if it evaluates
+    /// patterns during build).
     pub const fn cache_bytes(&self, fixed_validator_threads: usize) -> usize {
-        // When only `fixed_validator_threads` distinct OS threads ever invoke
-        // a cached `Regex`, `regex-automata::util::pool::Pool` retains at most
-        // `fixed_validator_threads` `Cache` entries across its owner slot and
-        // all 8 sharded stacks combined. Each `Cache` holds up to three 64 KiB
-        // lazy DFA caches (`hybrid.fwd`, `hybrid.rev`, `revhybrid` under
-        // `ReverseInner`) plus bounded NFA/meta cache overhead (~32 KiB).
+        // Fixed read-only per-pattern `Strategy` memory (`OnePass <= 48 KiB` +
+        // full `DFA <= 40 KiB` + NFAs `<= 48 KiB`) plus per-thread `Pool<Cache>`
+        // lazy DFA caches: up to three 64 KiB lazy DFA caches (`hybrid.fwd`,
+        // `hybrid.rev`, `revhybrid` under `ReverseInner`) plus bounded NFA/meta
+        // cache overhead (~32 KiB) per thread.
+        let fixed_strategy = INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(8);
         let per_thread_cache = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
             .saturating_mul(3)
             .saturating_add(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(2));
-        let pattern_weight = per_thread_cache.saturating_mul(fixed_validator_threads);
+        let pattern_weight =
+            fixed_strategy.saturating_add(per_thread_cache.saturating_mul(fixed_validator_threads));
         self.structural_bytes
             .saturating_add(self.pattern_count.saturating_mul(pattern_weight))
     }
@@ -570,6 +572,17 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
             };
             target
         };
+        if walk.root_id_bytes > 0 {
+            let target_uri_bytes = walk
+                .node_path_bytes
+                .get(&(target as *const Value))
+                .copied()
+                .unwrap_or(walk.root_id_bytes);
+            walk.charge_location_bytes(target_uri_bytes.saturating_mul(2))
+                .map_err(|issue| {
+                    ToolValidationError::new(walk.arena.format(entry.path_node), issue.error)
+                })?;
+        }
         if !walk.checked_schemas.contains(&(target as *const Value)) {
             // Pass 1 already charged `node_count`, `string_bytes`, and
             // `location_bytes` once for every JSON node at its exact root
@@ -709,8 +722,31 @@ impl SchemaWalk<'_> {
     }
 }
 
+const fn is_rfc3986_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
 fn pointer_segment_bytes(segment: &str) -> usize {
     1 + segment.len() + segment.bytes().filter(|&b| b == b'~' || b == b'/').count()
+}
+
+fn pointer_segment_bytes_encoded(segment: &str, uri_encoded: bool) -> usize {
+    if !uri_encoded {
+        return pointer_segment_bytes(segment);
+    }
+    let mut len = 1usize;
+    for byte in segment.bytes() {
+        if byte == b'~' || byte == b'/' {
+            // JSON Pointer escapes `~` -> `~0` and `/` -> `~1` (both unreserved).
+            len = len.saturating_add(2);
+        } else if is_rfc3986_unreserved(byte) {
+            len = len.saturating_add(1);
+        } else {
+            // Percent-encoded in `referencing::uri::Path` (`%XX` = 3 bytes).
+            len = len.saturating_add(3);
+        }
+    }
+    len
 }
 
 fn pointer_index_bytes(index: usize) -> usize {
@@ -739,11 +775,15 @@ fn push_pointer_segment(path: &mut String, segment: &str) {
 fn check_literal_value(
     value: &Value,
     depth: usize,
+    path_bytes: usize,
     charge_tree: bool,
     walk: &mut SchemaWalk<'_>,
 ) -> Result<(), ToolValidationError> {
+    let uri_encoded = walk.root_id_bytes > 0;
     if charge_tree {
         walk.charge_node()?;
+        walk.node_path_bytes
+            .insert(value as *const Value, path_bytes);
     }
     match value {
         Value::Object(map) => {
@@ -751,10 +791,14 @@ fn check_literal_value(
                 return Err(schema_issue("input schema depth"));
             }
             for (key, child) in map {
+                let child_path =
+                    path_bytes.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded));
                 if charge_tree {
+                    walk.charge_location_bytes(child_path)
+                        .map_err(|issue| issue.under(key))?;
                     walk.string_bytes = walk.string_bytes.saturating_add(key.len());
                 }
-                check_literal_value(child, depth + 1, charge_tree, walk)
+                check_literal_value(child, depth + 1, child_path, charge_tree, walk)
                     .map_err(|issue| issue.under(key))?;
             }
             Ok(())
@@ -764,7 +808,12 @@ fn check_literal_value(
                 return Err(schema_issue("input schema depth"));
             }
             for (idx, item) in items.iter().enumerate() {
-                check_literal_value(item, depth + 1, charge_tree, walk)
+                let item_path = path_bytes.saturating_add(pointer_index_bytes(idx));
+                if charge_tree {
+                    walk.charge_location_bytes(item_path)
+                        .map_err(|issue| issue.under(&idx.to_string()))?;
+                }
+                check_literal_value(item, depth + 1, item_path, charge_tree, walk)
                     .map_err(|issue| issue.under(&idx.to_string()))?;
             }
             Ok(())
@@ -794,8 +843,10 @@ fn check_schema_node<'a>(
     if depth >= crate::MAX_JSON_DEPTH && (value.is_array() || value.is_object()) {
         return Err(schema_issue("input schema depth"));
     }
+    let ptr = value as *const Value;
     if charge_tree {
         walk.charge_node()?;
+        walk.node_path_bytes.insert(ptr, path_bytes);
         if schema {
             walk.charge_location_bytes(path_bytes)?;
         }
@@ -821,13 +872,6 @@ fn check_schema_node<'a>(
         return Ok(());
     };
 
-    let ptr = value as *const Value;
-    if charge_tree {
-        walk.node_path_bytes
-            .entry(ptr)
-            .and_modify(|existing| *existing = (*existing).max(path_bytes))
-            .or_insert(path_bytes);
-    }
     if schema {
         if !walk.checked_schemas.insert(ptr) {
             return Ok(());
@@ -847,8 +891,9 @@ fn check_schema_node<'a>(
         }
     }
 
+    let uri_encoded = walk.root_id_bytes > 0;
     for (key, child) in node {
-        let key_path = path_bytes.saturating_add(pointer_segment_bytes(key));
+        let key_path = path_bytes.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded));
         if charge_tree {
             walk.charge_location_bytes(key_path)?;
             walk.string_bytes = walk.string_bytes.saturating_add(key.len());
@@ -985,7 +1030,8 @@ fn check_schema_node<'a>(
                     } else {
                         let mut total_pairs = 0usize;
                         entries.iter().try_for_each(|(name, entry)| {
-                            let entry_path = key_path.saturating_add(pointer_segment_bytes(name));
+                            let entry_path = key_path
+                                .saturating_add(pointer_segment_bytes_encoded(name, uri_encoded));
                             if charge_tree {
                                 walk.charge_location_bytes(entry_path)
                                     .map_err(|issue| issue.under(name))?;
@@ -1049,7 +1095,7 @@ fn check_schema_node<'a>(
                 {
                     Err(schema_issue("input schema enum size"))
                 } else {
-                    check_literal_value(child, depth + 1, charge_tree, walk)
+                    check_literal_value(child, depth + 1, key_path, charge_tree, walk)
                 }
             }
             // Treat legacy `definitions` structurally like `$defs` so property
@@ -1066,7 +1112,7 @@ fn check_schema_node<'a>(
             ),
             _ => match classify_keyword(key) {
                 SchemaKeyword::Literal if schema => {
-                    check_literal_value(child, depth + 1, charge_tree, walk)
+                    check_literal_value(child, depth + 1, key_path, charge_tree, walk)
                 }
                 SchemaKeyword::SchemaMap if schema => check_schema_map(
                     child,
@@ -1147,8 +1193,9 @@ fn check_schema_map<'a>(
     if is_pattern_props && entries.len() > MAX_INPUT_SCHEMA_PATTERN_PROPERTIES {
         return Err(schema_issue("input schema patternProperties count"));
     }
+    let uri_encoded = walk.root_id_bytes > 0;
     entries.iter().try_for_each(|(name, entry)| {
-        let entry_path = key_path.saturating_add(pointer_segment_bytes(name));
+        let entry_path = key_path.saturating_add(pointer_segment_bytes_encoded(name, uri_encoded));
         if charge_tree {
             walk.charge_location_bytes(entry_path)
                 .map_err(|issue| issue.under(name))?;
@@ -1642,6 +1689,7 @@ fn check_schema_complexity(
     }
     let idx_of = |v: &Value| node_index.get(&(v as *const Value)).copied();
 
+    let uri_encoded = walk.root_id_bytes > 0;
     let mut edges: Vec<NodeEdges> = Vec::with_capacity(node_count);
     for &node in &walk.schema_nodes {
         let mut e = NodeEdges::default();
@@ -1691,6 +1739,14 @@ fn check_schema_complexity(
                 e.costly_num = e.costly_num.saturating_add(weight);
             }
             if let Some(entries) = map.get("dependentRequired").and_then(Value::as_object) {
+                // `jsonschema` builds one `SchemaNode::from_array` per
+                // `dependentRequired` entry, retaining a `Location` plus two
+                // URI-encoded `Arc<Uri<String>>` copies per entry under root
+                // `$id`. Scale `own_keyword_count` so `UnevalCompileTracker`
+                // bounds the per-entry location fan-out accurately.
+                e.own_keyword_count = e
+                    .own_keyword_count
+                    .saturating_add(entries.len().saturating_mul(2));
                 let pairs: usize = entries
                     .values()
                     .filter_map(Value::as_array)
@@ -1735,11 +1791,22 @@ fn check_schema_complexity(
                     let resolved = if fragment.is_empty() || fragment.starts_with('/') {
                         resolve_pointer_target(root, reference)
                             .ok()
-                            .map(|(target, _)| idx_of(target))
+                            .map(|(target, _)| target)
                     } else {
-                        walk.anchors.get(fragment).map(|&target| idx_of(target))
+                        walk.anchors.get(fragment).copied()
                     };
-                    if let Some(target_idx) = resolved {
+                    if let Some(target) = resolved {
+                        if walk.root_id_bytes > 0 {
+                            let target_uri_bytes = walk
+                                .node_path_bytes
+                                .get(&(target as *const Value))
+                                .copied()
+                                .unwrap_or(walk.root_id_bytes);
+                            e.own_compile_bytes = e
+                                .own_compile_bytes
+                                .saturating_add(target_uri_bytes.saturating_mul(2));
+                        }
+                        let target_idx = idx_of(target);
                         e.mark_only_any.push(target_idx);
                         if key == "$ref"
                             && let Some(v) = target_idx
@@ -1785,29 +1852,31 @@ fn check_schema_complexity(
                 e.not_child = Some(idx_of(child));
             }
             if let Some(entries) = map.get("dependentSchemas").and_then(Value::as_object) {
-                let kw_seg = pointer_segment_bytes("dependentSchemas");
+                let kw_seg = pointer_segment_bytes_encoded("dependentSchemas", uri_encoded);
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
                     e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.same_obj.push(idx_of(entry));
-                    e.same_obj_seg_bytes
-                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
+                    e.same_obj_seg_bytes.push(
+                        kw_seg.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded)),
+                    );
                 }
             }
             if let Some(entries) = map.get("properties").and_then(Value::as_object) {
-                let kw_seg = pointer_segment_bytes("properties");
+                let kw_seg = pointer_segment_bytes_encoded("properties", uri_encoded);
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
                     e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.properties.push(idx_of(entry));
-                    e.properties_seg_bytes
-                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
+                    e.properties_seg_bytes.push(
+                        kw_seg.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded)),
+                    );
                 }
             }
             if let Some(entries) = map.get("patternProperties").and_then(Value::as_object) {
-                let kw_seg = pointer_segment_bytes("patternProperties");
+                let kw_seg = pointer_segment_bytes_encoded("patternProperties", uri_encoded);
                 for (key, entry) in entries {
                     let key_cost = key.len().saturating_add(32);
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
@@ -1815,8 +1884,9 @@ fn check_schema_complexity(
                     e.own_pattern_prop_count = e.own_pattern_prop_count.saturating_add(1);
                     e.own_patterns = e.own_patterns.saturating_add(1);
                     e.pattern_properties.push(idx_of(entry));
-                    e.pattern_properties_seg_bytes
-                        .push(kw_seg.saturating_add(pointer_segment_bytes(key)));
+                    e.pattern_properties_seg_bytes.push(
+                        kw_seg.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded)),
+                    );
                 }
             }
             if let Some(child) = map.get("additionalProperties") {

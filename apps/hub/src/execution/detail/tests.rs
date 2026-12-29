@@ -762,11 +762,9 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         .await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted_rec}");
     let reclaimed_id: ExecutionId = serde_json::from_value(accepted_rec["execution_id"].clone())?;
-    let reclaimed_meta = ExecuteResPayload {
-        execution_id: reclaimed_id,
-        request_key: reclaimed_req.request_key(),
-        ..receipt_meta.clone()
-    };
+    let mut reclaimed_meta = receipt_meta.clone();
+    reclaimed_meta.execution_id = reclaimed_id;
+    reclaimed_meta.request_key = reclaimed_req.request_key();
     let reclaimed_frame = encode_execute_res_frame(1, &reclaimed_meta, Some(&big_stdout), None)?;
     let BridgeMessage::ExecuteRes(reclaimed_receipt) =
         decode_bridge_frame(&reclaimed_frame, BridgeReceiver::Hub)?.message
@@ -795,23 +793,22 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         })
         .await??;
         assert!(futures_util::poll!(&mut read_fut).is_pending());
-        let updated_summary = serde_json::to_string(&efferian_protocol::ExecutionSummary {
-            effect_may_have_occurred: Some(false),
-            error_code: Some(efferian_protocol::error_codes::OUTPUT_TOO_LARGE.into()),
-            loss_reason: Some(efferian_protocol::ResultLossReason::StoragePressure),
-            ..Default::default()
-        })?;
+        // Mirror the real storage-pressure GC SQL (`maintenance.rs:release_results`):
+        // preserve the terminal outcome (`succeeded`, `exit_code: 0`,
+        // `effect_may_have_occurred: true`) while marking `loss_reason` and
+        // `truncated = true` and clearing `sealed_result_blob`.
         f.hub
             .write(move |conn| {
                 conn.execute(
                     "UPDATE executions
                      SET revision = revision + 1,
-                         summary_json = ?2,
+                         summary_json = json_set(summary_json, '$.loss_reason', 'storage_pressure',
+                                                 '$.truncated', json('true')),
                          result_status = 'lost',
                          result_bytes = 0,
                          sealed_result_blob = NULL
                      WHERE execution_id = ?1",
-                    rusqlite::params![reclaimed_id.to_string(), updated_summary],
+                    rusqlite::params![reclaimed_id.to_string()],
                 )?;
                 Ok(())
             })
@@ -826,8 +823,15 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         reclaimed_body.1["summary"]["loss_reason"],
         "storage_pressure"
     );
-    assert_eq!(reclaimed_body.1["error_code"], "output_too_large");
-    assert_eq!(reclaimed_body.1["effect_may_have_occurred"], false);
+    assert_eq!(reclaimed_body.1["summary"]["truncated"], true);
+    assert_eq!(reclaimed_body.1["effect_may_have_occurred"], true);
+    let parsed_summary: efferian_protocol::ExecutionSummary =
+        serde_json::from_value(reclaimed_body.1["summary"].clone())?;
+    efferian_protocol::validate_terminal_summary(
+        efferian_protocol::TerminalExecutionState::Succeeded,
+        &parsed_summary,
+        false,
+    )?;
     assert_eq!(*progress.borrow(), (base_off + 1, base_rec + 1));
 
     // 2. Two consecutive revision bumps (one during offload #1 and one while

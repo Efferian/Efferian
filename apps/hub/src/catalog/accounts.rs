@@ -7,12 +7,24 @@ use efferian_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::{Credential, conflict, invalid_input, next_version};
+use crate::{
+    http::{ApiError, ApiResult, AppState, refresh_admin},
+    storage::{CatalogWrite, WriteTxError, id, scalar, scalar_text},
+    vault::{AccountAad, Vault},
+};
+
 const ACCOUNT_SECRET_FORMAT: u8 = 2;
 const TAG_HTTP_BEARER: u8 = b'B';
 const TAG_HTTP_HEADER: u8 = b'H';
 const TAG_HTTP_BASIC: u8 = b'U';
 const TAG_SSH_KEY: u8 = b'S';
 const TAG_SECRET_KV: u8 = b'K';
+/// Binary secret framing adds 2 header bytes, a 4-byte entry count, and 8
+/// length-prefix bytes per KV entry (vs 6 JSON separator bytes per KV entry).
+/// Reserve headroom above `MAX_API_BODY_BYTES` so every valid HTTP secret body
+/// up to 256 KiB encodes cleanly.
+const MAX_ACCOUNT_SECRET_BLOB_BYTES: usize = MAX_API_BODY_BYTES + 2 + 4 + MAX_SECRET_KV_ENTRIES * 8;
 
 fn write_len_str(out: &mut ZeroizingBytes, text: &str) {
     out.extend_from_slice(&(text.len() as u32).to_be_bytes());
@@ -35,7 +47,7 @@ fn encode_account_secret(secret: &AccountSecretPayload) -> ApiResult<ZeroizingBy
         u32::try_from(text.len()).map_err(|_| ApiError::too_large())?;
         acc.checked_add(4)
             .and_then(|n| n.checked_add(text.len()))
-            .filter(|&n| n <= MAX_API_BODY_BYTES)
+            .filter(|&n| n <= MAX_ACCOUNT_SECRET_BLOB_BYTES)
             .ok_or_else(ApiError::too_large)
     };
     let exact_len = match secret {
@@ -163,13 +175,6 @@ fn decode_account_secret(bytes: &[u8]) -> ApiResult<AccountSecretPayload> {
     }
     Ok(payload)
 }
-
-use super::{Credential, conflict, invalid_input, next_version};
-use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin},
-    storage::{CatalogWrite, WriteTxError, id, scalar, scalar_text},
-    vault::{AccountAad, Vault},
-};
 
 pub(crate) async fn get_account(
     state: &AppState,
@@ -432,4 +437,122 @@ pub(crate) async fn put_account(
         })?;
         Ok(response)
     }).await.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_account_secret_codec_round_trips_all_variants_and_rejects_corrupt_blobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut kv = BTreeMap::new();
+        kv.insert("API_KEY".into(), SecretString::new("k\n\"\\1"));
+        kv.insert("TOKEN".into(), SecretString::new("val-2"));
+
+        let cases = [
+            AccountSecretPayload::HttpAuth {
+                auth: HttpAuthSecret::Bearer {
+                    token: SecretString::new("tok-bearer-123"),
+                },
+            },
+            AccountSecretPayload::HttpAuth {
+                auth: HttpAuthSecret::Header {
+                    name: "X-Api-Key".into(),
+                    value: SecretString::new("hdr-secret"),
+                },
+            },
+            AccountSecretPayload::HttpAuth {
+                auth: HttpAuthSecret::Basic {
+                    username: "svc-user".into(),
+                    password: SecretString::new("p@ss:word"),
+                },
+            },
+            AccountSecretPayload::SshKey {
+                private_key_pem: SecretString::new("synthetic-ssh-key-material\nline-2\n"),
+            },
+            AccountSecretPayload::SecretKv { entries: kv },
+        ];
+
+        for case in &cases {
+            let encoded = encode_account_secret(case).map_err(|_| "encode valid account secret")?;
+            assert_eq!(encoded.capacity(), encoded.len());
+            let decoded =
+                decode_account_secret(&encoded).map_err(|_| "decode valid account secret")?;
+            assert!(decoded.ct_eq(case));
+
+            // Trailing byte must be rejected.
+            let mut trailing = encoded.to_vec();
+            trailing.push(0);
+            assert!(decode_account_secret(&trailing).is_err());
+
+            // Truncated blob must be rejected.
+            assert!(decode_account_secret(&encoded[..encoded.len() - 1]).is_err());
+        }
+
+        // Reject bad format byte, unknown tag, empty KV, duplicate KV keys, and invalid UTF-8.
+        assert!(decode_account_secret(&[]).is_err());
+        assert!(decode_account_secret(&[1, TAG_HTTP_BEARER, 0, 0, 0, 1, b'a']).is_err());
+        assert!(decode_account_secret(&[ACCOUNT_SECRET_FORMAT, b'?', 0, 0, 0, 0]).is_err());
+        assert!(
+            decode_account_secret(&[ACCOUNT_SECRET_FORMAT, TAG_SECRET_KV, 0, 0, 0, 0]).is_err()
+        );
+        assert!(
+            decode_account_secret(&[ACCOUNT_SECRET_FORMAT, TAG_HTTP_BEARER, 0, 0, 0, 1, 0xff])
+                .is_err()
+        );
+        let dup_kv = [
+            ACCOUNT_SECRET_FORMAT,
+            TAG_SECRET_KV,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            1,
+            b'A',
+            0,
+            0,
+            0,
+            1,
+            b'1',
+            0,
+            0,
+            0,
+            1,
+            b'A',
+            0,
+            0,
+            0,
+            1,
+            b'2',
+        ];
+        assert!(decode_account_secret(&dup_kv).is_err());
+
+        // 128-entry KV payload filling the full 256 KiB HTTP body limit must encode cleanly.
+        let mut max_kv = BTreeMap::new();
+        for idx in 0..MAX_SECRET_KV_ENTRIES {
+            let key = format!("K{idx:03}");
+            let val = "v".repeat(2_037);
+            max_kv.insert(key, SecretString::new(val));
+        }
+        let max_payload = AccountSecretPayload::SecretKv { entries: max_kv };
+        let req_json = serde_json::json!({
+            "expected": {"kind": "absent"},
+            "secret": &max_payload,
+        });
+        let http_len = serde_json::to_vec(&req_json)?.len();
+        assert!(
+            http_len <= MAX_API_BODY_BYTES,
+            "fixture HTTP body {http_len} must stay within MAX_API_BODY_BYTES"
+        );
+        let encoded = encode_account_secret(&max_payload)
+            .map_err(|_| "128-entry KV within MAX_API_BODY_BYTES must encode")?;
+        assert!(encoded.len() > MAX_API_BODY_BYTES);
+        let decoded = decode_account_secret(&encoded).map_err(|_| "decode 128-entry KV")?;
+        assert!(decoded.ct_eq(&max_payload));
+        Ok(())
+    }
 }

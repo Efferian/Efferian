@@ -8,7 +8,7 @@ use crate::{
     NodeId, OutputLossReason, PlatformOs, RequestKey, ResolvedAction, SecretString,
     TerminalExecutionState, ValidationError, ZeroizingBytes,
     result::{DecodedOutput, check_output_lengths, decode_output, validate_terminal_summary},
-    wire::{BoundedJsonError, deserialize_object, encode_json, strict_struct},
+    wire::{BoundedJsonError, deserialize_object, encode_json, strict_struct, zeroize_string},
 };
 
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
@@ -202,6 +202,20 @@ strict_struct! {
         pub stdout_b64: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub stderr_b64: Option<String>,
+    }
+}
+
+impl Drop for ExecuteResPayload {
+    fn drop(&mut self) {
+        if let Some(stdout) = &mut self.stdout_b64 {
+            zeroize_string(stdout);
+        }
+        if let Some(stderr) = &mut self.stderr_b64 {
+            zeroize_string(stderr);
+        }
+        if let Some(message) = &mut self.error_message {
+            zeroize_string(message);
+        }
     }
 }
 

@@ -1206,11 +1206,9 @@ fn raw_receipt_encoder_matches_wire_and_enforces_both_limits() -> Result {
         (Some(&large[1..]), None),
         (Some(&large[..]), None),
     ] {
-        let payload = ExecuteResPayload {
-            stdout_b64: stdout.map(|s| STANDARD.encode(s)),
-            stderr_b64: stderr.map(|s| STANDARD.encode(s)),
-            ..metadata.clone()
-        };
+        let mut payload = metadata.clone();
+        payload.stdout_b64 = stdout.map(|s| STANDARD.encode(s));
+        payload.stderr_b64 = stderr.map(|s| STANDARD.encode(s));
         let frame = BridgeEnvelope {
             epoch: u64::MAX,
             message: BridgeMessage::ExecuteRes(payload),
@@ -1362,114 +1360,96 @@ fn contradictory_execute_res_summaries_are_rejected_at_the_bridge_codec() -> Res
         stdout_b64: None,
         stderr_b64: None,
     };
+    let make = |f: fn(&mut ExecuteResPayload)| {
+        let mut p = base.clone();
+        f(&mut p);
+        p
+    };
     let cases = [
         // Succeeded with effect=false
-        ExecuteResPayload {
-            effect_may_have_occurred: false,
-            ..base.clone()
-        },
+        make(|p| p.effect_may_have_occurred = false),
         // Simultaneous exit_code and http_status
-        ExecuteResPayload {
-            exit_code: Some(0),
-            http_status: Some(200),
-            ..base.clone()
-        },
+        make(|p| {
+            p.exit_code = Some(0);
+            p.http_status = Some(200);
+        }),
         // Informational 1xx HTTP status
-        ExecuteResPayload {
-            state: TerminalExecutionState::Failed,
-            http_status: Some(101),
-            error_code: Some(error_codes::HTTP_STATUS.into()),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Failed;
+            p.http_status = Some(101);
+            p.error_code = Some(error_codes::HTTP_STATUS.into());
+        }),
         // Out-of-range HTTP status
-        ExecuteResPayload {
-            state: TerminalExecutionState::Failed,
-            http_status: Some(9999),
-            error_code: Some(error_codes::HTTP_STATUS.into()),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Failed;
+            p.http_status = Some(9999);
+            p.error_code = Some(error_codes::HTTP_STATUS.into());
+        }),
         // HTTP status with stderr_truncated
-        ExecuteResPayload {
-            http_status: Some(200),
-            stderr_truncated: true,
-            truncated: true,
-            ..base.clone()
-        },
+        make(|p| {
+            p.http_status = Some(200);
+            p.stderr_truncated = true;
+            p.truncated = true;
+        }),
         // HTTP status with stderr bytes
-        ExecuteResPayload {
-            http_status: Some(200),
-            stderr_b64: Some(STANDARD.encode(b"err")),
-            ..base.clone()
-        },
+        make(|p| {
+            p.http_status = Some(200);
+            p.stderr_b64 = Some(STANDARD.encode(b"err"));
+        }),
         // node_restarted with exit_code
-        ExecuteResPayload {
-            state: TerminalExecutionState::Unknown,
-            error_code: Some(error_codes::NODE_RESTARTED.into()),
-            loss_reason: Some(OutputLossReason::NodeRestarted),
-            exit_code: Some(42),
-            truncated: true,
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Unknown;
+            p.error_code = Some(error_codes::NODE_RESTARTED.into());
+            p.loss_reason = Some(OutputLossReason::NodeRestarted);
+            p.exit_code = Some(42);
+            p.truncated = true;
+        }),
         // node_restarted with http_status and stream truncation
-        ExecuteResPayload {
-            state: TerminalExecutionState::Unknown,
-            error_code: Some(error_codes::NODE_RESTARTED.into()),
-            loss_reason: Some(OutputLossReason::NodeRestarted),
-            http_status: Some(500),
-            stdout_truncated: true,
-            body_truncation_reason: Some(BodyTruncationReason::BodyLimit),
-            truncated: true,
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Unknown;
+            p.error_code = Some(error_codes::NODE_RESTARTED.into());
+            p.loss_reason = Some(OutputLossReason::NodeRestarted);
+            p.http_status = Some(500);
+            p.stdout_truncated = true;
+            p.body_truncation_reason = Some(BodyTruncationReason::BodyLimit);
+            p.truncated = true;
+        }),
         // Succeeded with non-2xx HTTP status
-        ExecuteResPayload {
-            http_status: Some(500),
-            ..base.clone()
-        },
+        make(|p| p.http_status = Some(500)),
         // Failed with 2xx HTTP status
-        ExecuteResPayload {
-            state: TerminalExecutionState::Failed,
-            http_status: Some(200),
-            error_code: Some(error_codes::HTTP_STATUS.into()),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Failed;
+            p.http_status = Some(200);
+            p.error_code = Some(error_codes::HTTP_STATUS.into());
+        }),
         // Unknown with 2xx HTTP status
-        ExecuteResPayload {
-            state: TerminalExecutionState::Unknown,
-            http_status: Some(200),
-            error_code: Some(error_codes::NODE_HTTP_REQUEST_FAILED.into()),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Unknown;
+            p.http_status = Some(200);
+            p.error_code = Some(error_codes::NODE_HTTP_REQUEST_FAILED.into());
+        }),
         // Succeeded with non-zero exit_code
-        ExecuteResPayload {
-            exit_code: Some(99),
-            ..base.clone()
-        },
+        make(|p| p.exit_code = Some(99)),
         // Succeeded with error_code
-        ExecuteResPayload {
-            error_code: Some(error_codes::HTTP_STATUS.into()),
-            ..base.clone()
-        },
+        make(|p| p.error_code = Some(error_codes::HTTP_STATUS.into())),
         // Failed with effect=false carrying execution evidence
-        ExecuteResPayload {
-            state: TerminalExecutionState::Failed,
-            effect_may_have_occurred: false,
-            http_status: Some(500),
-            error_code: Some(error_codes::NODE_BUSY.into()),
-            stdout_b64: Some(STANDARD.encode(b"impossible")),
-            stdout_truncated: true,
-            truncated: true,
-            body_truncation_reason: Some(BodyTruncationReason::BodyLimit),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Failed;
+            p.effect_may_have_occurred = false;
+            p.http_status = Some(500);
+            p.error_code = Some(error_codes::NODE_BUSY.into());
+            p.stdout_b64 = Some(STANDARD.encode(b"impossible"));
+            p.stdout_truncated = true;
+            p.truncated = true;
+            p.body_truncation_reason = Some(BodyTruncationReason::BodyLimit);
+        }),
         // Failed with effect=false and exit_code
-        ExecuteResPayload {
-            state: TerminalExecutionState::Failed,
-            effect_may_have_occurred: false,
-            exit_code: Some(1),
-            error_code: Some(error_codes::NODE_POLICY_DENIED.into()),
-            ..base.clone()
-        },
+        make(|p| {
+            p.state = TerminalExecutionState::Failed;
+            p.effect_may_have_occurred = false;
+            p.exit_code = Some(1);
+            p.error_code = Some(error_codes::NODE_POLICY_DENIED.into());
+        }),
     ];
     for (index, bad) in cases.into_iter().enumerate() {
         let raw = serde_json::to_vec(&json!({

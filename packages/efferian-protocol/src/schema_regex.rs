@@ -376,6 +376,10 @@ mod tests {
         assert!(verify_deterministic_pattern(&class_opt_tail).is_ok());
         let repeated_literal = format!("a[01]{{8}}{}", "0[01]".repeat(60));
         assert!(verify_deterministic_pattern(&repeated_literal).is_ok());
+        let at_limit = format!("x{}", "(?:foo|bar)".repeat(4));
+        assert!(verify_deterministic_pattern(&at_limit).is_ok());
+        let over_limit = format!("x{}", "(?:foo|bar)".repeat(5));
+        assert!(verify_deterministic_pattern(&over_limit).is_err());
         let teddy_chain = format!("a[01]{{4}}{}", "(?:foo|bar)".repeat(12));
         assert!(verify_deterministic_pattern(&teddy_chain).is_err());
     }

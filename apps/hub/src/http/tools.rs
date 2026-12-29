@@ -254,7 +254,7 @@ async fn get_account(
     responses(
         (status = 200, description = "Updated or unchanged account", body = AccountPutResponse),
         (status = 201, description = "Created account", body = AccountPutResponse),
-        (status = 400, description = "invalid_input with a JSON pointer in extensions.path", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for account identity, kind or secret version mismatch", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure when storage budget is insufficient", body = ProblemDetails, content_type = "application/problem+json")
     ),
@@ -278,7 +278,7 @@ async fn put_account(
     request_body = ToolPlanRequest,
     responses(
         (status = 200, description = "Predicted change with the current base and fixed dependencies", body = ToolPlan),
-        (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for an unavailable target, stale account or incompatible tool", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -303,7 +303,7 @@ async fn plan_tool(
     responses(
         (status = 200, description = "Updated or unchanged revision", body = ToolPutResponse),
         (status = 201, description = "First revision", body = ToolPutResponse),
-        (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for an unavailable target, stale account or incompatible tool", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure or overloaded while resolving the target set", body = ProblemDetails, content_type = "application/problem+json")
     ),

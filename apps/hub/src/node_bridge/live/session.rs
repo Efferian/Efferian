@@ -13,7 +13,7 @@ use efferian_protocol::{
     BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event,
     ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HistoryId, HubMode,
     MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, ZeroizingBytes, decode_bridge_frame,
-    encode_bridge_frame, zeroize_string,
+    encode_bridge_frame,
 };
 use futures_util::{
     Sink, SinkExt, StreamExt,
@@ -395,37 +395,6 @@ fn text_frame(raw: ZeroizingBytes) -> Result<Message, u16> {
         .map_err(|_| CLOSE_INTERNAL)
 }
 
-/// Scrubs encoded receipt output if a received frame is dropped before
-/// `apply_node_result` takes ownership (e.g. during shutdown, queue overflow,
-/// or session teardown).
-struct QueuedReceipt(Option<ExecuteResPayload>);
-
-impl QueuedReceipt {
-    fn new(payload: ExecuteResPayload) -> Self {
-        Self(Some(payload))
-    }
-
-    fn take(&mut self) -> Option<ExecuteResPayload> {
-        self.0.take()
-    }
-}
-
-impl Drop for QueuedReceipt {
-    fn drop(&mut self) {
-        if let Some(payload) = &mut self.0 {
-            if let Some(stdout) = &mut payload.stdout_b64 {
-                zeroize_string(stdout);
-            }
-            if let Some(stderr) = &mut payload.stderr_b64 {
-                zeroize_string(stderr);
-            }
-            if let Some(message) = &mut payload.error_message {
-                zeroize_string(message);
-            }
-        }
-    }
-}
-
 async fn close_socket(socket: &mut (impl Sink<Message> + Unpin), code: u16) {
     let _ = tokio::time::timeout(Duration::from_millis(500), async {
         if socket.send(close_frame(code)).await.is_err() {
@@ -453,7 +422,11 @@ struct ActiveSession<'a> {
 
 enum Inbound {
     Ack(ExecuteAckPayload, OwnedSemaphorePermit),
-    Receipt(Box<QueuedReceipt>, OwnedSemaphorePermit, ReceiptInFlight),
+    Receipt(
+        Box<ExecuteResPayload>,
+        OwnedSemaphorePermit,
+        ReceiptInFlight,
+    ),
     SyncComplete(OwnedSemaphorePermit),
 }
 
@@ -523,7 +496,7 @@ impl ActiveSession<'_> {
                     Inbound::Ack(ack, slot)
                 }
                 BridgeMessage::ExecuteRes(receipt) => {
-                    let receipt = Box::new(QueuedReceipt::new(receipt));
+                    let receipt = Box::new(receipt);
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
                         return CLOSE_OVERLOAD;
                     };
@@ -565,10 +538,8 @@ impl ActiveSession<'_> {
                         return CLOSE_OVERLOAD;
                     }
                 }
-                Inbound::Receipt(mut receipt, slot, pending) => {
-                    let Some(payload) = receipt.take() else {
-                        return CLOSE_INTERNAL;
-                    };
+                Inbound::Receipt(receipt, slot, pending) => {
+                    let payload = *receipt;
                     let id = payload.execution_id;
                     let result = apply_node_result(
                         &self.shared.storage,

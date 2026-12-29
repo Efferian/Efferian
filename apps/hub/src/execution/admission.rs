@@ -277,16 +277,20 @@ impl Test {
         .ok_or_else(revision_conflict)
     }
 
-    fn check_ready_for(node: NodeId, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
-        if !state.is_accepting() {
+    fn check_ready_for(
+        node: NodeId,
+        epoch: u64,
+        bridge: &dyn crate::node_bridge::NodeDispatcher,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> ApiResult<ReadyNode> {
+        if *shutdown.borrow() {
             return Err(ApiError::admission_closed());
         }
-        state
-            .bridge
+        bridge
             .ready_node(node)
             .filter(|ready| ready.epoch == epoch && epoch > 0)
             .ok_or_else(|| {
-                if !state.is_accepting() {
+                if *shutdown.borrow() {
                     ApiError::admission_closed()
                 } else {
                     node_offline()
@@ -295,7 +299,12 @@ impl Test {
     }
 
     fn check_ready(&self, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
-        Self::check_ready_for(self.node, epoch, state)
+        Self::check_ready_for(
+            self.node,
+            epoch,
+            state.bridge.as_ref(),
+            &state.shutdown_receiver(),
+        )
     }
 
     fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
@@ -403,7 +412,12 @@ impl Test {
             }
         };
 
-        let prep_state = state.clone();
+        // Capture only the narrow handles needed inside the worker closure so
+        // `SchemaCache`'s validator threads never retain an `Arc<SchemaCache>`
+        // (which could otherwise self-join on shutdown if dropped last there).
+        let vault = std::sync::Arc::clone(&state.vault);
+        let bridge = std::sync::Arc::clone(&state.bridge);
+        let shutdown = state.shutdown_receiver();
         let key = self.key;
         let account_pin = self.account;
         let node = self.node;
@@ -443,7 +457,7 @@ impl Test {
             let secret = account_pin
                 .as_ref()
                 .zip(sealed_account?)
-                .map(|(pin, sealed)| catalog::decrypt_account(&prep_state.vault, pin, &sealed))
+                .map(|(pin, sealed)| catalog::decrypt_account(&vault, pin, &sealed))
                 .transpose()?;
             let account = account_pin
                 .zip(secret.as_ref())
@@ -461,7 +475,7 @@ impl Test {
                     | ValidationError::HeaderCollision => revision_conflict(),
                     other => invalid_arguments().with_validation_error(other),
                 })?;
-            let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
+            let epoch = Self::check_ready_for(node, node_epoch?, bridge.as_ref(), &shutdown)?.epoch;
             let frame = ExecuteFrame::new(node, epoch, action).map_err(|_| {
                 invalid_arguments().with_validation_error(ValidationError::ActionLimit)
             })?;
@@ -475,10 +489,7 @@ impl Test {
             })
         };
         if use_regex_pool {
-            state
-                .schemas
-                .run_regex_work(&state.cpu_offload, work)
-                .await?
+            state.schemas.run_regex_work(work).await?
         } else {
             state.run_cpu(work).await?
         }

@@ -3150,6 +3150,72 @@ fn input_schema_complexity_couples_conditionals_and_skips_unreachable_eval_budge
         }))
         .is_err()
     );
+
+    // 1. Root `$id` + named anchor `$ref`/`$dynamicRef` with percent-encoded
+    //    target path must charge per-site target URI bytes and reject amplification.
+    let space_key = " ".repeat(100_000);
+    let mut anchor_props = serde_json::Map::new();
+    for i in 0..100 {
+        anchor_props.insert(format!("p{i}"), json!({"$ref": "#a"}));
+    }
+    let anchor_bomb = json!({
+        "$id": "https://example.test/root",
+        "type": "object",
+        "$defs": { &space_key: {"$anchor": "a", "type": "string"} },
+        "properties": anchor_props
+    });
+    assert!(validate_input_schema_structure(&anchor_bomb).is_err());
+
+    let mut dyn_props = serde_json::Map::new();
+    for i in 0..100 {
+        dyn_props.insert(format!("p{i}"), json!({"$dynamicRef": "#da"}));
+    }
+    let dyn_anchor_bomb = json!({
+        "$id": "https://example.test/root",
+        "type": "object",
+        "$defs": { &space_key: {"$dynamicAnchor": "da", "type": "string"} },
+        "properties": dyn_props
+    });
+    assert!(validate_input_schema_structure(&dyn_anchor_bomb).is_err());
+
+    // 2. Deep/wide literal values (`default`/`const`/`examples`/`enum`) must
+    //    charge `location_bytes` so `index_anchors` cannot blow up heap on a
+    //    large literal key + repeated nested objects (no `$id` required).
+    let wide_key = "k".repeat(120_000);
+    let literal_items: Vec<Value> = (0..32).map(|_| json!({"id": 1})).collect();
+    let literal_bomb = json!({
+        "type": "object",
+        "$defs": {"t": {"$anchor": "a", "type": "string"}},
+        "properties": {"x": {"$ref": "#a"}},
+        "default": { &wide_key: literal_items }
+    });
+    assert!(validate_input_schema_structure(&literal_bomb).is_err());
+
+    // 3. `dependentRequired` per-entry `SchemaNode::from_array` location fan-out
+    //    inside `unevaluatedProperties` / `unevaluatedItems` must be charged.
+    let mut dep_req = serde_json::Map::new();
+    for i in 0..128 {
+        dep_req.insert(format!("k{i}"), json!([]));
+    }
+    let wide_spaces = " ".repeat(29_000);
+    let dep_req_bomb = json!({
+        "$id": "https://example.test/root",
+        "type": "object",
+        "$defs": {
+            "leaf": {
+                "additionalProperties": {
+                    "dependentRequired": dep_req
+                }
+            }
+        },
+        "properties": {
+            &wide_spaces: {
+                "$ref": "#/$defs/leaf",
+                "unevaluatedProperties": false
+            }
+        }
+    });
+    assert!(validate_input_schema_structure(&dep_req_bomb).is_err());
     Ok(())
 }
 

@@ -290,7 +290,9 @@ impl Capture {
 
     fn append(&mut self, bytes: &[u8]) {
         let read = (self.limit - self.bytes.len()).min(bytes.len());
-        self.bytes.extend_from_slice(&bytes[..read]);
+        let _ = self
+            .bytes
+            .append_capped(&bytes[..read], self.limit, self.limit);
         self.overflow |= read < bytes.len();
     }
 

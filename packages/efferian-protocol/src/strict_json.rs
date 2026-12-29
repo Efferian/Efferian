@@ -230,9 +230,18 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let field = self.nested()?;
         if !KEEP {
+            #[derive(PartialEq, Eq, Hash)]
+            struct ZeroizingKey(String);
+
+            impl Drop for ZeroizingKey {
+                fn drop(&mut self) {
+                    crate::wire::zeroize_string(&mut self.0);
+                }
+            }
+
             let mut keys = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key) {
+                if !keys.insert(ZeroizingKey(key)) {
                     return Err(de::Error::custom("duplicate JSON member"));
                 }
                 map.next_value_seed(field)?;

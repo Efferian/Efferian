@@ -3,7 +3,7 @@ use std::{io, sync::Arc};
 use efferian_protocol::{
     BodyTruncationReason, ExecuteResPayload, ExecutionDetail, ExecutionState, HubMode, IoMode,
     MAX_JSON_DEPTH, MAX_OUTPUT_BYTES, NodeId, OutputBudget, TerminalExecutionState, ToolKind,
-    ZeroizingBytes, error_codes as code, validate_strict_json, zeroize_string,
+    ZeroizingBytes, error_codes as code, validate_strict_json,
 };
 #[cfg(test)]
 use efferian_protocol::{StoredResult, parse_strict_json};
@@ -105,23 +105,6 @@ impl OutputSpec {
     }
 }
 
-// Also clear encoded data on errors, cancellation and ownership mismatches.
-struct Receipt(ExecuteResPayload);
-
-impl Drop for Receipt {
-    fn drop(&mut self) {
-        if let Some(stdout) = &mut self.0.stdout_b64 {
-            zeroize_string(stdout);
-        }
-        if let Some(stderr) = &mut self.0.stderr_b64 {
-            zeroize_string(stderr);
-        }
-        if let Some(message) = &mut self.0.error_message {
-            zeroize_string(message);
-        }
-    }
-}
-
 /// Seal against the pinned revision outside the writer. Only a committed
 /// receipt that passed the writer's session fence authorizes an ACK.
 pub(crate) async fn apply_node_result(
@@ -132,13 +115,12 @@ pub(crate) async fn apply_node_result(
     frame_epoch: u64,
     payload: ExecuteResPayload,
 ) -> Result<(), NodeReceiptError> {
-    let receipt = Receipt(payload);
-    let request_key = receipt.0.request_key;
+    let request_key = payload.request_key;
     if request_key.origin_history_id != *storage.history_id() || storage.hub_mode() != HubMode::Live
     {
         return Err(NodeReceiptError::HistoryChanged);
     }
-    let execution_id = receipt.0.execution_id;
+    let execution_id = payload.execution_id;
     let output = storage
         .read_snapshot(move |conn| -> Result<_, StorageError> {
             let Some(target) =
@@ -166,14 +148,14 @@ pub(crate) async fn apply_node_result(
         .await
         .map_err(|_| Unavailable)?
         .ok_or(NodeReceiptError::NotOwnedOrNotFound)?;
-    let summary = receipt.0.summary(None).map_err(|_| InvalidPayload)?;
-    let terminal_state = receipt.0.state;
+    let summary = payload.summary(None).map_err(|_| InvalidPayload)?;
+    let terminal_state = payload.state;
     let aad = ExecutionAad {
         execution_id,
         caller_principal_id: request_key.caller_principal_id,
     };
     let sealed_result_blob =
-        prepare_and_seal_result(receipt, output, vault, aad, cpu_offload).await?;
+        prepare_and_seal_result(payload, output, vault, aad, cpu_offload).await?;
     let outcome = storage
         .apply_receipt(ReceiptWrite {
             execution_id,
@@ -201,10 +183,9 @@ pub(crate) async fn apply_node_result(
 }
 
 fn prepare_result_sync(
-    receipt: Receipt,
+    payload: ExecuteResPayload,
     output: Option<OutputSpec>,
 ) -> Result<Option<ZeroizingBytes>, NodeReceiptError> {
-    let payload = &receipt.0;
     let limit = output.map_or(MAX_OUTPUT_BYTES, |o| o.max_output_bytes);
     let decoded = payload
         .decode_and_validate_output(limit)
@@ -214,13 +195,13 @@ fn prepare_result_sync(
     };
     let stdout = &decoded.stdout;
     let stderr = &decoded.stderr;
-    if !output.fits(stdout, stderr) || !valid_outcome(output, payload, stdout.len()) {
+    if !output.fits(stdout, stderr) || !valid_outcome(output, &payload, stdout.len()) {
         return Err(InvalidPayload);
     }
     let has_value =
         output.format == Format::Json && payload.state == TerminalExecutionState::Succeeded;
     let lost = payload.loss_reason.is_some();
-    drop(receipt);
+    drop(payload);
     if lost {
         return Ok(None);
     }
@@ -234,21 +215,20 @@ fn prepare_result_sync(
 }
 
 async fn prepare_and_seal_result(
-    receipt: Receipt,
+    payload: ExecuteResPayload,
     output: Option<OutputSpec>,
     vault: &Arc<Vault>,
     aad: ExecutionAad,
     cpu_offload: &Arc<Semaphore>,
 ) -> Result<Option<Vec<u8>>, NodeReceiptError> {
-    let encoded_bytes = receipt
-        .0
+    let encoded_bytes = payload
         .stdout_b64
         .as_ref()
         .map_or(0, String::len)
-        .saturating_add(receipt.0.stderr_b64.as_ref().map_or(0, String::len));
+        .saturating_add(payload.stderr_b64.as_ref().map_or(0, String::len));
     let vault = Arc::clone(vault);
     let work = move || -> Result<Option<Vec<u8>>, NodeReceiptError> {
-        let Some(plaintext) = prepare_result_sync(receipt, output)? else {
+        let Some(plaintext) = prepare_result_sync(payload, output)? else {
             return Ok(None);
         };
         let sealed = vault
@@ -397,7 +377,10 @@ fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zero
 /// Full duplicate-key and exact-number checks run before AEAD sealing in
 /// `prepare_result_sync`; this read-path guard prevents corrupt blobs from
 /// breaking JSON splicing without leaking unzeroed keys or scratch buffers.
-fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<(), ()> {
+/// Zero-allocation RFC 8259 validator for already-sealed Vault `Format::Json`
+/// blobs on the read path, returning the trimmed UTF-8 JSON slice directly so
+/// callers can splice it without allocating any heap buffers or re-checking UTF-8.
+fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<&str, ()> {
     fn skip_ws(bytes: &[u8], pos: &mut usize) {
         while let Some(&b) = bytes.get(*pos) {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -504,10 +487,14 @@ fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<(), ()> {
         Ok(())
     }
 
-    std::str::from_utf8(bytes).map_err(|_| ())?;
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let mut pos = 0usize;
     let mut stack = [false; MAX_JSON_DEPTH];
     let mut depth = 0usize;
+
+    skip_ws(bytes, &mut pos);
+    let start = pos;
+    let end;
 
     'value: loop {
         skip_ws(bytes, &mut pos);
@@ -570,8 +557,10 @@ fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<(), ()> {
         }
 
         loop {
+            let value_end = pos;
             skip_ws(bytes, &mut pos);
             if depth == 0 {
+                end = value_end;
                 break 'value;
             }
             if stack[depth - 1] {
@@ -609,8 +598,11 @@ fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<(), ()> {
         }
     }
 
-    skip_ws(bytes, &mut pos);
-    if pos == bytes.len() { Ok(()) } else { Err(()) }
+    if pos == bytes.len() {
+        Ok(&text[start..end])
+    } else {
+        Err(())
+    }
 }
 
 struct ByteCounter(usize);
@@ -748,14 +740,7 @@ pub(super) fn serialize_detail_with_payload(
     }
 
     let raw_json = if output.format == Format::Json && has_value {
-        validate_single_json_value_no_alloc(stdout).map_err(|()| InvalidPayload)?;
-        let raw = std::str::from_utf8(stdout)
-            .map_err(|_| InvalidPayload)?
-            .trim_ascii();
-        if raw.is_empty() {
-            return Err(InvalidPayload);
-        }
-        Some(raw)
+        Some(validate_single_json_value_no_alloc(stdout).map_err(|()| InvalidPayload)?)
     } else if output.format == Format::Json && !stdout.is_empty() {
         return Err(InvalidPayload);
     } else {

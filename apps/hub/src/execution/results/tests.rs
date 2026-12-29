@@ -53,10 +53,10 @@ fn frame(
     metadata: &ExecuteResPayload,
     stdout: Option<&[u8]>,
     stderr: Option<&[u8]>,
-) -> TestResult<Receipt> {
+) -> TestResult<ExecuteResPayload> {
     let frame = encode_execute_res_frame(7, metadata, stdout, stderr)?;
     match decode_bridge_frame(&frame, BridgeReceiver::Hub)?.message {
-        BridgeMessage::ExecuteRes(payload) => Ok(Receipt(payload)),
+        BridgeMessage::ExecuteRes(payload) => Ok(payload),
         _ => Err("expected a receipt".into()),
     }
 }
@@ -310,7 +310,7 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
     };
     let small_receipt = frame(&small_meta, Some(&small_bytes), None)?;
     assert_eq!(
-        small_receipt.0.stdout_b64.as_deref().map(str::len),
+        small_receipt.stdout_b64.as_deref().map(str::len),
         Some(4_092)
     );
     let small_sealed = tokio::time::timeout(
@@ -344,10 +344,7 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
         caller_principal_id: big_meta.request_key.caller_principal_id,
     };
     let big_receipt = frame(&big_meta, Some(&big_bytes), None)?;
-    assert_eq!(
-        big_receipt.0.stdout_b64.as_deref().map(str::len),
-        Some(4_096)
-    );
+    assert_eq!(big_receipt.stdout_b64.as_deref().map(str::len), Some(4_096));
     let big_fut =
         prepare_and_seal_result(big_receipt, Some(big_out), &vault, big_aad, &cpu_offload);
     tokio::pin!(big_fut);
@@ -356,6 +353,11 @@ async fn prepare_and_seal_result_uses_cpu_offload_at_threshold() -> TestResult {
         "4 KiB prepare_and_seal_result must wait on cpu_offload"
     );
     drop(held);
+    assert_eq!(
+        cpu_offload.available_permits(),
+        0,
+        "released cpu_offload permit must transfer immediately to the waiting future"
+    );
     let big_sealed = tokio::time::timeout(std::time::Duration::from_secs(3), big_fut)
         .await??
         .ok_or("missing large sealed result")?;
@@ -499,13 +501,11 @@ fn active_receipts_accept_only_codes_matching_kind_and_evidence() -> TestResult 
         (Failed, None, true, Some(1), true, false),
         (Failed, None, true, Some(0), false, false),
     ] {
-        let metadata = ExecuteResPayload {
-            state,
-            effect_may_have_occurred: effect,
-            exit_code: exit,
-            error_code: code.map(str::to_owned),
-            ..success()
-        };
+        let mut metadata = success();
+        metadata.state = state;
+        metadata.effect_may_have_occurred = effect;
+        metadata.exit_code = exit;
+        metadata.error_code = code.map(str::to_owned);
         for (output, expected) in [(json, process), (http, web)] {
             let receipt = frame(&metadata, None, None)?;
             assert_eq!(

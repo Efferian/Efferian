@@ -220,7 +220,9 @@ async fn prepare_tool(
         }
     };
 
-    let worker_state = state.clone();
+    let vault = std::sync::Arc::clone(&state.vault);
+    let max_runtime_ms = state.config.max_runtime_ms;
+    let egress_policy = state.config.egress_policy();
     state
         .run_cpu(move || {
             let example = serde_json::Value::Object(std::mem::take(&mut candidate.example));
@@ -232,7 +234,9 @@ async fn prepare_tool(
             };
             candidate.example = example_map;
             let (tool, selection) = PreparedTool::finish(
-                &worker_state,
+                &vault,
+                max_runtime_ms,
+                &egress_policy,
                 slug,
                 candidate,
                 snapshot.targets,
@@ -277,7 +281,9 @@ fn load_current_revision(
 
 impl PreparedTool {
     fn finish(
-        state: &AppState,
+        vault: &crate::vault::Vault,
+        max_runtime_ms: u64,
+        egress_policy: &efferian_protocol::EgressPolicy,
         slug: String,
         candidate: ToolCandidate,
         targets: Option<ApiResult<(Vec<NodeId>, Selection)>>,
@@ -324,7 +330,7 @@ impl PreparedTool {
         let payload = account
             .as_ref()
             .zip(sealed_account)
-            .map(|(pin, sealed)| decrypt_account(&state.vault, pin, &sealed?))
+            .map(|(pin, sealed)| decrypt_account(vault, pin, &sealed?))
             .transpose()?;
         let managed = account
             .zip(payload.as_ref())
@@ -336,12 +342,7 @@ impl PreparedTool {
         // Apply selector, runtime, credential-budget, header-collision and
         // installation egress checks using the budget captured above.
         definition
-            .validate_managed_example_after_source(
-                checked,
-                managed,
-                state.config.max_runtime_ms,
-                &state.config.egress_policy(),
-            )
+            .validate_managed_example_after_source(checked, managed, max_runtime_ms, egress_policy)
             .map_err(|issue| match issue.error {
                 efferian_protocol::ValidationError::ActionLimit => {
                     ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)

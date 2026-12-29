@@ -278,9 +278,21 @@ impl StageArgs {
             &out,
         )?;
         check_sizes(runtime, &writes, &mut prepared)?;
+        let mut seen_tool_ids = std::collections::BTreeSet::new();
         for (index, write) in writes.into_iter().enumerate() {
             match write.submit(runtime).await {
-                Ok(entry) => prepared.entries.push(entry),
+                Ok(entry) => {
+                    if !seen_tool_ids.insert(entry.tool_id) {
+                        report_saved(&prepared.entries);
+                        return Err(CliError::message(format!(
+                            "stage failed at position {} ({}): Hub returned duplicate tool_id {}",
+                            index + 1,
+                            entry.slug,
+                            entry.tool_id
+                        )));
+                    }
+                    prepared.entries.push(entry);
+                }
                 Err(error) => {
                     report_saved(&prepared.entries);
                     let detail = format_cli_detail(&error);

@@ -315,7 +315,7 @@
             }
           },
           "400": {
-            "description": "invalid_input with a JSON pointer in extensions.path. invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "description": "invalid_input with a JSON pointer in extensions.path when applicable. invalid_input for malformed headers, missing required identity pins or invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5223,7 +5223,7 @@
             }
           },
           "400": {
-            "description": "invalid_input or invalid_arguments with a JSON pointer in extensions.path. invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "description": "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable. invalid_input for malformed headers, missing required identity pins or invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5438,7 +5438,7 @@
             }
           },
           "400": {
-            "description": "invalid_input or invalid_arguments with a JSON pointer in extensions.path. invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "description": "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable. invalid_input for malformed headers, missing required identity pins or invalid input.",
             "content": {
               "application/problem+json": {
                 "schema": {

@@ -55,11 +55,50 @@ impl ZeroizingBytes {
         self.0.as_mut_slice()
     }
 
+    fn reserve_scrubbed(&mut self, additional: usize) {
+        let needed = self.0.len().saturating_add(additional);
+        if needed <= self.0.capacity() {
+            return;
+        }
+        let next_cap = self.0.capacity().saturating_mul(2).max(needed);
+        let mut next = Self::with_capacity(next_cap);
+        next.0.extend_from_slice(&self.0);
+        // Dropping the replaced buffer bulk-zeroizes the old allocation.
+        *self = next;
+    }
+
+    /// Append incoming bytes without relying on `Vec`'s unzeroized `realloc` or
+    /// amortized overshoot past `limit`. Returns `false` without mutating the
+    /// buffer if the combined length would exceed `limit`. Whenever growth is
+    /// needed, a fresh buffer capped at `cap_ceiling.max(needed).min(limit)`
+    /// receives the existing prefix and the superseded buffer is bulk-scrubbed
+    /// on drop.
+    pub fn append_capped(&mut self, data: &[u8], cap_ceiling: usize, limit: usize) -> bool {
+        let needed = self.0.len().saturating_add(data.len());
+        if needed > limit {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        if needed > self.0.capacity() {
+            let ceiling = cap_ceiling.max(needed).min(limit);
+            let next_cap = self.0.capacity().saturating_mul(2).max(needed).min(ceiling);
+            let mut next = Self::with_capacity(next_cap);
+            next.0.extend_from_slice(&self.0);
+            *self = next;
+        }
+        self.0.extend_from_slice(data);
+        true
+    }
+
     pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.reserve_scrubbed(data.len());
         self.0.extend_from_slice(data);
     }
 
     pub fn push(&mut self, byte: u8) {
+        self.reserve_scrubbed(1);
         self.0.push(byte);
     }
 
@@ -134,7 +173,7 @@ impl PartialEq<Vec<u8>> for ZeroizingBytes {
 
 impl io::Write for ZeroizingBytes {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(buf);
+        self.extend_from_slice(buf);
         Ok(buf.len())
     }
 

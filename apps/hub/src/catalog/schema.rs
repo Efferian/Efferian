@@ -25,6 +25,11 @@ const MAX_SCHEMAS: usize = 256;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 pub(crate) const SCHEMA_REGEX_VALIDATORS: usize = 4;
+/// Distinct threads that can retain per-thread `regex-automata` `Pool<Cache>`
+/// slots on a cached `Validator`: the dedicated compiler thread (which can
+/// claim the owner slot via `precompute_property_pattern_indices`) plus the
+/// `SCHEMA_REGEX_VALIDATORS` validation workers.
+const SCHEMA_REGEX_CACHE_THREADS: usize = SCHEMA_REGEX_VALIDATORS + 1;
 const MAX_PENDING_VALIDATIONS: usize = 64;
 
 type CacheKey = (ToolId, NonZeroU64, String, String);
@@ -168,10 +173,11 @@ type CompileHook = Arc<dyn Fn() + Send + Sync>;
 /// dedicated compiler thread (`efferian-schema`) and a lazy fixed pool of
 /// `SCHEMA_REGEX_VALIDATORS` threads (`efferian-schema-val-*`) for cached
 /// schemas containing regex patterns. Because cached regex validators run
-/// exclusively on those fixed OS threads, `regex-automata::util::pool::Pool`
-/// can never retain more than `SCHEMA_REGEX_VALIDATORS` lazy DFA caches across
-/// its owner slot and all 8 thread-id shards combined, accounted for via
-/// `InputSchemaSummary::cache_bytes(SCHEMA_REGEX_VALIDATORS)`.
+/// exclusively on the compiler thread (`precompute_property_pattern_indices`)
+/// and those fixed OS threads, `regex-automata::util::pool::Pool` can never
+/// retain more than `SCHEMA_REGEX_CACHE_THREADS` (`SCHEMA_REGEX_VALIDATORS + 1`)
+/// lazy DFA caches across its owner slot and all 8 thread-id shards combined,
+/// accounted for via `InputSchemaSummary::cache_bytes(SCHEMA_REGEX_CACHE_THREADS)`.
 pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
@@ -190,6 +196,15 @@ impl Default for SchemaCache {
     }
 }
 
+fn join_threads(threads: impl IntoIterator<Item = std::thread::JoinHandle<()>>) {
+    let current = std::thread::current().id();
+    for thread in threads {
+        if thread.thread().id() != current {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Drop for SchemaCache {
     fn drop(&mut self) {
         if let Some(CompilerHandle { tx, thread }) = self
@@ -199,7 +214,7 @@ impl Drop for SchemaCache {
             .take()
         {
             drop(tx);
-            let _ = thread.join();
+            join_threads([thread]);
         }
         if let Some(ValidatorPoolHandle { tx, threads }) = self
             .validators
@@ -208,9 +223,7 @@ impl Drop for SchemaCache {
             .take()
         {
             drop(tx);
-            for thread in threads {
-                let _ = thread.join();
-            }
+            join_threads(threads);
         }
     }
 }
@@ -241,9 +254,7 @@ impl SchemaCache {
             }
             if let Some(dead) = guard.take() {
                 drop(dead.tx);
-                for thread in dead.threads {
-                    let _ = thread.join();
-                }
+                join_threads(dead.threads);
             }
         }
         let (tx, rx) = mpsc::sync_channel::<ValidationJob>(MAX_PENDING_VALIDATIONS);
@@ -251,7 +262,7 @@ impl SchemaCache {
         let mut threads = Vec::with_capacity(SCHEMA_REGEX_VALIDATORS);
         for index in 0..SCHEMA_REGEX_VALIDATORS {
             let rx = Arc::clone(&shared_rx);
-            let thread = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name(format!("efferian-schema-val-{index}"))
                 .spawn(move || {
                     loop {
@@ -264,9 +275,16 @@ impl SchemaCache {
                         };
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
-                })
-                .map_err(|_| ApiError::internal())?;
-            threads.push(thread);
+                });
+            match spawned {
+                Ok(thread) => threads.push(thread),
+                Err(_) => {
+                    drop(tx);
+                    drop(shared_rx);
+                    join_threads(threads);
+                    return Err(ApiError::internal());
+                }
+            }
         }
         *guard = Some(ValidatorPoolHandle {
             tx: tx.clone(),
@@ -276,25 +294,18 @@ impl SchemaCache {
     }
 
     /// Runs CPU-bound preparation for a cached regex-bearing schema on the
-    /// fixed `SCHEMA_REGEX_VALIDATORS` thread pool behind `cpu_offload` so
-    /// `regex-automata`'s per-thread cache pool stays bounded forever.
-    pub(crate) async fn run_regex_work<T, F>(
-        &self,
-        cpu_offload: &Arc<tokio::sync::Semaphore>,
-        work: F,
-    ) -> ApiResult<T>
+    /// dedicated `SCHEMA_REGEX_VALIDATORS` thread pool with bounded queue
+    /// backpressure (`503 overloaded` when `MAX_PENDING_VALIDATIONS` is full),
+    /// keeping `regex-automata`'s per-thread cache pool bounded forever without
+    /// consuming `AppState::cpu_offload` permits needed by non-regex traffic.
+    pub(crate) async fn run_regex_work<T, F>(&self, work: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = Arc::clone(cpu_offload)
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::internal())?;
         let tx = self.validator_sender()?;
         let (reply, rx) = oneshot::channel();
         let job: ValidationJob = Box::new(move || {
-            let _permit = permit;
             if reply.is_closed() {
                 return;
             }
@@ -709,7 +720,7 @@ fn run_compile_revision(
     let evicted = state.lock().unwrap_or_else(PoisonError::into_inner).insert(
         key,
         compiled.clone(),
-        summary.cache_bytes(SCHEMA_REGEX_VALIDATORS),
+        summary.cache_bytes(SCHEMA_REGEX_CACHE_THREADS),
     );
     drop(evicted);
     drop(definition);
@@ -948,7 +959,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"sku":{"type":"string","pattern":"^[A-Z0-9]+$"}}});
         let weight = efferian_protocol::summarize_input_schema(&schema)?
-            .cache_bytes(SCHEMA_REGEX_VALIDATORS);
+            .cache_bytes(SCHEMA_REGEX_CACHE_THREADS);
         // Budget fits two entries comfortably, but inserting a third must evict the LRU entry.
         let cache = SchemaCache::with_limits(16, weight * 2 + 1);
         let node = NodeId::new();
@@ -1709,11 +1720,14 @@ mod tests {
             NodeId::new(),
             json!({"type": "object", "properties": {}}),
         )?;
-        let overloaded = cache
-            .compile_revision(req_b)
-            .await
-            .err()
-            .ok_or("expected 503")?;
+        let mut req_b_fut = std::pin::pin!(cache.compile_revision(req_b));
+        let overloaded = match futures_util::poll!(req_b_fut.as_mut()) {
+            std::task::Poll::Ready(Err(err)) => err,
+            std::task::Poll::Ready(Ok(_)) => return Err("expected 503, got Ok".into()),
+            std::task::Poll::Pending => {
+                return Err("expected immediate 503 while queue is full, got Pending".into());
+            }
+        };
         assert_eq!(
             axum::response::IntoResponse::into_response(overloaded).status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -1784,9 +1798,6 @@ mod tests {
         use std::collections::HashSet;
 
         let cache = Arc::new(SchemaCache::default());
-        let offload = Arc::new(tokio::sync::Semaphore::new(
-            crate::http::MAX_APP_CPU_OFFLOAD,
-        ));
         let schema = json!({
             "type": "object",
             "properties": {"code": {"type": "string", "pattern": "^[A-Z0-9]{1,128}$"}}
@@ -1808,13 +1819,12 @@ mod tests {
             let mut handles = Vec::with_capacity(16);
             for idx in 0..16 {
                 let cache = Arc::clone(&cache);
-                let offload = Arc::clone(&offload);
                 let compiled = Arc::clone(&compiled);
                 let seen = Arc::clone(&seen_threads);
                 handles.push(tokio::spawn(async move {
                     let arg = json!({"code": format!("ABC{idx:04}")});
                     cache
-                        .run_regex_work(&offload, move || {
+                        .run_regex_work(move || {
                             seen.lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .insert(std::thread::current().id());
@@ -1832,14 +1842,123 @@ mod tests {
                 })?;
             }
         }
-        let thread_count = seen_threads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
+        let pool_threads: HashSet<std::thread::ThreadId> = {
+            let guard = cache
+                .validators
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let handle = guard.as_ref().ok_or("validator pool should be spawned")?;
+            handle
+                .threads
+                .iter()
+                .map(|thread| thread.thread().id())
+                .collect()
+        };
+        assert_eq!(pool_threads.len(), SCHEMA_REGEX_VALIDATORS);
+        let observed = seen_threads.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!observed.is_empty());
         assert!(
-            (1..=SCHEMA_REGEX_VALIDATORS).contains(&thread_count),
-            "expected 1..={SCHEMA_REGEX_VALIDATORS} fixed validator threads, saw {thread_count}"
+            observed.iter().all(|id| pool_threads.contains(id)),
+            "every regex validation must run on ValidatorPoolHandle threads, not Tokio workers"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regex_validation_pool_fails_fast_when_queue_full_and_handles_drop_without_self_join()
+    -> TestResult {
+        let cache = Arc::new(SchemaCache::default());
+        let entered = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
+        let release = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
+
+        // 1. Fill all `SCHEMA_REGEX_VALIDATORS` active threads + `MAX_PENDING_VALIDATIONS`
+        //    queued slots and assert the next submission fails fast with `503 overloaded`.
+        let mut active = Vec::with_capacity(SCHEMA_REGEX_VALIDATORS);
+        for _ in 0..SCHEMA_REGEX_VALIDATORS {
+            let cache = Arc::clone(&cache);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            active.push(tokio::spawn(async move {
+                cache
+                    .run_regex_work(move || {
+                        entered.wait();
+                        release.wait();
+                    })
+                    .await
+            }));
+        }
+        tokio::task::spawn_blocking({
+            let entered = Arc::clone(&entered);
+            move || entered.wait()
+        })
+        .await?;
+
+        let mut queued = Vec::with_capacity(MAX_PENDING_VALIDATIONS);
+        for _ in 0..MAX_PENDING_VALIDATIONS {
+            let mut fut = Box::pin(cache.run_regex_work(|| ()));
+            assert!(
+                futures_util::poll!(fut.as_mut()).is_pending(),
+                "queued validation should wait behind busy workers"
+            );
+            queued.push(fut);
+        }
+
+        {
+            let mut overflow = std::pin::pin!(cache.run_regex_work(|| ()));
+            let err = match futures_util::poll!(overflow.as_mut()) {
+                std::task::Poll::Ready(Err(err)) => err,
+                std::task::Poll::Ready(Ok(())) => return Err("expected 503 overloaded".into()),
+                std::task::Poll::Pending => {
+                    return Err("expected immediate 503, got Pending".into());
+                }
+            };
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        // Cancel queued callers and release active workers.
+        drop(queued);
+        tokio::task::spawn_blocking({
+            let release = Arc::clone(&release);
+            move || release.wait()
+        })
+        .await?;
+        for handle in active {
+            handle.await?.map_err(|err| {
+                format!(
+                    "{:?}",
+                    axum::response::IntoResponse::into_response(err).status()
+                )
+            })?;
+        }
+
+        // 2. Even if a closure drops the last `Arc<SchemaCache>` on a validator
+        //    worker thread, `SchemaCache::drop` must skip self-joining (`EDEADLK`).
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let cache_in_closure = Arc::clone(&cache);
+        let self_drop = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                cache
+                    .run_regex_work(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        drop(cache_in_closure);
+                        let _ = dropped_tx.send(());
+                    })
+                    .await
+            }
+        });
+        entered_rx.await?;
+        self_drop.abort();
+        let _ = self_drop.await;
+        drop(cache);
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(3), dropped_rx).await??;
         Ok(())
     }
 }

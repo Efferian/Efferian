@@ -385,14 +385,19 @@ fn assemble_routes(
             Arc::new(system::OpenApiArtifact::build(&doc)?)
         }
     };
-    Ok(router
+    let inner = router
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, code::METHOD_NOT_ALLOWED)
         })
         .layer(Extension(artifact))
-        .layer(from_fn_with_state(policy, headers::guard))
-        .with_state(state))
+        .with_state(state);
+    // Run `headers::guard` outside `inner` so pre-routing 400/403/409/426
+    // rejections on disallowed methods never pass through `MethodRouter`'s
+    // `method_not_allowed_fallback` wrapper and never leak an `Allow` header.
+    Ok(Router::new()
+        .fallback_service(inner)
+        .layer(from_fn_with_state(policy, headers::guard)))
 }
 
 fn limited(router: OpenApiRouter<AppState>, bytes: usize) -> OpenApiRouter<AppState> {

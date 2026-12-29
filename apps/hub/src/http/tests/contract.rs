@@ -123,6 +123,51 @@ async fn contract_header_enforcement() {
         )
         .await;
     }
+    // Host, Origin, and contract checks run before method routing, so
+    // disallowed methods on registered paths must not leak an `Allow` header
+    // on pre-routing 403/426 rejections, while valid-header requests still
+    // receive 405 with `Allow`.
+    let mut bad_host_disallowed =
+        fixture.request(Method::POST, "/v1/admin/status", None, Body::empty());
+    bad_host_disallowed.headers_mut().remove(CONTRACT);
+    bad_host_disallowed
+        .headers_mut()
+        .insert(HOST, value("evil.example:9999"));
+    let res = send(hub.clone(), bad_host_disallowed).await;
+    assert!(
+        !res.headers().contains_key(http::header::ALLOW),
+        "pre-routing 403 must not include Allow header"
+    );
+    problem(res, StatusCode::FORBIDDEN, code::FORBIDDEN).await;
+
+    let mut missing_contract_disallowed =
+        fixture.request(Method::DELETE, "/v1/tools/foo", None, Body::empty());
+    missing_contract_disallowed.headers_mut().remove(CONTRACT);
+    let res = send(hub.clone(), missing_contract_disallowed).await;
+    assert!(
+        !res.headers().contains_key(http::header::ALLOW),
+        "pre-routing 426 must not include Allow header"
+    );
+    problem(
+        res,
+        StatusCode::UPGRADE_REQUIRED,
+        code::INCOMPATIBLE_CONTRACT,
+    )
+    .await;
+
+    let valid_disallowed = fixture.request(Method::POST, "/v1/admin/status", None, Body::empty());
+    let res = send(hub.clone(), valid_disallowed).await;
+    assert!(
+        res.headers().contains_key(http::header::ALLOW),
+        "valid-header 405 must still include Allow header"
+    );
+    problem(
+        res,
+        StatusCode::METHOD_NOT_ALLOWED,
+        code::METHOD_NOT_ALLOWED,
+    )
+    .await;
+
     let mut head = fixture.request(Method::HEAD, "/v1/health", None, Body::empty());
     head.headers_mut().remove(CONTRACT);
     let res = send(hub.clone(), head).await;
