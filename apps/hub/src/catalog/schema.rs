@@ -298,12 +298,20 @@ impl SchemaCache {
     /// backpressure (`503 overloaded` when `MAX_PENDING_VALIDATIONS` is full),
     /// keeping `regex-automata`'s per-thread cache pool bounded forever without
     /// consuming `AppState::cpu_offload` permits needed by non-regex traffic.
-    pub(crate) async fn run_regex_work<T, F>(&self, work: F) -> ApiResult<T>
+    /// Returns any rejected job so the caller can offload dropping captured
+    /// large JSON ASTs (`arguments`) and `Arc<CompiledSchema>` off Tokio workers.
+    pub(crate) async fn run_regex_work<T, F>(
+        &self,
+        work: F,
+    ) -> Result<T, (ApiError, Option<ValidationJob>)>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let tx = self.validator_sender()?;
+        let tx = match self.validator_sender() {
+            Ok(tx) => tx,
+            Err(error) => return Err((error, Some(Box::new(move || drop(work))))),
+        };
         let (reply, rx) = oneshot::channel();
         let job: ValidationJob = Box::new(move || {
             if reply.is_closed() {
@@ -311,12 +319,14 @@ impl SchemaCache {
             }
             let _ = reply.send(work());
         });
-        tx.try_send(job).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => ApiError::overloaded(),
-            mpsc::TrySendError::Disconnected(_) => ApiError::internal(),
-        })?;
+        if let Err(error) = tx.try_send(job) {
+            return Err(match error {
+                mpsc::TrySendError::Full(job) => (ApiError::overloaded(), Some(job)),
+                mpsc::TrySendError::Disconnected(job) => (ApiError::internal(), Some(job)),
+            });
+        }
         drop(tx);
-        rx.await.map_err(|_| ApiError::internal())
+        rx.await.map_err(|_| (ApiError::internal(), None))
     }
 
     fn sender(&self) -> ApiResult<mpsc::SyncSender<CompileJob>> {
@@ -1830,7 +1840,8 @@ mod tests {
                                 .insert(std::thread::current().id());
                             SchemaCache::validate_with(&compiled, &arg)
                         })
-                        .await?
+                        .await
+                        .map_err(|(err, _)| err)?
                 }));
             }
             for handle in handles {
@@ -1872,7 +1883,8 @@ mod tests {
         let release = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
 
         // 1. Fill all `SCHEMA_REGEX_VALIDATORS` active threads + `MAX_PENDING_VALIDATIONS`
-        //    queued slots and assert the next submission fails fast with `503 overloaded`.
+        //    queued slots and assert the next submission fails fast with `503 overloaded`
+        //    while returning the rejected job for off-Tokio dropping.
         let mut active = Vec::with_capacity(SCHEMA_REGEX_VALIDATORS);
         for _ in 0..SCHEMA_REGEX_VALIDATORS {
             let cache = Arc::clone(&cache);
@@ -1885,6 +1897,7 @@ mod tests {
                         release.wait();
                     })
                     .await
+                    .map_err(|(err, _)| err)
             }));
         }
         tokio::task::spawn_blocking({
@@ -1892,6 +1905,7 @@ mod tests {
             move || entered.wait()
         })
         .await?;
+        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         let mut queued = Vec::with_capacity(MAX_PENDING_VALIDATIONS);
         for _ in 0..MAX_PENDING_VALIDATIONS {
@@ -1905,13 +1919,17 @@ mod tests {
 
         {
             let mut overflow = std::pin::pin!(cache.run_regex_work(|| ()));
-            let err = match futures_util::poll!(overflow.as_mut()) {
-                std::task::Poll::Ready(Err(err)) => err,
+            let (err, rejected) = match futures_util::poll!(overflow.as_mut()) {
+                std::task::Poll::Ready(Err(pair)) => pair,
                 std::task::Poll::Ready(Ok(())) => return Err("expected 503 overloaded".into()),
                 std::task::Poll::Pending => {
                     return Err("expected immediate 503, got Pending".into());
                 }
             };
+            assert!(
+                rejected.is_some(),
+                "overflow rejection must return the rejected job for off-Tokio dropping"
+            );
             assert_eq!(
                 axum::response::IntoResponse::into_response(err).status(),
                 StatusCode::SERVICE_UNAVAILABLE
@@ -1920,11 +1938,7 @@ mod tests {
 
         // Cancel queued callers and release active workers.
         drop(queued);
-        tokio::task::spawn_blocking({
-            let release = Arc::clone(&release);
-            move || release.wait()
-        })
-        .await?;
+        release_guard.release();
         for handle in active {
             handle.await?.map_err(|err| {
                 format!(
@@ -1951,6 +1965,7 @@ mod tests {
                         let _ = dropped_tx.send(());
                     })
                     .await
+                    .map_err(|(err, _)| err)
             }
         });
         entered_rx.await?;

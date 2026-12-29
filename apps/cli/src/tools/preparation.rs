@@ -41,11 +41,19 @@ impl PlanArgs {
         runtime.client.verify_identity().await?;
         let mut entries = Vec::with_capacity(source.operations.len());
         let mut accounts = SharedAccounts::default();
+        let mut seen_existing_ids = std::collections::BTreeSet::new();
         for operation in source.operations {
             let slug = operation.slug.clone();
             let (entry, _) = inspect(runtime, &mut accounts, operation)
                 .await
                 .map_err(|error| format_inspect_error(&slug, error, false))?;
+            if let ToolExpected::Existing { tool_id, .. } = entry.expected
+                && !seen_existing_ids.insert(tool_id)
+            {
+                return Err(CliError::message(format!(
+                    "{slug}: Hub returned duplicate tool_id {tool_id}"
+                )));
+            }
             entries.push(entry);
         }
         let plan = Document::new(
@@ -251,6 +259,7 @@ impl StageArgs {
         runtime.client.verify_identity().await?;
         let mut writes = Vec::with_capacity(source.operations.len());
         let mut accounts = SharedAccounts::default();
+        let mut known_existing_ids = std::collections::BTreeMap::new();
         for (reviewed, operation) in plan.entries.into_iter().zip(source.operations) {
             let slug = operation.slug.clone();
             let (observed, candidate) = inspect(runtime, &mut accounts, operation)
@@ -259,6 +268,16 @@ impl StageArgs {
             if !reviewed.allows(&observed) {
                 return Err(CliError::message(format!(
                     "{}: the deployment or its dependencies changed. Review a new plan",
+                    observed.slug
+                )));
+            }
+            if let ToolExpected::Existing { tool_id, .. } = observed.expected
+                && known_existing_ids
+                    .insert(tool_id, observed.slug.clone())
+                    .is_some()
+            {
+                return Err(CliError::message(format!(
+                    "{}: Hub returned duplicate tool_id {tool_id}",
                     observed.slug
                 )));
             }
@@ -282,7 +301,10 @@ impl StageArgs {
         for (index, write) in writes.into_iter().enumerate() {
             match write.submit(runtime).await {
                 Ok(entry) => {
-                    if !seen_tool_ids.insert(entry.tool_id) {
+                    let collides_other = known_existing_ids
+                        .get(&entry.tool_id)
+                        .is_some_and(|other_slug| other_slug != &entry.slug);
+                    if !seen_tool_ids.insert(entry.tool_id) || collides_other {
                         report_saved(&prepared.entries);
                         return Err(CliError::message(format!(
                             "stage failed at position {} ({}): Hub returned duplicate tool_id {}",

@@ -1,7 +1,7 @@
 //! An explicit test selects one immutable revision and one registered Node.
 //! Only the writer can turn a prepared frame into a dispatch after commit.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
     AccountPin, DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, ExecutionId,
@@ -14,19 +14,28 @@ use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{
     catalog::{self, SchemaCache},
     http::{ApiError, ApiResult, AppState, refresh_admin},
-    node_bridge::{ExecuteFrame, ReadyNode},
+    node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
-        Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, WriteTx, WriteTxError, id,
-        lookup_invocation_replay, opt_id, scalar,
+        Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
+        WriteTxError, id, lookup_invocation_replay, opt_id, scalar,
     },
     vault::auth::VerifiedCredential,
 };
 
 type Credential = VerifiedCredential<TokenId>;
+
+struct CommitContext {
+    clock: Arc<dyn StorageClock>,
+    bridge: Arc<dyn NodeDispatcher>,
+    shutdown: watch::Receiver<bool>,
+    max_runtime_ms: u64,
+    max_node_concurrent_executions: usize,
+}
 
 /// Inputs retained through admission. The compiler, unsealed account and raw
 /// arguments stay out of the work queue.
@@ -133,12 +142,12 @@ pub(crate) async fn admit(
         arguments: prepared_arguments,
     };
 
-    let reader = state.clone();
+    let clock = Arc::clone(&state.clock);
     let proof = credential.clone();
     let (test, snapshot) = match state
         .storage
         .read_snapshot(move |conn| {
-            let now = reader.clock.wall_now_ms();
+            let now = clock.wall_now_ms();
             let caller = refresh_admin(conn, &proof, now)?.caller.principal_id;
             if test.key.caller_principal_id != caller {
                 return Err(ApiError::forbidden());
@@ -200,9 +209,15 @@ pub(crate) async fn admit(
         + prepared.schema_digest.capacity()
         + test.binding_ref.as_ref().map_or(0, String::capacity)
         + credential.verifier().len();
-    let writer = state.clone();
+    let ctx = CommitContext {
+        clock: Arc::clone(&state.clock),
+        bridge: Arc::clone(&state.bridge),
+        shutdown: state.shutdown_receiver(),
+        max_runtime_ms: state.config.max_runtime_ms,
+        max_node_concurrent_executions: state.config.max_node_concurrent_executions,
+    };
     let proof = credential.clone();
-    let commit = move |tx: &mut WriteTx<'_>| test.commit(tx, &writer, proof, prepared);
+    let commit = move |tx: &mut WriteTx<'_>| test.commit(tx, &ctx, proof, prepared);
     Ok(state
         .storage
         .execute_work(size_of_val(&commit) + bytes, commit)
@@ -280,8 +295,8 @@ impl Test {
     fn check_ready_for(
         node: NodeId,
         epoch: u64,
-        bridge: &dyn crate::node_bridge::NodeDispatcher,
-        shutdown: &tokio::sync::watch::Receiver<bool>,
+        bridge: &dyn NodeDispatcher,
+        shutdown: &watch::Receiver<bool>,
     ) -> ApiResult<ReadyNode> {
         if *shutdown.borrow() {
             return Err(ApiError::admission_closed());
@@ -298,18 +313,9 @@ impl Test {
             })
     }
 
-    fn check_ready(&self, epoch: u64, state: &AppState) -> ApiResult<ReadyNode> {
-        Self::check_ready_for(
-            self.node,
-            epoch,
-            state.bridge.as_ref(),
-            &state.shutdown_receiver(),
-        )
-    }
-
-    fn ready(&self, conn: &Connection, state: &AppState) -> ApiResult<ReadyNode> {
+    fn ready(&self, conn: &Connection, ctx: &CommitContext) -> ApiResult<ReadyNode> {
         let epoch = self.node_epoch(conn)?;
-        self.check_ready(epoch, state)
+        Self::check_ready_for(self.node, epoch, ctx.bridge.as_ref(), &ctx.shutdown)
     }
 
     fn read_preflight(&self, conn: &Connection, now: i64) -> ApiResult<Preflight> {
@@ -489,7 +495,19 @@ impl Test {
             })
         };
         if use_regex_pool {
-            state.schemas.run_regex_work(work).await?
+            match state.schemas.run_regex_work(work).await {
+                Ok(result) => result,
+                Err((error, rejected)) => {
+                    if let Some(rejected) = rejected {
+                        // Always offload on regex enqueue rejection: `rejected`
+                        // owns both `arguments` and `Arc<CompiledSchema>`.
+                        state
+                            .drop_cpu(rejected, crate::http::JSON_OFFLOAD_BYTES)
+                            .await;
+                    }
+                    Err(error)
+                }
+            }
         } else {
             state.run_cpu(work).await?
         }
@@ -531,7 +549,7 @@ impl Test {
     fn commit(
         self,
         tx: &mut WriteTx<'_>,
-        state: &AppState,
+        ctx: &CommitContext,
         credential: Credential,
         prepared: Prepared,
     ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
@@ -545,14 +563,14 @@ impl Test {
         let revision = self.revision(tx.conn(), false)?;
         if revision.schema_digest != prepared.schema_digest
             || revision.kind != prepared.kind
-            || prepared.runtime_ms > state.config.max_runtime_ms
+            || prepared.runtime_ms > ctx.max_runtime_ms
         {
             return Err(revision_conflict().into());
         }
         if let Some(pin) = &self.account {
             catalog::check_account(tx.conn(), pin)?;
         }
-        let ready = self.ready(tx.conn(), state)?;
+        let ready = self.ready(tx.conn(), ctx)?;
         if ready.epoch != prepared.epoch {
             return Err(node_offline().into());
         }
@@ -566,8 +584,7 @@ impl Test {
                 params![self.node.to_string(), tx.history_id.to_string()],
                 |row| row.get(0),
             )?;
-        let limit = state
-            .config
+        let limit = ctx
             .max_node_concurrent_executions
             .min(ready.max_concurrent_executions);
         if active >= limit {
@@ -577,10 +594,10 @@ impl Test {
                     .into(),
             );
         }
-        if !state.is_accepting() {
+        if *ctx.shutdown.borrow() {
             return Err(ApiError::admission_closed().into());
         }
-        self.check_freshness(state.clock.wall_now_ms())?;
+        self.check_freshness(ctx.clock.wall_now_ms())?;
         let deadline_at_ms =
             efferian_protocol::execution_deadline_ms(tx.now_ms(), prepared.runtime_ms);
         let outcome = tx
@@ -605,7 +622,12 @@ impl Test {
             )
             .map_err(write_error)?;
         if !outcome.replayed {
-            prepared.frame.stage(tx, state, credential);
+            prepared.frame.stage(
+                tx,
+                Arc::clone(&ctx.bridge),
+                ctx.shutdown.clone(),
+                credential,
+            );
         }
         Ok(outcome)
     }

@@ -408,7 +408,8 @@ impl OperationFile {
                 let script_path = resolve_relative(directory, &script.file, "/script/file")?;
                 Ok(ToolSpec::Script {
                     interpreter: deployment.resolve(&script.interpreter, "/script/interpreter")?,
-                    code: String::from_utf8(inputs.read(&script_path, "/script/file")?)
+                    code: std::str::from_utf8(&inputs.read(&script_path, "/script/file")?)
+                        .map(str::to_owned)
                         .map_err(|_| invalid("/script/file", "expected UTF-8 script"))?,
                     io: script.io,
                     args: script.args,

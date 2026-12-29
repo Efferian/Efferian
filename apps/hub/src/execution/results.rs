@@ -372,14 +372,11 @@ fn encode(format: Format, has_value: bool, stdout: &[u8], stderr: &[u8]) -> Zero
     bytes
 }
 
-/// Validate a single RFC 8259 JSON value with container nesting `<= MAX_JSON_DEPTH`
-/// strictly in place with zero heap allocations and zero intermediate string copies.
-/// Full duplicate-key and exact-number checks run before AEAD sealing in
-/// `prepare_result_sync`; this read-path guard prevents corrupt blobs from
-/// breaking JSON splicing without leaking unzeroed keys or scratch buffers.
 /// Zero-allocation RFC 8259 validator for already-sealed Vault `Format::Json`
-/// blobs on the read path, returning the trimmed UTF-8 JSON slice directly so
-/// callers can splice it without allocating any heap buffers or re-checking UTF-8.
+/// blobs on the read path (`MAX_JSON_DEPTH`), returning the trimmed UTF-8 JSON
+/// slice directly so callers can splice it without heap allocations or
+/// duplicate UTF-8 scans. Full duplicate-key and exact-number checks run before
+/// AEAD sealing in `prepare_result_sync`.
 fn validate_single_json_value_no_alloc(bytes: &[u8]) -> Result<&str, ()> {
     fn skip_ws(bytes: &[u8], pos: &mut usize) {
         while let Some(&b) = bytes.get(*pos) {
@@ -715,11 +712,11 @@ fn write_payload_suffix<W: io::Write>(
 
 /// Validate and serialize an `ExecutionDetail` (whose `payload` must be `None`)
 /// together with its decrypted `StoredResult` directly into a single exact-sized
-/// `Zeroizing` JSON buffer. Streams all text/stderr/body fields directly via
-/// `utf8_chunks()` and splices validated `IoMode::Json` payloads without
+/// `ZeroizingBytes` JSON buffer. Streams all text/stderr/body fields directly
+/// via `utf8_chunks()` and splices validated `IoMode::Json` payloads without
 /// building a `serde_json::Value` AST, allocating intermediate unzeroized
-/// `String`s, or reallocating the `Zeroizing` buffer after sensitive bytes are
-/// written.
+/// `String`s, or reallocating the `ZeroizingBytes` buffer after sensitive bytes
+/// are written.
 pub(super) fn serialize_detail_with_payload(
     detail: &ExecutionDetail,
     bytes: &[u8],

@@ -8,7 +8,7 @@ use std::{
 use clap::{Args, ValueEnum};
 use efferian_client::{ClientError, Page, PageQuery};
 use efferian_platform::{PlatformError, PrivateFs};
-use efferian_protocol::{SecretString, deserialize_object, error_codes};
+use efferian_protocol::{SecretString, ZeroizingBytes, deserialize_object, error_codes};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
@@ -100,11 +100,11 @@ impl Pagination {
     }
 }
 
-pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
     read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
 }
 
-pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
     read_file_with_flags(
         path,
         max_bytes,
@@ -112,7 +112,7 @@ pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> 
     )
 }
 
-fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Result<Vec<u8>> {
+fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Result<ZeroizingBytes> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags)
@@ -135,30 +135,44 @@ fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Resu
             "{path:?} exceeds the {max_bytes}-byte limit"
         )));
     }
-    read_bounded(file, max_bytes)
+    let initial = usize::try_from(metadata.len()).unwrap_or(0);
+    read_bounded(file, max_bytes, initial)
 }
 
-fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(CliError::message(format!(
-            "input exceeds the {max_bytes}-byte limit"
-        )));
+fn read_bounded(
+    mut reader: impl Read,
+    max_bytes: u64,
+    initial_cap: usize,
+) -> Result<ZeroizingBytes> {
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = ZeroizingBytes::with_capacity(initial_cap.min(limit));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    loop {
+        match reader.read(&mut chunk[..]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                if !bytes.append_capped(&chunk[..n], limit, limit) {
+                    return Err(CliError::message(format!(
+                        "input exceeds the {max_bytes}-byte limit"
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    Ok(std::mem::take(&mut *bytes))
 }
 
-fn read_input(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+fn read_input(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
     if path == Path::new("-") {
-        read_bounded(io::stdin().lock(), max_bytes)
+        read_bounded(io::stdin().lock(), max_bytes, 0)
     } else {
         read_file(path, max_bytes)
     }
 }
 
 pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = Zeroizing::new(read_input(path, MAX_INPUT_BYTES)?);
+    let bytes = read_input(path, MAX_INPUT_BYTES)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
     deserialize_object(&mut input)
         .and_then(|value| input.end().map(|()| value))
@@ -172,10 +186,12 @@ pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(crate) fn read_bearer(path: Option<&Path>) -> Result<SecretString> {
-    let bytes = Zeroizing::new(match path {
-        Some(path) => PrivateFs::read_private_file(path, MAX_BEARER_BYTES + 2)?,
-        None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2)?,
-    });
+    let bytes = match path {
+        Some(path) => {
+            ZeroizingBytes::from(PrivateFs::read_private_file(path, MAX_BEARER_BYTES + 2)?)
+        }
+        None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2, 0)?,
+    };
     parse_bearer(&bytes)
 }
 

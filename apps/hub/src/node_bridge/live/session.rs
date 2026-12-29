@@ -1,6 +1,5 @@
 use std::{
     convert::Infallible,
-    io::Write as _,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -563,9 +562,10 @@ impl ActiveSession<'_> {
                             }
                         }
                         Err(NodeReceiptError::NotOwnedOrNotFound) => {
-                            let _ = writeln!(
-                                std::io::stderr().lock(),
-                                "Node receipt for unowned or missing execution {id}"
+                            tracing::warn!(
+                                node_id = %self.node_id,
+                                execution_id = %id,
+                                "Node receipt for unowned or missing execution"
                             );
                         }
                         Err(NodeReceiptError::HistoryChanged) => {

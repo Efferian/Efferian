@@ -301,6 +301,106 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         assert!(matches!(error, ClientError::ResponseMismatch), "{field}");
         assert!(!format!("{error} {error:?}").contains("private-output"));
     }
+
+    // Cross-field disclosure, loss_reason, effect_may_have_occurred, and
+    // payload/summary kind contradictions must all fail with ResponseMismatch.
+    let mut sensitive_withheld = detail.clone();
+    sensitive_withheld["access"] = json!("withheld");
+    sensitive_withheld
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+
+    let mut lost_without_reason = detail.clone();
+    lost_without_reason["access"] = json!("lost");
+    lost_without_reason
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+
+    let mut reason_without_lost = detail.clone();
+    reason_without_lost["summary"]["loss_reason"] = json!("storage_pressure");
+    reason_without_lost["summary"]["truncated"] = json!(true);
+
+    let mut no_effect_expired = detail.clone();
+    no_effect_expired["state"] = json!("failed");
+    no_effect_expired["effect_may_have_occurred"] = json!(false);
+    no_effect_expired["error_code"] = json!("node_http_connect_failed");
+    no_effect_expired["summary"]["effect_may_have_occurred"] = json!(false);
+    no_effect_expired["summary"]["error_code"] = json!("node_http_connect_failed");
+    no_effect_expired["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
+    no_effect_expired["access"] = json!("expired");
+    no_effect_expired
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+
+    let mut http_missing_status = detail.clone();
+    http_missing_status["summary"]
+        .as_object_mut()
+        .ok_or("missing summary")?
+        .remove("exit_code");
+    http_missing_status["payload"] = json!({"kind": "http", "body": "ok"});
+
+    let mut http_with_exit_code = detail.clone();
+    http_with_exit_code["summary"]["http_status"] = json!(200);
+    http_with_exit_code["payload"] = json!({"kind": "http", "body": "ok"});
+
+    let mut text_with_http_status = detail.clone();
+    text_with_http_status["summary"]["http_status"] = json!(200);
+    text_with_http_status["payload"] =
+        json!({"kind": "text_streams", "stdout": "ok", "stderr": ""});
+
+    let mut json_with_http_status = detail.clone();
+    json_with_http_status["summary"]["http_status"] = json!(200);
+
+    for (label, bad) in [
+        ("sensitive_withheld", sensitive_withheld),
+        ("lost_without_reason", lost_without_reason),
+        ("reason_without_lost", reason_without_lost),
+        ("no_effect_expired", no_effect_expired),
+        ("http_missing_status", http_missing_status),
+        ("http_with_exit_code", http_with_exit_code),
+        ("text_with_http_status", text_with_http_status),
+        ("json_with_http_status", json_with_http_status),
+    ] {
+        let serve = respond(&listener, "200 OK", "GET /v1/executions/", bad);
+        assert!(
+            matches!(
+                exchange(serve, client.get_execution(id, &query)).await?,
+                Err(ClientError::ResponseMismatch)
+            ),
+            "expected ResponseMismatch for {label}"
+        );
+    }
+
+    // Valid expired and storage-pressure-lost responses still succeed on sensitive reads.
+    let mut valid_expired = detail.clone();
+    valid_expired["access"] = json!("expired");
+    valid_expired
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", valid_expired);
+    let expired = exchange(serve, client.get_execution(id, &query)).await??;
+    assert_eq!(expired.access, efferian_protocol::ResultAccess::Expired);
+    assert!(expired.payload.is_none());
+
+    let mut valid_lost = detail.clone();
+    valid_lost["access"] = json!("lost");
+    valid_lost["summary"]["loss_reason"] = json!("storage_pressure");
+    valid_lost["summary"]["truncated"] = json!(true);
+    valid_lost
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("payload");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", valid_lost);
+    let lost = exchange(serve, client.get_execution(id, &query)).await??;
+    assert_eq!(lost.access, efferian_protocol::ResultAccess::Lost);
+    assert!(lost.payload.is_none());
     Ok(())
 }
 

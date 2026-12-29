@@ -234,7 +234,8 @@ impl ContextStore {
         let allow_insecure_http = plain_http && args.allow_insecure_http;
         let ca_cert_pem = match (args.ca_cert, args.clear_ca_cert) {
             (Some(path), _) => Some(
-                String::from_utf8(read_file(&path, MAX_CA_BYTES)?)
+                std::str::from_utf8(&read_file(&path, MAX_CA_BYTES)?)
+                    .map(str::to_owned)
                     .map_err(|_| CliError::message("CA bundle must contain UTF-8 PEM text"))?,
             ),
             (None, true) => None,

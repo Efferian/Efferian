@@ -34,6 +34,7 @@ pub const MAX_INPUT_SCHEMA_PATTERN_ESCAPES: usize = 16;
 pub const INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES: usize = 64 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES: usize = 24 * 1024;
+pub const INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES: usize = 24 * 1024;
 pub const INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES: usize = 16 * 1024;
 pub const INPUT_SCHEMA_PATTERN_MAX_DFA_STATES: usize = 512;
 
@@ -58,12 +59,13 @@ impl InputSchemaSummary {
     /// long-lived OS threads (including the compiler thread if it evaluates
     /// patterns during build).
     pub const fn cache_bytes(&self, fixed_validator_threads: usize) -> usize {
-        // Fixed read-only per-pattern `Strategy` memory (`OnePass <= 48 KiB` +
-        // full `DFA <= 40 KiB` + NFAs `<= 48 KiB`) plus per-thread `Pool<Cache>`
-        // lazy DFA caches: up to three 64 KiB lazy DFA caches (`hybrid.fwd`,
-        // `hybrid.rev`, `revhybrid` under `ReverseInner`) plus bounded NFA/meta
-        // cache overhead (~32 KiB) per thread.
-        let fixed_strategy = INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(8);
+        // Fixed read-only per-pattern `Strategy` memory (`OnePass <= 52 KiB` +
+        // full fwd/rev `DFA <= 32 KiB` + fwd/rev/prefix NFAs `<= 48 KiB` +
+        // prefilter DFA / Teddy masks `<= 28 KiB` = `160 KiB`) plus per-thread
+        // `Pool<Cache>` lazy DFA caches: up to three 64 KiB lazy DFA caches
+        // (`hybrid.fwd`, `hybrid.rev`, `revhybrid` under `ReverseInner`) plus
+        // bounded NFA/meta cache overhead (~32 KiB) per thread.
+        let fixed_strategy = INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(10);
         let per_thread_cache = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
             .saturating_mul(3)
             .saturating_add(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(2));

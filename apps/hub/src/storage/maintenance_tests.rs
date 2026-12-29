@@ -1229,28 +1229,47 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
 fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft_lane() -> TestResult
 {
     let f = Fixture::create(StorageConfig {
-        max_page_count: 200,
+        max_page_count: 300,
         soft_pressure_grace_ms: 60_000,
         ..StorageConfig::default()
     })?;
-    f.set_wall_ms(100_000);
+    f.set_wall_ms(30_000);
     let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 200)?;
+    // Seed a terminal execution (`finished_at_ms = 0`) with a large sealed
+    // result so usage sits inside the real 75..85% soft band while the result
+    // is still protected by grace (`30_000 - 60_000 < 0`).
+    let protected = seed_execution(
+        conn,
+        &f,
+        f.principal,
+        "succeeded",
+        500_000,
+        900_000,
+        140_000,
+    )?;
     let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
-    m.scheduled_steps.clear();
-    m.used_percent = 71;
-    m.soft = SoftState::Idle;
-    m.request_reclamation();
-    for step in GcStep::SCHEDULED {
-        assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
-    }
-    assert_eq!(m.soft, SoftState::Idle);
+    assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    let has_blob = |conn: &Connection| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT sealed_result_blob IS NOT NULL FROM executions WHERE execution_id = ?1",
+            [protected.to_string()],
+            |row| row.get(0),
+        )
+    };
+    assert!(has_blob(conn)?);
 
-    // Repeated catalog rejections within an unchanged grace window must keep
-    // `SoftState::Exhausted` asleep instead of forcing full-index soft scans
-    // on every writer turn; the periodic GC tick wakes it cleanly.
+    // Advance wall time past `soft_pressure_grace_ms` (`100_000 - 60_000 > 0`)
+    // so the blob is now eligible once soft GC wakes, while staying before
+    // `m.next_gc`. Repeated catalog rejections (`request_reclamation`) must
+    // enqueue only indexed `GcStep::SCHEDULED` steps and leave
+    // `SoftState::Exhausted` asleep (preserving the blob) instead of running
+    // full-index soft scans on every writer turn.
+    f.set_wall_ms(100_000);
     m.scheduled_steps.clear();
-    m.used_percent = 78;
-    m.soft = SoftState::Exhausted { at_hard: false };
     m.request_reclamation();
     for step in GcStep::SCHEDULED {
         assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
@@ -1258,12 +1277,25 @@ fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
     m.request_reclamation();
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    assert!(has_blob(conn)?);
 
+    // Once periodic GC fires (`due = m.next_gc`), `tick` must genuinely wake
+    // `SoftState::Exhausted` (on-disk usage is still in `75..85%` and the blob
+    // is still intact) and reclaim the now-eligible blob.
+    assert!(
+        (75..85).contains(&Pages::read(conn)?.percent(300)),
+        "expected real soft band on disk before periodic tick"
+    );
     let due = m.next_gc;
     m.tick(&db, due, false)?;
     assert!(
-        !matches!(m.soft, SoftState::Exhausted { .. }) || m.used_percent < 75,
-        "periodic GC tick must re-evaluate exhausted soft lane"
+        !has_blob(conn)?,
+        "periodic GC tick must wake SoftState::Exhausted and reclaim eligible blob"
+    );
+    assert!(
+        !matches!(m.soft, SoftState::Exhausted { .. }),
+        "periodic GC tick must leave SoftState woken or idle, got {:?}",
+        m.soft
     );
     Ok(())
 }

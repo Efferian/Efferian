@@ -11,7 +11,7 @@ use std::{
 
 use efferian_protocol::{
     API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
-    HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip,
+    HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, ZeroizingBytes, canonicalize_ip,
     deserialize_object, hub_url_is_loopback, parse_hub_base_url,
 };
 use reqwest::{
@@ -750,18 +750,18 @@ fn byte_offset_line_column(bytes: &[u8], offset: usize) -> (usize, usize) {
 pub(crate) async fn bounded_body(
     mut response: Response,
     limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    // Avoid reallocating and copying sensitive execution output for sized bodies.
-    let length = response.content_length().unwrap_or_default();
-    if length > limit as u64 {
+) -> Result<ZeroizingBytes, ClientError> {
+    // Avoid unzeroized Vec reallocations when accumulating sensitive responses.
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err(ClientError::ResponseTooLarge { limit });
     }
-    let mut body = Zeroizing::new(Vec::with_capacity(length as usize));
+    let cap_ceiling = declared.map_or(limit, |length| (length as usize).min(limit));
+    let mut body = ZeroizingBytes::with_capacity(declared.unwrap_or_default() as usize);
     while let Some(chunk) = response.chunk().await.map_err(ClientError::http)? {
-        if chunk.len() > limit - body.len() {
+        if !body.append_capped(&chunk, cap_ceiling, limit) {
             return Err(ClientError::ResponseTooLarge { limit });
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }

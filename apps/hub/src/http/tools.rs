@@ -49,12 +49,58 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
     };
     let schemas = &mut components.schemas;
     if let Some(RefOr::T(Schema::OneOf(spec))) = schemas.get_mut("ToolSpec") {
-        spec.items.retain(|variant| {
-            let RefOr::T(Schema::Object(object)) = variant else { return false };
-            let Some(RefOr::T(Schema::Object(tag))) = object.properties.get("kind") else { return false };
-            matches!(tag.enum_values.as_deref(), Some([value]) if matches!(value.as_str(), Some("command" | "script" | "http" | "ssh")))
-        });
+        let mut expanded = Vec::with_capacity(spec.items.len() + 2);
+        for variant in std::mem::take(&mut spec.items) {
+            let RefOr::T(Schema::Object(object)) = variant else {
+                continue;
+            };
+            let Some(RefOr::T(Schema::Object(tag))) = object.properties.get("kind") else {
+                continue;
+            };
+            let Some(kind) = tag.enum_values.as_deref().and_then(|values| match values {
+                [value] => value.as_str(),
+                _ => None,
+            }) else {
+                continue;
+            };
+            match kind {
+                "command" | "script" => {
+                    let mut text_variant = object.clone();
+                    text_variant.properties.insert(
+                        "io".into(),
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["text"]))
+                            .into(),
+                    );
+                    let mut json_variant = object;
+                    json_variant.properties.insert(
+                        "io".into(),
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["json"]))
+                            .into(),
+                    );
+                    if let Some(RefOr::T(Schema::Array(args))) =
+                        json_variant.properties.get_mut("args")
+                    {
+                        args.max_items = Some(0);
+                    }
+                    if let Some(RefOr::T(Schema::Object(max_output))) =
+                        json_variant.properties.get_mut("max_output_bytes")
+                    {
+                        max_output.minimum = Some(utoipa::Number::Int(1));
+                    }
+                    expanded.push(RefOr::T(Schema::Object(text_variant)));
+                    expanded.push(RefOr::T(Schema::Object(json_variant)));
+                }
+                "http" | "ssh" => expanded.push(RefOr::T(Schema::Object(object))),
+                _ => {}
+            }
+        }
+        spec.items = expanded;
         schemas.remove("UpstreamAccountMode");
+        schemas.remove("IoMode");
     }
     if let Some(RefOr::T(Schema::Object(def))) = schemas.get_mut("ToolDefinition") {
         def.required
@@ -64,6 +110,7 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
             ObjectBuilder::new()
                 .schema_type(Type::String)
                 .min_length(Some(1))
+                .pattern(Some("\\S"))
                 .into(),
         );
         def.properties.insert(

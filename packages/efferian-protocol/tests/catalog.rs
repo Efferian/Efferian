@@ -2306,9 +2306,15 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         not4_summary.cache_bytes(16),
         flat_summary.cache_bytes(16)
     );
+    let fixed_strategy = efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 10;
     let per_thread_cache = efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 3
         + efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES * 2;
-    let expected_pat_delta = 3 * per_thread_cache * 4;
+    assert_eq!(
+        one_pat_summary.cache_bytes(5),
+        one_pat_summary.structural_bytes + fixed_strategy + per_thread_cache * 5,
+        "cache_bytes must account for fixed Strategy (160 KiB) plus 5 per-thread caches"
+    );
+    let expected_pat_delta = 3 * (fixed_strategy + per_thread_cache * 4);
     assert!(
         four_pats_summary.cache_bytes(4) >= one_pat_summary.cache_bytes(4) + expected_pat_delta,
         "expected repeated patterns estimate ({}) to scale per occurrence from ({})",

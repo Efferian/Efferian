@@ -315,7 +315,7 @@ async fn read(
             })
         };
 
-        // Decrypt, validate/serialize directly into a `Zeroizing<Vec<u8>>`
+        // Decrypt, validate/serialize directly into a `ZeroizingBytes` buffer
         // (avoiding a multi-megabyte `serde_json::Value` AST for JSON outputs),
         // and drop plaintext before the post-decrypt recheck on BOTH inline
         // (< 4 KiB) and CPU-offloaded (>= 4 KiB) paths.

@@ -3,9 +3,8 @@ use std::{collections::BTreeMap, env, num::NonZeroU64, path::Path};
 use clap::Subcommand;
 use efferian_protocol::{
     AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest, AccountSecretPayload,
-    MAX_API_BODY_BYTES, validate_slug,
+    MAX_API_BODY_BYTES, ZeroizingBytes, validate_slug,
 };
-use zeroize::Zeroizing;
 
 use crate::{CliError, Result, Runtime, support::read_regular_file};
 
@@ -80,10 +79,12 @@ impl AccountCommand {
 }
 
 fn read_secret(source: &str) -> Result<AccountSecretPayload> {
-    let bytes = Zeroizing::new(match source.split_once(':') {
-        Some(("env", name)) if !name.is_empty() && !name.contains('=') => env::var(name)
-            .map_err(|_| CliError::message("missing or non-UTF-8 secret environment variable"))?
-            .into_bytes(),
+    let bytes = match source.split_once(':') {
+        Some(("env", name)) if !name.is_empty() && !name.contains('=') => ZeroizingBytes::from(
+            env::var(name)
+                .map_err(|_| CliError::message("missing or non-UTF-8 secret environment variable"))?
+                .into_bytes(),
+        ),
         Some(("file", path)) if !path.is_empty() => {
             read_regular_file(Path::new(path), MAX_API_BODY_BYTES as u64)?
         }
@@ -92,7 +93,7 @@ fn read_secret(source: &str) -> Result<AccountSecretPayload> {
                 "expected --secret-from env:NAME or file:PATH",
             ));
         }
-    });
+    };
     if bytes.len() > MAX_API_BODY_BYTES {
         return Err(CliError::message("account secret exceeds the input limit"));
     }
@@ -123,6 +124,16 @@ impl SharedAccounts {
             if !account.available {
                 return Err(CliError::message(format!(
                     "shared account {slug} is unavailable"
+                )));
+            }
+            if self
+                .0
+                .iter()
+                .any(|(other, pin)| pin.account_id == account.account_id && other != slug)
+            {
+                return Err(CliError::message(format!(
+                    "shared account {slug} returned duplicate account_id {}",
+                    account.account_id
                 )));
             }
             self.0.insert(slug.to_owned(), account.pin());

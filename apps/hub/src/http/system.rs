@@ -275,7 +275,12 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
                     Header::new(
                         ObjectBuilder::new()
                             .schema_type(Type::String)
-                            .enum_values(Some(["Upgrade"])),
+                            .description(Some(
+                                "HTTP Connection token list containing Upgrade (may also include close).",
+                            ))
+                            .pattern(Some(
+                                "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$",
+                            )),
                     ),
                 );
                 response.headers.insert(

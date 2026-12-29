@@ -219,6 +219,41 @@ fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
         assert!(properties.get("allowed_nodes").is_none(), "{name}");
     }
 
+    assert!(schemas.get("IoMode").is_none());
+    assert_eq!(
+        schemas["ToolDefinition"]["properties"]["description"]["pattern"],
+        "\\S"
+    );
+    let spec_variants = schemas["ToolSpec"]["oneOf"]
+        .as_array()
+        .ok_or("ToolSpec.oneOf missing")?;
+    assert_eq!(spec_variants.len(), 6);
+    for kind in ["command", "script"] {
+        for (io, expected_max_items, expected_min_output) in
+            [("text", None, 0i64), ("json", Some(0i64), 1i64)]
+        {
+            let variant = spec_variants
+                .iter()
+                .find(|v| {
+                    v["properties"]["kind"]["enum"] == json!([kind])
+                        && v["properties"]["io"]["enum"] == json!([io])
+                })
+                .ok_or_else(|| format!("missing ToolSpec variant {kind}/{io}"))?;
+            assert_eq!(
+                variant["properties"]["args"]
+                    .get("maxItems")
+                    .and_then(Value::as_i64),
+                expected_max_items,
+                "{kind}/{io} args.maxItems"
+            );
+            assert_eq!(
+                variant["properties"]["max_output_bytes"]["minimum"].as_i64(),
+                Some(expected_min_output),
+                "{kind}/{io} max_output_bytes.minimum"
+            );
+        }
+    }
+
     let required = |schema: &Value, field: &str| {
         schema["required"]
             .as_array()
@@ -524,9 +559,15 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
         );
     }
     let upgrade = &responses["426"];
+    assert_eq!(upgrade["headers"]["Connection"]["schema"]["type"], "string");
     assert_eq!(
-        upgrade["headers"]["Connection"]["schema"]["enum"],
-        json!(["Upgrade"])
+        upgrade["headers"]["Connection"]["schema"]["pattern"],
+        "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+    );
+    assert!(
+        upgrade["headers"]["Connection"]["schema"]
+            .get("enum")
+            .is_none()
     );
     let allowed = &upgrade["headers"]["Upgrade"]["schema"]["enum"];
     if bridge {

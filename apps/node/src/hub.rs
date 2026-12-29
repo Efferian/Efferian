@@ -11,8 +11,8 @@ use efferian_platform::PrivateFs;
 use efferian_protocol::{
     API_CONTRACT_VERSION, EnrollmentId, ExchangeEnrollment, HEADER_CONTRACT_VERSION,
     HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId,
-    PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip, deserialize_object,
-    error_codes, parse_hub_base_url,
+    PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, ZeroizingBytes, canonicalize_ip,
+    deserialize_object, error_codes, parse_hub_base_url,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -30,7 +30,6 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
-use zeroize::Zeroizing;
 
 use crate::{
     Error,
@@ -420,25 +419,24 @@ fn endpoint(base: &Url, suffix: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > RESPONSE_LIMIT as u64)
-    {
+async fn read_response(mut response: reqwest::Response) -> Result<ZeroizingBytes, Error> {
+    let declared = response.content_length();
+    if declared.is_some_and(|size| size > RESPONSE_LIMIT as u64) {
         return Err(Error::Fatal("Hub response exceeds the byte limit"));
     }
-    let mut body = Zeroizing::new(Vec::new());
+    let cap_ceiling = declared.map_or(RESPONSE_LIMIT, |size| (size as usize).min(RESPONSE_LIMIT));
+    let mut body = ZeroizingBytes::with_capacity(declared.unwrap_or_default() as usize);
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::HubConnection)? {
-        if chunk.len() > RESPONSE_LIMIT - body.len() {
+        if !body.append_capped(&chunk, cap_ceiling, RESPONSE_LIMIT) {
             return Err(Error::Fatal("Hub response exceeds the byte limit"));
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
 fn bearer(token: &[u8]) -> Result<HeaderValue, Error> {
-    let mut buffer = Zeroizing::new(b"Bearer ".to_vec());
+    let mut buffer = ZeroizingBytes::with_capacity(7 + token.len());
+    buffer.extend_from_slice(b"Bearer ");
     buffer.extend_from_slice(token);
     let mut value =
         HeaderValue::from_bytes(&buffer).map_err(|_| Error::Invalid("invalid bearer token"))?;

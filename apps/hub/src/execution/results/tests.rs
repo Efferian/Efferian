@@ -676,12 +676,32 @@ fn serialize_detail_with_payload_matches_wire_shapes_with_exact_capacity() -> Te
         "[".repeat(MAX_JSON_DEPTH + 1),
         "]".repeat(MAX_JSON_DEPTH + 1)
     );
+    let depth_64_scalar = format!(
+        "{}null{}",
+        "[".repeat(MAX_JSON_DEPTH),
+        "]".repeat(MAX_JSON_DEPTH)
+    );
+    let depth_64_obj = format!(
+        "{}null{}",
+        r#"{"a":"#.repeat(MAX_JSON_DEPTH),
+        "}".repeat(MAX_JSON_DEPTH)
+    );
+    let depth_65_obj = format!(
+        "{}{{}}{}",
+        r#"{"a":"#.repeat(MAX_JSON_DEPTH),
+        "}".repeat(MAX_JSON_DEPTH)
+    );
     assert!(validate_single_json_value_no_alloc(depth_64.as_bytes()).is_ok());
+    assert!(validate_single_json_value_no_alloc(depth_64_scalar.as_bytes()).is_ok());
+    assert!(validate_single_json_value_no_alloc(depth_64_obj.as_bytes()).is_ok());
     assert!(validate_single_json_value_no_alloc(depth_65.as_bytes()).is_err());
+    assert!(validate_single_json_value_no_alloc(depth_65_obj.as_bytes()).is_err());
     for bad in [
         &b""[..],
         b"{}{}",
         b"[1,]",
+        b"[}",
+        b"{]",
         b"01",
         b"\"unterminated",
         b"\"\\uD800\"",

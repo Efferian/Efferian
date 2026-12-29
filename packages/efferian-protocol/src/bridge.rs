@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny};
 
 use crate::{
     BodyTruncationReason, ExecutionId, ExecutionSummary, HistoryId, HubId, MAX_OUTPUT_BYTES,
@@ -175,33 +175,94 @@ strict_struct! {
     }
 }
 
-strict_struct! {
-    #[derive(Clone, PartialEq, Eq)]
-    pub struct ExecuteResPayload {
-        pub execution_id: ExecutionId,
-        pub request_key: RequestKey,
-        pub state: TerminalExecutionState,
-        pub effect_may_have_occurred: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub exit_code: Option<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub http_status: Option<u16>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub error_code: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub error_message: Option<String>,
-        pub truncated: bool,
-        pub stdout_truncated: bool,
-        pub stderr_truncated: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub body_truncation_reason: Option<BodyTruncationReason>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub loss_reason: Option<OutputLossReason>,
-        pub finished_at_ms: i64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub stdout_b64: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub stderr_b64: Option<String>,
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ExecuteResPayload {
+    pub execution_id: ExecutionId,
+    pub request_key: RequestKey,
+    pub state: TerminalExecutionState,
+    pub effect_may_have_occurred: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub truncated: bool,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_truncation_reason: Option<BodyTruncationReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_reason: Option<OutputLossReason>,
+    pub finished_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr_b64: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ExecuteResPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct ScrubString(String);
+
+        impl ScrubString {
+            fn into_inner(mut self) -> String {
+                std::mem::take(&mut self.0)
+            }
+        }
+
+        impl Drop for ScrubString {
+            fn drop(&mut self) {
+                zeroize_string(&mut self.0);
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            execution_id: ExecutionId,
+            request_key: RequestKey,
+            state: TerminalExecutionState,
+            effect_may_have_occurred: bool,
+            exit_code: Option<i32>,
+            http_status: Option<u16>,
+            error_code: Option<String>,
+            error_message: Option<ScrubString>,
+            truncated: bool,
+            stdout_truncated: bool,
+            stderr_truncated: bool,
+            body_truncation_reason: Option<BodyTruncationReason>,
+            loss_reason: Option<OutputLossReason>,
+            finished_at_ms: i64,
+            stdout_b64: Option<ScrubString>,
+            stderr_b64: Option<ScrubString>,
+        }
+
+        let fields: Fields = crate::wire::deserialize_object(deserializer)?;
+        Ok(Self {
+            execution_id: fields.execution_id,
+            request_key: fields.request_key,
+            state: fields.state,
+            effect_may_have_occurred: fields.effect_may_have_occurred,
+            exit_code: fields.exit_code,
+            http_status: fields.http_status,
+            error_code: fields.error_code,
+            error_message: fields.error_message.map(ScrubString::into_inner),
+            truncated: fields.truncated,
+            stdout_truncated: fields.stdout_truncated,
+            stderr_truncated: fields.stderr_truncated,
+            body_truncation_reason: fields.body_truncation_reason,
+            loss_reason: fields.loss_reason,
+            finished_at_ms: fields.finished_at_ms,
+            stdout_b64: fields.stdout_b64.map(ScrubString::into_inner),
+            stderr_b64: fields.stderr_b64.map(ScrubString::into_inner),
+        })
     }
 }
 

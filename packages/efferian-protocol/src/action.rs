@@ -7,8 +7,7 @@ use std::{
 
 use crate::{
     EgressPolicy, ExecuteReqPayload, HttpMethod, IoMode, MAX_OUTPUT_BYTES, SecretString, ToolKind,
-    ValidationError, digest::SortedObject, parse_strict_json, validate::*, validate_egress_url,
-    validate_ssh_private_key_pem,
+    ValidationError, validate::*, validate_egress_url, validate_ssh_private_key_pem,
 };
 
 pub const MAX_RESOLVED_ACTION_BYTES: usize = 256 * 1024;
@@ -273,14 +272,9 @@ impl ExecuteReqPayload {
                     return Err(ValidationError::OutputLimit);
                 }
                 spend_action_bytes(remaining, stdin_json.len())?;
-                let bytes = stdin_json.expose_secret().as_bytes();
-                let parsed = parse_strict_json(bytes)?;
-                let object = parsed
-                    .as_object()
-                    .ok_or(ValidationError::InvalidField("stdin object"))?;
-                if !matches_canonical_object(object, bytes) {
-                    return Err(ValidationError::InvalidField("canonical stdin"));
-                }
+                crate::strict_json::validate_canonical_json_object(
+                    stdin_json.expose_secret().as_bytes(),
+                )?;
             }
         }
         for (name, value) in env {
@@ -298,30 +292,6 @@ impl ExecuteReqPayload {
         }
         Ok(())
     }
-}
-
-fn matches_canonical_object(
-    object: &serde_json::Map<String, serde_json::Value>,
-    expected: &[u8],
-) -> bool {
-    struct SliceMatcher<'a>(&'a [u8]);
-
-    impl std::io::Write for SliceMatcher<'_> {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let Some(rest) = self.0.strip_prefix(buf) else {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            };
-            self.0 = rest;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut matcher = SliceMatcher(expected);
-    serde_json::to_writer(&mut matcher, &SortedObject(object)).is_ok() && matcher.0.is_empty()
 }
 
 fn spend_texts<'a>(

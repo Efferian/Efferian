@@ -14,7 +14,8 @@ use regex_syntax::hir::{self, Hir, HirKind, literal};
 use crate::{
     INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
     INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES,
-    INPUT_SCHEMA_PATTERN_MAX_DFA_STATES, INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES, ValidationError,
+    INPUT_SCHEMA_PATTERN_MAX_DFA_STATES, INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES,
+    INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES, ValidationError,
 };
 
 const HIR_NEST_LIMIT: u32 = 250;
@@ -66,6 +67,12 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
         return check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Anchored);
     }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
+    // Bound literal prefilter DFAs (`AhoCorasickKind::DFA` and `Teddy::anchored_ac`)
+    // that `regex-automata::meta::strategy::new` builds for unanchored patterns
+    // before or alongside `Core`, since an exact alternation of contiguous char
+    // ranges + shared suffix collapses in `dense::DFA` while expanding into an
+    // unminimized multi-megabyte Aho-Corasick trie.
+    check_prefix_prefilter(&hir, false)?;
     let rev_nfa = reverse_nfa(&hir)?;
     check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)?;
     // `regex-automata::meta::strategy::ReverseInner` strips the first
@@ -80,7 +87,7 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
     if let Some(subs) = top_concat(&hir) {
         let mut ambiguous_checks = 0usize;
         for split in 1..subs.len() {
-            let Some(kind) = classify_inner_literal_split(&subs[split]) else {
+            let Some(kind) = classify_inner_literal_split(&subs[split])? else {
                 continue;
             };
             if kind == InnerLiteralKind::AmbiguousFast {
@@ -89,6 +96,11 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
                     return Err(());
                 }
             }
+            // Mirror `reverse_inner.rs`: after selecting a fast inner literal on
+            // `subs[split]`, `regex-automata` extracts prefixes again from the
+            // full `concat_suffix = Hir::concat(subs[split..])`.
+            let suffix = Hir::concat(subs[split..].to_vec());
+            check_prefix_prefilter(&suffix, true)?;
             let prefix = Hir::concat(subs[..split].to_vec());
             let prefix_rev = reverse_nfa(&prefix)?;
             check_dfa(&prefix_rev, MatchKind::All, StartKind::Anchored)?;
@@ -96,6 +108,67 @@ fn verify_deterministic_pattern_inner(pattern: &str) -> Result<(), ()> {
                 break;
             }
         }
+    }
+    Ok(())
+}
+
+fn check_prefix_prefilter(hir: &Hir, make_inexact: bool) -> Result<(), ()> {
+    let mut extractor = literal::Extractor::new();
+    extractor.kind(literal::ExtractKind::Prefix);
+    let mut prefixes = extractor.extract(hir);
+    if make_inexact {
+        prefixes.make_inexact();
+    }
+    prefixes.optimize_for_prefix_by_preference();
+    check_prefilter_literals(&prefixes)
+}
+
+/// Conservatively bound the Aho-Corasick DFA that `regex-automata::util::prefilter::Choice::new`
+/// constructs for `Teddy::anchored_ac` (`2..=64` needles) or `AhoCorasickKind::DFA`
+/// (`<= 500` needles, or `2..=64` fallback without SIMD).
+fn check_prefilter_literals(prefixes: &literal::Seq) -> Result<(), ()> {
+    let Some(lits) = prefixes.literals() else {
+        return Ok(());
+    };
+    if lits.is_empty() || lits.iter().any(|lit| lit.is_empty()) {
+        return Ok(());
+    }
+    // `Memchr`, `Memchr2`, `Memchr3`, `Memmem`, and `ByteSet` (`> 64` 1-byte
+    // needles where `Teddy` declines) never allocate an Aho-Corasick DFA.
+    if lits.len() == 1
+        || (lits.len() <= 3 && lits.iter().all(|lit| lit.len() == 1))
+        || (lits.len() > 64 && lits.iter().all(|lit| lit.len() == 1))
+    {
+        return Ok(());
+    }
+    // Mirror `aho_corasick::util::alphabet::ByteClassSet::set_range(b, b)`:
+    // each present byte `b` inserts class boundaries at `b - 1` (if `b > 0`)
+    // and `b`, without merging separated absent-byte intervals.
+    let mut boundaries = [false; 256];
+    let mut total_bytes = 0usize;
+    for lit in lits {
+        total_bytes = total_bytes.saturating_add(lit.len());
+        for &b in lit.as_bytes() {
+            if b > 0 {
+                boundaries[usize::from(b - 1)] = true;
+            }
+            boundaries[usize::from(b)] = true;
+        }
+    }
+    let alphabet_len = 1 + boundaries[..255].iter().filter(|&&split| split).count();
+    let stride = alphabet_len.next_power_of_two().min(256);
+    // `nnfa.states().len() <= total_bytes + 4`; `StartKind::Both` duplicates
+    // the trie (`2 * nnfa.states().len() - 4 <= 2 * (total_bytes + 4)`). Charge
+    // `StartKind::Both` uniformly so non-SIMD hosts falling back from `Teddy`
+    // to `AhoCorasick` stay bounded identically.
+    let max_dfa_states = total_bytes.saturating_add(4).saturating_mul(2);
+    let trans_bytes = max_dfa_states
+        .saturating_mul(stride)
+        .saturating_mul(size_of::<u32>());
+    let match_bytes = lits.len().saturating_mul(size_of::<u32>() * 2);
+    if trans_bytes.saturating_add(match_bytes) > INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES
+    {
+        return Err(());
     }
     Ok(())
 }
@@ -110,29 +183,34 @@ enum InnerLiteralKind {
     AmbiguousFast,
 }
 
-fn classify_inner_literal_split(hir: &Hir) -> Option<InnerLiteralKind> {
+fn classify_inner_literal_split(hir: &Hir) -> Result<Option<InnerLiteralKind>, ()> {
     if hir.properties().minimum_len().is_none_or(|len| len == 0) {
-        return None;
+        return Ok(None);
     }
     let mut extractor = literal::Extractor::new();
     extractor.kind(literal::ExtractKind::Prefix);
     let mut prefixes = extractor.extract(hir);
     prefixes.make_inexact();
     prefixes.optimize_for_prefix_by_preference();
-    let lits = prefixes.literals()?;
+    // `reverse_inner::prefilter_with_literals` builds `Prefilter::new` before
+    // checking `pre.is_fast()`, so bound the literal set unconditionally.
+    check_prefilter_literals(&prefixes)?;
+    let Some(lits) = prefixes.literals() else {
+        return Ok(None);
+    };
     if lits.is_empty() || lits.iter().any(|lit| lit.is_empty()) {
-        return None;
+        return Ok(None);
     }
     // Mirrors `regex_automata::util::prefilter::Choice::new` + `PrefilterI::is_fast`:
     // only `Memchr`/`Memchr2`/`Memchr3`/`Memmem` (always fast) and `Teddy`
     // (`2..=64` needles, `min_len >= 3`) can ever report `is_fast() == true`.
     // `ByteSet` and `AhoCorasick` always report `is_fast() == false`.
     if lits.len() == 1 || (lits.len() <= 3 && lits.iter().all(|lit| lit.len() == 1)) {
-        Some(InnerLiteralKind::GuaranteedFast)
+        Ok(Some(InnerLiteralKind::GuaranteedFast))
     } else if lits.iter().all(|lit| lit.len() >= 3) {
-        Some(InnerLiteralKind::AmbiguousFast)
+        Ok(Some(InnerLiteralKind::AmbiguousFast))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -382,5 +460,32 @@ mod tests {
         assert!(verify_deterministic_pattern(&over_limit).is_err());
         let teddy_chain = format!("a[01]{{4}}{}", "(?:foo|bar)".repeat(12));
         assert!(verify_deterministic_pattern(&teddy_chain).is_err());
+
+        // Large literal prefilter DFAs (`AhoCorasickKind::DFA` and
+        // `Teddy::anchored_ac`) must fail closed across full-pattern prefixes,
+        // captured `Core.pre`, and `ReverseInner` `subs[split]` / `concat_suffix`.
+        let ac_pre = format!(
+            "(?:[a-i][01]|[j-r][02]|[s-z][03]|[A-I][04]|[J-R][12]|[S-Z][13]|[:-@][14]|[\u{00c0}-\u{00c8}][23]|[\u{00c9}-\u{00d1}][24]|[\u{00d2}-\u{00da}][34]|[\u{00db}-\u{00e3}][05]|[\u{00e4}-\u{00ec}][15]|[\u{00ed}-\u{00f5}][25]|[\u{00f6}-\u{00fe}][35]){}ABCD",
+            "9".repeat(66)
+        );
+        assert!(verify_deterministic_pattern(&ac_pre).is_err());
+        let ac_core_pre = format!("([a-g][h-n][o-s]{})", "9".repeat(80));
+        assert!(verify_deterministic_pattern(&ac_core_pre).is_err());
+        let teddy_64 = format!("[a-h][0-7]{}", "x".repeat(60));
+        assert!(verify_deterministic_pattern(&teddy_64).is_err());
+        let reverse_inner_split = format!("[a-z]+(?:[0-4]{s}|[5-9]{s})[a-z]+", s = "z".repeat(40));
+        assert!(verify_deterministic_pattern(&reverse_inner_split).is_err());
+        let reverse_inner_suffix = format!(
+            "[a-z]+(?:aaa|bbb|ccc|ddd|eee|fff|ggg|hhh){}[a-z]+",
+            "q".repeat(80)
+        );
+        assert!(verify_deterministic_pattern(&reverse_inner_suffix).is_err());
+        for good_alt in [
+            "(?:GET|POST|PUT|DELETE|PATCH)",
+            "(?:http|https|ssh|ftp|ws|wss)",
+            "^(?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)$",
+        ] {
+            assert!(verify_deterministic_pattern(good_alt).is_ok(), "{good_alt}");
+        }
     }
 }

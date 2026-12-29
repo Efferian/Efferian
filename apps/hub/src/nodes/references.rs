@@ -39,7 +39,7 @@ impl<'de> Deserialize<'de> for RevisionSpecProjection {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut kind: Option<ToolKind> = None;
-                let mut target_selector: Option<Option<TargetSelector>> = None;
+                let mut target_selector: Option<TargetSelector> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "kind" => {
@@ -52,7 +52,7 @@ impl<'de> Deserialize<'de> for RevisionSpecProjection {
                             if target_selector.is_some() {
                                 return Err(de::Error::duplicate_field("target_selector"));
                             }
-                            target_selector = Some(Some(map.next_value()?));
+                            target_selector = Some(map.next_value()?);
                         }
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
@@ -62,7 +62,7 @@ impl<'de> Deserialize<'de> for RevisionSpecProjection {
                 let kind = kind.ok_or_else(|| de::Error::missing_field("kind"))?;
                 Ok(RevisionSpecProjection {
                     kind,
-                    target_selector: target_selector.flatten(),
+                    target_selector,
                 })
             }
         }

@@ -13,7 +13,7 @@ use std::{
 use efferian_protocol::{
     CanonicalHasher, MAX_API_BODY_BYTES, MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate,
     ToolDefinition, ToolPlanRequest, ToolSpec, ToolValidationError, ValidationError,
-    canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
+    ZeroizingBytes, canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
     json_fits_byte_limit, truncate_json_pointer, validate_slug, verify_deterministic_pattern,
 };
 use serde::Deserializer;
@@ -188,7 +188,7 @@ struct Inputs {
 
 impl Inputs {
     // Charge every reference, even if a different operation already read the file.
-    fn read(&mut self, file: &Path, pointer: &str) -> Result<Vec<u8>> {
+    fn read(&mut self, file: &Path, pointer: &str) -> Result<ZeroizingBytes> {
         let bytes = read_regular_file(file, self.remaining.min(MAX_FILE_BYTES))
             .map_err(|error| invalid(pointer, error))?;
         self.remaining -= bytes.len() as u64;

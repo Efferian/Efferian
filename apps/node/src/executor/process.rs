@@ -9,7 +9,7 @@ use efferian_platform::{
 };
 use efferian_protocol::{
     ExecuteReqPayload, ProcessInput, ResolvedAction, SecretString, TerminalExecutionState,
-    build_ssh_remote_command, error_codes, validate_ssh_path, validate_strict_json,
+    ZeroizingBytes, build_ssh_remote_command, error_codes, validate_ssh_path, validate_strict_json,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -102,7 +102,7 @@ pub(super) fn prepare(
                         .ssh_key_pem
                         .as_ref()
                         .ok_or(error_codes::NODE_INVALID_REQUEST)?;
-                    let mut pem = Zeroizing::new(Vec::new());
+                    let mut pem = ZeroizingBytes::with_capacity(source.len().saturating_add(1));
                     for line in source.expose_secret().trim().lines() {
                         pem.extend_from_slice(line.as_bytes());
                         pem.push(b'\n');

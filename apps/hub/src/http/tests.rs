@@ -2157,7 +2157,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     }
     seq_args.push_str(r#"{"value":123,"kind":"literal"}]"#);
     let seq_body = format!(
-        r#"{{"candidate":{{"definition":{{"spec":{{"kind":"command","program":"echo","args":{seq_args},"env":{{}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{{"kind":"fixed","node_ids":[]}},"output":{{"format":"text"}}}}}},"example":{{}}}}}}"#
+        r#"{{"candidate":{{"definition":{{"description":"seq tail","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","io":"text","args":{seq_args},"cwd":"/","env":{{}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{{"kind":"fixed","node_ids":[]}}}}}},"example":{{}}}}}}"#
     );
     let mut seq_req = fixture.request(
         Method::POST,

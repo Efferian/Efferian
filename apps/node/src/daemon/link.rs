@@ -293,9 +293,12 @@ impl Link {
             return;
         }
         self.close.send_replace(Some(CloseRequest::Initiate(code)));
-        if tokio::time::timeout(Duration::from_millis(300), &mut self.task)
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            CLOSE_TIMEOUT * 2 + Duration::from_millis(50),
+            &mut self.task,
+        )
+        .await
+        .is_err()
         {
             self.inbound.close();
             self.task.abort();

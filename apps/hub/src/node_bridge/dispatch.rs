@@ -9,10 +9,10 @@ use efferian_protocol::{
     error_codes as code,
 };
 use rusqlite::{Connection, params};
+use tokio::sync::watch;
 
-use super::NodeSendError;
+use super::{NodeDispatcher, NodeSendError};
 use crate::{
-    http::AppState,
     storage::{WriteTx, scalar},
     vault::auth::{CredentialError, VerifiedCredential, refresh_api},
 };
@@ -58,12 +58,11 @@ impl ExecuteFrame {
     pub(crate) fn stage(
         self,
         tx: &mut WriteTx<'_>,
-        state: &AppState,
+        bridge: Arc<dyn NodeDispatcher>,
+        shutdown: watch::Receiver<bool>,
         credential: VerifiedCredential<TokenId>,
     ) {
         let hub = tx.hub_id;
-        let bridge = Arc::clone(&state.bridge);
-        let shutdown = state.shutdown_receiver();
         tx.stage_dispatch(self.execution_id, move |conn, now| {
             let facts = self.committed(conn, hub, credential.id())?;
             if facts.state != ExecutionState::Accepted {

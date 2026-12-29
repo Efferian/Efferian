@@ -743,8 +743,8 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 2));
 
     // 1b. Concurrent storage-pressure reclamation during offload must drop the
-    //     pre-serialized payload and resync `summary`, `error_code`, and
-    //     `effect_may_have_occurred` on post-decrypt recheck.
+    //     pre-serialized payload and resync `access` (`lost`) and `summary`
+    //     (`loss_reason`, `truncated`) on post-decrypt recheck.
     let reclaimed_req = ToolTestRequest {
         request_id: RequestId::new(),
         tool_id: tool.tool_id,

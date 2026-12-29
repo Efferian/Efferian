@@ -208,12 +208,13 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
         Ok(if KEEP { value.into() } else { Value::Null })
     }
 
-    fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        Ok(if KEEP {
-            Value::String(value)
+    fn visit_string<E: de::Error>(self, mut value: String) -> Result<Value, E> {
+        if KEEP {
+            Ok(Value::String(value))
         } else {
-            Value::Null
-        })
+            crate::wire::zeroize_string(&mut value);
+            Ok(Value::Null)
+        }
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
@@ -256,6 +257,330 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
             values.insert(key, map.next_value_seed(field)?);
         }
         Ok(Value::Object(values))
+    }
+}
+
+/// Verify in place with zero heap allocations that `bytes` is a canonical
+/// compact strict-JSON object (`MAX_JSON_DEPTH`, lexicographically ascending
+/// unique keys, minimal `serde_json` string escapes, normalized exact numbers).
+///
+/// On failure, classifies invalid JSON, non-object JSON, and non-canonical
+/// objects using streaming validation (`KEEP = false`) so no unzeroized
+/// `serde_json::Value` tree is ever allocated.
+pub(crate) fn validate_canonical_json_object(bytes: &[u8]) -> Result<(), ValidationError> {
+    if is_canonical_json_object_no_alloc(bytes) {
+        return Ok(());
+    }
+    validate_strict_json(bytes)?;
+    let first_non_ws = bytes
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first_non_ws != Some(b'{') {
+        return Err(ValidationError::InvalidField("stdin object"));
+    }
+    Err(ValidationError::InvalidField("canonical stdin"))
+}
+
+fn is_canonical_json_object_no_alloc(bytes: &[u8]) -> bool {
+    enum Frame<'a> {
+        Object { prev_key: Option<&'a [u8]> },
+        Array,
+    }
+
+    fn lower_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    fn scan_canonical_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+        if bytes.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        *pos += 1;
+        let start = *pos;
+        while let Some(&b) = bytes.get(*pos) {
+            match b {
+                b'"' => {
+                    let content = &bytes[start..*pos];
+                    *pos += 1;
+                    return Some(content);
+                }
+                0x00..=0x1f => return None,
+                b'\\' => {
+                    *pos += 1;
+                    match bytes.get(*pos).copied()? {
+                        b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => *pos += 1,
+                        b'u' => {
+                            if bytes.get(*pos + 1) != Some(&b'0')
+                                || bytes.get(*pos + 2) != Some(&b'0')
+                            {
+                                return None;
+                            }
+                            let hi = lower_hex(*bytes.get(*pos + 3)?)?;
+                            let lo = lower_hex(*bytes.get(*pos + 4)?)?;
+                            let code = (hi << 4) | lo;
+                            if code >= 0x20 || matches!(code, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d) {
+                                return None;
+                            }
+                            *pos += 5;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => *pos += 1,
+            }
+        }
+        None
+    }
+
+    fn next_decoded_byte(encoded: &[u8], idx: &mut usize) -> Option<u8> {
+        let b = *encoded.get(*idx)?;
+        if b != b'\\' {
+            *idx += 1;
+            return Some(b);
+        }
+        let esc = *encoded.get(*idx + 1)?;
+        match esc {
+            b'"' => {
+                *idx += 2;
+                Some(b'"')
+            }
+            b'\\' => {
+                *idx += 2;
+                Some(b'\\')
+            }
+            b'b' => {
+                *idx += 2;
+                Some(0x08)
+            }
+            b'f' => {
+                *idx += 2;
+                Some(0x0c)
+            }
+            b'n' => {
+                *idx += 2;
+                Some(0x0a)
+            }
+            b'r' => {
+                *idx += 2;
+                Some(0x0d)
+            }
+            b't' => {
+                *idx += 2;
+                Some(0x09)
+            }
+            b'u' => {
+                let hi = lower_hex(*encoded.get(*idx + 4)?)?;
+                let lo = lower_hex(*encoded.get(*idx + 5)?)?;
+                *idx += 6;
+                Some((hi << 4) | lo)
+            }
+            _ => None,
+        }
+    }
+
+    fn cmp_canonical_str(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        let (mut ia, mut ib) = (0usize, 0usize);
+        loop {
+            match (next_decoded_byte(a, &mut ia), next_decoded_byte(b, &mut ib)) {
+                (Some(ba), Some(bb)) if ba == bb => continue,
+                (Some(ba), Some(bb)) => return ba.cmp(&bb),
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+            }
+        }
+    }
+
+    fn scan_canonical_number(text: &str, bytes: &[u8], pos: &mut usize) -> bool {
+        let start = *pos;
+        if bytes.get(*pos) == Some(&b'-') {
+            *pos += 1;
+        }
+        match bytes.get(*pos).copied() {
+            Some(b'0') => *pos += 1,
+            Some(b'1'..=b'9') => {
+                *pos += 1;
+                while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                    *pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        let mut is_float = false;
+        if bytes.get(*pos) == Some(&b'.') {
+            is_float = true;
+            *pos += 1;
+            let frac = *pos;
+            while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+            if *pos == frac {
+                return false;
+            }
+        }
+        if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+            is_float = true;
+            *pos += 1;
+            if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+                *pos += 1;
+            }
+            let exp = *pos;
+            while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+            if *pos == exp {
+                return false;
+            }
+        }
+        let token = &text[start..*pos];
+        if !is_float {
+            return token != "-0" && (token.parse::<u64>().is_ok() || token.parse::<i64>().is_ok());
+        }
+        let Ok(raw_f) = token.parse::<f64>() else {
+            return false;
+        };
+        if !raw_f.is_finite() || raw_f == 0.0 {
+            return false;
+        }
+        let Some(number) = serde_json::Number::from_f64(raw_f) else {
+            return false;
+        };
+        let mut rendered = StackBuf::new();
+        serde_json::to_writer(&mut rendered, &number).is_ok()
+            && rendered.as_bytes() == token.as_bytes()
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if bytes.first() != Some(&b'{') {
+        return false;
+    }
+
+    let mut stack: [Option<Frame<'_>>; MAX_JSON_DEPTH] = [const { None }; MAX_JSON_DEPTH];
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+
+    'value: loop {
+        match bytes.get(pos).copied() {
+            Some(b'{') => {
+                if depth == MAX_JSON_DEPTH {
+                    return false;
+                }
+                pos += 1;
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                } else {
+                    let Some(key) = scan_canonical_string(bytes, &mut pos) else {
+                        return false;
+                    };
+                    if bytes.get(pos) != Some(&b':') {
+                        return false;
+                    }
+                    pos += 1;
+                    stack[depth] = Some(Frame::Object {
+                        prev_key: Some(key),
+                    });
+                    depth += 1;
+                    continue 'value;
+                }
+            }
+            Some(b'[') => {
+                if depth == MAX_JSON_DEPTH {
+                    return false;
+                }
+                pos += 1;
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                } else {
+                    stack[depth] = Some(Frame::Array);
+                    depth += 1;
+                    continue 'value;
+                }
+            }
+            Some(b'"') => {
+                if scan_canonical_string(bytes, &mut pos).is_none() {
+                    return false;
+                }
+            }
+            Some(b't') => {
+                if !bytes[pos..].starts_with(b"true") {
+                    return false;
+                }
+                pos += 4;
+            }
+            Some(b'f') => {
+                if !bytes[pos..].starts_with(b"false") {
+                    return false;
+                }
+                pos += 5;
+            }
+            Some(b'n') => {
+                if !bytes[pos..].starts_with(b"null") {
+                    return false;
+                }
+                pos += 4;
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                if !scan_canonical_number(text, bytes, &mut pos) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+
+        loop {
+            if depth == 0 {
+                return pos == bytes.len();
+            }
+            match stack[depth - 1] {
+                Some(Frame::Array) => match bytes.get(pos).copied() {
+                    Some(b',') => {
+                        pos += 1;
+                        continue 'value;
+                    }
+                    Some(b']') => {
+                        pos += 1;
+                        depth -= 1;
+                        stack[depth] = None;
+                    }
+                    _ => return false,
+                },
+                Some(Frame::Object { prev_key }) => match bytes.get(pos).copied() {
+                    Some(b',') => {
+                        pos += 1;
+                        let Some(key) = scan_canonical_string(bytes, &mut pos) else {
+                            return false;
+                        };
+                        if let Some(prev) = prev_key
+                            && cmp_canonical_str(prev, key) != std::cmp::Ordering::Less
+                        {
+                            return false;
+                        }
+                        if bytes.get(pos) != Some(&b':') {
+                            return false;
+                        }
+                        pos += 1;
+                        stack[depth - 1] = Some(Frame::Object {
+                            prev_key: Some(key),
+                        });
+                        continue 'value;
+                    }
+                    Some(b'}') => {
+                        pos += 1;
+                        depth -= 1;
+                        stack[depth] = None;
+                    }
+                    _ => return false,
+                },
+                None => return false,
+            }
+        }
     }
 }
 
@@ -610,5 +935,87 @@ mod tests {
             Some("/secret")
         );
         Ok(())
+    }
+
+    #[test]
+    fn canonical_json_object_validator_matches_strict_parse_without_ast() {
+        use crate::digest::SortedObject;
+
+        let legacy_check = |bytes: &[u8]| -> Result<(), ValidationError> {
+            let parsed = parse_strict_json(bytes)?;
+            let object = parsed
+                .as_object()
+                .ok_or(ValidationError::InvalidField("stdin object"))?;
+            let rendered = serde_json::to_vec(&SortedObject(object))
+                .map_err(|_| ValidationError::InvalidField("canonical stdin"))?;
+            if rendered.as_slice() != bytes {
+                return Err(ValidationError::InvalidField("canonical stdin"));
+            }
+            Ok(())
+        };
+
+        let d64_empty = format!(
+            "{}{{}}{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH - 1),
+            "}".repeat(MAX_JSON_DEPTH - 1)
+        );
+        let d64_scalar = format!(
+            "{}1{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+        let d65_empty = format!(
+            "{}{{}}{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+
+        let cases: &[&str] = &[
+            "{}",
+            r#"{"a":1,"b":"ok","c":true,"d":false,"e":null,"f":[]}"#,
+            r#"{"\u0000":0,"\t":1,"\u001f":2," ":3,"\"":4,"\\":5,"a":6,"é":7}"#,
+            r#"{" ":1,"\t":2}"#,
+            r#"{"b":1,"a":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"s":"\b\f\n\r\t\"\\\u0000\u0001\u000b\u001f/é"}"#,
+            r#"{"s":"\/"}"#,
+            r#"{"s":"\u000A"}"#,
+            r#"{"s":"\u000a"}"#,
+            r#"{"s":"\u000B"}"#,
+            r#"{"s":"\u0041"}"#,
+            r#"{"s":"raw	tab"}"#,
+            r#"{"a":0,"b":-1,"c":-9223372036854775808,"d":18446744073709551615,"e":1.0,"f":1.5,"g":1e21}"#,
+            r#"{"z":-0}"#,
+            r#"{"z":0.0}"#,
+            r#"{"z":-0.0}"#,
+            r#"{"z":1.00}"#,
+            r#"{"z":1e0}"#,
+            r#"{"z":1E21}"#,
+            r#"{"z":18446744073709551616}"#,
+            r#"{"z":9007199254740993.5}"#,
+            r#" {"a":1}"#,
+            r#"{"a": 1}"#,
+            r#"{"a":1} "#,
+            r#"[1,2]"#,
+            r#""str""#,
+            r#"123"#,
+            r#"null"#,
+            r#"{"a":1}{}"#,
+            r#"{"a":"#,
+            &d64_empty,
+            &d64_scalar,
+            &d65_empty,
+        ];
+        for case in cases {
+            assert_eq!(
+                validate_canonical_json_object(case.as_bytes()),
+                legacy_check(case.as_bytes()),
+                "mismatch for {case:?}"
+            );
+        }
+        assert_eq!(
+            validate_canonical_json_object(b"\xff"),
+            Err(ValidationError::InvalidJson)
+        );
     }
 }

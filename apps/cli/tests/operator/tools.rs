@@ -1390,5 +1390,104 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             "mismatched account rotation ({outcome}/{returned_version}) must fail"
         );
     }
+
+    // Duplicate `tool_id` returned by Hub during multi-operation `stage` must
+    // print previously saved entries on stderr, fail cleanly, and not publish `--out`.
+    let dup = Files::new(&["alpha", "beta"])?;
+    let dup_node = dup.node;
+    let (output, _) = dup.run(
+        &[
+            "plan",
+            "-f",
+            &dup.path("inputs/deploy.yaml"),
+            "--out",
+            &dup.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| plan_reply(request, &[dup_node], None),
+    )?;
+    require_success(&output)?;
+    let shared_tool_id = ToolId::new();
+    let (output, _) = dup.stage(move |request| match request.method.as_str() {
+        "POST" => plan_reply(request, &[dup_node], None),
+        "PUT" => put_reply(request, shared_tool_id, "created"),
+        _ => Err("unexpected method".into()),
+    })?;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("duplicate tool_id"), "{err}");
+    assert!(err.contains("alpha"), "{err}");
+    assert_eq!(fs::read_dir(dup.path("staged"))?.count(), 0);
+
+    // Pre-plan duplicate `Existing { tool_id }` must fail in `plan` before staging.
+    let existing_tool_id = ToolId::new();
+    let (output, _) = dup.run(
+        &[
+            "plan",
+            "-f",
+            &dup.path("inputs/deploy.yaml"),
+            "--out",
+            &dup.path("review/dup-existing-plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| plan_reply(request, &[dup_node], Some(existing_tool_id)),
+    )?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("duplicate tool_id"));
+
+    // Two distinct shared account slugs resolving to the same `account_id` must
+    // be rejected during `plan` before writing an inconsistent artifact.
+    let acct_dup = Files::new(&["alpha", "beta"])?;
+    let mut deploy = acct_dup.read("inputs/deploy.yaml")?;
+    deploy["bindings"]["acct_a"] = json!("slug-a");
+    deploy["bindings"]["acct_b"] = json!("slug-b");
+    acct_dup.write("inputs/deploy.yaml", &deploy)?;
+    for (op_name, alias) in [("alpha", "acct_a"), ("beta", "acct_b")] {
+        let p = format!("inputs/{op_name}.yaml");
+        let mut op = acct_dup.read(&p)?;
+        op["account"] = json!(alias);
+        op["env"] = json!({"TOK": {"kind": "secret", "key": "token"}});
+        acct_dup.write(&p, &op)?;
+    }
+    let colliding_account_id = AccountId::new();
+    let acct_node = acct_dup.node;
+    let (output, _) = acct_dup.run(
+        &[
+            "plan",
+            "-f",
+            &acct_dup.path("inputs/deploy.yaml"),
+            "--out",
+            &acct_dup.path("review/dup-acct-plan.json"),
+            "-o",
+            "json",
+        ],
+        move |request| match request.url.path() {
+            "/v1/accounts/slug-a" => Reply::json(
+                "200 OK",
+                &json!({
+                    "slug": "slug-a",
+                    "account_id": colliding_account_id,
+                    "kind": "secret_kv",
+                    "secret_version": 1,
+                    "available": true,
+                }),
+            ),
+            "/v1/accounts/slug-b" => Reply::json(
+                "200 OK",
+                &json!({
+                    "slug": "slug-b",
+                    "account_id": colliding_account_id,
+                    "kind": "secret_kv",
+                    "secret_version": 1,
+                    "available": true,
+                }),
+            ),
+            _ => plan_reply(request, &[acct_node], None),
+        },
+    )?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("duplicate account_id"));
     Ok(())
 }

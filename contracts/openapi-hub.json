@@ -176,9 +176,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -410,9 +409,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -565,9 +563,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -733,9 +730,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Sec-WebSocket-Version": {
@@ -955,9 +951,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -1160,9 +1155,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -1363,9 +1357,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -1568,9 +1561,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -1801,9 +1793,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -1936,9 +1927,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2047,9 +2037,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2178,9 +2167,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2366,9 +2354,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2540,9 +2527,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2735,9 +2721,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -2959,9 +2944,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -3156,9 +3140,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -3315,9 +3298,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -3479,9 +3461,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -3676,9 +3657,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -3873,9 +3853,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -4048,9 +4027,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -4281,9 +4259,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -4476,9 +4453,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -4683,9 +4659,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -4896,9 +4871,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -5093,9 +5067,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -5318,9 +5291,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -5533,9 +5505,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -5768,9 +5739,8 @@
               "Connection": {
                 "schema": {
                   "type": "string",
-                  "enum": [
-                    "Upgrade"
-                  ]
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
                 }
               },
               "Upgrade": {
@@ -7858,13 +7828,6 @@
           "recovery"
         ]
       },
-      "IoMode": {
-        "type": "string",
-        "enum": [
-          "text",
-          "json"
-        ]
-      },
       "Limit": {
         "type": "object",
         "required": [
@@ -8912,7 +8875,8 @@
           },
           "description": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "input_schema": {
             "type": "object",
@@ -9166,7 +9130,10 @@
                 }
               },
               "io": {
-                "$ref": "#/components/schemas/IoMode"
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
               },
               "kind": {
                 "type": "string",
@@ -9179,6 +9146,75 @@
                 "format": "int32",
                 "maximum": 1048576,
                 "minimum": 0
+              },
+              "program": {
+                "type": "string"
+              },
+              "runtime_ms": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 86400000,
+                "minimum": 1
+              },
+              "target_selector": {
+                "$ref": "#/components/schemas/TargetSelector"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "program",
+              "io",
+              "args",
+              "cwd",
+              "env",
+              "target_selector",
+              "runtime_ms",
+              "max_output_bytes",
+              "kind"
+            ],
+            "properties": {
+              "account_id": {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ArgBinding"
+                },
+                "maxItems": 0
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/EnvBinding"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "io": {
+                "type": "string",
+                "enum": [
+                  "json"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "command"
+                ]
+              },
+              "max_output_bytes": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 1048576,
+                "minimum": 1
               },
               "program": {
                 "type": "string"
@@ -9238,7 +9274,10 @@
                 "type": "string"
               },
               "io": {
-                "$ref": "#/components/schemas/IoMode"
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
               },
               "kind": {
                 "type": "string",
@@ -9251,6 +9290,79 @@
                 "format": "int32",
                 "maximum": 1048576,
                 "minimum": 0
+              },
+              "runtime_ms": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 86400000,
+                "minimum": 1
+              },
+              "target_selector": {
+                "$ref": "#/components/schemas/TargetSelector"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "interpreter",
+              "code",
+              "io",
+              "args",
+              "cwd",
+              "env",
+              "target_selector",
+              "runtime_ms",
+              "max_output_bytes",
+              "kind"
+            ],
+            "properties": {
+              "account_id": {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ArgBinding"
+                },
+                "maxItems": 0
+              },
+              "code": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/EnvBinding"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "interpreter": {
+                "type": "string"
+              },
+              "io": {
+                "type": "string",
+                "enum": [
+                  "json"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "script"
+                ]
+              },
+              "max_output_bytes": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 1048576,
+                "minimum": 1
               },
               "runtime_ms": {
                 "type": "integer",
