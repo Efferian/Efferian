@@ -471,6 +471,142 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         assert_eq!(body["detail"], "example violates the input schema");
     }
 
+    // 4. Oversized raw regexes and >16 ECMA escapes fail structurally before
+    //    `to_rust_regex`.
+    for bad_pat in [
+        format!("[{}]", r"\S".repeat(20_000)),
+        r"\s".repeat(17),
+        "a".repeat(513),
+    ] {
+        let (status, body) = hub
+            .request_admin(
+                Method::POST,
+                PLAN,
+                Some(json!({
+                    "candidate": make_candidate(
+                        json!({"type": "object", "properties": {"s": {"type": "string", "pattern": bad_pat}}}),
+                        json!({})
+                    )
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], error_codes::INVALID_INPUT);
+        assert_eq!(
+            body["extensions"]["path"],
+            "/candidate/definition/input_schema/properties/s/pattern"
+        );
+        assert_eq!(body["detail"], "invalid input schema pattern size");
+    }
+
+    // 5. Disallowed IPv4/IPv6 egress literals never echo into `ProblemDetails.detail`
+    //    on `/plan` or `PUT`.
+    for (ip, base_url) in [
+        ("192.0.2.58", "https://192.0.2.58"),
+        ("10.0.0.2", "http://[::ffff:10.0.0.2]/api"),
+        ("2001:db8::1", "https://[2001:db8::1]/api"),
+    ] {
+        let candidate = json!({
+            "definition": {
+                "description": "SSRF check",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "http",
+                    "method": "GET",
+                    "base_url": base_url,
+                    "path_segments": [],
+                    "query": {},
+                    "headers": {},
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                    "runtime_ms": 1000,
+                    "max_output_bytes": 4096
+                }
+            },
+            "example": {}
+        });
+        for (method, path, payload) in [
+            (Method::POST, PLAN, json!({"candidate": candidate.clone()})),
+            (
+                Method::PUT,
+                "/v1/tools/ssrf-ip-detail",
+                json!({
+                    "candidate": candidate,
+                    "expected": {"kind": "absent"},
+                    "pins": {"node_ids": [node]}
+                }),
+            ),
+        ] {
+            let (status, body) = hub.request_admin(method, path, Some(payload)).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], error_codes::INVALID_INPUT);
+            assert_eq!(
+                body["extensions"]["path"],
+                "/candidate/definition/spec/base_url"
+            );
+            assert_eq!(body["detail"], "egress is disallowed to this IP address");
+            assert!(!body.to_string().contains(ip), "IP leaked in {body}");
+        }
+    }
+
+    // 6. Strict JSON nesting >= 69 inside `example` or `input_schema` keeps
+    //    the exact depth-64 pointer (matching CLI).
+    let deep_68 = format!("{}{}", "[".repeat(68), "]".repeat(68));
+    let expected_depth_64 = format!("/candidate/example/a{}", "/0".repeat(63));
+    let raw_plan_body = format!(
+        r#"{{"candidate":{{"definition":{{"description":"Deep","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"a":{deep_68}}}}}}}"#
+    );
+    let (status, body) = hub
+        .request_bytes(
+            Method::POST,
+            PLAN,
+            &hub.admin_token,
+            raw_plan_body.into_bytes(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_INPUT);
+    assert_eq!(body["extensions"]["path"], expected_depth_64);
+
+    // 7. Example binding errors (`http-path-parent`, `argv-nul`) attach safe
+    //    static `ProblemDetails.detail`.
+    let (status, body) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({
+                "candidate": {
+                    "definition": {
+                        "description": "HTTP path parent",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"sku": {"type": "string"}},
+                            "required": ["sku"]
+                        },
+                        "spec": {
+                            "kind": "http",
+                            "method": "GET",
+                            "base_url": "https://example.com",
+                            "path_segments": [{"kind": "arg", "name": "sku"}],
+                            "query": {},
+                            "headers": {},
+                            "target_selector": {"kind": "fixed", "node_ids": [node]},
+                            "runtime_ms": 1000,
+                            "max_output_bytes": 4096
+                        }
+                    },
+                    "example": {"sku": ".."}
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], error_codes::INVALID_ARGUMENTS);
+    assert_eq!(
+        body["extensions"]["path"],
+        "/candidate/definition/spec/path_segments/0"
+    );
+    assert_eq!(body["detail"], "invalid HTTP path segment");
+
     hub.shutdown().await;
     Ok(())
 }

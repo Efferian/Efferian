@@ -396,11 +396,11 @@ impl Test {
                         ValidationError::InvalidAccount
                         | ValidationError::MissingSecret
                         | ValidationError::HeaderCollision => revision_conflict(),
-                        _ => invalid_arguments(),
+                        other => invalid_arguments().with_validation_error(other),
                     })?;
                 let epoch = Self::check_ready_for(node, node_epoch?, &prep_state)?.epoch;
-                let frame =
-                    ExecuteFrame::new(node, epoch, action).map_err(|_| invalid_arguments())?;
+                let frame = ExecuteFrame::new(node, epoch, action)
+                    .map_err(|_| invalid_arguments().with_validation_error(ValidationError::ActionLimit))?;
                 Ok(Prepared {
                     execution_id,
                     epoch,

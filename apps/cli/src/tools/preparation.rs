@@ -95,7 +95,12 @@ async fn inspect(
         .client
         .plan_tool(&slug, &request)
         .await
-        .map_err(|error| CliError::message(format!("{slug}: {error}")))?;
+        .map_err(|error| {
+            CliError::message(format!(
+                "{slug}: {}",
+                crate::support::format_client_error(&error)
+            ))
+        })?;
     let candidate = request.candidate;
     let spec = &candidate.definition.spec;
     let digest = fixed_digest(

@@ -18,7 +18,7 @@ use efferian_protocol::{
 };
 use regex_automata::{
     dfa::{StartKind, dense},
-    nfa::thompson::{self, WhichCaptures},
+    nfa::thompson,
 };
 use serde::Deserializer;
 use serde_json::{Map, Value};
@@ -306,17 +306,17 @@ fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
 
 fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
     let translated = jsonschema_regex::to_rust_regex(pattern)?;
-    dense::Builder::new()
-        .thompson(
-            thompson::Config::new()
-                .which_captures(WhichCaptures::None)
-                .nfa_size_limit(Some(
-                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
-                )),
-        )
+    if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
+        return Err(());
+    }
+    let dfa = dense::Builder::new()
+        .thompson(thompson::Config::new().nfa_size_limit(Some(
+            efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+        )))
         .configure(
             dense::Config::new()
-                .start_kind(StartKind::Unanchored)
+                .start_kind(StartKind::Both)
+                .starts_for_each_pattern(true)
                 .dfa_size_limit(Some(
                     efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
                 ))
@@ -325,8 +325,12 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
                 )),
         )
         .build(&translated)
-        .map(drop)
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
+    if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
@@ -351,15 +355,6 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
                     .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES),
             )
     };
-    let validator = schema_options().build(schema).map_err(|error| {
-        invalid(
-            &truncate_json_pointer(&format!(
-                "/candidate/definition/input_schema{}",
-                error.instance_path()
-            )),
-            "invalid JSON schema",
-        )
-    })?;
     efferian_protocol::inspect_input_schema(
         schema,
         |target| jsonschema::meta::validate(target).map_err(|_| ()),
@@ -378,6 +373,15 @@ fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool
             )
         },
     )?;
+    let validator = schema_options().build(schema).map_err(|error| {
+        invalid(
+            &truncate_json_pointer(&format!(
+                "/candidate/definition/input_schema{}",
+                error.instance_path()
+            )),
+            "invalid JSON schema",
+        )
+    })?;
     // Union schemas (`anyOf`/`oneOf`) must never enter `Validator::validate`,
     // because `jsonschema` calls unbounded `collect_errors` on branch failure.
     if summary.has_union {

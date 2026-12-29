@@ -272,10 +272,12 @@ impl PreparedTool {
             .as_ref()
             .ok_or_else(ApiError::internal)?;
         let checked = definition.check_example(&example).map_err(|issue| {
-            ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS).with_extension(
-                "path",
-                format!("/candidate/definition{}", issue.path).into(),
-            )
+            ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+                .with_validation_error(issue.error)
+                .with_extension(
+                    "path",
+                    format!("/candidate/definition{}", issue.path).into(),
+                )
         })?;
         let schema_digest =
             compute_input_schema_sha256(schema).map_err(|_| ApiError::internal())?;
@@ -319,6 +321,7 @@ impl PreparedTool {
             .map_err(|issue| match issue.error {
                 efferian_protocol::ValidationError::ActionLimit => {
                     ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+                        .with_validation_error(issue.error)
                         .with_extension(
                             "path",
                             format!("/candidate/definition{}", issue.path).into(),
@@ -426,24 +429,20 @@ impl PreparedTool {
         })
     }
 
-    /// Planning and writing use the same comparison. A missing last body
-    /// leaves its version reserved. Only the current body can be replayed.
-    fn assess(&self, conn: &Connection, expected: Option<ToolExpected>) -> ApiResult<Decision> {
-        let current = load_current_revision(conn, &self.slug, Some(&self.digest))?;
-        self.decide(current, expected)
-    }
-
     fn stage(
         &self,
         tx: &mut WriteTx<'_>,
         caller: PrincipalId,
         expected: ToolExpected,
     ) -> Result<ToolPutResponse, WriteTxError<ApiError>> {
+        // Planning and writing use the same comparison. A missing last body
+        // leaves its version reserved. Only the current body can be replayed.
+        let current = load_current_revision(tx.conn(), &self.slug, Some(&self.digest))?;
         let Decision {
             base,
             outcome,
             version,
-        } = self.assess(tx.conn(), Some(expected))?;
+        } = self.decide(current, Some(expected))?;
         let tool_id = match base {
             ToolExpected::Absent {} => ToolId::new(),
             ToolExpected::Existing { tool_id, .. } => tool_id,

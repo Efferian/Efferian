@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, CliError>;
 enum CliError {
     #[error("{0}")]
     Message(String),
-    #[error(transparent)]
+    #[error("{}", support::format_client_error(.0))]
     Client(#[from] ClientError),
     #[error(transparent)]
     Platform(#[from] PlatformError),

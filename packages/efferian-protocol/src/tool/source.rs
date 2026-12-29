@@ -50,7 +50,8 @@ impl ToolDefinition {
                 ValidationError::InvalidField("input schema"),
             )
         })?;
-        let summary = check_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
+        let summary =
+            summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
         let output = spec.max_output_bytes().unwrap_or_default();
         validate_runtime_structure(spec.runtime_ms(), output).map_err(|error| {
             let path = if error == ValidationError::RuntimeLimit {

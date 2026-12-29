@@ -42,6 +42,34 @@ pub enum ValidationError {
     Egress(#[from] SsrfError),
 }
 
+impl ValidationError {
+    /// Safe public diagnostic for HTTP problem details that never interpolates
+    /// raw request data, secrets, or IP literals.
+    pub fn public_detail(self) -> String {
+        match self {
+            Self::SecretForbiddenInArgv => self.to_string(),
+            Self::ArgForbiddenInEnv => self.to_string(),
+            Self::MissingArgument => self.to_string(),
+            Self::InvalidTextArgument => self.to_string(),
+            Self::MissingSecret => self.to_string(),
+            Self::InvalidField(field) => format!("invalid {field}"),
+            Self::InvalidAccount => self.to_string(),
+            Self::HeaderCollision => self.to_string(),
+            Self::InvalidSshKey(err) => err.static_detail().to_owned(),
+            Self::RuntimeLimit => self.to_string(),
+            Self::OutputLimit => self.to_string(),
+            Self::InvalidOutputEncoding => self.to_string(),
+            Self::InvalidReceipt => self.to_string(),
+            Self::DefinitionLimit => self.to_string(),
+            Self::ActionLimit => self.to_string(),
+            Self::BodyLimit => self.to_string(),
+            Self::InvalidJson => self.to_string(),
+            Self::MissingUpstreamTool => self.to_string(),
+            Self::Egress(err) => err.static_detail().to_owned(),
+        }
+    }
+}
+
 /// Input diagnostics are relative to the definition, never the substituted value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{path}: {error}")]

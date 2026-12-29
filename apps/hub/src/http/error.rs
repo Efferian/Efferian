@@ -52,7 +52,7 @@ impl ApiError {
     }
 
     pub fn with_validation_error(mut self, error: efferian_protocol::ValidationError) -> Self {
-        self.detail = Some(error.to_string());
+        self.detail = Some(error.public_detail());
         self
     }
 

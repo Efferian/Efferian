@@ -690,7 +690,7 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
     )?;
     f.error("/candidate/definition/input_schema/properties:")?;
 
-    // DFA-explosion regexes (pattern and patternProperties) fail CLI check.
+    // DFA-explosion and oversized regexes (pattern and patternProperties) fail CLI check.
     f.file(
         "ops/input.json",
         r#"{"type":"object","properties":{"s":{"type":"string","pattern":"a[ab]{138}c"}}}"#,
@@ -701,6 +701,22 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         r#"{"type":"object","patternProperties":{"a[ab]{7}c":{"type":"string"}}}"#,
     )?;
     f.error("/candidate/definition/input_schema/patternProperties/a[ab]{7}c:")?;
+    f.file(
+        "ops/input.json",
+        format!(
+            r#"{{"type":"object","properties":{{"s":{{"type":"string","pattern":"{}"}}}}}}"#,
+            r"\\s".repeat(17)
+        ),
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
+    f.file(
+        "ops/input.json",
+        format!(
+            r#"{{"type":"object","properties":{{"s":{{"type":"string","pattern":"{}"}}}}}}"#,
+            "a".repeat(513)
+        ),
+    )?;
+    f.error("/candidate/definition/input_schema/properties/s/pattern:")?;
 
     // Union example validation short-circuits via `is_valid` without OOM.
     f.file(

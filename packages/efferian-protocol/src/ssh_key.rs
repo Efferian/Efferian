@@ -21,6 +21,18 @@ pub enum SshKeyError {
     InvalidOpenSsh,
 }
 
+impl SshKeyError {
+    /// Static public diagnostic that never reflects key material.
+    pub const fn static_detail(self) -> &'static str {
+        match self {
+            Self::InvalidPem => "invalid SSH private key PEM envelope",
+            Self::UnsupportedContainer => "unsupported SSH private key container",
+            Self::InvalidDer => "invalid DER private key structure",
+            Self::InvalidOpenSsh => "invalid or unsupported OpenSSH private key structure",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Container {
     Pkcs8,

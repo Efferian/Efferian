@@ -77,8 +77,9 @@ impl TestArgs {
                     " The outcome may be unknown. Do not retry automatically."
                 };
                 CliError::message(format!(
-                    "test request {}: {error}.{hint}",
-                    request.request_id
+                    "test request {}: {}.{hint}",
+                    request.request_id,
+                    crate::support::format_client_error(&error)
                 ))
             })?;
         let id = detail.execution_id;

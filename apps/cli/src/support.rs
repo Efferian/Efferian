@@ -228,3 +228,84 @@ pub(crate) fn duration_ms(value: &str) -> std::result::Result<i64, &'static str>
 pub(crate) fn not_found(error: &PlatformError) -> bool {
     matches!(error, PlatformError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
 }
+
+const MAX_PROBLEM_TEXT_BYTES: usize = 256;
+
+fn sanitize_problem_text(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                if clean.len() + escaped.len_utf8() > MAX_PROBLEM_TEXT_BYTES {
+                    return clean;
+                }
+                clean.push(escaped);
+            }
+        } else {
+            if clean.len() + ch.len_utf8() > MAX_PROBLEM_TEXT_BYTES {
+                return clean;
+            }
+            clean.push(ch);
+        }
+    }
+    clean
+}
+
+/// Format a Hub client error with any safe single-line `extensions.path` and
+/// `detail` carried by a `ProblemDetails` body.
+pub(crate) fn format_client_error(error: &ClientError) -> String {
+    let base = error.to_string();
+    match error.problem() {
+        Some(problem) => format_problem_error(&base, problem),
+        None => base,
+    }
+}
+
+fn format_problem_error(base: &str, problem: &efferian_protocol::ProblemDetails) -> String {
+    let path = problem
+        .extensions
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_problem_text);
+    let detail = problem
+        .detail
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(sanitize_problem_text);
+    match (path, detail) {
+        (Some(path), Some(detail)) => format!("{base}: {path}: {detail}"),
+        (Some(path), None) => format!("{base}: {path}"),
+        (None, Some(detail)) => format!("{base}: {detail}"),
+        (None, None) => base.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use efferian_protocol::{ProblemDetails, TraceId};
+    use serde_json::json;
+
+    #[test]
+    fn format_client_error_surfaces_sanitized_path_and_detail() {
+        let mut problem =
+            ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+                .with_detail("invalid runtime limit\x1b[31m");
+        problem.extensions.insert(
+            "path".into(),
+            json!("/candidate/definition/spec/runtime_ms"),
+        );
+        let formatted = format_problem_error(
+            "Hub returned HTTP 400 Bad Request: invalid_input (trace req_1)",
+            &problem,
+        );
+        assert!(formatted.contains("invalid_input"), "{formatted}");
+        assert!(
+            formatted.contains("/candidate/definition/spec/runtime_ms"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("invalid runtime limit"), "{formatted}");
+        assert!(!formatted.contains('\x1b'), "{formatted}");
+    }
+}

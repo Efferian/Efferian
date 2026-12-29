@@ -7,7 +7,7 @@ use url::{Host, Url};
 
 use crate::validate::valid_dns_name;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EgressPolicy {
     allowed_egress_cidrs: Vec<IpNet>,
     pub allow_insecure_http_egress: bool,
@@ -65,6 +65,27 @@ pub enum SsrfError {
     DisallowedIp(IpAddr),
     #[error("plaintext egress requires an allowed loopback IP literal or an explicit opt-in")]
     InsecureHttpForbidden,
+}
+
+impl SsrfError {
+    /// Static public diagnostic that never reflects request literals or resolved IPs.
+    pub const fn static_detail(self) -> &'static str {
+        match self {
+            Self::InvalidCidr => "invalid or ambiguous egress CIDR",
+            Self::InvalidUrl => "invalid egress URL syntax",
+            Self::InvalidScheme => "egress URL scheme must be HTTP or HTTPS",
+            Self::MissingHost => "egress URL must have a host",
+            Self::UserinfoForbidden => "egress URL userinfo is forbidden",
+            Self::Ipv6ZoneIdForbidden => {
+                "egress host percent escapes and IPv6 zone IDs are forbidden"
+            }
+            Self::FragmentForbidden => "egress URL fragment is forbidden",
+            Self::DisallowedIp(_) => "egress is disallowed to this IP address",
+            Self::InsecureHttpForbidden => {
+                "plaintext egress requires an allowed loopback IP literal or an explicit opt-in"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

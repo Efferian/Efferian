@@ -3,6 +3,7 @@
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
+    collections::HashMap,
     num::NonZeroU64,
     sync::{Arc, Mutex, PoisonError, mpsc},
 };
@@ -16,7 +17,7 @@ use http::StatusCode;
 use jsonschema::{Draft, PatternOptions, Validator};
 use regex_automata::{
     dfa::{StartKind, dense},
-    nfa::thompson::{self, WhichCaptures},
+    nfa::thompson,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -29,6 +30,14 @@ const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 
 type CacheKey = (ToolId, NonZeroU64, String, String);
+type InFlightKey = (
+    CacheKey,
+    ToolKind,
+    Option<AccountId>,
+    NodeId,
+    u64,
+    EgressPolicy,
+);
 
 pub(crate) struct CompiledSchema {
     validator: Validator,
@@ -40,8 +49,15 @@ struct CacheEntry {
     weight_bytes: usize,
 }
 
+struct InFlightWaiter {
+    raw: String,
+    reply: oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
+}
+
 struct CacheState {
     entries: LruCache<CacheKey, CacheEntry>,
+    in_flight: HashMap<InFlightKey, Vec<InFlightWaiter>>,
+    in_flight_waiters: usize,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -51,10 +67,18 @@ impl CacheState {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: LruCache::new(max_entries),
+            in_flight: HashMap::new(),
+            in_flight_waiters: 0,
             total_bytes: 0,
             max_entries,
             max_bytes,
         }
+    }
+
+    fn take_in_flight(&mut self, flight_key: &InFlightKey) -> Vec<InFlightWaiter> {
+        let waiters = self.in_flight.remove(flight_key).unwrap_or_default();
+        self.in_flight_waiters = self.in_flight_waiters.saturating_sub(waiters.len());
+        waiters
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<Arc<CompiledSchema>> {
@@ -117,6 +141,7 @@ enum CompileJob {
         reply: oneshot::Sender<ApiResult<(Box<ToolCandidate>, CompiledSchema)>>,
     },
     CompileRevision {
+        flight_key: Box<InFlightKey>,
         request: Box<RevisionCompileRequest>,
         reply: oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
     },
@@ -281,18 +306,72 @@ impl SchemaCache {
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler
-    /// thread after re-checking the LRU cache (avoiding duplicate JSON parses
-    /// and compilations under concurrent cold misses). Returns `(schema, raw)`
-    /// without cloning `raw`.
+    /// thread while coalescing concurrent cold misses for the exact same
+    /// revision and validation target even across LRU eviction or schemas
+    /// exceeding the LRU byte budget. Returns `(schema, raw)` without cloning
+    /// `raw`.
     pub(crate) async fn compile_revision(
         &self,
         request: RevisionCompileRequest,
     ) -> ApiResult<(Arc<CompiledSchema>, String)> {
+        let key = (
+            request.tool_id,
+            request.version,
+            request.definition_digest.clone(),
+            request.schema_digest.clone(),
+        );
+        let flight_key = (
+            key,
+            request.expected_kind,
+            request.expected_account,
+            request.expected_node,
+            request.max_runtime_ms,
+            request.policy.clone(),
+        );
         let (reply, rx) = oneshot::channel();
-        self.enqueue(CompileJob::CompileRevision {
+        let leader = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let pending = state
+                .in_flight
+                .len()
+                .saturating_add(state.in_flight_waiters);
+            if pending >= MAX_PENDING_COMPILES {
+                return Err(ApiError::overloaded());
+            }
+            if let Some(waiters) = state.in_flight.get_mut(&flight_key) {
+                waiters.push(InFlightWaiter {
+                    raw: request.raw,
+                    reply,
+                });
+                state.in_flight_waiters += 1;
+                None
+            } else {
+                state.in_flight.insert(flight_key.clone(), Vec::new());
+                Some((request, reply))
+            }
+        };
+        let Some((request, reply)) = leader else {
+            #[cfg(test)]
+            if let Some(hook) = &self.after_enqueue {
+                hook();
+            }
+            return rx.await.map_err(|_| ApiError::internal())?;
+        };
+        if let Err(err) = self.enqueue(CompileJob::CompileRevision {
+            flight_key: Box::new(flight_key.clone()),
             request: Box::new(request),
             reply,
-        })?;
+        }) {
+            let waiters = self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_in_flight(&flight_key);
+            for waiter in waiters {
+                let _ = waiter.reply.send(Err(err.clone()));
+            }
+            return Err(err);
+        }
         rx.await.map_err(|_| ApiError::internal())?
     }
 
@@ -317,8 +396,25 @@ fn run_compiler(
                 let result = run_check_candidate(candidate);
                 let _ = reply.send(result);
             }
-            CompileJob::CompileRevision { request, reply } => {
-                if reply.is_closed() {
+            CompileJob::CompileRevision {
+                flight_key,
+                request,
+                reply,
+            } => {
+                let all_closed = {
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let waiters_closed = guard
+                        .in_flight
+                        .get(&flight_key)
+                        .is_none_or(|waiters| waiters.iter().all(|w| w.reply.is_closed()));
+                    if reply.is_closed() && waiters_closed {
+                        let _ = guard.take_in_flight(&flight_key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if all_closed {
                     continue;
                 }
                 let RevisionCompileRequest {
@@ -334,14 +430,6 @@ fn run_compiler(
                     policy,
                 } = *request;
                 let key = (tool_id, version, definition_digest, schema_digest);
-                if let Some(validator) = state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&key)
-                {
-                    let _ = reply.send(Ok((validator, raw)));
-                    continue;
-                }
                 let result = run_compile_revision(
                     &state,
                     key,
@@ -358,7 +446,24 @@ fn run_compiler(
                     #[cfg(test)]
                     before_compile.as_ref(),
                 );
-                let _ = reply.send(result);
+                let waiters = state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take_in_flight(&flight_key);
+                match result {
+                    Ok((compiled, raw)) => {
+                        for waiter in waiters {
+                            let _ = waiter.reply.send(Ok((Arc::clone(&compiled), waiter.raw)));
+                        }
+                        let _ = reply.send(Ok((compiled, raw)));
+                    }
+                    Err(err) => {
+                        for waiter in waiters {
+                            let _ = waiter.reply.send(Err(err.clone()));
+                        }
+                        let _ = reply.send(Err(err));
+                    }
+                }
             }
         }
     }
@@ -423,6 +528,14 @@ fn run_compile_revision(
         .validate_with_summary(target.max_runtime_ms, target.max_runtime_ms, &target.policy)
         .map_err(|_| conflict())?
         .ok_or_else(conflict)?;
+    if let Some(cached) = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        drop(definition);
+        return Ok((cached, raw));
+    }
     #[cfg(test)]
     if let Some(hook) = before_compile {
         hook();
@@ -446,17 +559,17 @@ fn run_compile_revision(
 
 fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     let translated = jsonschema_regex::to_rust_regex(pattern)?;
-    dense::Builder::new()
-        .thompson(
-            thompson::Config::new()
-                .which_captures(WhichCaptures::None)
-                .nfa_size_limit(Some(
-                    efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
-                )),
-        )
+    if translated.len() > efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES {
+        return Err(());
+    }
+    let dfa = dense::Builder::new()
+        .thompson(thompson::Config::new().nfa_size_limit(Some(
+            efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+        )))
         .configure(
             dense::Config::new()
-                .start_kind(StartKind::Unanchored)
+                .start_kind(StartKind::Both)
+                .starts_for_each_pattern(true)
                 .dfa_size_limit(Some(
                     efferian_protocol::INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
                 ))
@@ -465,8 +578,12 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
                 )),
         )
         .build(&translated)
-        .map(drop)
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    let state_bound = dfa.memory_usage() / (dfa.stride() * size_of::<u32>());
+    if state_bound > efferian_protocol::INPUT_SCHEMA_PATTERN_MAX_DFA_STATES {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn compile(schema: &Value) -> ApiResult<Validator> {
@@ -481,18 +598,10 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
                     .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES),
             )
     };
-    let validator = options().build(schema).map_err(|error| {
-        invalid_input(efferian_protocol::truncate_json_pointer(&format!(
-            "/candidate/definition/input_schema{}",
-            error.instance_path()
-        )))
-        .with_detail("invalid JSON schema")
-    })?;
-    // Eagerly meta-validate referenced non-standard subschemas (e.g. `x-*`,
-    // `definitions`), verify every unique pattern builds a bounded
-    // deterministic DFA (preventing PikeVM CPU fallback), and compile deferred
-    // regexes (`$defs`, standalone `if`/`then`/`else`, `contentSchema`,
-    // `$ref` targets) with linear-time regex.
+    // Fail fast before `jsonschema::options().build`: meta-validate referenced
+    // non-standard subschemas (`x-*`, `definitions`), check every unique
+    // pattern builds a bounded deterministic DFA that fits inside the runtime
+    // lazy DFA cache without PikeVM fallback, and compile deferred regexes.
     efferian_protocol::inspect_input_schema(
         schema,
         |target| jsonschema::meta::validate(target).map_err(|_| ()),
@@ -511,7 +620,13 @@ fn compile(schema: &Value) -> ApiResult<Validator> {
             .with_detail("invalid JSON schema")
         },
     )?;
-    Ok(validator)
+    options().build(schema).map_err(|error| {
+        invalid_input(efferian_protocol::truncate_json_pointer(&format!(
+            "/candidate/definition/input_schema{}",
+            error.instance_path()
+        )))
+        .with_detail("invalid JSON schema")
+    })
 }
 
 fn validate(
@@ -815,6 +930,179 @@ mod tests {
         assert_eq!(cache.compile_count(), 1);
         let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(state.entries.len(), 1);
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.in_flight_waiters, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schema_cache_singleflight_coalesces_oversized_evicted_and_isolates_targets()
+    -> TestResult {
+        // 1. Concurrent cold misses on a valid schema exceeding `max_bytes`
+        //    (never retained in LRU) still coalesce into a single compile.
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let all_enqueued = Arc::new(tokio::sync::Notify::new());
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let release_first = Arc::new(std::sync::Barrier::new(2));
+        let hooked = Arc::new(AtomicBool::new(false));
+
+        let hook_started = Arc::clone(&first_started);
+        let hook_release = Arc::clone(&release_first);
+        let hook_once = Arc::clone(&hooked);
+        let hook_enqueued = Arc::clone(&enqueued);
+        let hook_all_enqueued = Arc::clone(&all_enqueued);
+
+        let mut cache = SchemaCache::with_limits(16, 1);
+        cache.before_compile = Some(Arc::new(move || {
+            if !hook_once.swap(true, Ordering::AcqRel) {
+                hook_started.notify_one();
+                hook_release.wait();
+            }
+        }));
+        cache.after_enqueue = Some(Arc::new(move || {
+            if hook_enqueued.fetch_add(1, Ordering::AcqRel) + 1 == 4 {
+                hook_all_enqueued.notify_one();
+            }
+        }));
+        let cache = Arc::new(cache);
+
+        let id = ToolId::new();
+        let node = NodeId::new();
+        let other_node = NodeId::new();
+        let schema = json!({"type": "object", "required": ["sku"]});
+        let def_digest = "e".repeat(64);
+
+        let (first_req, _) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        let first_cache = Arc::clone(&cache);
+        let first_task = tokio::spawn(async move { first_cache.compile_revision(first_req).await });
+        first_started.notified().await;
+
+        let mut tasks = vec![first_task];
+        for _ in 0..3 {
+            let (req, _) =
+                make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+            let cache = Arc::clone(&cache);
+            tasks.push(tokio::spawn(
+                async move { cache.compile_revision(req).await },
+            ));
+        }
+        if enqueued.load(Ordering::Acquire) < 4 {
+            all_enqueued.notified().await;
+        }
+        release_first.wait();
+        for task in tasks {
+            let (compiled, _) = task.await.map_err(|_| "worker panicked")??;
+            SchemaCache::validate_with(&compiled, &json!({"sku": "A1"}))?;
+        }
+        assert_eq!(cache.compile_count(), 1);
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(state.entries.is_empty());
+            assert!(state.in_flight.is_empty());
+            assert_eq!(state.in_flight_waiters, 0);
+        }
+
+        // 2. Per-request target checks remain isolated: a mismatched
+        //    `expected_node` still fails with `409 Conflict`.
+        let (mut bad_req, _) =
+            make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        bad_req.expected_node = other_node;
+        let err = cache
+            .compile_revision(bad_req)
+            .await
+            .err()
+            .ok_or("expected mismatched target node to fail")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::CONFLICT
+        );
+
+        // 3. Interleaved `A1 - B - A2` under 1-entry LRU coalesces `A1` and `A2`
+        //    into one compile for `A` even when `B` subsequently evicts `A`.
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let all_three = Arc::new(tokio::sync::Notify::new());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let release_a = Arc::new(std::sync::Barrier::new(2));
+        let a_hooked = Arc::new(AtomicBool::new(false));
+
+        let ha_started = Arc::clone(&a_started);
+        let ha_release = Arc::clone(&release_a);
+        let ha_once = Arc::clone(&a_hooked);
+        let ha_queued = Arc::clone(&queued);
+        let ha_all = Arc::clone(&all_three);
+
+        let mut lru1 = SchemaCache::with_limits(1, MAX_CACHE_BYTES);
+        lru1.before_compile = Some(Arc::new(move || {
+            if !ha_once.swap(true, Ordering::AcqRel) {
+                ha_started.notify_one();
+                ha_release.wait();
+            }
+        }));
+        lru1.after_enqueue = Some(Arc::new(move || {
+            if ha_queued.fetch_add(1, Ordering::AcqRel) + 1 == 3 {
+                ha_all.notify_one();
+            }
+        }));
+        let lru1 = Arc::new(lru1);
+
+        let id_a = ToolId::new();
+        let id_b = ToolId::new();
+        let (req_a1, _) =
+            make_compile_request(id_a, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        let (req_b, _) =
+            make_compile_request(id_b, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
+        let (req_a2, _) = make_compile_request(id_a, NonZeroU64::MIN, &def_digest, node, schema)?;
+
+        let c1 = Arc::clone(&lru1);
+        let t_a1 = tokio::spawn(async move { c1.compile_revision(req_a1).await });
+        a_started.notified().await;
+        let c2 = Arc::clone(&lru1);
+        let t_b = tokio::spawn(async move { c2.compile_revision(req_b).await });
+        let c3 = Arc::clone(&lru1);
+        let t_a2 = tokio::spawn(async move { c3.compile_revision(req_a2).await });
+        if queued.load(Ordering::Acquire) < 3 {
+            all_three.notified().await;
+        }
+        release_a.wait();
+        t_a1.await.map_err(|_| "worker panicked")??;
+        t_b.await.map_err(|_| "worker panicked")??;
+        t_a2.await.map_err(|_| "worker panicked")??;
+        assert_eq!(lru1.compile_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn deterministic_pattern_guard_blocks_hybrid_pikevm_fallback() -> TestResult {
+        // Nested capture groups around ambiguous alternation must either be
+        // rejected at compile time or stay inside the lazy DFA without PikeVM
+        // fallback.
+        let nested_caps = format!(
+            "{}a{}a{}z{}",
+            "(".repeat(120),
+            "(([ab]))".repeat(4),
+            "(([ab]))".repeat(4),
+            ")".repeat(120)
+        );
+        let schema = json!({
+            "type": "object",
+            "properties": {"s": {"type": "string", "pattern": nested_caps}}
+        });
+        if let Ok(validator) = compile(&schema) {
+            let mut state = 42u64;
+            let mut payload = String::with_capacity(65_536);
+            for _ in 0..65_536 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                payload.push(if (state >> 63) == 0 { 'a' } else { 'b' });
+            }
+            let started = std::time::Instant::now();
+            assert!(!validator.is_valid(&json!({"s": payload})));
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "pattern fell back to slow matching: {:?}",
+                started.elapsed()
+            );
+        }
         Ok(())
     }
 }

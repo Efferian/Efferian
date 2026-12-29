@@ -262,6 +262,13 @@
     "error": "/candidate/definition/input_schema/type"
   },
   {
+    "name": "oversized-regex-escapes",
+    "schema": {"type":"object","properties":{"sku":{"type":"string","pattern":"\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s\\s"}}},
+    "example": {"sku":"A1"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/sku/pattern"
+  },
+  {
     "name": "invalid-schema",
     "schema": {"type":"object","required":42},
     "example": {"sku":"A1"},

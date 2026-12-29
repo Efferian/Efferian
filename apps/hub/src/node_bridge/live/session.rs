@@ -295,8 +295,10 @@ async fn disconnect(shared: &Arc<Shared>, node_id: NodeId, epoch: u64) {
     }
 }
 
+const OFFLOAD_DECODE_BYTES: usize = 64 * 1024;
+
 async fn first_roster(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     node_id: NodeId,
     epoch: u64,
     socket: &mut WebSocket,
@@ -318,10 +320,12 @@ async fn first_roster(
         .map_err(|_| CLOSE_AWAY)?;
     loop {
         match socket.next().await {
-            Some(Ok(Message::Text(text))) => {
-                return parse_roster(text.as_bytes(), epoch, history_id);
+            Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                return match decode_message(shared, message, epoch, history_id).await? {
+                    BridgeMessage::RosterSync(roster) => Ok(roster),
+                    _ => Err(CLOSE_PROTOCOL),
+                };
             }
-            Some(Ok(Message::Binary(data))) => return parse_roster(&data, epoch, history_id),
             Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| CLOSE_AWAY)?,
             Some(Ok(Message::Pong(_))) => {}
             _ => return Err(CLOSE_AWAY),
@@ -329,9 +333,43 @@ async fn first_roster(
     }
 }
 
-fn parse_roster(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<RosterSyncPayload, u16> {
-    match decode(data, epoch, history_id)? {
-        BridgeMessage::RosterSync(roster) => Ok(roster),
+async fn decode_message(
+    shared: &Arc<Shared>,
+    message: Message,
+    epoch: u64,
+    history_id: HistoryId,
+) -> Result<BridgeMessage, u16> {
+    match message {
+        Message::Text(text) => {
+            if text.len() >= OFFLOAD_DECODE_BYTES {
+                let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
+                    return Err(CLOSE_INTERNAL);
+                };
+                tokio::task::spawn_blocking(move || {
+                    let _cpu = cpu;
+                    decode(text.as_bytes(), epoch, history_id)
+                })
+                .await
+                .unwrap_or(Err(CLOSE_INTERNAL))
+            } else {
+                decode(text.as_bytes(), epoch, history_id)
+            }
+        }
+        Message::Binary(data) => {
+            if data.len() >= OFFLOAD_DECODE_BYTES {
+                let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
+                    return Err(CLOSE_INTERNAL);
+                };
+                tokio::task::spawn_blocking(move || {
+                    let _cpu = cpu;
+                    decode(&data, epoch, history_id)
+                })
+                .await
+                .unwrap_or(Err(CLOSE_INTERNAL))
+            } else {
+                decode(&data, epoch, history_id)
+            }
+        }
         _ => Err(CLOSE_PROTOCOL),
     }
 }
@@ -431,42 +469,10 @@ impl ActiveSession<'_> {
         let acks = Arc::new(Semaphore::new(ack_cap));
         let history_id = *self.shared.storage.history_id();
         let mut sync_complete = false;
-        const OFFLOAD_DECODE_BYTES: usize = 64 * 1024;
         while let Some(Ok(message)) = stream.next().await {
             let decoded = match message {
-                Message::Text(text) => {
-                    let epoch = self.epoch;
-                    if text.len() >= OFFLOAD_DECODE_BYTES {
-                        let Ok(cpu) = Arc::clone(&self.shared.cpu_offload).acquire_owned().await
-                        else {
-                            return CLOSE_INTERNAL;
-                        };
-                        tokio::task::spawn_blocking(move || {
-                            let _cpu = cpu;
-                            decode(text.as_bytes(), epoch, history_id)
-                        })
-                        .await
-                        .unwrap_or(Err(CLOSE_INTERNAL))
-                    } else {
-                        decode(text.as_bytes(), epoch, history_id)
-                    }
-                }
-                Message::Binary(data) => {
-                    let epoch = self.epoch;
-                    if data.len() >= OFFLOAD_DECODE_BYTES {
-                        let Ok(cpu) = Arc::clone(&self.shared.cpu_offload).acquire_owned().await
-                        else {
-                            return CLOSE_INTERNAL;
-                        };
-                        tokio::task::spawn_blocking(move || {
-                            let _cpu = cpu;
-                            decode(&data, epoch, history_id)
-                        })
-                        .await
-                        .unwrap_or(Err(CLOSE_INTERNAL))
-                    } else {
-                        decode(&data, epoch, history_id)
-                    }
+                Message::Text(_) | Message::Binary(_) => {
+                    decode_message(self.shared, message, self.epoch, history_id).await
                 }
                 Message::Ping(_) => {
                     let _ = flush.try_send(());

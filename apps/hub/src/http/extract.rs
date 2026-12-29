@@ -317,12 +317,34 @@ impl<'de> Deserialize<'de> for StrictDoc {
     }
 }
 
+fn is_strict_value_path(path: &str) -> bool {
+    const PREFIXES: [&str; 4] = [
+        "/candidate/example",
+        "/candidate/definition/input_schema",
+        "/candidate/definition/spec/body/value",
+        "/arguments",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 fn refine_json_rejection<T: DeserializeOwned>(
     bytes: &[u8],
     primary: &serde_path_to_error::Error<serde_json::Error>,
 ) -> ApiError {
     let primary_path = extract_json_path(primary);
-    if primary_path == "/secret" || primary.inner().is_syntax() || primary.inner().is_eof() {
+    // Strict JSON payload fields already validate duplicate keys and the exact
+    // `MAX_JSON_DEPTH` limit during primary deserialization, so re-parsing them
+    // with the deeper `StrictDoc` envelope would only drift nesting pointers.
+    if primary_path == "/secret"
+        || is_strict_value_path(&primary_path)
+        || primary.inner().is_syntax()
+        || primary.inner().is_eof()
+    {
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);

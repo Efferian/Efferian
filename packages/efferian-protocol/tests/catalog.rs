@@ -1672,7 +1672,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
     });
     // Two-level cascading `allOf` under `unevaluatedProperties` with ZERO
     // costly keywords: each single level passes on its own (`21 <= 32` at
-    // depth 0, `6 <= 32` at depth 1), while composing two levels amplifies
+    // depth 0, `7 <= 32` at depth 1), while composing two levels amplifies
     // past `32` at depth 1 (`127 > 32`).
     let mut c4_inner = json!({"properties": {"b": {"type": "string"}}});
     for _ in 0..4 {
@@ -2306,7 +2306,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         not4_summary.cache_bytes,
         flat_summary.cache_bytes
     );
-    let expected_pat_delta = 3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 64;
+    let expected_pat_delta = 3 * efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES * 16;
     assert!(
         four_pats_summary.cache_bytes >= one_pat_summary.cache_bytes + expected_pat_delta,
         "expected repeated patterns estimate ({}) to scale per occurrence from ({})",
@@ -2494,5 +2494,132 @@ fn execution_detail_versions_http_url_lower_bound_and_zeroizing_secret_decode() 
         )
         .is_err()
     );
+
+    // Raw pattern length and ECMA-262 shorthand/control escape bounds.
+    let pat_512 = "a".repeat(MAX_INPUT_SCHEMA_PATTERN_BYTES);
+    let pat_513 = "a".repeat(MAX_INPUT_SCHEMA_PATTERN_BYTES + 1);
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {"s": {"type": "string", "pattern": pat_512}}
+        }))
+        .is_ok()
+    );
+    let err_513 = summarize_input_schema(&json!({
+        "type": "object",
+        "properties": {"s": {"type": "string", "pattern": pat_513}}
+    }))
+    .err()
+    .ok_or("expected >512B pattern rejection")?;
+    assert_eq!(err_513.path, "/properties/s/pattern");
+    assert_eq!(
+        err_513.error,
+        ValidationError::InvalidField("input schema pattern size")
+    );
+    assert!(
+        summarize_input_schema(&json!({
+            "type": "object",
+            "patternProperties": {pat_513: {"type": "string"}}
+        }))
+        .is_err()
+    );
+    let esc_16 = r"\s".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES);
+    let esc_17 = r"\s".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1);
+    let literal_backslash_s = r"\\s".repeat(24);
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {
+                "ok_esc": {"type": "string", "pattern": esc_16},
+                "ok_lit": {"type": "string", "pattern": literal_backslash_s}
+            }
+        }))
+        .is_ok()
+    );
+    for bad_pat in [
+        esc_17,
+        r"\d".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
+        r"\w".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
+        r"\cA".repeat(MAX_INPUT_SCHEMA_PATTERN_ESCAPES + 1),
+    ] {
+        let err = summarize_input_schema(&json!({
+            "type": "object",
+            "$defs": {"p": {"type": "string", "pattern": bad_pat}}
+        }))
+        .err()
+        .ok_or("expected >16 escapes rejection")?;
+        assert_eq!(err.path, "/$defs/p/pattern");
+    }
+
+    // Per-type costly weights across container boundaries & mutually-exclusive
+    // `if`/`then`/`else` branches.
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "allOf": [
+                {"properties": {"v": {"uniqueItems": true, "maxItems": 64}}},
+                {"properties": {"v": {"multipleOf": 2}}}
+            ]
+        }))
+        .is_ok()
+    );
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "allOf": [
+                {"properties": {"v": {"uniqueItems": true, "maxItems": 64}}},
+                {"properties": {"v": {"uniqueItems": true, "maxItems": 32}}}
+            ]
+        }))
+        .is_err()
+    );
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "if": {"maxItems": 2},
+                    "then": {"uniqueItems": true, "maxItems": 2},
+                    "else": {"uniqueItems": true, "maxItems": 4}
+                }
+            }
+        }))
+        .is_ok()
+    );
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "if": {"uniqueItems": true, "maxItems": 64},
+                    "then": {"uniqueItems": true, "maxItems": 2}
+                }
+            }
+        }))
+        .is_err()
+    );
+    // Standalone `then`/`else` without `if` are inactive in Draft 2020-12.
+    assert!(
+        validate_input_schema_structure(&json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "uniqueItems": true,
+                    "maxItems": 64,
+                    "then": {"uniqueItems": true, "maxItems": 2},
+                    "else": {"uniqueItems": true, "maxItems": 4}
+                }
+            }
+        }))
+        .is_ok()
+    );
+
+    // Public problem details never interpolate IP literals.
+    for ip in ["192.0.2.58", "2001:db8::1"] {
+        let addr: std::net::IpAddr = ip.parse()?;
+        let detail = ValidationError::Egress(SsrfError::DisallowedIp(addr)).public_detail();
+        assert_eq!(detail, "egress is disallowed to this IP address");
+        assert!(!detail.contains(ip));
+    }
     Ok(())
 }
