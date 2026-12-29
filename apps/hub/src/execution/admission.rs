@@ -67,38 +67,52 @@ pub(crate) async fn admit(
     credential: &Credential,
     slug: String,
     request: ToolTestRequest,
+    body_bytes: usize,
 ) -> ApiResult<InvokeOutcome> {
-    if !state.is_accepting() {
-        return Err(ApiError::admission_closed());
-    }
-    if request.hub_id != *state.storage.hub_id() {
-        return Err(ApiError::conflict(code::HUB_IDENTITY_MISMATCH));
-    }
-    if request.history_id != *state.storage.history_id() {
-        return Err(ApiError::conflict(code::HISTORY_CHANGED));
-    }
-    if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
-        return Err(ApiError::bad_input()
-            .with_extension("path", "/wait_ms".into())
-            .with_validation_error(ValidationError::InvalidField("wait_ms")));
-    }
-    validate_slug(&slug).map_err(|error| {
-        ApiError::bad_input()
-            .with_extension("path", "/slug".into())
-            .with_validation_error(error)
-    })?;
-    if !is_sha256_hex(&request.definition_digest) {
-        return Err(ApiError::bad_input()
-            .with_extension("path", "/definition_digest".into())
-            .with_validation_error(ValidationError::InvalidField("definition_digest")));
+    let early_error = if !state.is_accepting() {
+        Some(ApiError::admission_closed())
+    } else if request.hub_id != *state.storage.hub_id() {
+        Some(ApiError::conflict(code::HUB_IDENTITY_MISMATCH))
+    } else if request.history_id != *state.storage.history_id() {
+        Some(ApiError::conflict(code::HISTORY_CHANGED))
+    } else if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
+        Some(
+            ApiError::bad_input()
+                .with_extension("path", "/wait_ms".into())
+                .with_validation_error(ValidationError::InvalidField("wait_ms")),
+        )
+    } else if let Err(error) = validate_slug(&slug) {
+        Some(
+            ApiError::bad_input()
+                .with_extension("path", "/slug".into())
+                .with_validation_error(error),
+        )
+    } else if !is_sha256_hex(&request.definition_digest) {
+        Some(
+            ApiError::bad_input()
+                .with_extension("path", "/definition_digest".into())
+                .with_validation_error(ValidationError::InvalidField("definition_digest")),
+        )
+    } else {
+        None
+    };
+    if let Some(error) = early_error {
+        state.drop_cpu(request, body_bytes).await;
+        return Err(error);
     }
 
     let key = request.request_key();
-    let binding_ref = request
+    let binding_ref = match request
         .account
         .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
         .transpose()
-        .map_err(|_| ApiError::internal())?;
+    {
+        Ok(binding_ref) => binding_ref,
+        Err(_) => {
+            state.drop_cpu(request, body_bytes).await;
+            return Err(ApiError::internal());
+        }
+    };
     let arguments = Value::Object(request.arguments);
     let (prepared_arguments, arguments) = state
         .run_cpu(move || {
@@ -112,6 +126,7 @@ pub(crate) async fn admit(
         })
         .await??;
 
+    let arg_bytes = prepared_arguments.canonical_bytes();
     let test = Test {
         key,
         slug,
@@ -126,7 +141,7 @@ pub(crate) async fn admit(
 
     let reader = state.clone();
     let proof = credential.clone();
-    let (test, snapshot) = state
+    let (test, snapshot) = match state
         .storage
         .read_snapshot(move |conn| {
             let now = reader.clock.wall_now_ms();
@@ -140,18 +155,33 @@ pub(crate) async fn admit(
             };
             Ok::<_, ApiError>((test, snapshot))
         })
-        .await?;
+        .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            state.drop_cpu(arguments, arg_bytes).await;
+            return Err(error);
+        }
+    };
 
     let preflight = match snapshot {
-        Snapshot::Replay(original) => return Ok(original),
+        Snapshot::Replay(original) => {
+            state.drop_cpu(arguments, arg_bytes).await;
+            return Ok(original);
+        }
         Snapshot::Prepare(result) => result,
     };
     let (test, decision) = match preflight {
         Ok(preflight) => {
-            let result = test.prepare_async(state, preflight, arguments).await;
+            let result = test
+                .prepare_async(state, preflight, arguments, arg_bytes)
+                .await;
             (test, result)
         }
-        Err(error) => (test, Err(error)),
+        Err(error) => {
+            state.drop_cpu(arguments, arg_bytes).await;
+            (test, Err(error))
+        }
     };
 
     let prepared = match decision {
@@ -300,34 +330,61 @@ impl Test {
         state: &AppState,
         preflight: Preflight,
         arguments: Value,
+        arg_bytes: usize,
     ) -> ApiResult<Prepared> {
         let Preflight {
             revision,
             sealed_account,
             node_epoch,
         } = preflight;
-        let raw = revision.body.ok_or_else(ApiError::internal)?;
-        let policy = state.config.egress_policy();
-        let maximum = state.config.max_runtime_ms;
-        if raw.len() > MAX_TOOL_DEFINITION_BYTES
-            || sha256_hex(raw.as_bytes()) != self.definition_digest
-        {
+        let Some(raw) = revision.body else {
+            state.drop_cpu(arguments, arg_bytes).await;
+            return Err(ApiError::internal());
+        };
+        if raw.len() > MAX_TOOL_DEFINITION_BYTES {
+            state.drop_cpu(arguments, arg_bytes).await;
             return Err(revision_conflict());
         }
+        let policy = state.config.egress_policy();
+        let maximum = state.config.max_runtime_ms;
 
-        // Warm hits stay fully parallel without touching the compiler thread;
-        // cold misses run JSON parsing, revision validation, schema compilation
-        // and LRU eviction on the dedicated compiler thread without parking
-        // Tokio `spawn_blocking` workers.
-        let (validator, raw) = match state.schemas.get(
+        // Warm hits skip synchronous SHA-256 on Tokio workers and verify the
+        // revision digest inside the single `run_cpu` closure below; cold
+        // misses verify large revision digests off Tokio before invoking the
+        // dedicated compiler thread.
+        let (validator, raw, digest_verified) = match state.schemas.get(
             self.tool_id,
             self.version,
             &self.definition_digest,
             &revision.schema_digest,
         ) {
-            Some(validator) => (validator, raw),
+            Some(validator) => (validator, raw, false),
             None => {
-                state
+                let raw = if raw.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
+                    if sha256_hex(raw.as_bytes()) != self.definition_digest {
+                        state.drop_cpu(arguments, arg_bytes).await;
+                        return Err(revision_conflict());
+                    }
+                    raw
+                } else {
+                    let expected_digest = self.definition_digest.clone();
+                    match state
+                        .run_cpu(move || {
+                            if sha256_hex(raw.as_bytes()) != expected_digest {
+                                return Err(revision_conflict());
+                            }
+                            Ok::<_, ApiError>(raw)
+                        })
+                        .await
+                    {
+                        Ok(Ok(raw)) => raw,
+                        Ok(Err(error)) | Err(error) => {
+                            state.drop_cpu(arguments, arg_bytes).await;
+                            return Err(error);
+                        }
+                    }
+                };
+                match state
                     .schemas
                     .compile_revision(catalog::RevisionCompileRequest {
                         tool_id: self.tool_id,
@@ -341,7 +398,14 @@ impl Test {
                         max_runtime_ms: maximum,
                         policy: policy.clone(),
                     })
-                    .await?
+                    .await
+                {
+                    Ok((validator, raw)) => (validator, raw, true),
+                    Err(error) => {
+                        state.drop_cpu(arguments, arg_bytes).await;
+                        return Err(error);
+                    }
+                }
             }
         };
 
@@ -351,6 +415,7 @@ impl Test {
         let node = self.node;
         let revision_kind = revision.kind;
         let schema_digest = revision.schema_digest;
+        let expected_digest = (!digest_verified).then(|| self.definition_digest.clone());
         state
             .run_cpu(move || {
                 #[derive(Deserialize)]
@@ -361,6 +426,11 @@ impl Test {
                 // Cryptographic match on canonical bytes plus a validated cache
                 // entry prove the immutable revision's source invariants and schema
                 // digest already passed full validation under this Hub's policy.
+                if let Some(expected_digest) = expected_digest
+                    && sha256_hex(raw.as_bytes()) != expected_digest
+                {
+                    return Err(revision_conflict());
+                }
                 let SpecOnly { spec } =
                     serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
                 if spec.kind() != revision_kind

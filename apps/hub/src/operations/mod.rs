@@ -423,7 +423,7 @@ fn insert_admin_token(
 }
 
 pub(crate) fn normalize_token_label(label: &str) -> Option<&str> {
-    if label.bytes().any(|byte| byte.is_ascii_control()) {
+    if label.len() > 512 || label.bytes().any(|byte| byte.is_ascii_control()) {
         return None;
     }
     let trimmed = label.trim();

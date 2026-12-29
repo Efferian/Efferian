@@ -662,6 +662,24 @@ async fn warm_schema_cache_fast_path_preserves_node_argument_and_tamper_checks()
     assert_eq!(err["extensions"]["path"], "/slug");
     assert_eq!(err["detail"], "invalid slug");
 
+    let mut bad_wait = f.request.clone();
+    bad_wait.request_id = RequestId::new();
+    bad_wait.wait_ms = Some(MAX_WAIT_MS + 1);
+    let (status, err) = f.post(&bad_wait).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], code::INVALID_INPUT);
+    assert_eq!(err["extensions"]["path"], "/wait_ms");
+    assert_eq!(err["detail"], "invalid wait_ms");
+
+    let mut bad_digest = f.request.clone();
+    bad_digest.request_id = RequestId::new();
+    bad_digest.definition_digest = "not-hex".into();
+    let (status, err) = f.post(&bad_digest).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], code::INVALID_INPUT);
+    assert_eq!(err["extensions"]["path"], "/definition_digest");
+    assert_eq!(err["detail"], "invalid definition_digest");
+
     // Space-padded / non-canonical / oversized definition_json must also fail
     // 409 revision_conflict without parsing or re-canonicalizing a fallback.
     let tool_id = f.request.tool_id;

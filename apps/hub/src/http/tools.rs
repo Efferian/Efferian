@@ -1,28 +1,22 @@
 //! Administrative routes for one managed revision and one explicit test.
 
-use axum::{
-    Json,
-    extract::{FromRequestParts, State},
-    response::Response,
-};
+use axum::{Json, extract::State, response::Response};
 use efferian_protocol::{
     AccountPutRequest, AccountPutResponse, ExecutionDetail, ExecutionId, ProblemDetails,
-    SharedAccount, TokenId, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse,
-    ToolTestRequest,
+    SharedAccount, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolTestRequest,
 };
-use http::{StatusCode, request::Parts};
+use http::StatusCode;
 use serde::Deserialize;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
-    ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, RouteGroups,
+    Admin, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, RouteGroups, SizedApiJson,
     outcome_status,
 };
 use crate::{
     catalog,
     execution::{admission, detail},
-    vault::auth::VerifiedCredential,
 };
 
 pub(super) fn routes() -> RouteGroups {
@@ -181,20 +175,6 @@ pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
     }
 }
 
-// Extract parts before ApiJson can poll an untrusted body. The resource
-// snapshot and any writer command recheck this authorization independently.
-struct Admin(VerifiedCredential<TokenId>);
-
-impl<S: Send + Sync> FromRequestParts<S> for Admin {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
-        let ApiCaller(caller) = ApiCaller::from_request_parts(parts, state).await?;
-        caller.admin_authz?;
-        Ok(Self(caller.credential))
-    }
-}
-
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum SharedVisibility {
@@ -282,9 +262,9 @@ async fn plan_tool(
     Admin(credential): Admin,
     ApiPath(slug): ApiPath<String>,
     _: ApiQuery<NoQuery>,
-    ApiJson(request): ApiJson<ToolPlanRequest>,
+    SizedApiJson(request, body_bytes): SizedApiJson<ToolPlanRequest>,
 ) -> ApiResult<Json<ToolPlan>> {
-    catalog::plan_tool(&state, &credential, slug, request)
+    catalog::plan_tool(&state, &credential, slug, request, body_bytes)
         .await
         .map(Json)
 }
@@ -308,9 +288,9 @@ async fn put_tool(
     Admin(credential): Admin,
     ApiPath(slug): ApiPath<String>,
     _: ApiQuery<NoQuery>,
-    ApiJson(request): ApiJson<ToolPutRequest>,
+    SizedApiJson(request, body_bytes): SizedApiJson<ToolPutRequest>,
 ) -> ApiResult<(StatusCode, Json<ToolPutResponse>)> {
-    let result = catalog::put_tool(&state, &credential, slug, request).await?;
+    let result = catalog::put_tool(&state, &credential, slug, request, body_bytes).await?;
     Ok((outcome_status(result.outcome), Json(result)))
 }
 
@@ -335,10 +315,10 @@ async fn test_tool(
     Admin(credential): Admin,
     ApiPath(slug): ApiPath<String>,
     _: ApiQuery<NoQuery>,
-    ApiJson(request): ApiJson<ToolTestRequest>,
+    SizedApiJson(request, body_bytes): SizedApiJson<ToolTestRequest>,
 ) -> ApiResult<Response> {
     let wait_ms = request.wait_ms.unwrap_or_default();
-    let outcome = admission::admit(&state, &credential, slug, request).await?;
+    let outcome = admission::admit(&state, &credential, slug, request, body_bytes).await?;
     let result = detail::after_admission(&state, &credential, outcome, wait_ms).await?;
     let status = if result.state().is_terminal() {
         StatusCode::OK

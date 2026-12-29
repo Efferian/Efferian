@@ -34,10 +34,11 @@ pub(crate) fn routes() -> RouteGroups {
     RouteGroups {
         application: OpenApiRouter::new()
             .routes(routes!(list_nodes))
-            .routes(routes!(get_node, delete_node))
-            .routes(routes!(enrollment::mint_reenrollment)),
+            .routes(routes!(get_node, delete_node)),
         control: OpenApiRouter::new().routes(routes!(revoke_node)),
-        enrollment_api: OpenApiRouter::new().routes(routes!(enrollment::mint_enrollment)),
+        small_application: OpenApiRouter::new()
+            .routes(routes!(enrollment::mint_enrollment))
+            .routes(routes!(enrollment::mint_reenrollment)),
         enrollment_exchange: OpenApiRouter::new().routes(routes!(enrollment::exchange)),
         ..RouteGroups::default()
     }

@@ -257,7 +257,7 @@ fn routes_for_tests(gate: Arc<Gate>) -> RouteGroups {
             .route("/v1/test/params/{id}", get(checked_parameters))
             .route("/v1/test/hold", post(hold).layer(Extension(gate))),
         control: OpenApiRouter::default().route("/v1/test/control", post(control).delete(control)),
-        enrollment_api: OpenApiRouter::default().route("/v1/enrollment/tokens", post(app_json)),
+        small_application: OpenApiRouter::default().route("/v1/enrollment/tokens", post(app_json)),
         enrollment_exchange: OpenApiRouter::default()
             .route("/v1/enrollment/exchange", post(enrollment_json)),
         node_handshake: OpenApiRouter::default().route("/v1/bridge/connect", get(node_only)),
@@ -1732,6 +1732,170 @@ async fn control_lane_caps_non_admin_and_reserves_capacity_for_admin() {
     gate_b.release.notify_one();
     assert_eq!(held_a.await.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(held_b.await.unwrap().status(), StatusCode::NO_CONTENT);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_body() {
+    let fixture = Fixture::new();
+    let test_router = fixture.router(Arc::new(Gate::default()));
+
+    // 1. Saturating `AppState::cpu_offload` lets `< 16 KiB` `ApiJson` decode
+    //    inline while blocking `>= 16 KiB` decoding until a permit is freed.
+    let held = fixture
+        .state
+        .cpu_offload
+        .acquire_many(MAX_APP_CPU_OFFLOAD as u32)
+        .await
+        .unwrap();
+    let mut small_req = fixture.request(
+        Method::POST,
+        "/v1/test/json",
+        Some(&fixture.api),
+        json_body(crate::vault::CRYPTO_OFFLOAD_BYTES - 1, false),
+    );
+    small_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let small_resp =
+        tokio::time::timeout(Duration::from_secs(2), send(test_router.clone(), small_req))
+            .await
+            .unwrap();
+    assert_eq!(small_resp.status(), StatusCode::NO_CONTENT);
+    drop(small_resp);
+
+    let mut large_req = fixture.request(
+        Method::POST,
+        "/v1/test/json",
+        Some(&fixture.api),
+        json_body(crate::vault::CRYPTO_OFFLOAD_BYTES, false),
+    );
+    large_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let large_resp = {
+        let fut = send(test_router, large_req);
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "ApiJson >= 16 KiB must wait on AppState::cpu_offload"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap()
+    };
+    assert_eq!(large_resp.status(), StatusCode::NO_CONTENT);
+    drop(large_resp);
+
+    // 2. Production `POST /v1/tokens`, `PUT /v1/principals/{ref}`,
+    //    `POST /v1/nodes/{id}/reenroll-tokens`, and `POST /v1/enrollment/tokens`
+    //    reject ineligible callers BEFORE polling the body (0 body polls, 403
+    //    ahead of 413/415/400) and enforce `ENROLLMENT_LIMIT` (16 KiB) for
+    //    eligible callers.
+    let prod = router(fixture.state.clone(), 8101).unwrap();
+    let member_id = PrincipalId::new_for_kind(PrincipalKind::Member);
+    let agent_id = PrincipalId::new_for_kind(PrincipalKind::Agent);
+    let member_token = TokenId::new_user_or_agent();
+    let agent_token = TokenId::new_user_or_agent();
+    let member_issued = fixture.state.vault.issue_token(member_token).unwrap();
+    let agent_issued = fixture.state.vault.issue_token(agent_token).unwrap();
+    let admin_id = fixture.admin_id;
+    let member_verifier = member_issued.verifier.clone();
+    let agent_verifier = agent_issued.verifier.clone();
+    fixture
+        .state
+        .storage
+        .execute_work::<_, StorageError, _>(0, move |tx| {
+            let conn = tx.conn();
+            conn.execute(
+                "INSERT INTO principals (principal_id, name, kind, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'member-prebody', 'member', 1, 1)",
+                params![member_id.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO principals (principal_id, name, kind, owner_principal_id,
+                    managed_by_principal_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'agent-prebody', 'agent', ?2, ?2, 1, 1)",
+                params![agent_id.to_string(), member_id.to_string()],
+            )?;
+            for (tid, pid, verifier) in [
+                (member_token, member_id, member_verifier),
+                (agent_token, agent_id, agent_verifier),
+            ] {
+                conn.execute(
+                    "INSERT INTO auth_tokens (token_id, principal_id, created_by, label, key_id,
+                        verifier_hmac, created_at_ms)
+                     VALUES (?1, ?2, ?3, 'prebody', 1, ?4, 1)",
+                    params![
+                        tid.to_string(),
+                        pid.to_string(),
+                        admin_id.to_string(),
+                        verifier.as_str(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let member_bearer = value(&format!("Bearer {}", member_issued.secret.expose_secret()));
+    let agent_bearer = value(&format!("Bearer {}", agent_issued.secret.expose_secret()));
+    let reenroll_path = format!("/v1/nodes/{}/reenroll-tokens", NodeId::new());
+
+    for (method, path, bearer, expected_code) in [
+        (Method::POST, "/v1/tokens", &agent_bearer, code::FORBIDDEN),
+        (
+            Method::PUT,
+            "/v1/principals/prebody-check",
+            &agent_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            "/v1/enrollment/tokens",
+            &member_bearer,
+            code::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            reenroll_path.as_str(),
+            &member_bearer,
+            code::ADMIN_HUMAN_REQUIRED,
+        ),
+    ] {
+        let (polls, body) = counted_body();
+        let mut req = fixture.request(method, path, Some(bearer), body);
+        req.headers_mut().insert(CONTENT_TYPE, value("text/plain"));
+        let response = send(prod.clone(), req).await;
+        problem(response, StatusCode::FORBIDDEN, expected_code).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0, "{path} polled body");
+    }
+
+    for (method, path) in [
+        (Method::PUT, "/v1/principals/size-check"),
+        (Method::POST, reenroll_path.as_str()),
+        (Method::POST, "/v1/enrollment/tokens"),
+    ] {
+        let mut req = fixture.request(
+            method,
+            path,
+            Some(&fixture.api),
+            json_body(ENROLLMENT_LIMIT + 1, false),
+        );
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        let response = send(prod.clone(), req).await;
+        problem(
+            response,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            code::BODY_TOO_LARGE,
+        )
+        .await;
+    }
+
     fixture.finish().await;
 }
 

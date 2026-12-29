@@ -16,6 +16,7 @@ use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, sleep_until},
 };
+use zeroize::Zeroizing;
 
 use super::results::{OutputSpec, decode as decode_result};
 use crate::{
@@ -329,8 +330,6 @@ async fn read(
         // or recursively drop on Tokio worker threads (even on cancellation or
         // revocation during the post-decrypt recheck).
         let sealed = Arc::new(sealed);
-        let orig_revision = detail.revision;
-        let mut metadata = detail.clone();
         let serialize_offload = |mut target: ExecutionDetail, sealed_ref: Arc<Vec<u8>>| {
             let vault = Arc::clone(&state.vault);
             state.run_cpu(move || {
@@ -338,35 +337,43 @@ async fn read(
                 let payload = decode_result(&plaintext, output, state_flag)
                     .map_err(|_| ApiError::internal())?;
                 target.payload = Some(payload);
-                let bytes = serde_json::to_vec(&target).map_err(|_| ApiError::internal())?;
+                let bytes =
+                    Zeroizing::new(serde_json::to_vec(&target).map_err(|_| ApiError::internal())?);
                 drop(target);
                 Ok::<_, ApiError>(bytes)
             })
         };
-        let pre_serialized = serialize_offload(detail, Arc::clone(&sealed)).await??;
+        let mut metadata = detail.clone();
+        let mut candidate = detail;
+        for _ in 0..2 {
+            let expected_revision = candidate.revision;
+            let mut pre_serialized = serialize_offload(candidate, Arc::clone(&sealed)).await??;
 
-        // Opening and parsing can yield. Recheck both the caller and retention
-        // before disclosure, including TTL expiry before the next GC pass.
-        let (revision, summary, current) = recheck().await?;
-        if current == ResultAccess::Available && revision == orig_revision {
-            return Ok(DetailResponse {
-                state: metadata.state,
-                body: Bytes::from(pre_serialized),
-            });
+            // Opening and parsing can yield. Recheck both the caller and
+            // retention after every offload before disclosure, including TTL
+            // expiry before the next GC pass.
+            let (revision, summary, current) = recheck().await?;
+            if current == ResultAccess::Available && revision == expected_revision {
+                let body = Bytes::from(std::mem::take(&mut *pre_serialized));
+                return Ok(DetailResponse {
+                    state: state_flag,
+                    body,
+                });
+            }
+            drop(pre_serialized);
+            metadata.access = current;
+            metadata.revision = revision;
+            metadata.summary = summary;
+            if current != ResultAccess::Available {
+                let body = serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?;
+                return Ok(DetailResponse {
+                    state: state_flag,
+                    body: Bytes::from(body),
+                });
+            }
+            candidate = metadata.clone();
         }
-        drop(pre_serialized);
-        metadata.access = current;
-        metadata.revision = revision;
-        metadata.summary = summary;
-        let body = if current == ResultAccess::Available {
-            serialize_offload(metadata, sealed).await??
-        } else {
-            serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?
-        };
-        return Ok(DetailResponse {
-            state: state_flag,
-            body: Bytes::from(body),
-        });
+        return Err(ApiError::overloaded());
     }
     let body = serde_json::to_vec(&detail).map_err(|_| ApiError::internal())?;
     Ok(DetailResponse {

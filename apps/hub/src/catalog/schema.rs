@@ -589,62 +589,68 @@ fn run_compile_revision(
 }
 
 fn has_internal_look_around(nfa: &thompson::NFA) -> bool {
+    if nfa.look_set_any().is_empty() {
+        return false;
+    }
     let states = nfa.states();
+    let mut has_look_start = false;
     let mut look_ends = Vec::new();
     for state in states {
         if let thompson::State::Look { look, next } = state {
             match *look {
-                Look::Start => {}
+                Look::Start => has_look_start = true,
                 Look::End => look_ends.push(*next),
                 _ => return true,
             }
         }
     }
     // Reject any `Look::Start` reachable after consuming at least one byte.
-    let mut visited = vec![0u8; states.len()];
-    let start = nfa.start_anchored().as_usize();
-    visited[start] = 1;
-    let mut work = vec![(start, false)];
-    while let Some((id, consumed)) = work.pop() {
-        let mut push = |next: StateID, next_consumed: bool| {
-            let idx = next.as_usize();
-            let bit = if next_consumed { 2 } else { 1 };
-            if visited[idx] & bit == 0 {
-                visited[idx] |= bit;
-                work.push((idx, next_consumed));
-            }
-        };
-        match &states[id] {
-            thompson::State::ByteRange { trans } => push(trans.next, true),
-            thompson::State::Sparse(sparse) => {
-                for trans in sparse.transitions.iter() {
-                    push(trans.next, true);
+    if has_look_start {
+        let mut visited = vec![0u8; states.len()];
+        let start = nfa.start_anchored().as_usize();
+        visited[start] = 1;
+        let mut work = vec![(start, false)];
+        while let Some((id, consumed)) = work.pop() {
+            let mut push = |next: StateID, next_consumed: bool| {
+                let idx = next.as_usize();
+                let bit = if next_consumed { 2 } else { 1 };
+                if visited[idx] & bit == 0 {
+                    visited[idx] |= bit;
+                    work.push((idx, next_consumed));
                 }
-            }
-            thompson::State::Dense(dense) => {
-                for &next in dense.transitions.iter() {
-                    if next != StateID::ZERO {
-                        push(next, true);
+            };
+            match &states[id] {
+                thompson::State::ByteRange { trans } => push(trans.next, true),
+                thompson::State::Sparse(sparse) => {
+                    for trans in sparse.transitions.iter() {
+                        push(trans.next, true);
                     }
                 }
-            }
-            thompson::State::Look { look, next } => {
-                if consumed && *look == Look::Start {
-                    return true;
+                thompson::State::Dense(dense) => {
+                    for &next in dense.transitions.iter() {
+                        if next != StateID::ZERO {
+                            push(next, true);
+                        }
+                    }
                 }
-                push(*next, consumed);
-            }
-            thompson::State::Union { alternates } => {
-                for &alt in alternates.iter() {
-                    push(alt, consumed);
+                thompson::State::Look { look, next } => {
+                    if consumed && *look == Look::Start {
+                        return true;
+                    }
+                    push(*next, consumed);
                 }
+                thompson::State::Union { alternates } => {
+                    for &alt in alternates.iter() {
+                        push(alt, consumed);
+                    }
+                }
+                thompson::State::BinaryUnion { alt1, alt2 } => {
+                    push(*alt1, consumed);
+                    push(*alt2, consumed);
+                }
+                thompson::State::Capture { next, .. } => push(*next, consumed),
+                thompson::State::Fail | thompson::State::Match { .. } => {}
             }
-            thompson::State::BinaryUnion { alt1, alt2 } => {
-                push(*alt1, consumed);
-                push(*alt2, consumed);
-            }
-            thompson::State::Capture { next, .. } => push(*next, consumed),
-            thompson::State::Fail | thompson::State::Match { .. } => {}
         }
     }
     // Reject any `Look::End` that can still reach a consuming transition.
@@ -753,6 +759,13 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
     {
         return Err(());
     }
+    // Reject internal anchors and non-boundary look-arounds everywhere (for
+    // example `...ZZZZ$[k-y]`, `...ZZZZ[e-y]^`, `^a$b$`, or `a^b$`) while
+    // allowing boundary-only anchors such as `^a$`, `^x-|_id$`, and `^a$|^b$`.
+    // Keep this guard in lockstep with `apps/cli/src/source.rs`.
+    if has_internal_look_around(&fwd_nfa) {
+        return Err(());
+    }
     // Start-anchored patterns never select `ReverseAnchored`, `ReverseSuffix`,
     // or `ReverseInner` in `regex-automata::meta`; `is_match` runs forward
     // anchored search only.
@@ -770,15 +783,6 @@ fn verify_deterministic_pattern(pattern: &str) -> Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    // Reject unanchored patterns with internal look-arounds (e.g. `...ZZZZ$[k-y]`
-    // or `...ZZZZ[e-y]^`): their full-pattern reverse NFA collapses on the
-    // unsatisfiable tail, whereas `regex`'s `ReverseInner` strips the tail and
-    // can trigger exponential reverse lazy-DFA fallback into `PikeVM`.
-    // Mixed-anchor alternations such as `^x-|_id$` have only boundary anchors
-    // and stay allowed.
-    if !rev_nfa.is_always_start_anchored() && has_internal_look_around(&fwd_nfa) {
-        return Err(());
-    }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
     check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)
 }
@@ -1443,9 +1447,31 @@ mod tests {
         }
 
         // 4. Closing the real worker's sender causes the real `efferian-schema`
-        //    thread to exit (running `CompilerExitGuard`); the next miss joins
-        //    the finished handle in `sender()` and respawns a fresh worker
-        //    before registering `in_flight`.
+        //    thread to exit (running `CompilerExitGuard`), draining any pending
+        //    `in_flight` waiters and closing their oneshot receivers; the next
+        //    miss joins the finished handle in `sender()` and respawns a fresh
+        //    worker before registering `in_flight`.
+        let id2 = ToolId::new();
+        let (req3, _) = make_compile_request(id2, NonZeroU64::MIN, &def_digest, node, schema)?;
+        let pending_key = (
+            (
+                req3.tool_id,
+                req3.version,
+                req3.definition_digest.clone(),
+                req3.schema_digest.clone(),
+            ),
+            req3.expected_kind,
+            req3.expected_account,
+            req3.expected_node,
+            req3.max_runtime_ms,
+            req3.policy.clone(),
+        );
+        let (waiter_tx, waiter_rx) = oneshot::channel();
+        {
+            let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.in_flight.insert(pending_key, vec![waiter_tx]);
+            state.in_flight_waiters += 1;
+        }
         {
             let mut guard = cache
                 .compiler
@@ -1463,8 +1489,15 @@ mod tests {
                 std::thread::yield_now();
             }
         }
-        let id2 = ToolId::new();
-        let (req3, _) = make_compile_request(id2, NonZeroU64::MIN, &def_digest, node, schema)?;
+        assert!(
+            waiter_rx.await.is_err(),
+            "CompilerExitGuard must drop pending waiter senders on worker exit"
+        );
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(state.in_flight.is_empty());
+            assert_eq!(state.in_flight_waiters, 0);
+        }
         let (compiled2, _) = cache.compile_revision(req3).await?;
         SchemaCache::validate_with(&compiled2, &json!({"sku": "B2"}))?;
         let thread_after_respawn = cache
@@ -1499,6 +1532,12 @@ mod tests {
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$[k-y]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ$y",
             "(?:^|[k-y][a-h]{16}[a-d][a-h]*ZZZZ)*",
+            "^a$b$",
+            "^a$z|^ok$",
+            "a^b$",
+            "a^b$|ok$",
+            "(?:^a)+",
+            "(?:a$)+",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\d\\D]",
             "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\w\\W]",
@@ -1531,6 +1570,7 @@ mod tests {
             "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
             "^a$|^b$",
             "^x-|_id$",
+            "A(?:\\^B)?1$",
             "\\S+",
             "^\\S\\S$",
             "^\\S+@\\S+$",

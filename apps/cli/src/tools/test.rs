@@ -71,7 +71,7 @@ impl TestArgs {
             .test_tool(&self.tool, &request)
             .await
             .map_err(|error| {
-                let hint = if error.problem().is_some() {
+                let hint = if definitely_not_admitted(&error) {
                     ""
                 } else {
                     " The outcome may be unknown. Do not retry automatically."
@@ -107,6 +107,48 @@ impl TestArgs {
         }
         Ok(())
     }
+}
+
+/// Only errors guaranteed to occur before the Hub commits and dispatches the
+/// execution may suppress the unknown-outcome retry warning. Post-admission
+/// problems during `wait_ms` (e.g. `401`, `403`, `404`, `409 history_changed`,
+/// `500`, `503 overloaded`/`admission_closed`) can occur after the Node has
+/// already started the action.
+fn definitely_not_admitted(error: &efferian_client::ClientError) -> bool {
+    if matches!(
+        error,
+        efferian_client::ClientError::InvalidPathSegment
+            | efferian_client::ClientError::InvalidRequest(_)
+            | efferian_client::ClientError::MissingApiToken
+            | efferian_client::ClientError::MissingHistoryPin
+            | efferian_client::ClientError::HubIdentityMismatch
+            | efferian_client::ClientError::HistoryChanged
+            | efferian_client::ClientError::IncompatibleContract { .. }
+    ) {
+        return true;
+    }
+    let (Some(status), Some(problem)) = (error.status(), error.problem()) else {
+        return false;
+    };
+    if problem.status != status.as_u16() {
+        return false;
+    }
+    matches!(
+        (status.as_u16(), problem.code.as_str()),
+        (400 | 405 | 408 | 413 | 415 | 426, _)
+            | (
+                409,
+                efferian_protocol::error_codes::REVISION_CONFLICT
+                    | efferian_protocol::error_codes::REQUEST_ID_CONFLICT
+                    | efferian_protocol::error_codes::HUB_IDENTITY_MISMATCH
+            )
+            | (429, efferian_protocol::error_codes::NODE_BUSY)
+            | (
+                503,
+                efferian_protocol::error_codes::NODE_OFFLINE
+                    | efferian_protocol::error_codes::STORAGE_PRESSURE
+            )
+    )
 }
 
 fn select(

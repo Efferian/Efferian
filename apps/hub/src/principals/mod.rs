@@ -11,7 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
     ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageQuery, PageScope, RouteGroups, point_missing, require_live,
+    Page, PageQuery, PageScope, RouteGroups, SubjectOperatorCaller, point_missing, require_live,
     require_unrestricted_operator,
 };
 use crate::node_bridge::BridgeCloseReason;
@@ -24,9 +24,9 @@ pub(crate) fn routes() -> RouteGroups {
     RouteGroups {
         application: OpenApiRouter::new()
             .routes(routes!(list))
-            .routes(routes!(get, put, delete))
             .routes(routes!(enable))
             .routes(introspection::me_route()),
+        small_application: OpenApiRouter::new().routes(routes!(get, put, delete)),
         control: OpenApiRouter::new().routes(routes!(disable)),
         ..RouteGroups::default()
     }
@@ -111,7 +111,7 @@ async fn get(
 )]
 async fn put(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(name): ApiPath<String>,
     ApiJson(request): ApiJson<PrincipalPut>,
 ) -> ApiResult<(StatusCode, Json<PrincipalPutResponse>)> {
@@ -122,7 +122,7 @@ async fn put(
     let result = state
         .storage
         .execute_work(bytes, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             upsert_principal(tx, &ctx, &config, name, new_id, request)
         })

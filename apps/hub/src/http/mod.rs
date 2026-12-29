@@ -35,6 +35,9 @@ pub use extract::{
     API_LIMIT, ApiCaller, ApiJson, ApiPath, ApiQuery, ENROLLMENT_LIMIT, EmptyBody,
     EnrollmentCaller, NodeCaller,
 };
+pub(crate) use extract::{
+    Admin, NodeOperatorCaller, SizedApiJson, SubjectOperatorCaller, TokenMintCaller,
+};
 pub(crate) use pagination::{
     Page, PagePosition, PageQuery, PageScope, checked_page_limit, cursor_schema,
 };
@@ -100,6 +103,17 @@ impl AppState {
         .map_err(|_| ApiError::internal())
     }
 
+    /// Drops heavy JSON ASTs on the bounded CPU-offload pool when `size_hint`
+    /// reaches the offload threshold so Tokio workers do not stall freeing
+    /// thousands of heap allocations.
+    pub(crate) async fn drop_cpu<T: Send + 'static>(&self, value: T, size_hint: usize) {
+        if size_hint < crate::vault::CRYPTO_OFFLOAD_BYTES {
+            drop(value);
+        } else {
+            let _ = self.run_cpu(move || drop(value)).await;
+        }
+    }
+
     pub(crate) fn is_accepting(&self) -> bool {
         !*self.shutdown.borrow()
     }
@@ -130,7 +144,7 @@ fn is_live(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
 pub(crate) struct RouteGroups {
     pub application: OpenApiRouter<AppState>,
     pub control: OpenApiRouter<AppState>,
-    pub enrollment_api: OpenApiRouter<AppState>,
+    pub small_application: OpenApiRouter<AppState>,
     pub enrollment_exchange: OpenApiRouter<AppState>,
     pub node_handshake: OpenApiRouter<AppState>,
     pub event_stream: OpenApiRouter<AppState>,
@@ -141,7 +155,7 @@ impl RouteGroups {
         system::routes()
             .merge(self.application)
             .merge(self.control)
-            .merge(self.enrollment_api)
+            .merge(self.small_application)
             .merge(self.enrollment_exchange)
             .merge(self.node_handshake)
             .merge(self.event_stream)
@@ -151,7 +165,7 @@ impl RouteGroups {
         Self {
             application: self.application.merge(other.application),
             control: self.control.merge(other.control),
-            enrollment_api: self.enrollment_api.merge(other.enrollment_api),
+            small_application: self.small_application.merge(other.small_application),
             enrollment_exchange: self.enrollment_exchange.merge(other.enrollment_exchange),
             node_handshake: self.node_handshake.merge(other.node_handshake),
             event_stream: self.event_stream.merge(other.event_stream),
@@ -206,27 +220,54 @@ pub(crate) fn require_unrestricted_operator(
     ctx: &AuthContext,
     scope: OperatorScope,
 ) -> ApiResult<()> {
-    match authorize_admin(ctx) {
+    check_operator_scope(
+        authorize_admin(ctx),
+        ctx.caller.kind,
+        ctx.caller.is_orchestrator,
+        ctx.token.is_unrestricted(),
+        scope,
+    )
+}
+
+pub(crate) fn require_authenticated_operator(
+    caller: &crate::vault::auth::AuthenticatedApi,
+    scope: OperatorScope,
+) -> ApiResult<()> {
+    check_operator_scope(
+        caller.admin_authz.clone(),
+        caller.caller_kind,
+        caller.is_orchestrator,
+        caller.unrestricted_token,
+        scope,
+    )
+}
+
+fn check_operator_scope(
+    admin_authz: Result<(), AuthzError>,
+    caller_kind: PrincipalKind,
+    is_orchestrator: bool,
+    unrestricted_token: bool,
+    scope: OperatorScope,
+) -> ApiResult<()> {
+    match admin_authz {
         Ok(()) => return Ok(()),
         Err(error @ AuthzError::UnrestrictedTokenRequired) => return Err(error.into()),
         Err(_) => {}
     }
     let eligible = match scope {
-        OperatorScope::SubjectOperator => {
-            ctx.caller.kind == PrincipalKind::Member || ctx.caller.is_orchestrator
-        }
+        OperatorScope::SubjectOperator => caller_kind == PrincipalKind::Member || is_orchestrator,
         OperatorScope::TokenMint => {
-            if ctx.caller.is_orchestrator {
+            if is_orchestrator {
                 return Ok(());
             }
-            ctx.caller.kind == PrincipalKind::Member
+            caller_kind == PrincipalKind::Member
         }
-        OperatorScope::NodeOperator => ctx.caller.is_orchestrator,
+        OperatorScope::NodeOperator => is_orchestrator,
     };
     if !eligible {
         return Err(ApiError::forbidden());
     }
-    if !ctx.token.is_unrestricted() {
+    if !unrestricted_token {
         return Err(AuthzError::UnrestrictedTokenRequired.into());
     }
     Ok(())
@@ -305,8 +346,8 @@ fn assemble_routes(
         (Arc::clone(&admission), ApiLane::Control),
         admission::api,
     ));
-    let enrollment_api =
-        limited(routes.enrollment_api, ENROLLMENT_LIMIT).layer(from_fn_with_state(
+    let small_application =
+        limited(routes.small_application, ENROLLMENT_LIMIT).layer(from_fn_with_state(
             (Arc::clone(&admission), ApiLane::Application),
             admission::api,
         ));
@@ -323,7 +364,7 @@ fn assemble_routes(
     let (router, mut doc) = RouteGroups {
         application,
         control,
-        enrollment_api,
+        small_application,
         enrollment_exchange,
         node_handshake,
         event_stream,

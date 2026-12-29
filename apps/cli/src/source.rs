@@ -306,62 +306,70 @@ fn parse_strict_json_at(bytes: &[u8], root_pointer: &str) -> Result<Value> {
     Ok(value)
 }
 
+// Keep `has_internal_look_around` and `verify_deterministic_pattern` in
+// lockstep with `apps/hub/src/catalog/schema.rs`.
 fn has_internal_look_around(nfa: &thompson::NFA) -> bool {
+    if nfa.look_set_any().is_empty() {
+        return false;
+    }
     let states = nfa.states();
+    let mut has_look_start = false;
     let mut look_ends = Vec::new();
     for state in states {
         if let thompson::State::Look { look, next } = state {
             match *look {
-                Look::Start => {}
+                Look::Start => has_look_start = true,
                 Look::End => look_ends.push(*next),
                 _ => return true,
             }
         }
     }
-    let mut visited = vec![0u8; states.len()];
-    let start = nfa.start_anchored().as_usize();
-    visited[start] = 1;
-    let mut work = vec![(start, false)];
-    while let Some((id, consumed)) = work.pop() {
-        let mut push = |next: StateID, next_consumed: bool| {
-            let idx = next.as_usize();
-            let bit = if next_consumed { 2 } else { 1 };
-            if visited[idx] & bit == 0 {
-                visited[idx] |= bit;
-                work.push((idx, next_consumed));
-            }
-        };
-        match &states[id] {
-            thompson::State::ByteRange { trans } => push(trans.next, true),
-            thompson::State::Sparse(sparse) => {
-                for trans in sparse.transitions.iter() {
-                    push(trans.next, true);
+    if has_look_start {
+        let mut visited = vec![0u8; states.len()];
+        let start = nfa.start_anchored().as_usize();
+        visited[start] = 1;
+        let mut work = vec![(start, false)];
+        while let Some((id, consumed)) = work.pop() {
+            let mut push = |next: StateID, next_consumed: bool| {
+                let idx = next.as_usize();
+                let bit = if next_consumed { 2 } else { 1 };
+                if visited[idx] & bit == 0 {
+                    visited[idx] |= bit;
+                    work.push((idx, next_consumed));
                 }
-            }
-            thompson::State::Dense(dense) => {
-                for &next in dense.transitions.iter() {
-                    if next != StateID::ZERO {
-                        push(next, true);
+            };
+            match &states[id] {
+                thompson::State::ByteRange { trans } => push(trans.next, true),
+                thompson::State::Sparse(sparse) => {
+                    for trans in sparse.transitions.iter() {
+                        push(trans.next, true);
                     }
                 }
-            }
-            thompson::State::Look { look, next } => {
-                if consumed && *look == Look::Start {
-                    return true;
+                thompson::State::Dense(dense) => {
+                    for &next in dense.transitions.iter() {
+                        if next != StateID::ZERO {
+                            push(next, true);
+                        }
+                    }
                 }
-                push(*next, consumed);
-            }
-            thompson::State::Union { alternates } => {
-                for &alt in alternates.iter() {
-                    push(alt, consumed);
+                thompson::State::Look { look, next } => {
+                    if consumed && *look == Look::Start {
+                        return true;
+                    }
+                    push(*next, consumed);
                 }
+                thompson::State::Union { alternates } => {
+                    for &alt in alternates.iter() {
+                        push(alt, consumed);
+                    }
+                }
+                thompson::State::BinaryUnion { alt1, alt2 } => {
+                    push(*alt1, consumed);
+                    push(*alt2, consumed);
+                }
+                thompson::State::Capture { next, .. } => push(*next, consumed),
+                thompson::State::Fail | thompson::State::Match { .. } => {}
             }
-            thompson::State::BinaryUnion { alt1, alt2 } => {
-                push(*alt1, consumed);
-                push(*alt2, consumed);
-            }
-            thompson::State::Capture { next, .. } => push(*next, consumed),
-            thompson::State::Fail | thompson::State::Match { .. } => {}
         }
     }
     if !look_ends.is_empty() {
@@ -462,6 +470,9 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
     {
         return Err(());
     }
+    if has_internal_look_around(&fwd_nfa) {
+        return Err(());
+    }
     if fwd_nfa.is_always_start_anchored() {
         return check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Anchored);
     }
@@ -476,9 +487,6 @@ fn verify_deterministic_pattern(pattern: &str) -> std::result::Result<(), ()> {
         )
         .build(&translated)
         .map_err(|_| ())?;
-    if !rev_nfa.is_always_start_anchored() && has_internal_look_around(&fwd_nfa) {
-        return Err(());
-    }
     check_dfa(&fwd_nfa, MatchKind::LeftmostFirst, StartKind::Both)?;
     check_dfa(&rev_nfa, MatchKind::All, StartKind::Anchored)
 }

@@ -1094,5 +1094,54 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
         assert!(!err.contains("SPOOFED_INFO_DETAIL"), "{err}");
         assert!(!err.contains("/spoofed_info"), "{err}");
     }
+
+    // 4. `efferian test` must keep the unknown-outcome retry warning on
+    //    post-admission ProblemDetails (`401`, `403`, `404`, `409 history_changed`,
+    //    `500`, `503 overloaded`/`admission_closed`) and omit it only on
+    //    definitely pre-admission rejections (`400`, `409 revision_conflict`,
+    //    `503 node_offline`).
+    let node_str = node.to_string();
+    let ready_file = f.path("staged/ready.json");
+    for (status_line, status_code, error_code, expect_unknown_hint) in [
+        ("401 Unauthorized", 401, "unauthenticated", true),
+        ("403 Forbidden", 403, "forbidden", true),
+        ("404 Not Found", 404, "not_found", true),
+        ("409 Conflict", 409, "history_changed", true),
+        ("500 Internal Server Error", 500, "internal_error", true),
+        ("503 Service Unavailable", 503, "overloaded", true),
+        ("503 Service Unavailable", 503, "admission_closed", true),
+        ("400 Bad Request", 400, "invalid_arguments", false),
+        ("409 Conflict", 409, "revision_conflict", false),
+        ("503 Service Unavailable", 503, "node_offline", false),
+    ] {
+        let (output, _) = f.run(
+            &[
+                "test",
+                "-f",
+                &ready_file,
+                "--tool",
+                "first",
+                "--node",
+                &node_str,
+            ],
+            move |_| {
+                let problem = ProblemDetails::new(
+                    status_code,
+                    error_code,
+                    status_line,
+                    false,
+                    TraceId::new(),
+                );
+                Reply::problem(status_line, &problem)
+            },
+        )?;
+        assert!(!output.status.success());
+        let err = stderr(&output);
+        assert_eq!(
+            err.contains("The outcome may be unknown. Do not retry automatically."),
+            expect_unknown_hint,
+            "status={status_code} code={error_code}: {err}"
+        );
+    }
     Ok(())
 }

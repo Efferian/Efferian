@@ -26,9 +26,14 @@ pub(crate) async fn plan_tool(
     credential: &Credential,
     slug: String,
     request: ToolPlanRequest,
+    body_bytes: usize,
 ) -> ApiResult<ToolPlan> {
-    check_slug(&slug)?;
-    let (tool, _, current) = prepare_tool(state, credential, slug, request.candidate, true).await?;
+    if let Err(error) = check_slug(&slug) {
+        state.drop_cpu(request, body_bytes).await;
+        return Err(error);
+    }
+    let (tool, _, current) =
+        prepare_tool(state, credential, slug, request.candidate, body_bytes, true).await?;
     let decision = tool.decide(current, None)?;
     Ok(ToolPlan {
         slug: tool.slug,
@@ -49,15 +54,23 @@ pub(crate) async fn put_tool(
     credential: &Credential,
     slug: String,
     request: ToolPutRequest,
+    body_bytes: usize,
 ) -> ApiResult<ToolPutResponse> {
-    check_slug(&slug)?;
+    if let Err(error) = check_slug(&slug) {
+        state.drop_cpu(request, body_bytes).await;
+        return Err(error);
+    }
     let ToolPutRequest {
         candidate,
         expected,
         pins,
     } = request;
-    check_node_ids(&pins.node_ids, "/pins/node_ids")?;
-    let (tool, mut selection, _) = prepare_tool(state, credential, slug, candidate, false).await?;
+    if let Err(error) = check_node_ids(&pins.node_ids, "/pins/node_ids") {
+        state.drop_cpu(candidate, body_bytes).await;
+        return Err(error);
+    }
+    let (tool, mut selection, _) =
+        prepare_tool(state, credential, slug, candidate, body_bytes, false).await?;
     if tool.pins != pins {
         return Err(conflict());
     }
@@ -158,6 +171,7 @@ async fn prepare_tool(
     credential: &Credential,
     slug: String,
     candidate: ToolCandidate,
+    body_bytes: usize,
     load_current: bool,
 ) -> ApiResult<(PreparedTool, Selection, Option<CurrentRevision>)> {
     let selector = candidate.definition.spec.target_selector().cloned();
@@ -171,7 +185,7 @@ async fn prepare_tool(
     let lookup_slug = slug.clone();
     // Hold the SQLite read connection only for indexed lookups. Schema
     // compilation, Vault decryption and JSON canonicalization run outside.
-    let snapshot = state
+    let snapshot = match state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
@@ -192,7 +206,14 @@ async fn prepare_tool(
                 current,
             })
         })
-        .await?;
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            state.drop_cpu(candidate, body_bytes).await;
+            return Err(error);
+        }
+    };
 
     // Compile the candidate schema on the dedicated compiler thread, then run
     // example validation and candidate preparation inside the bounded CPU

@@ -358,5 +358,19 @@
     "example": {"sku":"A1"},
     "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
     "error": "/candidate/definition/input_schema/required"
+  },
+  {
+    "name": "start-anchored-internal-end-anchor",
+    "schema": {"type":"object","properties":{"value":{"type":"string","pattern":"^a$b$"}},"required":["value"]},
+    "example": {"value":"ab"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/value/pattern"
+  },
+  {
+    "name": "end-anchored-internal-start-anchor",
+    "schema": {"type":"object","properties":{"value":{"type":"string","pattern":"a^b$"}},"required":["value"]},
+    "example": {"value":"ab"},
+    "spec": {"kind":"http","method":"GET","base_url":"https://example.com","path_segments":[],"query":{},"headers":{}},
+    "error": "/candidate/definition/input_schema/properties/value/pattern"
   }
 ]

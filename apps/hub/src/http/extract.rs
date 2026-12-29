@@ -1,5 +1,5 @@
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
-use efferian_protocol::{NodeId, error_codes as code};
+use efferian_protocol::{NodeId, TokenId, error_codes as code};
 use http::{
     HeaderMap, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::vault::auth::{AuthenticatedApi, AuthenticatedEnrollment, VerifiedCredential};
 
-use super::{ApiError, ApiResult, AppState};
+use super::{ApiError, ApiResult, AppState, OperatorScope, require_authenticated_operator};
 
 pub const ENROLLMENT_LIMIT: usize = 16 * 1024;
 pub const API_LIMIT: usize = efferian_protocol::MAX_API_BODY_BYTES;
@@ -47,6 +47,41 @@ macro_rules! extract_caller {
 extract_caller!(ApiCaller);
 extract_caller!(EnrollmentCaller);
 extract_caller!(NodeCaller);
+
+// Pre-body authorization extractors run before `ApiJson` polls untrusted
+// bodies. Resource snapshots and writer transactions still recheck
+// authorization independently.
+pub(crate) struct Admin(pub VerifiedCredential<TokenId>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let ApiCaller(caller) = ApiCaller::from_request_parts(parts, state).await?;
+        caller.admin_authz?;
+        Ok(Self(caller.credential))
+    }
+}
+
+macro_rules! extract_operator {
+    ($name:ident, $scope:expr) => {
+        pub(crate) struct $name(pub VerifiedCredential<TokenId>);
+
+        impl<S: Send + Sync> FromRequestParts<S> for $name {
+            type Rejection = ApiError;
+
+            async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+                let ApiCaller(caller) = ApiCaller::from_request_parts(parts, state).await?;
+                require_authenticated_operator(&caller, $scope)?;
+                Ok(Self(caller.credential))
+            }
+        }
+    };
+}
+
+extract_operator!(SubjectOperatorCaller, OperatorScope::SubjectOperator);
+extract_operator!(TokenMintCaller, OperatorScope::TokenMint);
+extract_operator!(NodeOperatorCaller, OperatorScope::NodeOperator);
 
 pub struct ApiPath<T>(pub T);
 
@@ -84,6 +119,8 @@ where
 
 pub struct ApiJson<T>(pub T);
 
+pub(crate) struct SizedApiJson<T>(pub T, pub usize);
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for ApiJson<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         efferian_protocol::deserialize_object(deserializer).map(Self)
@@ -97,30 +134,54 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        let limit = body_limit(&request);
-        check_json_content_type(request.headers())?;
-        let declared = declared_length(request.headers(), limit)?;
-        let capacity = declared.map_or(0, |len| len as usize).min(limit);
-        let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-        let mut body = request.into_body();
-        while !body.is_end_stream() {
-            let Some(frame) = body.frame().await else {
-                break;
-            };
-            let frame = frame.map_err(|error| ApiError::body_error(&error))?;
-            if let Some(data) = frame.data_ref() {
-                if bytes.len().saturating_add(data.len()) > limit {
-                    return Err(ApiError::too_large());
-                }
-                bytes.extend_from_slice(data);
+        extract_api_json(request, state)
+            .await
+            .map(|(value, _)| value)
+    }
+}
+
+impl<T> FromRequest<AppState> for SizedApiJson<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
+        extract_api_json(request, state)
+            .await
+            .map(|(ApiJson(value), len)| Self(value, len))
+    }
+}
+
+async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    let limit = body_limit(&request);
+    check_json_content_type(request.headers())?;
+    let declared = declared_length(request.headers(), limit)?;
+    let capacity = declared.map_or(0, |len| len as usize).min(limit);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    let mut body = request.into_body();
+    while !body.is_end_stream() {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|error| ApiError::body_error(&error))?;
+        if let Some(data) = frame.data_ref() {
+            if bytes.len().saturating_add(data.len()) > limit {
+                return Err(ApiError::too_large());
             }
-        }
-        if bytes.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
-            decode_api_json(bytes)
-        } else {
-            state.run_cpu(move || decode_api_json(bytes)).await?
+            bytes.extend_from_slice(data);
         }
     }
+    let body_len = bytes.len();
+    let value = if body_len < crate::vault::CRYPTO_OFFLOAD_BYTES {
+        decode_api_json(bytes)?
+    } else {
+        state.run_cpu(move || decode_api_json(bytes)).await??
+    };
+    Ok((value, body_len))
 }
 
 fn decode_api_json<T: DeserializeOwned>(bytes: Zeroizing<Vec<u8>>) -> ApiResult<ApiJson<T>> {

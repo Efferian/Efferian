@@ -78,6 +78,9 @@ impl<Id: fmt::Debug> fmt::Debug for VerifiedCredential<Id> {
 #[derive(Clone)]
 pub struct AuthenticatedApi {
     pub principal_id: PrincipalId,
+    pub caller_kind: PrincipalKind,
+    pub is_orchestrator: bool,
+    pub unrestricted_token: bool,
     pub admin_authz: Result<(), efferian_authz::AuthzError>,
     pub credential: VerifiedCredential<TokenId>,
 }
@@ -166,6 +169,9 @@ pub fn authenticate_api(
     let admin_authz = authorize_admin(&context);
     Ok(AuthenticatedApi {
         principal_id: context.caller.principal_id,
+        caller_kind: context.caller.kind,
+        is_orchestrator: context.caller.is_orchestrator,
+        unrestricted_token: context.token.is_unrestricted(),
         admin_authz,
         credential: VerifiedCredential {
             id: token_id,

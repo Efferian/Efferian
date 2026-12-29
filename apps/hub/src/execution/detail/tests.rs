@@ -624,6 +624,120 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
     };
     assert_eq!(body["access"], "available");
     assert_eq!(body["payload"]["stdout"], "z".repeat(20 * 1024));
+
+    // Invalid wait_ms query parameter returns 400 with static detail.
+    let (status, bad_wait) = f
+        .hub
+        .request_admin(
+            Method::GET,
+            &format!("/v1/executions/{id}?wait_ms=25001"),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_wait}");
+    assert_eq!(
+        bad_wait["code"],
+        efferian_protocol::error_codes::INVALID_INPUT
+    );
+    assert_eq!(bad_wait["extensions"]["path"], "/wait_ms");
+    assert_eq!(bad_wait["detail"], "invalid wait_ms");
+
+    // Post-decrypt recheck on `>= 16 KiB` must still enforce authorization and
+    // retention even after a concurrent revision bump triggers a retry offload.
+    let (status, observer_minted) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tokens",
+            Some(json!({"principal_id": f.hub.admin_id, "label": "detail-recheck"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{observer_minted}");
+    let observer_id = observer_minted["token_id"]
+        .as_str()
+        .ok_or("missing token_id")?
+        .to_owned();
+    let observer_token = observer_minted["token"]
+        .as_str()
+        .ok_or("missing token")?
+        .to_owned();
+
+    // 1. Revision bump while the first offload waits on `cpu_offload` forces a
+    //    second offload, which must still run a fresh post-decrypt recheck and
+    //    return the updated revision when the caller remains authorized.
+    let held = f
+        .hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let bumped_body = {
+        let path = format!("/v1/executions/{id}?sensitive=true");
+        let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
+        tokio::pin!(read_fut);
+        assert!(
+            timeout(Duration::from_millis(30), &mut read_fut)
+                .await
+                .is_err()
+        );
+        f.hub
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE executions SET revision = revision + 1 WHERE execution_id = ?1",
+                    [id.to_string()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        drop(held);
+        timeout(SHORT, read_fut).await??
+    };
+    assert_eq!(bumped_body.0, StatusCode::OK, "{}", bumped_body.1);
+    assert_eq!(bumped_body.1["access"], "available");
+    assert_eq!(bumped_body.1["revision"], 3);
+    assert_eq!(bumped_body.1["payload"]["stdout"], "z".repeat(20 * 1024));
+
+    // 2. Revoking the caller while the offload waits on `cpu_offload` rejects
+    //    disclosure with 401 and no sensitive payload bytes.
+    let held = f
+        .hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let revoked_resp = {
+        let path = format!("/v1/executions/{id}?sensitive=true");
+        let read_fut = f.hub.request(Method::GET, &path, &observer_token, None);
+        tokio::pin!(read_fut);
+        assert!(
+            timeout(Duration::from_millis(30), &mut read_fut)
+                .await
+                .is_err()
+        );
+        let (revoke_status, _) = f
+            .hub
+            .request_admin(
+                Method::POST,
+                &format!("/v1/tokens/{observer_id}/revoke"),
+                None,
+            )
+            .await?;
+        assert_eq!(revoke_status, StatusCode::NO_CONTENT);
+        drop(held);
+        timeout(SHORT, read_fut).await??
+    };
+    assert_eq!(
+        revoked_resp.0,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        revoked_resp.1
+    );
+    assert!(
+        revoked_resp.1.get("payload").is_none(),
+        "{}",
+        revoked_resp.1
+    );
+
     f.hub.shutdown().await;
     Ok(())
 }
