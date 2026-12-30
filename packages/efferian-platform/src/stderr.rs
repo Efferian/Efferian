@@ -244,7 +244,7 @@ mod tests {
         let burst_drained = Arc::new(AtomicBool::new(false));
         let burst_drained_worker = Arc::clone(&burst_drained);
         let burst_worker = std::thread::spawn(move || -> Result<(), String> {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(40));
             let first = burst_rx.recv().map_err(|error| error.to_string())?;
             if first.payload != "prior burst\n" {
                 return Err(format!("unexpected first payload: {:?}", first.payload));
@@ -274,7 +274,7 @@ mod tests {
             .map_err(std::io::Error::other)?;
 
         // When no writer drains the queue (simulating a blocked stderr pipe),
-        // `send_flushed` returns promptly at the timeout bound even when full.
+        // `send_flushed` waits up to its timeout budget and returns bounded.
         let (stalled_tx, _stalled_rx) = mpsc::sync_channel::<LogItem>(1);
         stalled_tx.try_send(LogItem {
             payload: "fill\n".into(),
@@ -282,10 +282,11 @@ mod tests {
         })?;
         let stalled = Instant::now();
         send_flushed(&stalled_tx, "blocked\n".into(), Duration::from_millis(25));
+        let stalled_elapsed = stalled.elapsed();
         assert!(
-            stalled.elapsed() < Duration::from_millis(500),
-            "stalled send_flushed exceeded bound: {:?}",
-            stalled.elapsed()
+            stalled_elapsed >= Duration::from_millis(20)
+                && stalled_elapsed < Duration::from_millis(500),
+            "stalled send_flushed outside expected timeout window: {stalled_elapsed:?}",
         );
         Ok(())
     }

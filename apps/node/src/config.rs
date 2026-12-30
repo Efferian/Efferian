@@ -1,6 +1,11 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, Parser, Subcommand};
+use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
     EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, MAX_RUNTIME_MS, PlatformOs,
     RosterSyncPayload,
@@ -107,11 +112,30 @@ pub(crate) struct Settings {
     pub roster: RosterSyncPayload,
 }
 
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn read_config_file(path: &Path) -> Result<String, Error> {
+    let file = PrivateFs::open_regular_file_nonblocking(path).map_err(|error| match error {
+        PlatformError::UnexpectedFileType { .. } => {
+            Error::Invalid("Node configuration path must be a regular file")
+        }
+        other => Error::from(other),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::Invalid(
+            "Node configuration file exceeds the 1 MiB byte limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid("invalid Node configuration file"))
+}
+
 impl Settings {
     pub fn load(args: Serve) -> Result<Self, Error> {
         let config = args.config.or_else(|| path_env("EFFERIAN_NODE_CONFIG"));
         let file: SettingsFile = match config {
-            Some(path) => toml::from_str(&fs::read_to_string(path)?)
+            Some(path) => toml::from_str(&read_config_file(&path)?)
                 .map_err(|_| Error::Invalid("invalid Node configuration file"))?,
             None => SettingsFile::default(),
         };

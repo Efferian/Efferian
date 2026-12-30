@@ -2538,6 +2538,7 @@ fn check_schema_complexity(
     });
     let mut uneval_items_scope = vec![false; node_count];
     let mut compile_mult = vec![0usize; node_count];
+    let mut recompiled_bool_nodes = 0usize;
     for &u in &ast_order {
         let e = &edges[u];
         if e.unevaluated_items.is_some() {
@@ -2566,10 +2567,12 @@ fn check_schema_complexity(
         let cond_if_compiled = e.cond.is_some_and(ConditionalEdge::has_branch) || mark_scope[u];
         let cond_children = e.cond.into_iter().flat_map(|c| {
             [
-                cond_if_compiled.then_some(c.if_child).flatten(),
-                c.then_child.flatten(),
-                c.else_child.flatten(),
+                cond_if_compiled.then_some(c.if_child),
+                c.then_child,
+                c.else_child,
             ]
+            .into_iter()
+            .flatten()
         });
         let inline_children = e
             .eval_and_mark
@@ -2579,34 +2582,54 @@ fn check_schema_complexity(
             .chain(e.properties.iter().copied())
             .chain(e.pattern_properties.iter().copied())
             .chain(e.prefix_items.iter().copied())
-            .chain([
-                e.additional_properties.flatten(),
-                e.unevaluated_properties.flatten(),
-                e.property_names.flatten(),
-                e.items.flatten(),
-                e.unevaluated_items.flatten(),
-                e.contains.flatten(),
-                e.not_child.flatten(),
-            ])
-            .chain(cond_children)
-            .flatten();
-        for v in inline_children {
-            if reachable_eval[v] {
-                compile_mult[v] = compile_mult[v].saturating_add(cur);
+            .chain(
+                [
+                    e.additional_properties,
+                    e.unevaluated_properties,
+                    e.property_names,
+                    e.items,
+                    e.unevaluated_items,
+                    e.contains,
+                    e.not_child,
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .chain(cond_children);
+        let bool_extra = cur.saturating_sub(1);
+        for child in inline_children {
+            match child {
+                Some(v) if reachable_eval[v] => {
+                    compile_mult[v] = compile_mult[v].saturating_add(cur);
+                }
+                None => {
+                    recompiled_bool_nodes = recompiled_bool_nodes.saturating_add(bool_extra);
+                }
+                _ => {}
             }
         }
         if uneval_items_scope[u]
             && e.has_split_contains_loc
-            && let Some(Some(v)) = e.contains
-            && reachable_eval[v]
+            && let Some(child) = e.contains
         {
-            compile_mult[v] = compile_mult[v].saturating_add(cur);
+            match child {
+                Some(v) if reachable_eval[v] => {
+                    compile_mult[v] = compile_mult[v].saturating_add(cur);
+                }
+                None => {
+                    recompiled_bool_nodes = recompiled_bool_nodes.saturating_add(cur);
+                }
+                _ => {}
+            }
         }
     }
     for &u in &ast_order {
         compile_mult[u] = compile_mult[u].max(1);
     }
-    let mut recompiled_nodes = 0usize;
+    let mut recompiled_nodes = recompiled_bool_nodes;
+    if recompiled_nodes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES {
+        return Err(schema_issue("input schema complexity"));
+    }
     let mut recompiled_cloned_pools = 0usize;
     for u in 0..node_count {
         if !reachable_eval[u] {
@@ -2893,19 +2916,19 @@ fn check_schema_complexity(
             self.item_active[u] = true;
             let result = (|| {
                 let e = &self.edges[u];
-                if shifted {
-                    if let Some(child) = e.unevaluated_items {
-                        self.compile_opt_inline(
-                            child,
-                            loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedItems")),
-                        )?;
-                    }
-                    if let Some(child) = e.contains {
-                        self.compile_opt_inline(
-                            child,
-                            loc_bytes.saturating_add(pointer_segment_bytes("contains")),
-                        )?;
-                    }
+                if shifted && let Some(child) = e.unevaluated_items {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedItems")),
+                    )?;
+                }
+                if (shifted || e.has_split_contains_loc)
+                    && let Some(child) = e.contains
+                {
+                    self.compile_opt_inline(
+                        child,
+                        loc_bytes.saturating_add(pointer_segment_bytes("contains")),
+                    )?;
                 }
                 for v in e.mark_only_any.iter().copied().flatten() {
                     self.compile_items_ref(v, loc_bytes)?;
@@ -3394,6 +3417,9 @@ fn check_schema_complexity(
                     },
                 );
 
+                // Property-name-agnostic `max` across `properties` is an
+                // intentional O(N) conservative upper bound avoiding O(N*P*D)
+                // per-key DP maps across combinators.
                 let max_r_prop = e
                     .properties
                     .iter()
@@ -3446,7 +3472,11 @@ fn check_schema_complexity(
                     .max()
                     .unwrap_or(0);
                 let items = e.items.map_or(0, prev_cost);
-                let uneval_items = e.unevaluated_items.map_or(0, prev_cost);
+                let uneval_items = if arr_mark_active {
+                    e.unevaluated_items.map_or(0, prev_cost)
+                } else {
+                    0
+                };
                 let contains = e.contains.map_or(0, prev_cost);
                 let arr_child = max_prefix
                     .max(items)
@@ -3470,7 +3500,11 @@ fn check_schema_complexity(
                     .map(prev_r)
                     .fold(CostlyWeights::default(), CostlyWeights::max);
                 let items_r = e.items.map_or(CostlyWeights::default(), prev_r);
-                let uneval_items_r = e.unevaluated_items.map_or(CostlyWeights::default(), prev_r);
+                let uneval_items_r = if arr_mark_active {
+                    e.unevaluated_items.map_or(CostlyWeights::default(), prev_r)
+                } else {
+                    CostlyWeights::default()
+                };
                 let contains_r = e.contains.map_or(CostlyWeights::default(), prev_r);
                 let arr_child_r = max_r_prefix
                     .max(items_r)
@@ -3496,7 +3530,11 @@ fn check_schema_complexity(
                     .max()
                     .unwrap_or(0);
                 let items_u = e.items.map_or(0, prev_u);
-                let uneval_items_u = e.unevaluated_items.map_or(0, prev_u);
+                let uneval_items_u = if arr_mark_active {
+                    e.unevaluated_items.map_or(0, prev_u)
+                } else {
+                    0
+                };
                 let contains_u = e.contains.map_or(0, prev_u);
                 let arr_child_u = max_u_prefix
                     .max(items_u)

@@ -520,6 +520,67 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     drop(waiting);
     drop(held_compiles);
 
+    // 4. `test_tool` (`admission::admit`) acquires its dedicated `/test`
+    //    preparation slot BEFORE decoding JSON: when all 64 pending slots
+    //    are saturated (4 active + 60 queued), an extra request fails fast
+    //    with `503 overloaded` without waiting on `cpu_offload` or parsing JSON.
+    let mut held_test_preps = Vec::new();
+    for _ in 0..4 {
+        held_test_preps.push(hub.state.schemas.acquire_test_prepare().await?);
+    }
+    let mut waiting_test_preps = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let mut fut = Box::pin(hub.state.schemas.acquire_test_prepare());
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "queued test prepare must wait on test_prepares"
+        );
+        waiting_test_preps.push(fut);
+    }
+    let held_cpu = hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let test_overloaded = tokio::time::timeout(
+        Duration::from_millis(200),
+        crate::execution::admission::admit(
+            &hub.state,
+            &revoked_cred,
+            "good-slug".to_owned(),
+            crate::http::RawApiJson::from_bytes(&huge_bad),
+        ),
+    )
+    .await?
+    .err()
+    .ok_or("saturated test_prepare_pending must fail fast with 503")?;
+    assert_eq!(
+        test_overloaded.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(held_cpu);
+    drop(waiting_test_preps);
+    drop(held_test_preps);
+
+    // 5. Rejected non-kind-first tagged enum with a large unknown field fails
+    //    immediately at `/expected/extra` without materializing the value AST.
+    let huge_unknown = json!({
+        "expected": {
+            "extra": (0..4000).map(|_| json!({"a": 0})).collect::<Vec<_>>(),
+            "kind": "absent"
+        },
+        "secret": {"kind": "secret_kv", "entries": {"k": "v"}}
+    });
+    let (status, body) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/bad-expected?visibility=shared",
+            Some(huge_unknown),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["extensions"]["path"], "/expected/extra");
+
     hub.shutdown().await;
     Ok(())
 }

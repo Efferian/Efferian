@@ -563,3 +563,56 @@ async fn enroll_exits_bounded_and_releases_lock_on_blocked_stderr() -> TestResul
     let _lock = efferian_platform::FileLock::acquire_exclusive(&peer.state().join("node.lock"))?;
     Ok(())
 }
+
+#[tokio::test]
+async fn hub_client_enforces_strict_json_on_info_and_problem_details() -> TestResult {
+    let peer = Peer::new().await?;
+    let raw_response = |status: u16, mime: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let dup_info = format!(
+        r#"{{"hub_id":"{}","history_id":"{}","contract_version":2,"version":"0.1.0","extra":1,"extra":2}}"#,
+        peer.identity.hub_id, peer.identity.history_id
+    );
+    // Reject non-strict `/v1/info` BEFORE exchanging the enrollment token.
+    peer.reject(
+        &mut peer.enroll(),
+        vec![(Info, raw_response(200, "application/json", &dup_info))],
+    )
+    .await?;
+    assert!(!peer.state().join("node.token").exists());
+
+    // Non-strict 403 `application/problem+json` (`managed_by_disabled` with
+    // duplicate extension keys) must NOT be trusted as `Error::Revoked`; `enroll`
+    // must surface the transient HTTP status fallback instead.
+    let dup_problem = format!(
+        r#"{{"type":"urn:efferian:problem:managed_by_disabled","title":"Forbidden","status":403,"code":"managed_by_disabled","retryable":false,"trace_id":"{}","extensions":{{"a":1,"a":2}}}}"#,
+        TraceId::new()
+    );
+    let out = peer
+        .run(
+            &mut peer.enroll(),
+            vec![
+                (Info, response(200, peer.info())),
+                (
+                    New,
+                    raw_response(403, "application/problem+json", &dup_problem),
+                ),
+            ],
+        )
+        .await?;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("403"),
+        "expected transient HTTP 403 fallback, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("revoked or rotated"),
+        "non-strict ProblemDetails must not trigger Revoked: {stderr}"
+    );
+    Ok(())
+}

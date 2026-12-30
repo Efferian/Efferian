@@ -16,7 +16,7 @@ use efferian_protocol::{
     ZeroizingBytes, canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
     json_fits_byte_limit, truncate_json_pointer, validate_slug, verify_deterministic_pattern,
 };
-use serde::Deserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) use report::{SourceSummary, check};
@@ -28,11 +28,7 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DEPLOYMENT_OPERATIONS: usize = 1_024;
 
-pub(crate) struct Source {
-    pub fingerprint: String,
-    pub operations: Vec<Operation>,
-}
-
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Operation {
     pub slug: String,
     pub definition: ToolDefinition,
@@ -43,13 +39,29 @@ pub(crate) struct Operation {
     pub summary: SourceSummary,
 }
 
-pub(crate) fn load(path: &Path) -> Result<Source> {
+/// Compact serialized snapshot of one validated operation so `plan` and `stage`
+/// freeze the deployment on disk before any Hub request without retaining all
+/// operations' expanded `serde_json::Value` ASTs in memory simultaneously.
+pub(crate) struct FrozenOperation(Vec<u8>);
+
+impl FrozenOperation {
+    pub(crate) fn decode(self) -> Result<Operation> {
+        Ok(serde_json::from_slice(&self.0)?)
+    }
+}
+
+pub(crate) struct Snapshot {
+    pub fingerprint: String,
+    pub operations: Vec<FrozenOperation>,
+}
+
+pub(crate) fn load_snapshot(path: &Path) -> Result<Snapshot> {
     let mut operations = Vec::new();
     let fingerprint = visit_operations(path, |operation| {
-        operations.push(operation);
+        operations.push(FrozenOperation(serde_json::to_vec(&operation)?));
         Ok(())
     })?;
-    Ok(Source {
+    Ok(Snapshot {
         fingerprint,
         operations,
     })

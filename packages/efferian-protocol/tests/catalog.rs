@@ -3934,5 +3934,43 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
         }
     });
     assert!(summarize_input_schema(&linear_both_root).is_ok());
+
+    // 14. Boolean subschema leaves (`true`/`false`) multiplied under split
+    //     `contains` count toward `recompiled_nodes` just like `{}` leaves.
+    let bool_leaf = json!({
+        "prefixItems": vec![Value::Bool(true); 18]
+    });
+    let bool_chain = build_contains_chain(5, "minContains", false, bool_leaf);
+    assert_eq!(
+        summarize_input_schema(&bool_chain).err().map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema complexity")),
+        "5-level split-location contains multiplying 18 boolean prefixItems must be rejected"
+    );
+
+    // 15. Split-location `contains` under `unevaluatedItems` is billed to the
+    //     256 KiB unevaluated compilation budget (not only the 1 MiB clone cap).
+    let desc_leaf = json!({"description": "a".repeat(40_960)});
+    let desc_chain = build_contains_chain(4, "minContains", false, desc_leaf);
+    assert_eq!(
+        summarize_input_schema(&desc_chain).err().map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema unevaluated complexity"
+        )),
+        "4-level split-location contains multiplying a 40 KiB leaf must trip unevaluated budget"
+    );
+
+    // 16. Inactive `unevaluatedItems` alongside `items` does not consume
+    //     costly element evaluation budget.
+    let inactive_uneval_items = json!({
+        "type": "object",
+        "properties": {
+            "arr": {
+                "items": true,
+                "contains": {"multipleOf": 0.1},
+                "unevaluatedItems": {"multipleOf": 0.25}
+            }
+        }
+    });
+    assert!(summarize_input_schema(&inactive_uneval_items).is_ok());
     Ok(())
 }

@@ -242,7 +242,16 @@ where
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
         decode_api_json(bytes)?
     } else {
-        state.run_cpu(move || decode_api_json(bytes)).await??
+        let decode_permit = std::sync::Arc::clone(&state.large_json_decodes)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        state
+            .run_cpu(move || {
+                let _decode_permit = decode_permit;
+                decode_api_json(bytes)
+            })
+            .await??
     };
     Ok((value, body_len))
 }
@@ -412,16 +421,107 @@ enum EnvelopePos {
     Body,
 }
 
-struct StrictValueSeed;
+const MAX_REFINEMENT_VALUES: usize = 2_048;
+const REFINEMENT_BUDGET_EXCEEDED: &str = "refinement value budget exceeded";
 
-impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+fn charge_refinement_value<E: serde::de::Error>(remaining: &mut usize) -> Result<(), E> {
+    let Some(next) = remaining.checked_sub(1) else {
+        return Err(E::custom(REFINEMENT_BUDGET_EXCEEDED));
+    };
+    *remaining = next;
+    Ok(())
+}
+
+struct BoundedStrictValueSeed<'a> {
+    depth: usize,
+    remaining: &'a mut usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedStrictValueSeed<'_> {
     type Value = serde_json::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        efferian_protocol::deserialize_strict_json_with_depth(
-            deserializer,
-            efferian_protocol::MAX_JSON_DEPTH,
-        )
+        charge_refinement_value(self.remaining)?;
+        deserializer.deserialize_any(BoundedStrictValueVisitor {
+            depth: self.depth,
+            remaining: self.remaining,
+        })
+    }
+}
+
+struct BoundedStrictValueVisitor<'a> {
+    depth: usize,
+    remaining: &'a mut usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for BoundedStrictValueVisitor<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(value))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(value.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        serde_json::Number::from_f64(normalized)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(value))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let Some(next_depth) = self.depth.checked_sub(1) else {
+            return Err(serde::de::Error::custom("JSON nesting depth exceeded"));
+        };
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(BoundedStrictValueSeed {
+            depth: next_depth,
+            remaining: self.remaining,
+        })? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(next_depth) = self.depth.checked_sub(1) else {
+            return Err(serde::de::Error::custom("JSON nesting depth exceeded"));
+        };
+        let mut entries = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if entries.contains_key(&key) {
+                return Err(serde::de::Error::custom("duplicate object key"));
+            }
+            let value = map.next_value_seed(BoundedStrictValueSeed {
+                depth: next_depth,
+                remaining: self.remaining,
+            })?;
+            entries.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(entries))
     }
 }
 
@@ -570,19 +670,20 @@ impl<'de> serde::de::DeserializeSeed<'de> for KindTagSeed {
     }
 }
 
-struct EnvelopeSeed(EnvelopePos);
+struct EnvelopeSeed<'a>(EnvelopePos, &'a mut usize);
 
-impl<'de> serde::de::DeserializeSeed<'de> for EnvelopeSeed {
+impl<'de> serde::de::DeserializeSeed<'de> for EnvelopeSeed<'_> {
     type Value = serde_json::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(EnvelopeVisitor(self.0))
+        charge_refinement_value(self.1)?;
+        deserializer.deserialize_map(EnvelopeVisitor(self.0, self.1))
     }
 }
 
-struct EnvelopeVisitor(EnvelopePos);
+struct EnvelopeVisitor<'a>(EnvelopePos, &'a mut usize);
 
-impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor<'_> {
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -597,9 +698,12 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
             }
             let value = match (self.0, key.as_str()) {
                 (EnvelopePos::Spec, "body") => {
-                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Body))?
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Body, self.1))?
                 }
-                _ => map.next_value_seed(StrictValueSeed)?,
+                _ => map.next_value_seed(BoundedStrictValueSeed {
+                    depth: efferian_protocol::MAX_JSON_DEPTH,
+                    remaining: self.1,
+                })?,
             };
             entries.insert(key, value);
         }
@@ -749,20 +853,25 @@ impl<'de> serde::de::Visitor<'de> for TargetProbeSeqVisitor<'_> {
 /// to the target field), skipping all unrelated sibling fields with
 /// `IgnoredAny` so rejection refinement never builds a 256 KiB `Value` AST for
 /// discarded siblings.
-struct TargetPathSeed<'a> {
+struct TargetPathSeed<'a, 'b> {
     segments: &'a [TargetSegment<'a>],
     depth: usize,
     target_envelope: Option<EnvelopePos>,
+    remaining: &'b mut usize,
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for TargetPathSeed<'_> {
+impl<'de> serde::de::DeserializeSeed<'de> for TargetPathSeed<'_, '_> {
     type Value = serde_json::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         let Some((&head, rest)) = self.segments.split_first() else {
             return match self.target_envelope {
-                Some(pos) => EnvelopeSeed(pos).deserialize(deserializer),
-                None => StrictValueSeed.deserialize(deserializer),
+                Some(pos) => EnvelopeSeed(pos, self.remaining).deserialize(deserializer),
+                None => BoundedStrictValueSeed {
+                    depth: efferian_protocol::MAX_JSON_DEPTH,
+                    remaining: self.remaining,
+                }
+                .deserialize(deserializer),
             };
         };
         match head {
@@ -771,25 +880,28 @@ impl<'de> serde::de::DeserializeSeed<'de> for TargetPathSeed<'_> {
                 rest,
                 depth: self.depth,
                 target_envelope: self.target_envelope,
+                remaining: self.remaining,
             }),
             TargetSegment::Index(want_idx) => deserializer.deserialize_seq(TargetSeqVisitor {
                 want_idx,
                 rest,
                 depth: self.depth,
                 target_envelope: self.target_envelope,
+                remaining: self.remaining,
             }),
         }
     }
 }
 
-struct TargetMapVisitor<'a> {
+struct TargetMapVisitor<'a, 'b> {
     want_key: &'a str,
     rest: &'a [TargetSegment<'a>],
     depth: usize,
     target_envelope: Option<EnvelopePos>,
+    remaining: &'b mut usize,
 }
 
-impl<'de> serde::de::Visitor<'de> for TargetMapVisitor<'_> {
+impl<'de> serde::de::Visitor<'de> for TargetMapVisitor<'_, '_> {
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -813,6 +925,7 @@ impl<'de> serde::de::Visitor<'de> for TargetMapVisitor<'_> {
                     segments: self.rest,
                     depth: self.depth + 1,
                     target_envelope: self.target_envelope,
+                    remaining: self.remaining,
                 })?;
                 entries.insert(key, value);
             } else if is_first && key == "kind" {
@@ -831,14 +944,15 @@ impl<'de> serde::de::Visitor<'de> for TargetMapVisitor<'_> {
     }
 }
 
-struct TargetSeqVisitor<'a> {
+struct TargetSeqVisitor<'a, 'b> {
     want_idx: usize,
     rest: &'a [TargetSegment<'a>],
     depth: usize,
     target_envelope: Option<EnvelopePos>,
+    remaining: &'b mut usize,
 }
 
-impl<'de> serde::de::Visitor<'de> for TargetSeqVisitor<'_> {
+impl<'de> serde::de::Visitor<'de> for TargetSeqVisitor<'_, '_> {
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -858,6 +972,7 @@ impl<'de> serde::de::Visitor<'de> for TargetSeqVisitor<'_> {
                     segments: self.rest,
                     depth: self.depth + 1,
                     target_envelope: self.target_envelope,
+                    remaining: self.remaining,
                 })?
                 else {
                     break;
@@ -990,10 +1105,12 @@ fn refine_json_rejection<T: DeserializeOwned>(
     };
     let mut target_decoder = serde_json::Deserializer::from_slice(bytes);
     let mut track = serde_path_to_error::Track::new();
+    let mut remaining = MAX_REFINEMENT_VALUES;
     let seed = TargetPathSeed {
         segments: &segments,
         depth: 0,
         target_envelope,
+        remaining: &mut remaining,
     };
     let path = match serde::de::DeserializeSeed::deserialize(
         seed,
@@ -1016,6 +1133,20 @@ fn refine_json_rejection<T: DeserializeOwned>(
                     }
                     Ok(_) => primary_path,
                 }
+            }
+        }
+        Err(err) if err.to_string().contains(REFINEMENT_BUDGET_EXCEEDED) => {
+            let mut strict_decoder = serde_json::Deserializer::from_slice(bytes);
+            match serde_path_to_error::deserialize::<_, StrictDiscard>(&mut strict_decoder) {
+                Err(strict_error) => {
+                    let (strict_path, _) = extract_json_path(&strict_error);
+                    if is_descendant_path(&strict_path, &primary_path) {
+                        strict_path
+                    } else {
+                        primary_path
+                    }
+                }
+                Ok(StrictDiscard) => primary_path,
             }
         }
         Err(err) => {

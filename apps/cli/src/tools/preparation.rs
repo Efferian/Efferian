@@ -36,13 +36,14 @@ pub(crate) struct StageArgs {
 
 impl PlanArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let source = source::load(&self.file)?;
+        let snapshot = source::load_snapshot(&self.file)?;
         let out = Destination::reserve(&self.out)?;
         runtime.client.verify_identity().await?;
-        let mut entries = Vec::with_capacity(source.operations.len());
+        let mut entries = Vec::with_capacity(snapshot.operations.len());
         let mut accounts = SharedAccounts::default();
         let mut seen_existing_ids = std::collections::BTreeSet::new();
-        for operation in source.operations {
+        for frozen in snapshot.operations {
+            let operation = frozen.decode()?;
             let slug = operation.slug.clone();
             let (entry, _) = inspect(runtime, &mut accounts, operation)
                 .await
@@ -59,7 +60,7 @@ impl PlanArgs {
         let plan = Document::new(
             &runtime.context,
             &self.file,
-            source.fingerprint,
+            snapshot.fingerprint,
             entries,
             &out,
         )?;
@@ -219,27 +220,30 @@ impl Planned {
 
 struct Write {
     observed: Planned,
-    request: ToolPutRequest,
+    // Compact validated JSON bytes (<= 256 KiB per op) instead of retaining
+    // expanded `ToolCandidate` ASTs across all operations in a deployment.
+    request_json: Vec<u8>,
 }
 
 impl Write {
-    fn reference(&self, tool_id: ToolId, tool_version: NonZeroU64) -> Prepared {
-        let p = &self.observed;
+    fn reference(observed: &Planned, tool_id: ToolId, tool_version: NonZeroU64) -> Prepared {
         Prepared {
-            slug: p.slug.clone(),
-            account: p.account.clone(),
-            example_digest: p.example_digest.clone(),
-            summary: p.summary.clone(),
-            definition_digest: p.definition_digest.clone(),
-            pins: p.pins.clone(),
+            slug: observed.slug.clone(),
+            account: observed.account.clone(),
+            example_digest: observed.example_digest.clone(),
+            summary: observed.summary.clone(),
+            definition_digest: observed.definition_digest.clone(),
+            pins: observed.pins.clone(),
             tool_id,
             tool_version,
         }
     }
 
-    async fn submit(&self, runtime: &Runtime) -> Result<Prepared> {
+    async fn submit(self, runtime: &Runtime) -> Result<Prepared> {
         let p = &self.observed;
-        let answer = runtime.client.put_tool(&p.slug, &self.request).await?;
+        let request: ToolPutRequest = serde_json::from_slice(&self.request_json)?;
+        let answer = runtime.client.put_tool(&p.slug, &request).await?;
+        drop(request);
         if answer.tool_version != p.proposed_version
             || answer.definition_digest != p.definition_digest
             || (answer.outcome != p.change && answer.outcome != Outcome::Unchanged)
@@ -247,20 +251,34 @@ impl Write {
         {
             return Err(CliError::message("inconsistent stage response"));
         }
-        Ok(self.reference(answer.tool_id, answer.tool_version))
+        Ok(Self::reference(p, answer.tool_id, answer.tool_version))
     }
 }
 
 impl StageArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (plan, source) =
-            Document::<Planned>::load(&self.plan, &runtime.context, Some(&self.input.file))?;
+        let (plan, deployment) =
+            Document::<Planned>::load_header(&self.plan, &runtime.context, Some(&self.input.file))?;
+        let snapshot = source::load_snapshot(&deployment)?;
+        if plan.fingerprint != snapshot.fingerprint
+            || plan.entries.len() != snapshot.operations.len()
+        {
+            return Err(CliError::message(
+                "deployment changed. Run plan and stage again",
+            ));
+        }
         let out = Destination::reserve(&self.input.out)?;
         runtime.client.verify_identity().await?;
-        let mut writes = Vec::with_capacity(source.operations.len());
+        let mut writes = Vec::with_capacity(plan.entries.len());
+        let mut preview_entries = Vec::with_capacity(plan.entries.len());
         let mut accounts = SharedAccounts::default();
         let mut known_existing_ids = std::collections::BTreeMap::new();
-        for (reviewed, operation) in plan.entries.into_iter().zip(source.operations) {
+        // IDs have fixed widths. Use the longest principal prefix and the
+        // planned version to verify wire sizes before any write.
+        let caller_principal_id = PrincipalId::new_user();
+        let request_id = RequestId::new();
+        for (reviewed, frozen) in plan.entries.into_iter().zip(snapshot.operations) {
+            let operation = frozen.decode()?;
             let slug = operation.slug.clone();
             let (observed, candidate) = inspect(runtime, &mut accounts, operation)
                 .await
@@ -286,19 +304,46 @@ impl StageArgs {
                 expected: reviewed.expected,
                 pins: reviewed.pins,
             };
-            writes.push(Write { observed, request });
+            check_body(&observed.slug, "stage", &request)?;
+            let request_json = serde_json::to_vec(&request)?;
+            let preview = Write::reference(&observed, ToolId::new(), observed.proposed_version);
+            let test = ToolTestRequest {
+                hub_id: runtime.context.hub_id,
+                history_id: runtime.context.history_id,
+                caller_principal_id,
+                request_id,
+                tool_id: preview.tool_id,
+                tool_version: preview.tool_version,
+                definition_digest: preview.definition_digest.clone(),
+                node_id: *observed
+                    .pins
+                    .node_ids
+                    .first()
+                    .ok_or_else(|| CliError::message("missing node"))?,
+                account: observed.pins.account,
+                arguments: request.candidate.example,
+                wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
+            };
+            check_body(&observed.slug, "test", &test)?;
+            preview_entries.push(preview);
+            writes.push(Write {
+                observed,
+                request_json,
+            });
         }
 
         let mut prepared = Document::new(
             &runtime.context,
             &self.input.file,
-            source.fingerprint,
-            Vec::with_capacity(writes.len()),
+            snapshot.fingerprint,
+            preview_entries,
             &out,
         )?;
-        check_sizes(runtime, &writes, &mut prepared)?;
+        prepared.check_size()?;
+        prepared.entries.clear();
         let mut seen_tool_ids = std::collections::BTreeSet::new();
         for (index, write) in writes.into_iter().enumerate() {
+            let slug = write.observed.slug.clone();
             match write.submit(runtime).await {
                 Ok(entry) => {
                     let collides_other = known_existing_ids
@@ -326,9 +371,8 @@ impl StageArgs {
                         ""
                     };
                     return Err(CliError::message(format!(
-                        "stage failed at position {} ({}).{guidance} {detail}",
+                        "stage failed at position {} ({slug}).{guidance} {detail}",
                         index + 1,
-                        write.observed.slug
                     )));
                 }
             }
@@ -355,43 +399,4 @@ fn report_saved(entries: &[Prepared]) {
         );
     }
     efferian_platform::stderr::write_stderr_bounded(&notice, std::time::Duration::from_millis(100));
-}
-
-fn check_sizes(
-    runtime: &Runtime,
-    writes: &[Write],
-    prepared: &mut Document<Prepared>,
-) -> Result<()> {
-    // IDs have fixed widths. Use the longest principal prefix and the planned
-    // version to measure the exact wire shapes. These size probes are
-    // discarded before any write, never sent or persisted.
-    let caller_principal_id = PrincipalId::new_user();
-    let request_id = RequestId::new();
-    for write in writes {
-        let p = &write.observed;
-        check_body(&p.slug, "stage", &write.request)?;
-        let preview = write.reference(ToolId::new(), p.proposed_version);
-        let test = ToolTestRequest {
-            hub_id: runtime.context.hub_id,
-            history_id: runtime.context.history_id,
-            caller_principal_id,
-            request_id,
-            tool_id: preview.tool_id,
-            tool_version: preview.tool_version,
-            definition_digest: preview.definition_digest.clone(),
-            node_id: *p
-                .pins
-                .node_ids
-                .first()
-                .ok_or_else(|| CliError::message("missing node"))?,
-            account: p.pins.account,
-            arguments: write.request.candidate.example.clone(),
-            wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
-        };
-        check_body(&p.slug, "test", &test)?;
-        prepared.entries.push(preview);
-    }
-    prepared.check_size()?;
-    prepared.entries.clear();
-    Ok(())
 }

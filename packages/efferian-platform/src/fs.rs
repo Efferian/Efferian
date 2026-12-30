@@ -410,10 +410,11 @@ fn open_linked_file(
 ) -> Result<(File, Metadata), PlatformError> {
     let mut opened = open()?;
     // Atomic publication may unlink the previous file between open and fstat.
-    for _ in 0..3 {
+    for _ in 0..16 {
         if opened.1.nlink() != 0 {
             break;
         }
+        std::thread::yield_now();
         opened = open()?;
     }
     check_single_link(path, &opened.1)?;

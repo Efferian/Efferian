@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     CliError, Context, Result,
-    source::{MAX_DEPLOYMENT_BYTES, MAX_DEPLOYMENT_OPERATIONS, Source, SourceSummary},
+    source::{MAX_DEPLOYMENT_BYTES, MAX_DEPLOYMENT_OPERATIONS, SourceSummary},
     support::{present, read_regular_file},
 };
 
@@ -31,7 +31,7 @@ pub(super) struct Document<T> {
     hub_id: HubId,
     history_id: HistoryId,
     deployment: PathBuf,
-    fingerprint: String,
+    pub fingerprint: String,
     #[serde(deserialize_with = "read_entries")]
     pub entries: Vec<T>,
 }
@@ -130,7 +130,11 @@ impl<T: Entry> Document<T> {
         })
     }
 
-    pub fn load(path: &Path, context: &Context, requested: Option<&Path>) -> Result<(Self, Source)>
+    pub fn load_header(
+        path: &Path,
+        context: &Context,
+        requested: Option<&Path>,
+    ) -> Result<(Self, PathBuf)>
     where
         T: DeserializeOwned,
     {
@@ -158,15 +162,7 @@ impl<T: Entry> Document<T> {
                 "the plan points to a different deployment",
             ));
         }
-        let source = crate::source::load(&deployment)?;
-        if document.fingerprint != source.fingerprint
-            || document.entries.len() != source.operations.len()
-        {
-            return Err(CliError::message(
-                "deployment changed. Run plan and stage again",
-            ));
-        }
-        Ok((document, source))
+        Ok((document, deployment))
     }
 
     pub fn check_size(&self) -> Result<()>

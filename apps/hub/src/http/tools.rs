@@ -416,10 +416,9 @@ async fn test_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    SizedApiJson(request, body_bytes): SizedApiJson<ToolTestRequest>,
+    raw: RawApiJson,
 ) -> ApiResult<Response> {
-    let wait_ms = request.wait_ms.unwrap_or_default();
-    let outcome = admission::admit(&state, &credential, slug, request, body_bytes).await?;
+    let (outcome, wait_ms) = admission::admit(&state, &credential, slug, raw).await?;
     let result = detail::after_admission(&state, &credential, outcome, wait_ms).await?;
     let status = if result.state().is_terminal() {
         StatusCode::OK

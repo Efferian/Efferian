@@ -889,3 +889,96 @@ async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestRe
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn decodes_strict_json_on_info_openapi_and_depth_64_execution_payload() -> TestResult {
+    let pins = Pins::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let dup_info = format!(
+        r#"{{"hub_id":"{}","history_id":"{}","contract_version":2,"version":"0.1.0","extra":1,"extra":2}}"#,
+        pins.hub, pins.history
+    );
+    let deep_info = format!(
+        r#"{{"hub_id":"{}","history_id":"{}","contract_version":2,"version":"0.1.0","deep":{}{}}}"#,
+        pins.hub,
+        pins.history,
+        "[".repeat(67),
+        "]".repeat(67)
+    );
+    let dup_openapi = r#"{"openapi":"3.1.0","info":{"title":"a","title":"b"}}"#.to_owned();
+    let deep_openapi = format!(
+        r#"{{"openapi":"3.1.0","deep":{}{}}}"#,
+        "[".repeat(65),
+        "]".repeat(65)
+    );
+    let exec_id = ExecutionId::new();
+    let depth_64_value = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+    let exec_body = format!(
+        r#"{{"hub_id":"{}","history_id":"{}","origin_history_id":"{}","execution_id":"{exec_id}","request_id":"{}","caller_principal_id":"{}","invoke_kind":"tool_test","public_name":"ok","tool_id":"{}","tool_version":1,"definition_digest":"{}","node_id":"{}","runtime_ms":1000,"max_output_bytes":4096,"output_budget":{{"stdout_bytes":3072,"stderr_bytes":1024}},"revision":3,"state":"succeeded","effect_may_have_occurred":true,"summary":{{"exit_code":0,"effect_may_have_occurred":true,"duration_ms":5,"truncated":false,"stdout_truncated":false,"stderr_truncated":false}},"access":"available","preview_truncated":false,"payload":{{"kind":"json_value_and_stderr","value":{depth_64_value},"stderr":""}}}}"#,
+        pins.hub,
+        pins.history,
+        pins.history,
+        efferian_client::protocol::RequestId::new(),
+        PrincipalId::new_user(),
+        ToolId::new(),
+        "a".repeat(64),
+        NodeId::new(),
+    );
+
+    let server = tokio::spawn(async move {
+        for body in [
+            dup_info.as_bytes().to_vec(),
+            deep_info.as_bytes().to_vec(),
+            dup_openapi.as_bytes().to_vec(),
+            deep_openapi.as_bytes().to_vec(),
+            pins.info().to_string().into_bytes(),
+            exec_body.as_bytes().to_vec(),
+        ] {
+            let (mut stream, _) = listener.accept().await?;
+            let _ = read_request(&mut stream).await?;
+            reply(
+                &mut stream,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                &body,
+            )
+            .await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+
+    let client = HubClient::builder(url)
+        .hub_id(pins.hub)
+        .history_id(pins.history)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    assert!(matches!(
+        client.info().await,
+        Err(ClientError::InvalidJson { .. })
+    ));
+    assert!(matches!(
+        client.info().await,
+        Err(ClientError::InvalidJson { .. })
+    ));
+    assert!(matches!(
+        client.openapi(None).await,
+        Err(ClientError::InvalidJson { .. })
+    ));
+    assert!(matches!(
+        client.openapi(None).await,
+        Err(ClientError::InvalidJson { .. })
+    ));
+    let detail = client
+        .get_execution(
+            exec_id,
+            &efferian_client::ExecutionQuery {
+                wait_ms: 0,
+                sensitive: true,
+            },
+        )
+        .await?;
+    assert_eq!(detail.execution_id, exec_id);
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}

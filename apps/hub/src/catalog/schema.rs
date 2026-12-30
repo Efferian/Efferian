@@ -30,6 +30,8 @@ const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 pub(crate) const SCHEMA_REGEX_VALIDATORS: usize = 4;
 const MAX_CANDIDATE_COMPILES: usize = SCHEMA_REGEX_VALIDATORS;
+const MAX_PENDING_TEST_PREPARES: usize = 64;
+const MAX_TEST_PREPARES: usize = SCHEMA_REGEX_VALIDATORS;
 /// Distinct threads that can retain per-thread `regex-automata` `Pool<Cache>`
 /// slots on a cached `Validator`: the dedicated compiler thread (which can
 /// claim the owner slot via `precompute_property_pattern_indices`) plus the
@@ -183,6 +185,8 @@ pub(crate) struct SchemaCache {
     validators: Mutex<Option<ValidatorPoolHandle>>,
     candidate_pending: Arc<tokio::sync::Semaphore>,
     candidate_compiles: Arc<tokio::sync::Semaphore>,
+    test_prepare_pending: Arc<tokio::sync::Semaphore>,
+    test_prepares: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     compiles: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -194,6 +198,11 @@ pub(crate) struct SchemaCache {
 pub(super) struct CandidateCompilePermit {
     _pending: tokio::sync::OwnedSemaphorePermit,
     _compile: tokio::sync::OwnedSemaphorePermit,
+}
+
+pub(crate) struct TestPreparePermit {
+    _pending: tokio::sync::OwnedSemaphorePermit,
+    _active: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Default for SchemaCache {
@@ -242,6 +251,8 @@ impl SchemaCache {
             validators: Mutex::new(None),
             candidate_pending: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COMPILES)),
             candidate_compiles: Arc::new(tokio::sync::Semaphore::new(MAX_CANDIDATE_COMPILES)),
+            test_prepare_pending: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_TEST_PREPARES)),
+            test_prepares: Arc::new(tokio::sync::Semaphore::new(MAX_TEST_PREPARES)),
             #[cfg(test)]
             compiles: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -427,6 +438,25 @@ impl SchemaCache {
         Ok(CandidateCompilePermit {
             _pending: pending,
             _compile: compile,
+        })
+    }
+
+    /// Acquire a bounded concurrency permit for `/test` JSON decoding, argument
+    /// digesting, and schema validation. Kept strictly separate from
+    /// `candidate_compiles` so `/plan`/`PUT` bursts never head-of-line block
+    /// `/test`, while holding queued callers to compact `RawApiJson` bytes
+    /// (`<= 256 KiB`) until a decode slot is available.
+    pub(crate) async fn acquire_test_prepare(&self) -> ApiResult<TestPreparePermit> {
+        let pending = Arc::clone(&self.test_prepare_pending)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())?;
+        let active = Arc::clone(&self.test_prepares)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Ok(TestPreparePermit {
+            _pending: pending,
+            _active: active,
         })
     }
 
@@ -1088,7 +1118,9 @@ mod tests {
             let (validator, _) = first_cache.compile_revision(first_req).await?;
             SchemaCache::validate_with(&validator, &first_args)
         });
-        first_started.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started.notified())
+            .await
+            .map_err(|_| "timed out waiting for first_started")?;
         assert!(
             cache
                 .get(id, NonZeroU64::MIN, &def_digest, &schema_digest)
@@ -1107,7 +1139,9 @@ mod tests {
             }));
         }
         if enqueued.load(Ordering::Acquire) < 8 {
-            all_enqueued.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), all_enqueued.notified())
+                .await
+                .map_err(|_| "timed out waiting for all_enqueued")?;
         }
         assert_eq!(enqueued.load(Ordering::Acquire), 8);
         release_guard.release();
@@ -1168,7 +1202,9 @@ mod tests {
             make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let first_cache = Arc::clone(&cache);
         let first_task = tokio::spawn(async move { first_cache.compile_revision(first_req).await });
-        first_started.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started.notified())
+            .await
+            .map_err(|_| "timed out waiting for oversized first_started")?;
 
         let mut ok_tasks = vec![first_task];
         for _ in 0..3 {
@@ -1186,7 +1222,9 @@ mod tests {
         let bad_task = tokio::spawn(async move { bad_cache.compile_revision(bad_req).await });
 
         if enqueued.load(Ordering::Acquire) < 5 {
-            all_enqueued.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), all_enqueued.notified())
+                .await
+                .map_err(|_| "timed out waiting for oversized all_enqueued")?;
         }
         release_first_guard.release();
         for task in ok_tasks {
@@ -1255,16 +1293,22 @@ mod tests {
 
         let c1 = Arc::clone(&lru1);
         let t_a1 = tokio::spawn(async move { c1.compile_revision(req_a1).await });
-        a_started.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), a_started.notified())
+            .await
+            .map_err(|_| "timed out waiting for a_started")?;
         let c2 = Arc::clone(&lru1);
         let t_b = tokio::spawn(async move { c2.compile_revision(req_b).await });
         if queued.load(Ordering::Acquire) < 2 {
-            b_enqueued.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), b_enqueued.notified())
+                .await
+                .map_err(|_| "timed out waiting for b_enqueued")?;
         }
         let c3 = Arc::clone(&lru1);
         let t_a2 = tokio::spawn(async move { c3.compile_revision(req_a2).await });
         if queued.load(Ordering::Acquire) < 3 {
-            all_three.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), all_three.notified())
+                .await
+                .map_err(|_| "timed out waiting for all_three")?;
         }
         release_a_guard.release();
         t_a1.await.map_err(|_| "worker panicked")??;
@@ -1318,11 +1362,18 @@ mod tests {
             make_compile_request(id, NonZeroU64::MIN, &def_digest, node, schema.clone())?;
         let c1 = Arc::clone(&cache);
         let leader = tokio::spawn(async move { c1.compile_revision(req1).await });
-        started.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .map_err(|_| "timed out waiting for panic leader started")?;
         let c2 = Arc::clone(&cache);
         let follower = tokio::spawn(async move { c2.compile_revision(req_follower).await });
         if queued.load(Ordering::Acquire) < 2 {
-            follower_joined.notified().await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                follower_joined.notified(),
+            )
+            .await
+            .map_err(|_| "timed out waiting for panic follower_joined")?;
         }
         {
             let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1412,11 +1463,15 @@ mod tests {
             make_compile_request(bad_id, NonZeroU64::MIN, &def_digest, node, bad_schema)?;
         let ec1 = Arc::clone(&err_cache);
         let bad_leader = tokio::spawn(async move { ec1.compile_revision(bad_req1).await });
-        err_started.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), err_started.notified())
+            .await
+            .map_err(|_| "timed out waiting for err_started")?;
         let ec2 = Arc::clone(&err_cache);
         let bad_follower = tokio::spawn(async move { ec2.compile_revision(bad_req2).await });
         if err_queued.load(Ordering::Acquire) < 2 {
-            err_joined.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), err_joined.notified())
+                .await
+                .map_err(|_| "timed out waiting for err_joined")?;
         }
         err_guard.release();
         for res in [

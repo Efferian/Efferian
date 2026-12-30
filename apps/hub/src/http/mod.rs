@@ -49,6 +49,12 @@ pub(crate) use pagination::{
 /// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
 pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
 
+/// Maximum concurrent large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
+/// decodes on `cpu_offload`. Bounds transient memory from buffered
+/// non-kind-first tagged enums or large account payloads without affecting
+/// small (`< 4 KiB`) requests.
+pub(crate) const MAX_LARGE_JSON_DECODES: usize = 4;
+
 /// Offload JSON parsing, sensitive detail serialization, and large JSON AST
 /// drops to `cpu_offload` once a payload reaches 4 KiB so dense sub-16 KiB
 /// bursts never stall Tokio workers on 2-vCPU hosts.
@@ -64,6 +70,7 @@ pub(crate) struct AppState {
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
+    pub large_json_decodes: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -79,6 +86,7 @@ impl AppState {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
+            large_json_decodes: Arc::new(Semaphore::new(MAX_LARGE_JSON_DECODES)),
             storage,
             vault,
             clock,

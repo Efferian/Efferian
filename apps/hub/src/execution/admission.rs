@@ -17,8 +17,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::{
-    catalog::{self, SchemaCache},
-    http::{ApiError, ApiResult, AppState, refresh_admin},
+    catalog::{self, SchemaCache, TestPreparePermit},
+    http::{ApiError, ApiResult, AppState, RawApiJson, refresh_admin},
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
         Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
@@ -75,72 +75,68 @@ pub(crate) async fn admit(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    request: ToolTestRequest,
-    body_bytes: usize,
-) -> ApiResult<InvokeOutcome> {
-    let early_error = if !state.is_accepting() {
-        Some(ApiError::admission_closed())
-    } else if request.hub_id != *state.storage.hub_id() {
-        Some(ApiError::conflict(code::HUB_IDENTITY_MISMATCH))
-    } else if request.history_id != *state.storage.history_id() {
-        Some(ApiError::conflict(code::HISTORY_CHANGED))
-    } else if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
-        Some(
-            ApiError::bad_input()
-                .with_extension("path", "/wait_ms".into())
-                .with_validation_error(ValidationError::InvalidField("wait_ms")),
-        )
-    } else if !is_sha256_hex(&request.definition_digest) {
-        Some(
-            ApiError::bad_input()
-                .with_extension("path", "/definition_digest".into())
-                .with_validation_error(ValidationError::InvalidField("definition_digest")),
-        )
-    } else {
-        None
-    };
-    if let Some(error) = early_error {
-        state.drop_cpu(request, body_bytes).await;
-        return Err(error);
+    raw: RawApiJson,
+) -> ApiResult<(InvokeOutcome, u32)> {
+    if !state.is_accepting() {
+        return Err(ApiError::admission_closed());
     }
-
-    let key = request.request_key();
-    let binding_ref = match request
-        .account
-        .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
-        .transpose()
-    {
-        Ok(binding_ref) => binding_ref,
-        Err(_) => {
-            state.drop_cpu(request, body_bytes).await;
-            return Err(ApiError::internal());
+    // Acquire the `/test` preparation slot BEFORE decoding the JSON payload so
+    // queued requests retain only compact raw bytes (<= 256 KiB each) instead
+    // of piling up expanded `serde_json::Value` trees across admission queues.
+    let prep_permit = state.schemas.acquire_test_prepare().await?;
+    let body_bytes = raw.len();
+    let expected_hub_id = *state.storage.hub_id();
+    let expected_history_id = *state.storage.history_id();
+    let decode_and_prepare = move || {
+        let request: ToolTestRequest = raw.decode()?;
+        if request.hub_id != expected_hub_id {
+            return Err(ApiError::conflict(code::HUB_IDENTITY_MISMATCH));
         }
+        if request.history_id != expected_history_id {
+            return Err(ApiError::conflict(code::HISTORY_CHANGED));
+        }
+        if request.wait_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
+            return Err(ApiError::bad_input()
+                .with_extension("path", "/wait_ms".into())
+                .with_validation_error(ValidationError::InvalidField("wait_ms")));
+        }
+        if !is_sha256_hex(&request.definition_digest) {
+            return Err(ApiError::bad_input()
+                .with_extension("path", "/definition_digest".into())
+                .with_validation_error(ValidationError::InvalidField("definition_digest")));
+        }
+        let wait_ms = request.wait_ms.unwrap_or_default();
+        let key = request.request_key();
+        let binding_ref = request
+            .account
+            .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
+            .transpose()
+            .map_err(|_| ApiError::internal())?;
+        let arguments = Value::Object(request.arguments);
+        let prepared_arguments = arguments
+            .as_object()
+            .ok_or_else(ApiError::internal)
+            .and_then(|map| PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments()))?;
+        let test = Test {
+            key,
+            slug,
+            tool_id: request.tool_id,
+            version: request.tool_version,
+            definition_digest: request.definition_digest,
+            node: request.node_id,
+            account: request.account,
+            binding_ref,
+            arguments: prepared_arguments,
+        };
+        Ok::<_, ApiError>((prep_permit, test, arguments, wait_ms))
     };
-    let arguments = Value::Object(request.arguments);
-    let (prepared_arguments, arguments) = state
-        .run_cpu(move || {
-            let prepared = arguments
-                .as_object()
-                .ok_or_else(ApiError::internal)
-                .and_then(|map| {
-                    PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments())
-                })?;
-            Ok::<_, ApiError>((prepared, arguments))
-        })
-        .await??;
+    let (prep_permit, test, arguments, wait_ms) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
+        decode_and_prepare()?
+    } else {
+        state.run_cpu(decode_and_prepare).await??
+    };
 
-    let arg_bytes = prepared_arguments.canonical_bytes();
-    let test = Test {
-        key,
-        slug,
-        tool_id: request.tool_id,
-        version: request.tool_version,
-        definition_digest: request.definition_digest,
-        node: request.node_id,
-        account: request.account,
-        binding_ref,
-        arguments: prepared_arguments,
-    };
+    let arg_bytes = test.arguments.canonical_bytes();
 
     let clock = Arc::clone(&state.clock);
     let proof = credential.clone();
@@ -162,27 +158,27 @@ pub(crate) async fn admit(
     {
         Ok(pair) => pair,
         Err(error) => {
-            state.drop_cpu(arguments, arg_bytes).await;
+            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
             return Err(error);
         }
     };
 
     let preflight = match snapshot {
         Snapshot::Replay(original) => {
-            state.drop_cpu(arguments, arg_bytes).await;
-            return Ok(original);
+            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            return Ok((original, wait_ms));
         }
         Snapshot::Prepare(result) => result,
     };
     let (test, decision) = match preflight {
         Ok(preflight) => {
             let result = test
-                .prepare_async(state, preflight, arguments, arg_bytes)
+                .prepare_async(state, preflight, arguments, arg_bytes, prep_permit)
                 .await;
             (test, result)
         }
         Err(error) => {
-            state.drop_cpu(arguments, arg_bytes).await;
+            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
             (test, Err(error))
         }
     };
@@ -200,7 +196,8 @@ pub(crate) async fn admit(
                     test.authorize(conn, &proof, clock.wall_now_ms())?;
                     test.replay(conn)?.ok_or(error)
                 })
-                .await;
+                .await
+                .map(|outcome| (outcome, wait_ms));
         }
     };
     let bytes = prepared.frame.len()
@@ -218,10 +215,11 @@ pub(crate) async fn admit(
     };
     let proof = credential.clone();
     let commit = move |tx: &mut WriteTx<'_>| test.commit(tx, &ctx, proof, prepared);
-    Ok(state
+    let outcome = state
         .storage
         .execute_work(size_of_val(&commit) + bytes, commit)
-        .await?)
+        .await?;
+    Ok((outcome, wait_ms))
 }
 
 impl Test {
@@ -340,6 +338,7 @@ impl Test {
         preflight: Preflight,
         arguments: Value,
         arg_bytes: usize,
+        prep_permit: TestPreparePermit,
     ) -> ApiResult<Prepared> {
         let Preflight {
             revision,
@@ -347,11 +346,11 @@ impl Test {
             node_epoch,
         } = preflight;
         let Some(raw) = revision.body else {
-            state.drop_cpu(arguments, arg_bytes).await;
+            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
             return Err(ApiError::internal());
         };
         if raw.len() > MAX_TOOL_DEFINITION_BYTES {
-            state.drop_cpu(arguments, arg_bytes).await;
+            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
             return Err(revision_conflict());
         }
         let policy = state.config.egress_policy();
@@ -371,7 +370,7 @@ impl Test {
             None => {
                 let raw = if raw.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
                     if sha256_hex(raw.as_bytes()) != self.definition_digest {
-                        state.drop_cpu(arguments, arg_bytes).await;
+                        state.drop_cpu((arguments, prep_permit), arg_bytes).await;
                         return Err(revision_conflict());
                     }
                     raw
@@ -388,7 +387,7 @@ impl Test {
                     {
                         Ok(Ok(raw)) => raw,
                         Ok(Err(error)) | Err(error) => {
-                            state.drop_cpu(arguments, arg_bytes).await;
+                            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
                             return Err(error);
                         }
                     }
@@ -411,7 +410,7 @@ impl Test {
                 {
                     Ok((validator, raw)) => (validator, raw, true),
                     Err(error) => {
-                        state.drop_cpu(arguments, arg_bytes).await;
+                        state.drop_cpu((arguments, prep_permit), arg_bytes).await;
                         return Err(error);
                     }
                 }
@@ -421,6 +420,8 @@ impl Test {
         // Capture only the narrow handles needed inside the worker closure so
         // `SchemaCache`'s validator threads never retain an `Arc<SchemaCache>`
         // (which could otherwise self-join on shutdown if dropped last there).
+        // Move `prep_permit` into `work` so `arguments` is completely dropped
+        // off Tokio workers before the slot is released, even on disconnect.
         let vault = std::sync::Arc::clone(&state.vault);
         let bridge = std::sync::Arc::clone(&state.bridge);
         let shutdown = state.shutdown_receiver();
@@ -432,6 +433,7 @@ impl Test {
         let expected_digest = (!digest_verified).then(|| self.definition_digest.clone());
         let use_regex_pool = validator.has_patterns();
         let work = move || {
+            let _prep_permit = prep_permit;
             #[derive(Deserialize)]
             struct SpecOnly {
                 spec: ToolSpec,

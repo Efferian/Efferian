@@ -280,17 +280,39 @@ pub(crate) struct TaggedMap<'a, A> {
     first: Option<Cow<'a, str>>,
     map: A,
     tag: &'static str,
+    known_fields: &'static [&'static str],
     reading_tag: bool,
+    unknown_field: Option<Cow<'a, str>>,
 }
 
 impl<'a, A> TaggedMap<'a, A> {
-    pub(crate) fn with_first(first: Cow<'a, str>, map: A, tag: &'static str) -> Self {
+    pub(crate) fn with_first(
+        first: Cow<'a, str>,
+        map: A,
+        tag: &'static str,
+        known_fields: &'static [&'static str],
+    ) -> Self {
         Self {
             first: Some(first),
             map,
             tag,
+            known_fields,
             reading_tag: false,
+            unknown_field: None,
         }
+    }
+}
+
+struct RejectUnknownField<'a> {
+    field: &'a str,
+    expected: &'static [&'static str],
+}
+
+impl<'de> DeserializeSeed<'de> for RejectUnknownField<'_> {
+    type Value = serde::de::IgnoredAny;
+
+    fn deserialize<D: Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::unknown_field(self.field, self.expected))
     }
 }
 
@@ -309,7 +331,16 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<'de, A> {
             };
             key
         };
-        self.reading_tag = key == self.tag;
+        if key == self.tag {
+            self.reading_tag = true;
+            self.unknown_field = None;
+        } else if !self.known_fields.contains(&key.as_ref()) {
+            self.reading_tag = false;
+            self.unknown_field = Some(key.clone());
+        } else {
+            self.reading_tag = false;
+            self.unknown_field = None;
+        }
         seed.deserialize(key.into_deserializer()).map(Some)
     }
 
@@ -317,6 +348,20 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<'de, A> {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
+        if let Some(field) = self.unknown_field.take() {
+            // Pass a zero-allocation rejecting seed into `self.map` so
+            // `serde_path_to_error` still records this member's exact path
+            // without reading or buffering the unknown field's value into
+            // Serde's `Content` buffer.
+            let _ = self.map.next_value_seed(RejectUnknownField {
+                field: field.as_ref(),
+                expected: self.known_fields,
+            })?;
+            return Err(serde::de::Error::unknown_field(
+                field.as_ref(),
+                self.known_fields,
+            ));
+        }
         if self.reading_tag {
             let WireString(tag) = self.map.next_value()?;
             seed.deserialize(tag.into_deserializer())
@@ -836,9 +881,15 @@ macro_rules! strict_enum {
                                 )+
                             };
                         }
+                        const KNOWN_FIELDS: &[&str] = &[$($(stringify!($field),)*)+];
                         let wire: Wire = serde::Deserialize::deserialize(
                             serde::de::value::MapAccessDeserializer::new(
-                                $crate::wire::TaggedMap::with_first(first_key, map, $tag),
+                                $crate::wire::TaggedMap::with_first(
+                                    first_key,
+                                    map,
+                                    $tag,
+                                    KNOWN_FIELDS,
+                                ),
                             ),
                         )?;
                         Ok(match wire {

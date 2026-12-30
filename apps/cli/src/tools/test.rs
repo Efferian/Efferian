@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     CliError, Result, Runtime,
-    source::{Operation, Source},
+    source::{self, Operation},
 };
 
 #[derive(Args)]
@@ -33,8 +33,9 @@ pub(crate) struct TestArgs {
 
 impl TestArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (prepared, source) = Document::<Prepared>::load(&self.file, &runtime.context, None)?;
-        let (entry, operation) = select(prepared, source, &self.tool)?;
+        let (prepared, deployment) =
+            Document::<Prepared>::load_header(&self.file, &runtime.context, None)?;
+        let (entry, operation) = select(prepared, &deployment, &self.tool)?;
         if !entry.pins.node_ids.contains(&self.node) {
             return Err(CliError::message(
                 "selected node is outside the prepared revision",
@@ -158,14 +159,22 @@ fn definitely_not_admitted(error: &efferian_client::ClientError) -> bool {
 
 fn select(
     prepared: Document<Prepared>,
-    source: Source,
+    deployment: &std::path::Path,
     slug: &str,
 ) -> Result<(Prepared, Operation)> {
     let mut ids = BTreeSet::new();
     let mut accounts_by_slug: BTreeMap<String, AccountPin> = BTreeMap::new();
     let mut slugs_by_account: BTreeMap<AccountId, String> = BTreeMap::new();
+    let mut entries = prepared.entries.into_iter();
     let mut selected = None;
-    for (entry, operation) in prepared.entries.into_iter().zip(source.operations) {
+    let mut count = 0usize;
+    let fingerprint = source::visit_operations(deployment, |operation| {
+        count += 1;
+        let Some(entry) = entries.next() else {
+            return Err(CliError::message(
+                "deployment changed. Run plan and stage again",
+            ));
+        };
         let account_consistent = match (&entry.account, entry.pins.account) {
             (Some(name), Some(pin)) => {
                 accounts_by_slug
@@ -204,6 +213,12 @@ fn select(
         if entry.slug == slug {
             selected = Some((entry, operation));
         }
+        Ok(())
+    })?;
+    if prepared.fingerprint != fingerprint || entries.next().is_some() || count == 0 {
+        return Err(CliError::message(
+            "deployment changed. Run plan and stage again",
+        ));
     }
     selected.ok_or_else(|| CliError::message("tool is absent from the prepared deployment"))
 }

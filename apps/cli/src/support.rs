@@ -171,9 +171,10 @@ pub(crate) fn read_bounded(
 pub(crate) fn open_private_following_replace(
     path: &Path,
 ) -> std::result::Result<std::fs::File, efferian_platform::PlatformError> {
-    for _ in 0..3 {
+    for _ in 0..16 {
         match PrivateFs::open_private_file(path) {
             Err(efferian_platform::PlatformError::InvalidHardLinkCount { nlink: 0, .. }) => {
+                std::thread::yield_now();
                 continue;
             }
             other => return other,

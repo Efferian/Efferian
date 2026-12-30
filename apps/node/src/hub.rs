@@ -344,6 +344,8 @@ async fn checked_request(
 }
 
 fn decode_object<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> serde_json::Result<T> {
+    efferian_protocol::validate_strict_json(bytes)
+        .map_err(|_| serde::de::Error::custom("invalid strict JSON"))?;
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let dto = deserialize_object(&mut json)?;
     json.end()?;
@@ -377,6 +379,7 @@ async fn rejection(response: reqwest::Response) -> Error {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROBLEM_JSON_MEDIA_TYPE));
     if problem_json
         && let Ok(body) = read_response(response).await
+        && efferian_protocol::validate_strict_json(&body).is_ok()
         && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
         && problem.status == status.as_u16()
         && problem.problem_type.strip_prefix("urn:efferian:problem:") == Some(problem.code.as_str())

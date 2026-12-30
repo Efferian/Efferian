@@ -2,12 +2,13 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::io::{self, Read as _};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use efferian_authz::{MAX_ORCHESTRATOR_AGENT_TOKEN_TTL_MS, MAX_ORCHESTRATOR_ENROLLMENT_TTL_MS};
+use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{EgressPolicy, MAX_RUNTIME_MS};
 use serde::{Deserialize, Deserializer};
 
@@ -200,6 +201,33 @@ pub enum ConfigError {
     MissingAllowedHosts,
 }
 
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn read_config_file(path: &Path) -> Result<String, ConfigError> {
+    let file = PrivateFs::open_regular_file_nonblocking(path).map_err(|error| match error {
+        PlatformError::Io { source, .. } => ConfigError::Read(source),
+        PlatformError::UnexpectedFileType { .. } => ConfigError::Read(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration path must be a regular file",
+        )),
+        other => ConfigError::Read(io::Error::other(other.to_string())),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Read(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration file exceeds the 1 MiB byte limit",
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        ConfigError::Read(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration file is not valid UTF-8",
+        ))
+    })
+}
+
 impl Config {
     pub fn load(path: Option<&Path>, overrides: Overrides) -> Result<Self, ConfigError> {
         Self::load_with(path, overrides, |key| env::var_os(key))
@@ -212,7 +240,7 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let mut config: Self = match path {
             Some(path) => {
-                toml::from_str(&fs::read_to_string(path)?).map_err(|_| ConfigError::InvalidToml)?
+                toml::from_str(&read_config_file(path)?).map_err(|_| ConfigError::InvalidToml)?
             }
             None => Self::default(),
         };
@@ -511,6 +539,8 @@ impl<T: FromStr> FromStr for CsvList<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::test_support::TestDir;
 

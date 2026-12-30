@@ -340,11 +340,17 @@ time.sleep(30)
     }
 
     // A valid prefix from the leader is insufficient without EOF on stdout.
+    // The orphaned helper exits promptly as soon as the Node closes the read
+    // end of stdout (`POLLERR`), with a 3s fallback timeout so no child lingers.
     let inherited = script(
         &peer,
         r#"import subprocess, sys
 sys.stdin.read()
-subprocess.Popen(["/bin/sleep", "3"], start_new_session=True, stderr=subprocess.DEVNULL)
+subprocess.Popen(
+    [sys.executable, "-c", "import select, sys; p = select.poll(); p.register(1, select.POLLERR); p.poll(3000)"],
+    start_new_session=True,
+    stderr=subprocess.DEVNULL,
+)
 print("null")
 "#,
         "{}",

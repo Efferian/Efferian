@@ -63,7 +63,10 @@ pub fn run_cli() -> ExitCode {
             };
         }
         Err(error) => {
-            diagnostics::emit_raw_flushed(&error.to_string(), Duration::from_millis(100));
+            efferian_platform::stderr::write_stderr_bounded(
+                &error.to_string(),
+                Duration::from_millis(100),
+            );
             return ExitCode::from(2);
         }
     };

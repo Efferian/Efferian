@@ -2396,7 +2396,12 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
         Body::empty(),
     );
     let holder = tokio::spawn(send(app.clone(), hold_req));
-    gate.entered.notified().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .is_ok(),
+        "timed out waiting for hold-slot gate"
+    );
 
     // Full Admin is legitimately shed with 503 overloaded while the slot is full.
     let admin_req = fixture.request(
@@ -2497,7 +2502,12 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
         Body::empty(),
     );
     let ctrl_holder = tokio::spawn(send(app.clone(), ctrl_hold_req));
-    control_gate.entered.notified().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), control_gate.entered.notified())
+            .await
+            .is_ok(),
+        "timed out waiting for hold-control gate"
+    );
     let member_revoke_node = fixture.request(
         Method::POST,
         &format!("/v1/nodes/{}/revoke", NodeId::new()),

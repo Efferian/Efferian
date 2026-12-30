@@ -128,8 +128,7 @@ impl Cli {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     efferian_platform::stderr::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -153,6 +152,18 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Command::Check { file } = cli.command {
+        return match source::check(&file, cli.output) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                efferian_platform::stderr::write_stderr_bounded(
+                    &format!("error: {error}\n"),
+                    Duration::from_millis(100),
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()
@@ -163,8 +174,29 @@ async fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let runtime = match std::panic::catch_unwind(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }) {
+        Ok(Ok(runtime)) => runtime,
+        Ok(Err(error)) => {
+            efferian_platform::stderr::write_stderr_bounded(
+                &format!("error: {error}\n"),
+                Duration::from_millis(100),
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            efferian_platform::stderr::write_stderr_bounded(
+                "error: failed to start CLI async runtime\n",
+                Duration::from_millis(100),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
-    match cli.run().await {
+    match runtime.block_on(cli.run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             efferian_platform::stderr::write_stderr_bounded(

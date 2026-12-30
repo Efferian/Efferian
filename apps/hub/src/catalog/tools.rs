@@ -21,14 +21,26 @@ use crate::{
 const STAGE_TTL_MS: i64 = 86_400_000;
 const MAX_TAG_RECHECKS: usize = 2;
 
-async fn decode_candidate_json<T>(state: &AppState, raw: RawApiJson) -> ApiResult<T>
+async fn decode_candidate_json<T>(
+    state: &AppState,
+    raw: RawApiJson,
+    compile_permit: CandidateCompilePermit,
+) -> ApiResult<(T, CandidateCompilePermit)>
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
     if raw.len() < crate::http::JSON_OFFLOAD_BYTES {
-        raw.decode()
+        Ok((raw.decode()?, compile_permit))
     } else {
-        state.run_cpu(move || raw.decode()).await?
+        // Move `compile_permit` into the blocking task so client disconnects
+        // cannot release the slot early while the detached decode is still
+        // allocating or dropping an expanded JSON AST.
+        state
+            .run_cpu(move || {
+                let value = raw.decode()?;
+                Ok((value, compile_permit))
+            })
+            .await?
     }
 }
 
@@ -43,7 +55,8 @@ pub(crate) async fn plan_tool(
     // instead of retaining expanded `serde_json::Value` trees across the queue.
     let compile_permit = state.schemas.acquire_candidate_compile().await?;
     let body_bytes = raw.len();
-    let request: ToolPlanRequest = decode_candidate_json(state, raw).await?;
+    let (request, compile_permit): (ToolPlanRequest, CandidateCompilePermit) =
+        decode_candidate_json(state, raw, compile_permit).await?;
     let (tool, _, current) = prepare_tool(
         state,
         credential,
@@ -77,13 +90,18 @@ pub(crate) async fn put_tool(
 ) -> ApiResult<ToolPutResponse> {
     let compile_permit = state.schemas.acquire_candidate_compile().await?;
     let body_bytes = raw.len();
-    let ToolPutRequest {
-        candidate,
-        expected,
-        pins,
-    } = decode_candidate_json(state, raw).await?;
+    let (
+        ToolPutRequest {
+            candidate,
+            expected,
+            pins,
+        },
+        compile_permit,
+    ) = decode_candidate_json(state, raw, compile_permit).await?;
     if let Err(error) = check_node_ids(&pins.node_ids, "/pins/node_ids") {
-        state.drop_cpu(candidate, body_bytes).await;
+        state
+            .drop_cpu((candidate, compile_permit), body_bytes)
+            .await;
         return Err(error);
     }
     let (tool, mut selection, _) = prepare_tool(
@@ -236,7 +254,9 @@ async fn prepare_tool(
     {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            state.drop_cpu(candidate, body_bytes).await;
+            state
+                .drop_cpu((candidate, compile_permit), body_bytes)
+                .await;
             return Err(error);
         }
     };

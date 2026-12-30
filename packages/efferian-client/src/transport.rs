@@ -718,9 +718,30 @@ pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Resu
     decode_object(&body)
 }
 
+pub(crate) async fn decode_strict_json_object(
+    response: Response,
+) -> Result<serde_json::Value, ClientError> {
+    let body = bounded_body(response, JSON_RESPONSE_LIMIT).await?;
+    decode_object_with_depth(&body, efferian_protocol::MAX_JSON_DEPTH)
+}
+
 // Serde's default struct decoder also accepts positional arrays. Every JSON
 // success response on the Hub API is a named object, including credentials.
 pub(crate) fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    // Allow `+2` wrapper levels around embedded `MAX_JSON_DEPTH` payloads
+    // (`ExecutionDetail.payload.value`), where `deserialize_optional_value`
+    // independently enforces `MAX_JSON_DEPTH` on `value`.
+    decode_object_with_depth(body, efferian_protocol::MAX_JSON_DEPTH + 2)
+}
+
+fn decode_object_with_depth<T: DeserializeOwned>(
+    body: &[u8],
+    max_depth: usize,
+) -> Result<T, ClientError> {
+    let mut strict = serde_json::Deserializer::from_slice(body);
+    efferian_protocol::validate_strict_json_with_depth(&mut strict, max_depth)
+        .map_err(ClientError::invalid_json)?;
+    strict.end().map_err(ClientError::invalid_json)?;
     let mut decoder = serde_json::Deserializer::from_slice(body);
     let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
     decoder.end().map_err(ClientError::invalid_json)?;

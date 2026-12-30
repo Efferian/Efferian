@@ -17,7 +17,7 @@ use crate::{
 pub(crate) use accounts::{
     check_account, decrypt_account, get_account, put_account, read_sealed_account,
 };
-pub(crate) use schema::{RevisionCompileRequest, SchemaCache};
+pub(crate) use schema::{RevisionCompileRequest, SchemaCache, TestPreparePermit};
 pub(crate) use tools::{plan_tool, put_tool};
 
 type Credential = VerifiedCredential<TokenId>;
