@@ -982,3 +982,42 @@ async fn decodes_strict_json_on_info_openapi_and_depth_64_execution_payload() ->
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let dup_frame = b"{\"type\":\"ping\",\"type\":\"ping\"}\n".to_vec();
+    let deep_frame = format!(
+        "{{\"type\":\"event\",\"next_cursor\":\"x\",\"event\":{{\"payload\":{}{}}}}}\n",
+        "[".repeat(80),
+        "]".repeat(80)
+    )
+    .into_bytes();
+    let lossy_frame = b"{\"type\":\"ping\",\"extra\":1e309}\n".to_vec();
+
+    let server = tokio::spawn(async move {
+        let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        for frame in [dup_frame, deep_frame, lossy_frame] {
+            let (mut stream, _) = listener.accept().await?;
+            let _ = read_request(&mut stream).await?;
+            stream.write_all(header).await?;
+            chunk(&mut stream, &frame).await?;
+            stream.write_all(b"0\r\n\r\n").await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+
+    let client = HubClient::builder(url)
+        .build()?
+        .with_api_token(ApiToken::new("api-credential")?);
+    for _ in 0..3 {
+        let mut stream = client.stream_events(None, &[]).await?;
+        assert!(matches!(
+            stream.next_frame().await,
+            Err(ClientError::InvalidJson { .. })
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}

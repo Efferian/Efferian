@@ -2082,7 +2082,7 @@ mod tests {
                     .map_err(|(err, _)| err)
             }
         });
-        entered_rx.await?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await??;
         self_drop.abort();
         let _ = self_drop.await;
         drop(cache);

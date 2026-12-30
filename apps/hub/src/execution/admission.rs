@@ -128,9 +128,9 @@ pub(crate) async fn admit(
             binding_ref,
             arguments: prepared_arguments,
         };
-        Ok::<_, ApiError>((prep_permit, test, arguments, wait_ms))
+        Ok::<_, ApiError>((test, arguments, wait_ms, prep_permit))
     };
-    let (prep_permit, test, arguments, wait_ms) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
+    let (test, arguments, wait_ms, prep_permit) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
         decode_and_prepare()?
     } else {
         state.run_cpu(decode_and_prepare).await??
@@ -434,6 +434,7 @@ impl Test {
         let use_regex_pool = validator.has_patterns();
         let work = move || {
             let _prep_permit = prep_permit;
+            let (arguments, validator, raw) = (arguments, validator, raw);
             #[derive(Deserialize)]
             struct SpecOnly {
                 spec: ToolSpec,

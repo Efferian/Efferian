@@ -303,3 +303,37 @@ fn roots(cli: Vec<PathBuf>, key: &str, file: Option<Vec<PathBuf>>) -> Result<Vec
     }
     Ok(canonical)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejects_fifo_and_oversize_files_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "efferian-node-config-guards-{}",
+            efferian_protocol::NodeId::new()
+        )));
+        fs::create_dir_all(&dir.0)?;
+        let fifo = dir.0.join("config.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(read_config_file(&fifo).is_err());
+
+        let huge = dir.0.join("oversize.toml");
+        fs::write(&huge, vec![b' '; (MAX_CONFIG_BYTES + 1) as usize])?;
+        assert!(read_config_file(&huge).is_err());
+        Ok(())
+    }
+}

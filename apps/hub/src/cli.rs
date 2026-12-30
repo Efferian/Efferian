@@ -139,9 +139,9 @@ pub fn run_cli() -> ExitCode {
                 ExitCode::FAILURE
             };
         }
-        Err(_) => {
-            crate::diagnostics::emit_raw_flushed(
-                "error: invalid command line. See efferian-hub --help or the subcommand's --help.",
+        Err(error) => {
+            efferian_platform::stderr::write_stderr_bounded(
+                &error.to_string(),
                 Duration::from_millis(100),
             );
             return ExitCode::from(2);

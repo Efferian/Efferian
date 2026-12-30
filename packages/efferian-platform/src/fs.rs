@@ -513,7 +513,7 @@ impl PrivateFs {
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|error| open_file_error(path, "open_regular_file", error))?;
+            .map_err(|error| PlatformError::io("open_regular_file", path, error))?;
         let metadata = fd_metadata(path, &file)?;
         if !metadata.is_file() {
             return Err(PlatformError::UnexpectedFileType {

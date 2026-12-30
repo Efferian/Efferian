@@ -168,13 +168,17 @@ fn select(
     let mut entries = prepared.entries.into_iter();
     let mut selected = None;
     let mut count = 0usize;
+    let mut length_mismatch = false;
+    let mut mismatch: Option<CliError> = None;
     let fingerprint = source::visit_operations(deployment, |operation| {
         count += 1;
         let Some(entry) = entries.next() else {
-            return Err(CliError::message(
-                "deployment changed. Run plan and stage again",
-            ));
+            length_mismatch = true;
+            return Ok(());
         };
+        if mismatch.is_some() || length_mismatch {
+            return Ok(());
+        }
         let account_consistent = match (&entry.account, entry.pins.account) {
             (Some(name), Some(pin)) => {
                 accounts_by_slug
@@ -198,27 +202,46 @@ fn select(
                     .as_ref()
                     .and_then(|_| operation.definition.spec.expected_account_kind())
             || !ids.insert(entry.tool_id)
-            || entry.definition_digest
-                != fixed_digest(
-                    &operation.definition,
-                    operation.pinned_node_ids.as_deref(),
-                    &entry.pins,
-                )?
         {
-            return Err(CliError::message(format!(
+            mismatch = Some(CliError::message(format!(
                 "{}: prepared revision does not match the deployment",
                 operation.slug
             )));
+            return Ok(());
         }
-        if entry.slug == slug {
-            selected = Some((entry, operation));
+        match fixed_digest(
+            &operation.definition,
+            operation.pinned_node_ids.as_deref(),
+            &entry.pins,
+        ) {
+            Ok(digest) if digest == entry.definition_digest => {
+                if entry.slug == slug {
+                    selected = Some((entry, operation));
+                }
+            }
+            Ok(_) => {
+                mismatch = Some(CliError::message(format!(
+                    "{}: prepared revision does not match the deployment",
+                    operation.slug
+                )));
+            }
+            Err(error) => {
+                mismatch = Some(error);
+            }
         }
         Ok(())
     })?;
-    if prepared.fingerprint != fingerprint || entries.next().is_some() || count == 0 {
+    if prepared.fingerprint != fingerprint
+        || length_mismatch
+        || entries.next().is_some()
+        || count == 0
+    {
         return Err(CliError::message(
             "deployment changed. Run plan and stage again",
         ));
+    }
+    if let Some(error) = mismatch {
+        return Err(error);
     }
     selected.ok_or_else(|| CliError::message("tool is absent from the prepared deployment"))
 }

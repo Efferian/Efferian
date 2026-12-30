@@ -356,15 +356,32 @@ fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
         assert!(requests.is_empty());
     }
     f.write("staged/ready.json", &document)?;
+    let changed_nodes = serde_json::to_string(&json!({
+        "operations": ["summary.yaml", "other.yaml"],
+        "node_ids": [NodeId::new()],
+        "bindings": {"work":"/srv/worker", "python":"/bin/python3", "reader":"report-reader"},
+    }))?;
+    let removed_operation = serde_json::to_string(&json!({
+        "operations": ["other.yaml"],
+        "node_ids": [f.node],
+        "bindings": {"work":"/srv/worker", "python":"/bin/python3", "reader":"report-reader"},
+    }))?;
     for (path, replacement) in [
-        ("inputs/script.py", "updated code"),
-        ("inputs/summary.json", "{}"),
-        ("inputs/other.json", "{}"),
+        ("inputs/script.py", "updated code".to_owned()),
+        ("inputs/summary.json", "{}".to_owned()),
+        ("inputs/other.json", "{}".to_owned()),
+        ("inputs/deploy.yaml", changed_nodes),
+        ("inputs/deploy.yaml", removed_operation),
     ] {
         let original = fs::read(f.path(path))?;
         fs::write(f.path(path), replacement)?;
         let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
         assert!(!output.status.success(), "{path}");
+        assert!(
+            stderr(&output).contains("deployment changed. Run plan and stage again"),
+            "{path}: {}",
+            stderr(&output)
+        );
         assert!(requests.is_empty());
         fs::write(f.path(path), original)?;
     }

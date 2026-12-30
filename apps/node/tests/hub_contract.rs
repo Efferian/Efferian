@@ -585,9 +585,30 @@ async fn hub_client_enforces_strict_json_on_info_and_problem_details() -> TestRe
     .await?;
     assert!(!peer.state().join("node.token").exists());
 
+    // Valid strict 403 `managed_by_disabled` on `/v1/info` triggers `Error::Revoked`.
+    let valid_problem = format!(
+        r#"{{"type":"urn:efferian:problem:managed_by_disabled","title":"Forbidden","status":403,"code":"managed_by_disabled","retryable":false,"trace_id":"{}","extensions":{{"a":1}}}}"#,
+        TraceId::new()
+    );
+    let revoked = peer
+        .run(
+            &mut peer.enroll(),
+            vec![(
+                Info,
+                raw_response(403, "application/problem+json", &valid_problem),
+            )],
+        )
+        .await?;
+    assert_eq!(revoked.status.code(), Some(1));
+    let revoked_stderr = String::from_utf8_lossy(&revoked.stderr);
+    assert!(
+        revoked_stderr.contains("revoked or rotated"),
+        "strict ProblemDetails control must trigger Revoked: {revoked_stderr}"
+    );
+
     // Non-strict 403 `application/problem+json` (`managed_by_disabled` with
-    // duplicate extension keys) must NOT be trusted as `Error::Revoked`; `enroll`
-    // must surface the transient HTTP status fallback instead.
+    // duplicate extension keys) on `/v1/info` must NOT be trusted as
+    // `Error::Revoked`; `enroll` must surface the transient HTTP status instead.
     let dup_problem = format!(
         r#"{{"type":"urn:efferian:problem:managed_by_disabled","title":"Forbidden","status":403,"code":"managed_by_disabled","retryable":false,"trace_id":"{}","extensions":{{"a":1,"a":2}}}}"#,
         TraceId::new()
@@ -595,13 +616,10 @@ async fn hub_client_enforces_strict_json_on_info_and_problem_details() -> TestRe
     let out = peer
         .run(
             &mut peer.enroll(),
-            vec![
-                (Info, response(200, peer.info())),
-                (
-                    New,
-                    raw_response(403, "application/problem+json", &dup_problem),
-                ),
-            ],
+            vec![(
+                Info,
+                raw_response(403, "application/problem+json", &dup_problem),
+            )],
         )
         .await?;
     assert_eq!(out.status.code(), Some(1));

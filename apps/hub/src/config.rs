@@ -727,4 +727,23 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn config_rejects_fifo_and_oversize_files_without_blocking() -> crate::test_support::TestResult
+    {
+        let dir = TestDir::new("config-guards")?;
+        let fifo = dir.join("config.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(read_config_file(&fifo).is_err());
+
+        let huge = dir.join("oversize.toml");
+        fs::write(&huge, vec![b' '; (MAX_CONFIG_BYTES + 1) as usize])?;
+        assert!(read_config_file(&huge).is_err());
+        Ok(())
+    }
 }
