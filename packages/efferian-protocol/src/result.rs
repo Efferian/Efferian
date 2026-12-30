@@ -222,15 +222,40 @@ impl Drop for StoredResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::ZEROIZED_NON_EMPTY_STRINGS;
 
     #[test]
-    fn zeroize_json_value_clears_nested_strings_and_objects() {
+    fn zeroize_json_value_and_stored_result_drop_scrub_all_strings() {
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
         let mut value = serde_json::json!({
             "token": "sensitive-value",
             "nested": [{"secret": "inner"}]
         });
         zeroize_json_value(&mut value);
         assert_eq!(value, Value::Null);
+        assert_eq!(
+            ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get),
+            5,
+            "all object keys and string values (token, sensitive-value, nested, secret, inner) must be zeroized"
+        );
+
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
+        drop(StoredResult::TextStreams {
+            stdout: "out".into(),
+            stderr: "err".into(),
+        });
+        drop(StoredResult::Http {
+            body: "secret-body".into(),
+        });
+        drop(StoredResult::JsonValueAndStderr {
+            value: Some(serde_json::json!({"k": "v"})),
+            stderr: "diag".into(),
+        });
+        assert_eq!(
+            ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get),
+            6,
+            "Drop for StoredResult must zeroize stdout, stderr, body, and nested JSON strings/keys"
+        );
     }
 }
 

@@ -1660,6 +1660,12 @@ fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestRes
             4_500,
         )?;
     }
+    // Keep all 70 executions inside the 60 s recency grace window (age = 1 s)
+    // so ordinary soft GC cannot reclaim them and batch 3 strictly proves
+    // `force_hard` stayed enabled across batches 1 and 2.
+    db_multi
+        .conn
+        .execute("UPDATE executions SET finished_at_ms = 199_000", [])?;
     let active_multi = Arc::new(AtomicUsize::new(26));
     let mut m_multi = Maintenance::new(
         &db_multi,
@@ -1705,6 +1711,11 @@ fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestRes
     assert_eq!(
         remaining_multi, 0,
         "batch 3 must reclaim remaining ungraced blobs without latching Exhausted"
+    );
+    assert!(
+        !matches!(m_multi.soft, SoftState::Exhausted { .. }),
+        "unexpected Exhausted state after reclaiming ungraced blobs: {:?}",
+        m_multi.soft
     );
     Ok(())
 }

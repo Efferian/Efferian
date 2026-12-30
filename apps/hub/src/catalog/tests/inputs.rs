@@ -276,7 +276,8 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
 
 #[tokio::test]
 async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() -> TestResult {
-    use efferian_protocol::ToolCandidate;
+    use efferian_protocol::{ToolDefinition, ToolId, ToolKind, compute_input_schema_sha256};
+    use std::num::NonZeroU64;
     use std::time::Duration;
 
     let (hub, node) = fixture(Config::default()).await?;
@@ -293,12 +294,26 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
     let mut compiler_probe = script("print(1)");
     compiler_probe["definition"]["spec"]["target_selector"] =
         json!({"kind":"fixed","node_ids":[node]});
-    let compiler_candidate: ToolCandidate = serde_json::from_value(compiler_probe)?;
+    let definition: ToolDefinition = serde_json::from_value(compiler_probe["definition"].clone())?;
+    let raw = serde_json::to_string(&definition)?;
+    let schema = definition.input_schema.as_ref().ok_or("missing schema")?;
+    let schema_digest = compute_input_schema_sha256(schema)?;
+    let revision_req = crate::catalog::RevisionCompileRequest {
+        tool_id: ToolId::new(),
+        version: NonZeroU64::MIN,
+        definition_digest: "sha256:probe".into(),
+        schema_digest,
+        raw,
+        expected_kind: ToolKind::Script,
+        expected_account: None,
+        expected_node: node,
+        max_runtime_ms: hub.state.config.max_runtime_ms,
+        policy: hub.state.config.egress_policy(),
+    };
 
-    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: `/plan` compiles the schema
-    // on `efferian-schema` and then waits on `cpu_offload` before running
-    // `validate_example`, while direct `check_candidate` on `efferian-schema`
-    // completes immediately without HOL blocking.
+    // Saturate all `MAX_APP_CPU_OFFLOAD` permits: `/plan` waits on `cpu_offload`
+    // for candidate compilation and example validation, while cold revision
+    // compilation on `efferian-schema` completes immediately without HOL blocking.
     let held = hub
         .state
         .cpu_offload
@@ -315,14 +330,13 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
             tokio::time::timeout(Duration::from_millis(30), &mut plan_fut)
                 .await
                 .is_err(),
-            "plan example validation must wait on AppState::cpu_offload"
+            "plan candidate compilation and example validation must wait on AppState::cpu_offload"
         );
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
-            hub.state.schemas.check_candidate(compiler_candidate),
+            hub.state.schemas.compile_revision(revision_req),
         )
-        .await?
-        .map_err(|(error, _)| error)?;
+        .await??;
         drop(held);
         tokio::time::timeout(Duration::from_secs(3), plan_fut).await??
     };

@@ -1,13 +1,12 @@
 use std::{collections::BTreeMap, env, num::NonZeroU64, path::Path};
 
 use clap::Subcommand;
-use efferian_platform::PrivateFs;
 use efferian_protocol::{
     AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest, AccountSecretPayload,
     MAX_API_BODY_BYTES, ZeroizingBytes, validate_slug,
 };
 
-use crate::{CliError, Result, Runtime};
+use crate::{CliError, Result, Runtime, support::read_private_bounded};
 
 #[derive(Subcommand)]
 pub(crate) enum AccountCommand {
@@ -96,9 +95,9 @@ fn read_secret(source: &str) -> Result<AccountSecretPayload> {
             }
             raw
         }
-        Some(("file", path)) if !path.is_empty() => ZeroizingBytes::from(
-            PrivateFs::read_private_file(Path::new(path), MAX_API_BODY_BYTES as u64)?,
-        ),
+        Some(("file", path)) if !path.is_empty() => {
+            read_private_bounded(Path::new(path), MAX_API_BODY_BYTES as u64)?
+        }
         _ => {
             return Err(CliError::message(
                 "expected --secret-from env:NAME or file:PATH",

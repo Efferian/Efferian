@@ -54,10 +54,6 @@ pub(crate) fn install() {
     });
 }
 
-pub(crate) fn is_installed() -> bool {
-    LOG_TX.get().is_some()
-}
-
 /// Emit a lifecycle notice on stderr without blocking the caller or respecting
 /// `RUST_LOG` filtering (used for startup address announcement). Falls back to
 /// direct stderr only when `install()` was not called.
@@ -69,21 +65,38 @@ pub(crate) fn emit_raw(message: &str) {
             line,
             flushed: None,
         });
-    } else {
+    } else if INSTALLED.get().is_none() {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
 
 /// Emit a final shutdown or fatal notice on stderr and wait up to `timeout`
 /// for the background writer thread to flush it before process exit, while
-/// staying strictly bounded when stderr is blocked.
+/// staying strictly bounded when stderr is blocked or thread spawning fails.
 pub(crate) fn emit_raw_flushed(message: &str, timeout: Duration) {
     let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
     push_bounded_sanitized(&mut line, message);
     if let Some(tx) = LOG_TX.get() {
         send_flushed(tx, line, timeout);
-    } else {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        return;
+    }
+    if INSTALLED.get().is_some() {
+        // `install()` already failed to spawn the background writer thread
+        // (for example under `RLIMIT_NPROC`); never fall back to a blocking write.
+        return;
+    }
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if std::thread::Builder::new()
+        .name("efferian-hub-err".into())
+        .spawn(move || {
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(stderr, "{line}");
+            let _ = stderr.flush();
+            let _ = ack_tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = ack_rx.recv_timeout(timeout);
     }
 }
 
@@ -476,7 +489,6 @@ mod tests {
     #[test]
     fn send_flushed_waits_for_writer_ack_and_bounds_stalled_pipe() {
         let (tx, rx) = mpsc::sync_channel::<LogItem>(2);
-        let (allow_ack_tx, allow_ack_rx) = mpsc::sync_channel::<()>(1);
         let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drained_worker = std::sync::Arc::clone(&drained);
         let worker = std::thread::spawn(move || {
@@ -487,13 +499,11 @@ mod tests {
             let Some(ack) = item.flushed else {
                 return;
             };
-            let _ = allow_ack_rx.recv();
+            // Start the delay strictly after receiving `item` so `started` is
+            // always captured before the 20 ms wait begins.
+            std::thread::sleep(Duration::from_millis(20));
             drained_worker.store(true, Ordering::Release);
             let _ = ack.send(());
-        });
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = allow_ack_tx.send(());
         });
         let started = std::time::Instant::now();
         send_flushed(&tx, "final warning".into(), Duration::from_secs(5));
@@ -504,7 +514,6 @@ mod tests {
             "send_flushed must wait for writer ack and wake promptly on ack, elapsed={elapsed:?}"
         );
         assert!(worker.join().is_ok());
-        assert!(releaser.join().is_ok());
 
         // Transiently full queue on a healthy pipe must wait within `timeout`
         // for capacity instead of dropping the final notice immediately.

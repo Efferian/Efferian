@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -140,9 +139,9 @@ pub fn run_cli() -> ExitCode {
             };
         }
         Err(_) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "error: invalid command line. See efferian-hub --help or the subcommand's --help."
+            crate::diagnostics::emit_raw_flushed(
+                "error: invalid command line. See efferian-hub --help or the subcommand's --help.",
+                Duration::from_millis(100),
             );
             return ExitCode::from(2);
         }
@@ -151,23 +150,19 @@ pub fn run_cli() -> ExitCode {
         .install_default()
         .is_err()
     {
-        let _ = writeln!(
-            std::io::stderr(),
-            "error: a TLS provider was already installed at startup"
+        crate::diagnostics::emit_raw_flushed(
+            "error: a TLS provider was already installed at startup",
+            Duration::from_millis(100),
         );
         return ExitCode::FAILURE;
     }
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if crate::diagnostics::is_installed() {
-                crate::diagnostics::emit_raw_flushed(
-                    &format!("error: {error}"),
-                    Duration::from_millis(100),
-                );
-            } else {
-                let _ = writeln!(std::io::stderr(), "error: {error}");
-            }
+            crate::diagnostics::emit_raw_flushed(
+                &format!("error: {error}"),
+                Duration::from_millis(100),
+            );
             ExitCode::FAILURE
         }
     }

@@ -90,8 +90,9 @@ fn check_yaml_number_precision(text: &str, path: &str) -> Result<()> {
             }
             TokenType::Scalar(ScalarStyle::Plain, raw) => {
                 let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
-                if let Some(normalized) = yaml_decimal_number(trimmed)
-                    && !is_exact_json_number(&normalized)
+                if is_overflowing_yaml_radix_int(trimmed)
+                    || yaml_decimal_number(trimmed)
+                        .is_some_and(|normalized| !is_exact_json_number(&normalized))
                 {
                     return Err(invalid(
                         path,
@@ -107,6 +108,47 @@ fn check_yaml_number_precision(text: &str, path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Detect unquoted lowercase base-prefixed integers (`0x`/`0o`/`0b`) that
+/// `serde_saphyr` parses as 64-bit integers when in range (`i64::MIN..=u64::MAX`)
+/// but silently degrades to strings on overflow. Uppercase prefixes (`0X`/`0O`/`0B`)
+/// and underscored spellings are always preserved as strings by `serde_saphyr`
+/// under `underscored_numbers_as_strings: true`.
+fn is_overflowing_yaml_radix_int(raw: &str) -> bool {
+    let (negative, rest) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    let (radix, digits) = if let Some(digits) = rest.strip_prefix("0x") {
+        (16u32, digits)
+    } else if let Some(digits) = rest.strip_prefix("0o") {
+        (8u32, digits)
+    } else if let Some(digits) = rest.strip_prefix("0b") {
+        (2u32, digits)
+    } else {
+        return false;
+    };
+    if digits.is_empty() {
+        return false;
+    }
+    let valid_digits = match radix {
+        16 => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        8 => digits.bytes().all(|b| matches!(b, b'0'..=b'7')),
+        2 => digits.bytes().all(|b| matches!(b, b'0' | b'1')),
+        _ => false,
+    };
+    if !valid_digits {
+        return false;
+    }
+    match u64::from_str_radix(digits, radix) {
+        Ok(mag) if negative => mag > (i64::MAX as u64) + 1,
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 fn yaml_decimal_number(raw: &str) -> Option<String> {

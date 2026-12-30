@@ -2106,7 +2106,9 @@ fn check_schema_complexity(
                 e.additional_properties = Some(idx_of(child));
                 e.has_non_true_additional_properties = child.as_bool() != Some(true);
             }
-            if let Some(child) = map.get("unevaluatedProperties") {
+            if let Some(child) = map.get("unevaluatedProperties")
+                && child.as_bool() != Some(true)
+            {
                 e.unevaluated_properties = Some(idx_of(child));
             }
             if let Some(child) = map.get("propertyNames") {
@@ -2120,7 +2122,9 @@ fn check_schema_complexity(
             if let Some(child) = map.get("items") {
                 e.items = Some(idx_of(child));
             }
-            if let Some(child) = map.get("unevaluatedItems") {
+            if let Some(child) = map.get("unevaluatedItems")
+                && child.as_bool() != Some(true)
+            {
                 e.unevaluated_items = Some(idx_of(child));
             }
             if let Some(child) = map.get("contains") {
@@ -2335,8 +2339,8 @@ fn check_schema_complexity(
         }
     }
     let mut reachable_eval = reachable_v.clone();
+    let mut mark_scope = vec![false; node_count];
     {
-        let mut mark_scope = vec![false; node_count];
         let mut mark_work = Vec::new();
         for u in 0..node_count {
             if reachable_eval[u]
@@ -2458,12 +2462,133 @@ fn check_schema_complexity(
         }
         if disc_total > 0 {
             edges[u].own_compile_bytes = edges[u].own_compile_bytes.saturating_add(disc_total);
-            if reachable_v[u] {
+            if reachable_eval[u] {
                 extra_clone_bytes = extra_clone_bytes.saturating_add(disc_total);
                 if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
                     return Err(schema_issue("input schema size"));
                 }
             }
+        }
+    }
+
+    // Bound multi-round unsettled recompilation in `jsonschema::compiler`:
+    // when `$ref`/`$dynamicRef` nesting defers targets into later rounds,
+    // `find_compiled` only reuses an unsettled inline child within the round
+    // that compiled it. A node `u` can therefore be compiled inline at most
+    // once per distinct compile root (root `0` or reachable `$ref`/`$dynamicRef`
+    // target) along its inline-subschema AST ancestor chain (`compile_mult[u]`).
+    let mut is_ref_target = vec![false; node_count];
+    for u in 0..node_count {
+        if !reachable_eval[u] {
+            continue;
+        }
+        for v in edges[u].mark_only_any.iter().copied().flatten() {
+            is_ref_target[v] = true;
+        }
+    }
+    let mut compile_mult = vec![1usize; node_count];
+    {
+        let mut mult_stack: Vec<(&Value, usize)> = vec![(root, 0)];
+        while let Some((value, active_roots)) = mult_stack.pop() {
+            if let Some(u) = idx_of(value)
+                && reachable_eval[u]
+            {
+                let next_roots =
+                    active_roots.saturating_add(usize::from(u == 0 || is_ref_target[u]));
+                compile_mult[u] = next_roots.max(1);
+                if let Some(map) = value.as_object() {
+                    let cond_if_compiled =
+                        edges[u].cond.is_some_and(ConditionalEdge::has_branch) || mark_scope[u];
+                    let cond_branch_compiled = edges[u].cond.is_some();
+                    for (key, child) in map {
+                        match key.as_str() {
+                            "properties" | "patternProperties" | "dependentSchemas" => {
+                                if let Some(entries) = child.as_object() {
+                                    for entry in entries.values() {
+                                        mult_stack.push((entry, next_roots));
+                                    }
+                                }
+                            }
+                            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                                if let Some(items) = child.as_array() {
+                                    for item in items {
+                                        mult_stack.push((item, next_roots));
+                                    }
+                                }
+                            }
+                            "additionalProperties"
+                            | "propertyNames"
+                            | "items"
+                            | "contains"
+                            | "not" => {
+                                mult_stack.push((child, next_roots));
+                            }
+                            "if" => {
+                                mult_stack
+                                    .push((child, if cond_if_compiled { next_roots } else { 0 }));
+                            }
+                            "then" | "else" => {
+                                mult_stack.push((
+                                    child,
+                                    if cond_branch_compiled { next_roots } else { 0 },
+                                ));
+                            }
+                            "unevaluatedProperties" | "unevaluatedItems" => {
+                                if child.as_bool() != Some(true) {
+                                    mult_stack.push((child, next_roots));
+                                }
+                            }
+                            _ => mult_stack.push((child, 0)),
+                        }
+                    }
+                }
+                continue;
+            }
+            match value {
+                Value::Object(map) => {
+                    for child in map.values() {
+                        mult_stack.push((child, 0));
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        mult_stack.push((item, 0));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut recompiled_nodes = 0usize;
+    let mut recompiled_cloned_pools = 0usize;
+    for u in 0..node_count {
+        if !reachable_eval[u] {
+            continue;
+        }
+        let extra = compile_mult[u].saturating_sub(1);
+        if extra == 0 {
+            continue;
+        }
+        recompiled_nodes = recompiled_nodes.saturating_add(extra);
+        if recompiled_nodes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES {
+            return Err(schema_issue("input schema complexity"));
+        }
+        let base_loc = walk
+            .node_path_bytes
+            .get(&(walk.schema_nodes[u] as *const Value))
+            .copied()
+            .unwrap_or(walk.root_id_bytes);
+        let loc_cost = base_loc
+            .saturating_mul(2usize.saturating_add(edges[u].own_keyword_count.saturating_mul(2)));
+        let round_bytes = edges[u].own_compile_bytes.saturating_add(loc_cost);
+        extra_clone_bytes = extra_clone_bytes.saturating_add(round_bytes.saturating_mul(extra));
+        if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
+            return Err(schema_issue("input schema size"));
+        }
+        recompiled_cloned_pools = recompiled_cloned_pools
+            .saturating_add(edges[u].cloned_regex_pools().saturating_mul(extra));
+        if recompiled_cloned_pools > MAX_INPUT_SCHEMA_PATTERNS {
+            return Err(schema_issue("input schema complexity"));
         }
     }
 
@@ -2597,13 +2722,13 @@ fn check_schema_complexity(
             // Regular `$ref` / `$dynamicRef` hits `alias_nodes` / `location_nodes`
             // cache in `jsonschema::keywords::ref_`, so inline recursion stops
             // there — EXCEPT sibling `unevaluatedProperties` / `unevaluatedItems`
-            // on `u` still invoke `compile_props(u)` / `compile_items(u)` which
-            // follow `$ref` under the shifted caller `ctx.location()`.
+            // on `u` still invoke `compile_props(u)` / `compile_items(u)` under
+            // the shifted caller `ctx.location()`.
             if e.unevaluated_properties.is_some() {
-                self.compile_props(u, loc_bytes)?;
+                self.compile_props(u, loc_bytes, true)?;
             }
             if e.unevaluated_items.is_some() {
-                self.compile_items(u, loc_bytes)?;
+                self.compile_items(u, loc_bytes, true)?;
             }
             Ok(())
         }
@@ -2616,57 +2741,71 @@ fn check_schema_complexity(
             if self.prop_active[u] {
                 return Ok(());
             }
-            self.compile_props(u, loc_bytes)
+            self.compile_props(u, loc_bytes, true)
         }
 
-        fn compile_props(&mut self, u: usize, loc_bytes: usize) -> Result<(), ToolValidationError> {
+        fn compile_props(
+            &mut self,
+            u: usize,
+            loc_bytes: usize,
+            shifted: bool,
+        ) -> Result<(), ToolValidationError> {
             let e = &self.edges[u];
             self.charge(1, e.own_prop_key_bytes.saturating_add(loc_bytes), 0)?;
             let prev = self.prop_active[u];
             self.prop_active[u] = true;
             let result = (|| {
-                if let Some(child) = e.additional_properties {
-                    self.compile_opt_inline(
-                        child,
-                        loc_bytes.saturating_add(pointer_segment_bytes("additionalProperties")),
-                    )?;
-                }
-                for (&child, &seg) in e
-                    .pattern_properties
-                    .iter()
-                    .zip(&e.pattern_properties_seg_bytes)
-                {
-                    self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
-                }
-                if let Some(child) = e.unevaluated_properties {
-                    self.compile_opt_inline(
-                        child,
-                        loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedProperties")),
-                    )?;
+                if shifted {
+                    if let Some(child) = e.additional_properties {
+                        self.compile_opt_inline(
+                            child,
+                            loc_bytes.saturating_add(pointer_segment_bytes("additionalProperties")),
+                        )?;
+                    }
+                    for (&child, &seg) in e
+                        .pattern_properties
+                        .iter()
+                        .zip(&e.pattern_properties_seg_bytes)
+                    {
+                        self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
+                    }
+                    if let Some(child) = e.unevaluated_properties {
+                        self.compile_opt_inline(
+                            child,
+                            loc_bytes
+                                .saturating_add(pointer_segment_bytes("unevaluatedProperties")),
+                        )?;
+                    }
                 }
                 for (&child, &seg) in e.eval_and_mark.iter().zip(&e.eval_and_mark_seg_bytes) {
                     let child_loc = loc_bytes.saturating_add(seg);
-                    self.compile_opt_inline(child, child_loc)?;
+                    if shifted {
+                        self.compile_opt_inline(child, child_loc)?;
+                    }
                     if let Some(v) = child {
-                        self.compile_props(v, child_loc)?;
+                        self.compile_props(v, child_loc, shifted)?;
                     }
                 }
                 if let Some(cond) = e.cond {
                     let if_loc = loc_bytes.saturating_add(pointer_segment_bytes("if"));
-                    self.compile_opt_inline(cond.if_child, if_loc)?;
+                    if shifted {
+                        self.compile_opt_inline(cond.if_child, if_loc)?;
+                    }
                     if let Some(v) = cond.if_child {
-                        self.compile_props(v, if_loc)?;
+                        self.compile_props(v, if_loc, shifted)?;
                     }
                     if let Some(Some(v)) = cond.then_child {
                         self.compile_props(
                             v,
                             loc_bytes.saturating_add(pointer_segment_bytes("then")),
+                            shifted,
                         )?;
                     }
                     if let Some(Some(v)) = cond.else_child {
                         self.compile_props(
                             v,
                             loc_bytes.saturating_add(pointer_segment_bytes("else")),
+                            shifted,
                         )?;
                     }
                 }
@@ -2675,7 +2814,7 @@ fn check_schema_complexity(
                 }
                 for (&child, &seg) in e.same_obj.iter().zip(&e.same_obj_seg_bytes) {
                     if let Some(v) = child {
-                        self.compile_props(v, loc_bytes.saturating_add(seg))?;
+                        self.compile_props(v, loc_bytes.saturating_add(seg), shifted)?;
                     }
                 }
                 Ok(())
@@ -2692,53 +2831,66 @@ fn check_schema_complexity(
             if self.item_active[u] {
                 return Ok(());
             }
-            self.compile_items(u, loc_bytes)
+            self.compile_items(u, loc_bytes, true)
         }
 
-        fn compile_items(&mut self, u: usize, loc_bytes: usize) -> Result<(), ToolValidationError> {
+        fn compile_items(
+            &mut self,
+            u: usize,
+            loc_bytes: usize,
+            shifted: bool,
+        ) -> Result<(), ToolValidationError> {
             self.charge(1, loc_bytes, 0)?;
             let prev = self.item_active[u];
             self.item_active[u] = true;
             let result = (|| {
                 let e = &self.edges[u];
-                if let Some(child) = e.unevaluated_items {
-                    self.compile_opt_inline(
-                        child,
-                        loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedItems")),
-                    )?;
-                }
-                if let Some(child) = e.contains {
-                    self.compile_opt_inline(
-                        child,
-                        loc_bytes.saturating_add(pointer_segment_bytes("contains")),
-                    )?;
+                if shifted {
+                    if let Some(child) = e.unevaluated_items {
+                        self.compile_opt_inline(
+                            child,
+                            loc_bytes.saturating_add(pointer_segment_bytes("unevaluatedItems")),
+                        )?;
+                    }
+                    if let Some(child) = e.contains {
+                        self.compile_opt_inline(
+                            child,
+                            loc_bytes.saturating_add(pointer_segment_bytes("contains")),
+                        )?;
+                    }
                 }
                 for v in e.mark_only_any.iter().copied().flatten() {
                     self.compile_items_ref(v, loc_bytes)?;
                 }
                 for (&child, &seg) in e.eval_and_mark.iter().zip(&e.eval_and_mark_seg_bytes) {
                     let child_loc = loc_bytes.saturating_add(seg);
-                    self.compile_opt_inline(child, child_loc)?;
+                    if shifted {
+                        self.compile_opt_inline(child, child_loc)?;
+                    }
                     if let Some(v) = child {
-                        self.compile_items(v, child_loc)?;
+                        self.compile_items(v, child_loc, shifted)?;
                     }
                 }
                 if let Some(cond) = e.cond {
                     let if_loc = loc_bytes.saturating_add(pointer_segment_bytes("if"));
-                    self.compile_opt_inline(cond.if_child, if_loc)?;
+                    if shifted {
+                        self.compile_opt_inline(cond.if_child, if_loc)?;
+                    }
                     if let Some(v) = cond.if_child {
-                        self.compile_items(v, if_loc)?;
+                        self.compile_items(v, if_loc, shifted)?;
                     }
                     if let Some(Some(v)) = cond.then_child {
                         self.compile_items(
                             v,
                             loc_bytes.saturating_add(pointer_segment_bytes("then")),
+                            shifted,
                         )?;
                     }
                     if let Some(Some(v)) = cond.else_child {
                         self.compile_items(
                             v,
                             loc_bytes.saturating_add(pointer_segment_bytes("else")),
+                            shifted,
                         )?;
                     }
                 }
@@ -2766,22 +2918,34 @@ fn check_schema_complexity(
             .get(&(walk.schema_nodes[i] as *const Value))
             .copied()
             .unwrap_or(walk.root_id_bytes);
-        if edges[i].unevaluated_properties.is_some() {
-            tracker.compile_props(i, base_loc)?;
+        for _ in 0..compile_mult[i] {
+            if edges[i].unevaluated_properties.is_some() {
+                tracker.compile_props(i, base_loc, false)?;
+            }
+            if edges[i].unevaluated_items.is_some() {
+                tracker.compile_items(i, base_loc, false)?;
+            }
         }
-        if edges[i].unevaluated_items.is_some() {
-            tracker.compile_items(i, base_loc)?;
-        }
+    }
+    if recompiled_cloned_pools.saturating_add(tracker.cloned_regex_pools)
+        > MAX_INPUT_SCHEMA_PATTERNS
+    {
+        return Err(schema_issue("input schema unevaluated complexity"));
     }
     let uneval_compile_bytes = tracker
         .expanded_nodes
         .saturating_mul(1_024)
         .saturating_add(tracker.expanded_bytes.saturating_mul(3));
-    let main_cloned_pools = (0..node_count)
-        .filter(|&i| reachable_v[i])
-        .fold(0usize, |acc, i| {
-            acc.saturating_add(edges[i].cloned_regex_pools())
-        });
+    let main_cloned_pools =
+        (0..node_count)
+            .filter(|&i| reachable_eval[i])
+            .fold(0usize, |acc, i| {
+                acc.saturating_add(
+                    edges[i]
+                        .cloned_regex_pools()
+                        .saturating_mul(compile_mult[i]),
+                )
+            });
     let extra_regex_cache_pools = main_cloned_pools.saturating_add(tracker.cloned_regex_pools);
 
     // Step 3: Exact-depth coupled `(V, M, V+M, 2V+M)` DP over `0..=MAX_JSON_DEPTH`

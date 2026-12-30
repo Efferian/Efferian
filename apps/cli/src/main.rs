@@ -1,4 +1,8 @@
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write as _},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand};
 use efferian_client::{ClientError, HubClient};
@@ -134,14 +138,17 @@ async fn main() -> ExitCode {
         .install_default()
         .is_err()
     {
-        eprintln!("error: a TLS provider was already installed at startup");
+        let _ = writeln!(
+            io::stderr(),
+            "error: a TLS provider was already installed at startup"
+        );
         return ExitCode::FAILURE;
     }
 
     match Cli::parse().run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(io::stderr(), "error: {error}");
             ExitCode::FAILURE
         }
     }

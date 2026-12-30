@@ -119,9 +119,17 @@ fn enrollment_instructions(context: &Context, replace: bool) {
     if context.allow_insecure_http {
         command.push_str(" --allow-insecure-http");
     }
-    eprintln!("On the target host, run the following command and supply the ticket on stdin.");
-    eprintln!("{command}");
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(
+        stderr,
+        "On the target host, run the following command and supply the ticket on stdin."
+    );
+    let _ = writeln!(stderr, "{command}");
     if context.ca_cert_pem.is_some() {
-        eprintln!("Include --ca-cert PATH to the CA bundle on the target host.");
+        let _ = writeln!(
+            stderr,
+            "Include --ca-cert PATH to the CA bundle on the target host."
+        );
     }
 }

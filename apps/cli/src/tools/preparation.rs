@@ -345,8 +345,11 @@ impl StageArgs {
 }
 
 fn report_saved(entries: &[Prepared]) {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr();
     for entry in entries {
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "Staged {} at {} version {} ({})",
             entry.slug, entry.tool_id, entry.tool_version, entry.definition_digest
         );

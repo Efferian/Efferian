@@ -100,6 +100,7 @@ while not Path("complete").is_file():
 
 struct PipePlan {
     pad_len: usize,
+    page_size: usize,
     stdin_overflows_default: bool,
 }
 
@@ -124,6 +125,7 @@ fn pipe_plan() -> PipePlan {
     if desired < 220_000 {
         PipePlan {
             pad_len: desired,
+            page_size,
             stdin_overflows_default: true,
         }
     } else {
@@ -134,6 +136,7 @@ fn pipe_plan() -> PipePlan {
         );
         PipePlan {
             pad_len: shrunk_overflow,
+            page_size,
             stdin_overflows_default: false,
         }
     }
@@ -412,6 +415,12 @@ async fn blocked_input(cause: State) {
     let mut node = peer.command().spawn().unwrap();
     let mut session = peer.connect(&[], 0).await;
     let plan = pipe_plan();
+    if plan.page_size == 4096 {
+        assert!(
+            plan.stdin_overflows_default,
+            "standard 4 KiB page hosts must overflow default stdin pipe capacity"
+        );
+    }
     let pad_len = plan.pad_len;
     let stdin_payload = format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len));
     let stdin_len = stdin_payload.len();
@@ -423,13 +432,10 @@ async fn blocked_input(cause: State) {
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 target = max(resource.getpagesize(), 65536)
-for fd in (0, 1, 2):
+for fd in (1, 2):
     if fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) >= {pad_len}:
-        try:
-            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, target)
-        except OSError:
-            if fd != 0:
-                raise
+        fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, target)
+    assert fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) < {pad_len}
 sys.stdout.buffer.write(b'0' * {pad_len})
 sys.stderr.buffer.write(b'e' * {pad_len})
 if {check_stdin_blocked} == 1:

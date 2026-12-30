@@ -607,6 +607,12 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         "n: 1e-500",
         "n: 9007199254740993.0",
         "n: 009007199254740993.0",
+        "n: 0x10000000000000000",
+        "n: -0x8000000000000001",
+        "n: 0o2000000000000000000000",
+        "n: -0o1000000000000000000001",
+        "n: 0b10000000000000000000000000000000000000000000000000000000000000000",
+        "n: -0b1000000000000000000000000000000000000000000000000000000000000001",
         "n: !!float 9007199254740993",
         "n: !!float |\n        1e-500",
         "n: !!float # c\n        \"1e-500\"",
@@ -617,9 +623,10 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         ))?;
         f.error("YAML")?;
     }
-    // Leading-zero and underscored plain scalars are preserved as strings without rounding.
+    // Leading-zero, underscored, uppercase-radix, and quoted strings remain
+    // valid strings without rounding, while in-range lowercase radix ints pass.
     f.operation(
-        "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      lead: 09007199254740993\n      under: 9007_199254740993.0",
+        "http:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      lead: 09007199254740993\n      under: 9007_199254740993.0\n      under_hex: 0x1_0000_0000_0000_0000\n      upper_hex: 0X10000000000000000\n      quoted_hex: \"0x10000000000000000\"\n      u64_hex: 0xffffffffffffffff\n      i64_hex: -0x8000000000000000\n      u64_oct: 0o1777777777777777777777\n      u8_bin: 0b11111111",
     )?;
     f.success()?;
 

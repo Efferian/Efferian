@@ -151,7 +151,7 @@ For commands and scripts choose `io: text` to pass arguments with closed stdin. 
 
 ### Shared credentials
 
-The CLI reads a complete JSON secret via `--secret-from env:NAME` or `--secret-from file:PATH` (an owner-only regular file with no group or other permissions, no symlinks, and a single link). Use `secret_kv` with `entries` and reference individual keys from `env`, as in the walkthrough. HTTP uses `http_auth` and SSH uses `ssh_key`. See `AccountSecretPayload` in the [OpenAPI document](../contracts/openapi-hub.json) for the shapes. Only metadata can be read back. The preparation commands never create accounts.
+The CLI reads a complete JSON secret via `--secret-from env:NAME` or `--secret-from file:PATH` (an owner-only `0400` or `0600` regular file with no symlinks and a single link). Use `secret_kv` with `entries` and reference individual keys from `env`, as in the walkthrough. HTTP uses `http_auth` and SSH uses `ssh_key`. See `AccountSecretPayload` in the [OpenAPI document](../contracts/openapi-hub.json) for the shapes. Only metadata can be read back. The preparation commands never create accounts.
 
 To rotate, read the current metadata with `efferian account get SLUG --shared` and supply both `--account-id ID` and `--secret-version N` to `account put`. The ID and kind are fixed. Matching material at the expected version returns `unchanged`. A stale expectation conflicts, including after a lost response. Read metadata again before deciding on another write. After rotation, repeat plan and stage. The new secret version changes the account pin even when the tool definition stays the same.
 

@@ -29,6 +29,7 @@ const MAX_SCHEMAS: usize = 256;
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_PENDING_COMPILES: usize = 64;
 pub(crate) const SCHEMA_REGEX_VALIDATORS: usize = 4;
+const MAX_CANDIDATE_COMPILES: usize = SCHEMA_REGEX_VALIDATORS;
 /// Distinct threads that can retain per-thread `regex-automata` `Pool<Cache>`
 /// slots on a cached `Validator`: the dedicated compiler thread (which can
 /// claim the owner slot via `precompute_property_pattern_indices`) plus the
@@ -146,16 +147,10 @@ pub(crate) struct RevisionCompileRequest {
     pub(crate) policy: EgressPolicy,
 }
 
-enum CompileJob {
-    CheckCandidate {
-        candidate: Box<ToolCandidate>,
-        reply: oneshot::Sender<ApiResult<(Box<ToolCandidate>, CompiledSchema)>>,
-    },
-    CompileRevision {
-        flight_key: Box<InFlightKey>,
-        request: Box<RevisionCompileRequest>,
-        reply: oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
-    },
+struct CompileJob {
+    flight_key: Box<InFlightKey>,
+    request: Box<RevisionCompileRequest>,
+    reply: oneshot::Sender<ApiResult<(Arc<CompiledSchema>, String)>>,
 }
 
 struct CompilerHandle {
@@ -186,6 +181,7 @@ pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
     validators: Mutex<Option<ValidatorPoolHandle>>,
+    candidate_compiles: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     compiles: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -238,6 +234,7 @@ impl SchemaCache {
             state: Arc::new(Mutex::new(CacheState::new(max_entries, max_bytes))),
             compiler: Mutex::new(None),
             validators: Mutex::new(None),
+            candidate_compiles: Arc::new(tokio::sync::Semaphore::new(MAX_CANDIDATE_COMPILES)),
             #[cfg(test)]
             compiles: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -407,43 +404,47 @@ impl SchemaCache {
         )
     }
 
-    /// Validates a candidate's source invariants and compiles its Draft 2020-12
-    /// schema on the dedicated compiler thread without running example
-    /// validation on the single compiler thread (avoiding HOL-blocking other
-    /// `/plan`, `/put`, and cold `/test` compilations). Returns the unsubmitted
-    /// candidate on enqueue failure so the caller can offload dropping large
-    /// JSON ASTs off Tokio workers.
-    pub(super) async fn check_candidate(
+    /// Acquire a bounded concurrency permit for ephemeral candidate schema
+    /// compilation (`/plan` and `PUT`). Because candidate validators are never
+    /// inserted into `SchemaCache`, compiling them inside `AppState::run_cpu`
+    /// keeps the single `efferian-schema` thread dedicated to cached
+    /// `compile_revision` misses while bounding peak transient compile RAM.
+    pub(super) async fn acquire_candidate_compile(
         &self,
-        candidate: ToolCandidate,
-    ) -> Result<(ToolCandidate, CompiledSchema), (ApiError, Option<Box<ToolCandidate>>)> {
-        let candidate = Box::new(candidate);
-        let tx = match self.sender() {
-            Ok(tx) => tx,
-            Err(error) => return Err((error, Some(candidate))),
-        };
-        let (reply, rx) = oneshot::channel();
-        if let Err(error) = tx.try_send(CompileJob::CheckCandidate { candidate, reply }) {
-            let (api_error, job) = match error {
-                mpsc::TrySendError::Full(job) => (ApiError::overloaded(), job),
-                mpsc::TrySendError::Disconnected(job) => (ApiError::internal(), job),
-            };
-            let rejected = match job {
-                CompileJob::CheckCandidate { candidate, .. } => Some(candidate),
-                CompileJob::CompileRevision { .. } => None,
-            };
-            return Err((api_error, rejected));
-        }
-        drop(tx);
-        #[cfg(test)]
-        if let Some(hook) = &self.after_enqueue {
-            hook();
-        }
-        let (candidate, compiled) = rx
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.candidate_compiles)
+            .acquire_owned()
             .await
-            .map_err(|_| (ApiError::internal(), None))?
-            .map_err(|error| (error, None))?;
-        Ok((*candidate, compiled))
+            .map_err(|_| ApiError::internal())
+    }
+
+    /// Synchronously validates a candidate's source invariants and compiles
+    /// its Draft 2020-12 schema for immediate example validation.
+    pub(super) fn check_candidate_sync(
+        candidate: ToolCandidate,
+    ) -> ApiResult<(ToolCandidate, CompiledSchema)> {
+        let has_account = candidate.definition.spec.account_id().is_some();
+        let summary = candidate
+            .definition
+            .validate_source_with_summary(has_account)
+            .map_err(|issue| {
+                invalid_input(format!("/candidate/definition{}", issue.path))
+                    .with_validation_error(issue.error)
+            })?;
+        let schema = candidate
+            .definition
+            .input_schema
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let validator = compile(schema)?;
+        Ok((
+            candidate,
+            CompiledSchema {
+                validator,
+                has_union: summary.has_union,
+                has_patterns: summary.pattern_count > 0,
+            },
+        ))
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler
@@ -505,7 +506,7 @@ impl SchemaCache {
                 RevisionWait::Follower(request.raw, rx)
             } else {
                 let (reply, rx) = oneshot::channel();
-                tx.try_send(CompileJob::CompileRevision {
+                tx.try_send(CompileJob {
                     flight_key: Box::new(flight_key.clone()),
                     request: Box::new(request),
                     reply,
@@ -565,118 +566,78 @@ fn run_compiler(
     let _exit_guard = CompilerExitGuard { state: &state };
     let rx = rx;
     while let Ok(job) = rx.recv() {
-        match job {
-            CompileJob::CheckCandidate { candidate, reply } => {
-                if reply.is_closed() {
-                    continue;
-                }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_check_candidate(candidate)
-                }))
-                .unwrap_or_else(|_| Err(ApiError::internal()));
-                let _ = reply.send(result);
+        let CompileJob {
+            flight_key,
+            request,
+            reply,
+        } = job;
+        let cancelled = {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let waiters_closed = guard
+                .in_flight
+                .get(&flight_key)
+                .is_none_or(|waiters| waiters.iter().all(oneshot::Sender::is_closed));
+            if reply.is_closed() && waiters_closed {
+                Some(guard.take_in_flight(&flight_key))
+            } else {
+                None
             }
-            CompileJob::CompileRevision {
-                flight_key,
-                request,
-                reply,
-            } => {
-                let cancelled = {
-                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let waiters_closed = guard
-                        .in_flight
-                        .get(&flight_key)
-                        .is_none_or(|waiters| waiters.iter().all(oneshot::Sender::is_closed));
-                    if reply.is_closed() && waiters_closed {
-                        Some(guard.take_in_flight(&flight_key))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(cancelled) = cancelled {
-                    drop(cancelled);
-                    continue;
-                }
-                let RevisionCompileRequest {
-                    tool_id,
-                    version,
-                    definition_digest,
-                    schema_digest,
-                    raw,
+        };
+        if let Some(cancelled) = cancelled {
+            drop(cancelled);
+            continue;
+        }
+        let RevisionCompileRequest {
+            tool_id,
+            version,
+            definition_digest,
+            schema_digest,
+            raw,
+            expected_kind,
+            expected_account,
+            expected_node,
+            max_runtime_ms,
+            policy,
+        } = *request;
+        let key = (tool_id, version, definition_digest, schema_digest);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_compile_revision(
+                &state,
+                key,
+                raw,
+                RevisionCompileTarget {
                     expected_kind,
                     expected_account,
                     expected_node,
                     max_runtime_ms,
                     policy,
-                } = *request;
-                let key = (tool_id, version, definition_digest, schema_digest);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_compile_revision(
-                        &state,
-                        key,
-                        raw,
-                        RevisionCompileTarget {
-                            expected_kind,
-                            expected_account,
-                            expected_node,
-                            max_runtime_ms,
-                            policy,
-                        },
-                        #[cfg(test)]
-                        &compiles,
-                        #[cfg(test)]
-                        before_compile.as_ref(),
-                    )
-                }))
-                .unwrap_or_else(|_| Err(ApiError::internal()));
-                let waiters = state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take_in_flight(&flight_key);
-                match result {
-                    Ok((compiled, raw)) => {
-                        for waiter in waiters {
-                            let _ = waiter.send(Ok(Arc::clone(&compiled)));
-                        }
-                        let _ = reply.send(Ok((compiled, raw)));
-                    }
-                    Err(err) => {
-                        for waiter in waiters {
-                            let _ = waiter.send(Err(err.clone()));
-                        }
-                        let _ = reply.send(Err(err));
-                    }
+                },
+                #[cfg(test)]
+                &compiles,
+                #[cfg(test)]
+                before_compile.as_ref(),
+            )
+        }))
+        .unwrap_or_else(|_| Err(ApiError::internal()));
+        let waiters = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_in_flight(&flight_key);
+        match result {
+            Ok((compiled, raw)) => {
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(Arc::clone(&compiled)));
                 }
+                let _ = reply.send(Ok((compiled, raw)));
+            }
+            Err(err) => {
+                for waiter in waiters {
+                    let _ = waiter.send(Err(err.clone()));
+                }
+                let _ = reply.send(Err(err));
             }
         }
     }
-}
-
-fn run_check_candidate(
-    candidate: Box<ToolCandidate>,
-) -> ApiResult<(Box<ToolCandidate>, CompiledSchema)> {
-    let has_account = candidate.definition.spec.account_id().is_some();
-    let summary = candidate
-        .definition
-        .validate_source_with_summary(has_account)
-        .map_err(|issue| {
-            invalid_input(format!("/candidate/definition{}", issue.path))
-                .with_validation_error(issue.error)
-        })?;
-    let schema = candidate
-        .definition
-        .input_schema
-        .as_ref()
-        .ok_or_else(ApiError::internal)?;
-    let validator = compile(schema)?;
-    Ok((
-        candidate,
-        CompiledSchema {
-            validator,
-            has_union: summary.has_union,
-            has_patterns: summary.pattern_count > 0,
-        },
-    ))
 }
 
 struct RevisionCompileTarget {
@@ -1592,7 +1553,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_candidate_returns_rejected_candidate_when_queue_is_full() -> TestResult {
+    async fn compile_revision_returns_overloaded_when_queue_is_full_while_candidate_permits_stay_independent()
+    -> TestResult {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(std::sync::Barrier::new(2));
         let armed = Arc::new(AtomicBool::new(true));
@@ -1613,28 +1575,6 @@ mod tests {
         }));
         let cache = Arc::new(cache);
 
-        let make_candidate = |desc: &str| -> TestResult<ToolCandidate> {
-            Ok(serde_json::from_value(json!({
-                "definition": {
-                    "description": desc,
-                    "input_schema": {"type": "object", "properties": {}},
-                    "spec": {
-                        "kind": "command",
-                        "program": "echo",
-                        "io": "json",
-                        "args": [],
-                        "cwd": "/tmp",
-                        "env": {},
-                        "target_selector": {"kind": "fixed", "node_ids": [NodeId::new()]},
-                        "runtime_ms": 1000,
-                        "max_output_bytes": 4096
-                    }
-                },
-                "example": {}
-            }))?)
-        };
-
-        // Block the single compiler worker on a revision compile job (which fires `before_compile`).
         let (blocking_req, _) = make_compile_request(
             ToolId::new(),
             NonZeroU64::MIN,
@@ -1650,26 +1590,61 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait).await?;
         let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
-        // Fill all `MAX_PENDING_COMPILES` channel slots so the next enqueue fails with Full.
-        let mut queued = Vec::with_capacity(MAX_PENDING_COMPILES);
-        for idx in 0..MAX_PENDING_COMPILES {
+        // Candidate compilation permits remain immediately available even while
+        // the dedicated `efferian-schema` revision compiler thread is blocked.
+        let mut permits = Vec::with_capacity(MAX_CANDIDATE_COMPILES);
+        for _ in 0..MAX_CANDIDATE_COMPILES {
+            let permit = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                cache.acquire_candidate_compile(),
+            )
+            .await??;
+            permits.push(permit);
+        }
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                cache.acquire_candidate_compile(),
+            )
+            .await
+            .is_err(),
+            "candidate compile semaphore must bound concurrent candidate compiles"
+        );
+        drop(permits);
+
+        // Fill all remaining `MAX_PENDING_COMPILES - 1` pending revision slots
+        // so the next distinct revision fails with 503 overloaded.
+        let mut queued = Vec::with_capacity(MAX_PENDING_COMPILES - 1);
+        for idx in 0..(MAX_PENDING_COMPILES - 1) {
             let cache = Arc::clone(&cache);
-            let candidate = make_candidate(&format!("queued-{idx}"))?;
-            queued.push(tokio::spawn(async move {
-                cache.check_candidate(candidate).await
-            }));
+            let (req, _) = make_compile_request(
+                ToolId::new(),
+                NonZeroU64::MIN,
+                &format!("sha256:queued-{idx}"),
+                NodeId::new(),
+                json!({"type": "object", "properties": {}}),
+            )?;
+            queued.push(tokio::spawn(
+                async move { cache.compile_revision(req).await },
+            ));
         }
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while enqueued.load(Ordering::SeqCst) < 1 + MAX_PENDING_COMPILES {
+            while enqueued.load(Ordering::SeqCst) < MAX_PENDING_COMPILES {
                 tokio::task::yield_now().await;
             }
         })
         .await?;
 
-        let overflow = make_candidate("overflow-candidate")?;
-        let (error, returned) = tokio::time::timeout(
+        let (overflow_req, _) = make_compile_request(
+            ToolId::new(),
+            NonZeroU64::MIN,
+            "sha256:overflow",
+            NodeId::new(),
+            json!({"type": "object", "properties": {}}),
+        )?;
+        let error = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            cache.check_candidate(overflow),
+            cache.compile_revision(overflow_req),
         )
         .await?
         .err()
@@ -1677,11 +1652,6 @@ mod tests {
         assert_eq!(
             axum::response::IntoResponse::into_response(error).status(),
             StatusCode::SERVICE_UNAVAILABLE
-        );
-        let returned = returned.ok_or("expected rejected candidate back on Full queue")?;
-        assert_eq!(
-            returned.definition.description.as_deref(),
-            Some("overflow-candidate")
         );
 
         release_guard.release();
@@ -1692,7 +1662,7 @@ mod tests {
             )
         })?;
         for handle in queued {
-            handle.await?.map_err(|(err, _)| {
+            handle.await?.map_err(|err| {
                 format!(
                     "{:?}",
                     axum::response::IntoResponse::into_response(err).status()

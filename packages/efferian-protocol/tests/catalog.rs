@@ -3465,5 +3465,166 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
         summarize_input_schema(&standalone_if_under_uneval).is_err(),
         "standalone `if` under `unevaluatedProperties` still runs and must stay bounded"
     );
+
+    // 6. Inactive `unevaluatedProperties: true` / `unevaluatedItems: true` are
+    //    no-ops in `jsonschema` and must not activate standalone `if`.
+    for key in ["unevaluatedProperties", "unevaluatedItems"] {
+        let inactive_uneval = json!({
+            "type": "object",
+            key: true,
+            "if": {
+                "allOf": [
+                    { "pattern": "^a" },
+                    { "pattern": "^b" },
+                    { "pattern": "^c" }
+                ]
+            }
+        });
+        assert!(
+            summarize_input_schema(&inactive_uneval).is_ok(),
+            "{key}: true must not activate standalone if"
+        );
+    }
+
+    // 7. Standalone `if` -> `$ref` under active `unevaluatedProperties` /
+    //    `unevaluatedItems` must enforce both Discriminator clone budgets and
+    //    cloned `patternProperties` pool accounting.
+    let big_a = "A".repeat(20 * 1024);
+    let big_b = "B".repeat(20 * 1024);
+    let big_c = "C".repeat(20 * 1024);
+    let mut disc_props = serde_json::Map::new();
+    for idx in 0..22 {
+        disc_props.insert(
+            format!("p{idx:02}"),
+            json!({ "anyOf": [{ "$ref": "#/$defs/A" }, { "$ref": "#/$defs/B" }, { "$ref": "#/$defs/C" }] }),
+        );
+    }
+    let standalone_if_disc_bomb = json!({
+        "type": "object",
+        "unevaluatedProperties": false,
+        "if": { "$ref": "#/$defs/Container" },
+        "$defs": {
+            "A": { "required": ["k"], "properties": { "k": { "const": big_a } } },
+            "B": { "required": ["k"], "properties": { "k": { "const": big_b } } },
+            "C": { "required": ["k"], "properties": { "k": { "const": big_c } } },
+            "Container": { "properties": disc_props }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&standalone_if_disc_bomb)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let mut standalone_pool_props = serde_json::Map::new();
+    for idx in 0..16 {
+        standalone_pool_props.insert(
+            format!("k{idx:02}"),
+            json!({
+                "type": "object",
+                "patternProperties": {
+                    format!("^a{idx}_[0-9]+$"): true,
+                    format!("^b{idx}_[0-9]+$"): true
+                },
+                "additionalProperties": false
+            }),
+        );
+    }
+    let standalone_if_ref_pools = json!({
+        "type": "object",
+        "unevaluatedProperties": false,
+        "if": { "$ref": "#/$defs/Wrap" },
+        "$defs": { "Wrap": { "properties": standalone_pool_props } }
+    });
+    assert_eq!(
+        summarize_input_schema(&standalone_if_ref_pools)?.extra_regex_cache_pools,
+        32
+    );
+
+    // 8. Canonical (unshifted) inline `unevaluatedProperties` subtrees must not
+    //    double-count cloned `patternProperties` pools.
+    let mut inline_17 = serde_json::Map::new();
+    for idx in 0..17 {
+        inline_17.insert(
+            format!("f{idx:02}"),
+            json!({
+                "type": "object",
+                "patternProperties": { format!("^p{idx}_[0-9]+$"): true },
+                "additionalProperties": false
+            }),
+        );
+    }
+    let inline_uneval_17 = json!({
+        "type": "object",
+        "unevaluatedProperties": false,
+        "if": {
+            "properties": {
+                "x": {
+                    "unevaluatedProperties": { "properties": inline_17 }
+                }
+            }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&inline_uneval_17)?.extra_regex_cache_pools,
+        17
+    );
+
+    // 9. Multi-round unsettled `$ref` recompilation around nested interior
+    //    `$ref` targets must reject unbounded Discriminator, annotation, and
+    //    cloned regex pool amplification.
+    let make_nested_ref_chain = |leaf: serde_json::Value, depth: usize| {
+        let mut nest = leaf;
+        for _ in 0..depth {
+            nest = json!({ "items": nest });
+        }
+        let mut defs = serde_json::Map::new();
+        for hop in 0..7 {
+            defs.insert(
+                format!("R{hop}"),
+                json!({ "$ref": format!("#/$defs/R{}", hop + 1) }),
+            );
+        }
+        let mut defer_props = serde_json::Map::new();
+        for d in (0..=depth).rev() {
+            let mut ptr = String::from("#/$defs/Nest");
+            for _ in 0..d {
+                ptr.push_str("/items");
+            }
+            defer_props.insert(format!("d{d:02}"), json!({ "$ref": ptr }));
+        }
+        defs.insert("R7".into(), json!({ "properties": defer_props }));
+        defs.insert("Nest".into(), nest);
+        json!({
+            "type": "object",
+            "properties": { "go": { "$ref": "#/$defs/R0" } },
+            "$defs": defs
+        })
+    };
+
+    let pad_leaf = json!({
+        "x-pad": "P".repeat(64 * 1024),
+        "properties": { "loop": { "$ref": "#/$defs/Nest" } }
+    });
+    assert_eq!(
+        summarize_input_schema(&make_nested_ref_chain(pad_leaf, 30))
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let regex_leaf = json!({
+        "patternProperties": {
+            "^a[0-9]+$": true,
+            "^b[0-9]+$": true
+        },
+        "additionalProperties": false,
+        "properties": { "loop": { "$ref": "#/$defs/Nest" } }
+    });
+    assert!(
+        summarize_input_schema(&make_nested_ref_chain(regex_leaf, 25)).is_err(),
+        "multi-round cloned patternProperties amplification must be rejected"
+    );
     Ok(())
 }

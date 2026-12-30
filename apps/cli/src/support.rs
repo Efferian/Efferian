@@ -141,7 +141,7 @@ fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Resu
     read_bounded(file, max_bytes, initial)
 }
 
-fn read_bounded(
+pub(crate) fn read_bounded(
     mut reader: impl Read,
     max_bytes: u64,
     initial_cap: usize,
@@ -163,6 +163,20 @@ fn read_bounded(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Read an owned, single-link private regular file (mode 0400 or 0600)
+/// directly into a zeroizing buffer without unzeroized intermediate Vec growth.
+pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    let file = PrivateFs::open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > max_bytes {
+        return Err(CliError::message(format!(
+            "{path:?} exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    let initial = usize::try_from(metadata.len()).unwrap_or(0);
+    read_bounded(file, max_bytes, initial)
 }
 
 fn read_input(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
@@ -189,9 +203,7 @@ pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub(crate) fn read_bearer(path: Option<&Path>) -> Result<SecretString> {
     let bytes = match path {
-        Some(path) => {
-            ZeroizingBytes::from(PrivateFs::read_private_file(path, MAX_BEARER_BYTES + 2)?)
-        }
+        Some(path) => read_private_bounded(path, MAX_BEARER_BYTES + 2)?,
         None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2, 0)?,
     };
     parse_bearer(&bytes)

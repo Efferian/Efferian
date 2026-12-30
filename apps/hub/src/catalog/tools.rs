@@ -207,15 +207,14 @@ async fn prepare_tool(
         }
     };
 
-    // Compile the candidate schema on the dedicated compiler thread, then run
-    // example validation and candidate preparation inside the bounded CPU
-    // offload bulkhead so slow examples never HOL-block `efferian-schema`.
-    let (mut candidate, validator) = match state.schemas.check_candidate(candidate).await {
-        Ok(pair) => pair,
-        Err((error, rejected)) => {
-            if let Some(candidate) = rejected {
-                state.drop_cpu(candidate, body_bytes).await;
-            }
+    // Compile ephemeral candidate schemas, validate examples, and finish
+    // preparation inside the bounded CPU offload bulkhead under a dedicated
+    // candidate-compile concurrency cap so `/plan` and `PUT` bursts never
+    // HOL-block `efferian-schema` (reserved for cached cold `/test` compiles).
+    let compile_permit = match state.schemas.acquire_candidate_compile().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            state.drop_cpu(candidate, body_bytes).await;
             return Err(error);
         }
     };
@@ -225,6 +224,8 @@ async fn prepare_tool(
     let egress_policy = state.config.egress_policy();
     state
         .run_cpu(move || {
+            let _compile_permit = compile_permit;
+            let (mut candidate, validator) = super::SchemaCache::check_candidate_sync(candidate)?;
             let example = serde_json::Value::Object(std::mem::take(&mut candidate.example));
             let validation = super::SchemaCache::validate_example(&validator, &example);
             drop(validator);

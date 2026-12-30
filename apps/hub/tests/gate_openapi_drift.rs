@@ -812,6 +812,11 @@ fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes()
         json!({"a":1}),
     ] {
         assert!(literal.is_valid(&json!({"kind":"literal_json","value":value})));
+        assert_eq!(
+            literal.is_valid(&json!({"kind":"literal_text","value":value})),
+            value.is_string(),
+            "literal_text value must require a string: {value}"
+        );
         assert!(
             output.is_valid(&json!({"kind":"json_value_and_stderr","value":value,"stderr":""}))
         );

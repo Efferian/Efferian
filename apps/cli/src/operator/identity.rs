@@ -166,7 +166,8 @@ impl TokenCommand {
                         result.token_id, result.token_id
                     ))
                 })?;
-                eprintln!("Token ID {}", result.token_id);
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "Token ID {}", result.token_id);
                 Ok(())
             }
             Self::Revoke { id } => {
