@@ -458,6 +458,51 @@ async fn mismatched_problem_status_falls_back_to_unexpected_http_status() -> Tes
 }
 
 #[tokio::test]
+async fn non_strict_problem_json_falls_back_to_unexpected_http_status() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let trace_id = TraceId::new();
+    let payloads = [
+        format!(
+            r#"{{"type":"about:blank","title":"Bad Request","status":400,"code":"invalid_input","retryable":false,"trace_id":"{trace_id}","extensions":{{"path":"/first","path":"/second"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"about:blank","title":"Bad Request","status":400,"code":"invalid_input","retryable":false,"trace_id":"{trace_id}","extensions":{{"n":9007199254740993.0}}}}"#
+        ),
+    ];
+    let server_payloads = payloads.clone();
+    let server = tokio::spawn(async move {
+        for body in server_payloads {
+            let (mut stream, _) = listener.accept().await?;
+            read_request(&mut stream).await?;
+            reply(
+                &mut stream,
+                "400 Bad Request",
+                "Content-Type: application/problem+json\r\n",
+                body.as_bytes(),
+            )
+            .await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+    let client = HubClient::builder(url).build()?;
+    for _ in 0..payloads.len() {
+        let err = client
+            .health()
+            .await
+            .err()
+            .ok_or("expected non-strict problem fallback")?;
+        assert!(matches!(
+            err,
+            ClientError::UnexpectedHttpStatus(status) if status.as_u16() == 400
+        ));
+        assert!(err.problem().is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_json_is_rejected_before_receiving_the_body() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let client = HubClient::builder(format!("http://{}", listener.local_addr()?)).build()?;

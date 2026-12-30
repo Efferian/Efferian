@@ -3796,7 +3796,13 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
     //     `$defs`, `definitions`) or `dependentRequired` as a subschema must
     //     be rejected uniformly even when reached through `x-*` extensions,
     //     while a normal property literally named `"properties"` stays valid.
-    for kw in ["properties", "patternProperties", "dependentSchemas"] {
+    for kw in [
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "$defs",
+        "definitions",
+    ] {
         let overlap = json!({
             "type": "object",
             "x-@@@": {
@@ -3821,6 +3827,25 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
             "overlapping x-* and {kw} schema-map $ref must be rejected"
         );
     }
+    let dependent_required_overlap = json!({
+        "type": "object",
+        "x-dr": {
+            "dependentRequired": {
+                "a": ["b"]
+            }
+        },
+        "properties": {
+            "first": { "$ref": "#/x-dr" },
+            "second": { "$ref": "#/x-dr/dependentRequired" }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&dependent_required_overlap)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema reference")),
+        "overlapping x-* and dependentRequired $ref must be rejected"
+    );
 
     let literal_properties_field = json!({
         "type": "object",
@@ -3829,5 +3854,85 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
         }
     });
     assert!(summarize_input_schema(&literal_properties_field).is_ok());
+
+    // 13. `contains` paired with only `minContains` or only `maxContains`
+    //     under an unshifted `unevaluatedItems` scope compiles `contains` at
+    //     two distinct `Location`s (`/minContains` or `/maxContains` plus
+    //     `/contains`), which would otherwise allow `2^k` compilation and
+    //     regex-pool amplification even with `"items": true`.
+    let build_contains_chain = |depth: usize, kw: &str, wrap_all_of: bool, leaf: Value| -> Value {
+        let mut node = leaf;
+        for _ in 0..depth {
+            let mut inner = serde_json::Map::new();
+            inner.insert(kw.to_owned(), json!(1));
+            inner.insert("contains".to_owned(), node);
+            node = if wrap_all_of {
+                json!({
+                    "items": true,
+                    "unevaluatedItems": false,
+                    "allOf": [Value::Object(inner)]
+                })
+            } else {
+                inner.insert("items".to_owned(), json!(true));
+                inner.insert("unevaluatedItems".to_owned(), json!(false));
+                Value::Object(inner)
+            };
+        }
+        json!({
+            "type": "object",
+            "properties": {
+                "arr": node
+            }
+        })
+    };
+
+    for (label, kw, wrap_all_of) in [
+        ("minContains direct", "minContains", false),
+        ("maxContains direct", "maxContains", false),
+        ("minContains via allOf", "minContains", true),
+    ] {
+        let chain = build_contains_chain(12, kw, wrap_all_of, json!({"type": "integer"}));
+        assert_eq!(
+            summarize_input_schema(&chain).err().map(|e| e.error),
+            Some(ValidationError::InvalidField("input schema complexity")),
+            "{label} 2^12 split-location contains chain must be rejected"
+        );
+    }
+
+    let regex_leaf = json!({
+        "type": "object",
+        "patternProperties": {
+            "^a$": { "type": "string" },
+            "^b$": { "type": "string" }
+        },
+        "additionalProperties": false
+    });
+    let regex_chain = build_contains_chain(6, "minContains", false, regex_leaf);
+    assert_eq!(
+        summarize_input_schema(&regex_chain).err().map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema complexity")),
+        "2^6 split-location contains chain multiplying cloned regex pools must be rejected"
+    );
+
+    // Positive control: when BOTH `minContains` and `maxContains` are present,
+    // `jsonschema` compiles `contains` at `/contains` (matching `unevaluatedItems`),
+    // so there is no location split and a 16-level chain remains linear.
+    let mut linear_both = json!({"type": "integer"});
+    for _ in 0..16 {
+        linear_both = json!({
+            "items": true,
+            "unevaluatedItems": false,
+            "minContains": 1,
+            "maxContains": 2,
+            "contains": linear_both
+        });
+    }
+    let linear_both_root = json!({
+        "type": "object",
+        "properties": {
+            "arr": linear_both
+        }
+    });
+    assert!(summarize_input_schema(&linear_both_root).is_ok());
     Ok(())
 }

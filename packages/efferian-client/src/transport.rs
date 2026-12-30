@@ -681,6 +681,7 @@ pub(crate) async fn expect_status(
             bounded_body(response, PROBLEM_RESPONSE_LIMIT),
         )
         .await
+        && efferian_protocol::validate_strict_json(&body).is_ok()
         && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
         && problem.status == status.as_u16()
     {

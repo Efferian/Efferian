@@ -261,6 +261,35 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        struct StrictStringKey(String);
+
+        impl<'de> serde::Deserialize<'de> for StrictStringKey {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct KeyVisitor;
+
+                impl<'de> Visitor<'de> for KeyVisitor {
+                    type Value = StrictStringKey;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a string key")
+                    }
+
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(StrictStringKey(value.to_owned()))
+                    }
+
+                    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                        Ok(StrictStringKey(value))
+                    }
+                }
+
+                deserializer.deserialize_any(KeyVisitor)
+            }
+        }
+
         let field = self.nested()?;
         if !KEEP {
             #[derive(PartialEq, Eq, Hash)]
@@ -273,7 +302,7 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
             }
 
             let mut keys = std::collections::HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
+            while let Some(StrictStringKey(key)) = map.next_key::<StrictStringKey>()? {
                 if !keys.insert(ZeroizingKey(key)) {
                     return Err(de::Error::custom("duplicate JSON member"));
                 }
@@ -282,7 +311,7 @@ impl<'de, const KEEP: bool, const ZERO_INT: bool> Visitor<'de> for Json<KEEP, ZE
             return Ok(Value::Null);
         }
         let mut values = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(StrictStringKey(key)) = map.next_key::<StrictStringKey>()? {
             if values.contains_key(&key) {
                 return Err(de::Error::custom("duplicate JSON member"));
             }

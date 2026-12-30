@@ -489,3 +489,22 @@ fn init_quota_before_key() -> TestResult {
     })?;
     Ok(())
 }
+
+#[test]
+fn normalize_token_label_rejects_ascii_c1_and_unicode_line_separators() {
+    assert_eq!(normalize_token_label("  deploy-key  "), Some("deploy-key"));
+    assert_eq!(normalize_token_label("   "), None);
+    for bad in [
+        "bad\nlabel",
+        "bad\x1b[31m",
+        "bad\u{009b}31m",
+        "bad\u{2028}line",
+        "bad\u{2029}para",
+    ] {
+        assert_eq!(
+            normalize_token_label(bad),
+            None,
+            "control/separator label must be rejected: {bad:?}"
+        );
+    }
+}

@@ -1,10 +1,6 @@
-use std::{
-    io::{self, Write as _},
-    path::PathBuf,
-    process::ExitCode,
-};
+use std::{io, path::PathBuf, process::ExitCode, time::Duration};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, error::ErrorKind};
 use efferian_client::{ClientError, HubClient};
 use efferian_platform::PlatformError;
 
@@ -134,21 +130,47 @@ impl Cli {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    efferian_platform::stderr::install_panic_hook();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            return if error.print().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Err(error) => {
+            efferian_platform::stderr::write_stderr_bounded(
+                &error.to_string(),
+                Duration::from_millis(100),
+            );
+            return ExitCode::from(2);
+        }
+    };
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()
     {
-        let _ = writeln!(
-            io::stderr(),
-            "error: a TLS provider was already installed at startup"
+        efferian_platform::stderr::write_stderr_bounded(
+            "error: a TLS provider was already installed at startup\n",
+            Duration::from_millis(100),
         );
         return ExitCode::FAILURE;
     }
 
-    match Cli::parse().run().await {
+    match cli.run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(io::stderr(), "error: {error}");
+            efferian_platform::stderr::write_stderr_bounded(
+                &format!("error: {error}\n"),
+                Duration::from_millis(100),
+            );
             ExitCode::FAILURE
         }
     }

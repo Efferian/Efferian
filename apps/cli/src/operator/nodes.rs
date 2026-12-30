@@ -119,17 +119,11 @@ fn enrollment_instructions(context: &Context, replace: bool) {
     if context.allow_insecure_http {
         command.push_str(" --allow-insecure-http");
     }
-    use std::io::Write as _;
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(
-        stderr,
-        "On the target host, run the following command and supply the ticket on stdin."
+    let mut notice = format!(
+        "On the target host, run the following command and supply the ticket on stdin.\n{command}\n"
     );
-    let _ = writeln!(stderr, "{command}");
     if context.ca_cert_pem.is_some() {
-        let _ = writeln!(
-            stderr,
-            "Include --ca-cert PATH to the CA bundle on the target host."
-        );
+        notice.push_str("Include --ca-cert PATH to the CA bundle on the target host.\n");
     }
+    efferian_platform::stderr::write_stderr_bounded(&notice, std::time::Duration::from_millis(100));
 }

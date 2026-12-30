@@ -151,6 +151,37 @@ pub struct ApiJson<T>(pub T);
 
 pub(crate) struct SizedApiJson<T>(pub T, pub usize);
 
+/// Bounded raw JSON request body validated for `Content-Type` and byte limit
+/// before JSON AST decoding so candidate endpoints can queue compact bytes
+/// under `SchemaCache::acquire_candidate_compile` instead of expanded
+/// `serde_json::Value` trees.
+pub(crate) struct RawApiJson(pub ZeroizingBytes);
+
+impl RawApiJson {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn decode<T: DeserializeOwned>(self) -> ApiResult<T> {
+        decode_api_json::<T>(self.0).map(|ApiJson(value)| value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut buf = ZeroizingBytes::with_capacity(bytes.len());
+        let _ = buf.append_capped(bytes, bytes.len(), bytes.len());
+        Self(buf)
+    }
+}
+
+impl FromRequest<AppState> for RawApiJson {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, _state: &AppState) -> ApiResult<Self> {
+        read_raw_api_json(request).await.map(Self)
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for ApiJson<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         efferian_protocol::deserialize_object(deserializer).map(Self)
@@ -183,10 +214,7 @@ where
     }
 }
 
-async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
-where
-    T: DeserializeOwned + Send + 'static,
-{
+async fn read_raw_api_json(request: Request) -> ApiResult<ZeroizingBytes> {
     let limit = body_limit(&request);
     check_json_content_type(request.headers())?;
     let declared = declared_length(request.headers(), limit)?;
@@ -202,6 +230,14 @@ where
             append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
         }
     }
+    Ok(bytes)
+}
+
+async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    let bytes = read_raw_api_json(request).await?;
     let body_len = bytes.len();
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
         decode_api_json(bytes)?

@@ -353,7 +353,7 @@ async fn validate_example_uses_cpu_offload_without_blocking_schema_compiler() ->
 async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     use crate::storage::StorageClock;
     use axum::response::IntoResponse;
-    use efferian_protocol::{AccountPutRequest, ToolPutRequest};
+    use efferian_protocol::AccountPutRequest;
     use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
     use std::time::Duration;
 
@@ -433,16 +433,19 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
         StatusCode::UNAUTHORIZED
     );
 
-    // 2. `put_tool` with a large body hint offloads dropping `ToolCandidate`
-    //    on `cpu_offload` when `pins.node_ids` fails validation.
+    // 2. `put_tool` with a large body offloads JSON decoding and dropping
+    //    `ToolCandidate` on `cpu_offload` when `pins.node_ids` fails validation.
     let mut candidate = script("print(1)");
     candidate["definition"]["spec"]["target_selector"] =
         json!({"kind": "fixed", "node_ids": [node]});
-    let put_req: ToolPutRequest = serde_json::from_value(json!({
+    let mut put_bytes = serde_json::to_vec(&json!({
         "candidate": candidate,
         "expected": {"kind": "absent"},
         "pins": {"node_ids": []}
     }))?;
+    if put_bytes.len() < crate::http::JSON_OFFLOAD_BYTES {
+        put_bytes.resize(crate::http::JSON_OFFLOAD_BYTES, b' ');
+    }
     let held = hub
         .state
         .cpu_offload
@@ -453,15 +456,14 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
             &hub.state,
             &revoked_cred,
             "good-slug".to_owned(),
-            put_req,
-            crate::http::JSON_OFFLOAD_BYTES,
+            crate::http::RawApiJson::from_bytes(&put_bytes),
         );
         tokio::pin!(fut);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut fut)
                 .await
                 .is_err(),
-            "large rejected put_tool must wait on AppState::cpu_offload to drop candidate"
+            "large rejected put_tool must wait on AppState::cpu_offload"
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(3), fut)
@@ -470,6 +472,53 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
             .ok_or("empty pins.node_ids must fail")?
     };
     assert_eq!(put_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 3. `plan_tool` acquires the candidate-compile slot BEFORE decoding JSON:
+    //    when all candidate-pending slots are saturated, an extra request fails
+    //    fast with `503 overloaded` even while `cpu_offload` is completely full
+    //    and without parsing the raw JSON payload.
+    let mut held_compiles = Vec::new();
+    for _ in 0..4 {
+        held_compiles.push(hub.state.schemas.acquire_candidate_compile().await?);
+    }
+    let mut waiting = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let mut fut = Box::pin(hub.state.schemas.acquire_candidate_compile());
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "queued candidate compile must wait on candidate_compiles"
+        );
+        waiting.push(fut);
+    }
+    // With all 64 `candidate_pending` slots held (4 active + 60 queued) AND
+    // `cpu_offload` completely occupied, an additional large `plan_tool` must
+    // fail fast with `503 overloaded` without waiting to decode JSON.
+    let held_cpu = hub
+        .state
+        .cpu_offload
+        .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
+        .await?;
+    let mut huge_bad = vec![b' '; crate::http::JSON_OFFLOAD_BYTES + 1024];
+    huge_bad[0] = b'{';
+    let overloaded = tokio::time::timeout(
+        Duration::from_millis(200),
+        crate::catalog::plan_tool(
+            &hub.state,
+            &revoked_cred,
+            "good-slug".to_owned(),
+            crate::http::RawApiJson::from_bytes(&huge_bad),
+        ),
+    )
+    .await?
+    .err()
+    .ok_or("saturated candidate_pending must fail fast with 503")?;
+    assert_eq!(
+        overloaded.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(held_cpu);
+    drop(waiting);
+    drop(held_compiles);
 
     hub.shutdown().await;
     Ok(())

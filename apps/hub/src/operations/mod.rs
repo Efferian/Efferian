@@ -185,6 +185,10 @@ pub fn init(
         },
         || publish_private_file(&path, MASTER_KEY, master_key.as_ref()),
     )?;
+    // Release the exclusive state lock before writing the bootstrap credential
+    // to stdout so a stalled stdout pipe cannot keep `hub.lock` held after
+    // durable publication.
+    drop(lock);
 
     output
         .write(&credential.secret)
@@ -426,7 +430,11 @@ fn insert_admin_token(
 }
 
 pub(crate) fn normalize_token_label(label: &str) -> Option<&str> {
-    if label.len() > 512 || label.bytes().any(|byte| byte.is_ascii_control()) {
+    if label.len() > 512
+        || label
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
         return None;
     }
     let trimmed = label.trim();

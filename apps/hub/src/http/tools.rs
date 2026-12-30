@@ -16,8 +16,8 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
-    Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, EmptyBody, RouteGroups,
-    SizedApiJson, outcome_status,
+    Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, EmptyBody, RawApiJson,
+    RouteGroups, SizedApiJson, outcome_status,
 };
 use crate::{
     catalog,
@@ -363,9 +363,9 @@ async fn plan_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    SizedApiJson(request, body_bytes): SizedApiJson<ToolPlanRequest>,
+    raw: RawApiJson,
 ) -> ApiResult<Json<ToolPlan>> {
-    catalog::plan_tool(&state, &credential, slug, request, body_bytes)
+    catalog::plan_tool(&state, &credential, slug, raw)
         .await
         .map(Json)
 }
@@ -389,9 +389,9 @@ async fn put_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    SizedApiJson(request, body_bytes): SizedApiJson<ToolPutRequest>,
+    raw: RawApiJson,
 ) -> ApiResult<(StatusCode, Json<ToolPutResponse>)> {
-    let result = catalog::put_tool(&state, &credential, slug, request, body_bytes).await?;
+    let result = catalog::put_tool(&state, &credential, slug, raw).await?;
     Ok((outcome_status(result.outcome), Json(result)))
 }
 

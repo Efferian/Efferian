@@ -11,25 +11,49 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     Credential, check_account, conflict, decrypt_account, invalid_input, next_version,
-    read_sealed_account, targets::Selection,
+    read_sealed_account, schema::CandidateCompilePermit, targets::Selection,
 };
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin},
+    http::{ApiError, ApiResult, AppState, RawApiJson, refresh_admin},
     storage::{CatalogWrite, WriteTx, WriteTxError, id, opt_id, scalar, scalar_text},
 };
 
 const STAGE_TTL_MS: i64 = 86_400_000;
 const MAX_TAG_RECHECKS: usize = 2;
 
+async fn decode_candidate_json<T>(state: &AppState, raw: RawApiJson) -> ApiResult<T>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    if raw.len() < crate::http::JSON_OFFLOAD_BYTES {
+        raw.decode()
+    } else {
+        state.run_cpu(move || raw.decode()).await?
+    }
+}
+
 pub(crate) async fn plan_tool(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    request: ToolPlanRequest,
-    body_bytes: usize,
+    raw: RawApiJson,
 ) -> ApiResult<ToolPlan> {
-    let (tool, _, current) =
-        prepare_tool(state, credential, slug, request.candidate, body_bytes, true).await?;
+    // Acquire the candidate-compile concurrency slot BEFORE decoding the JSON
+    // payload so pending waiters keep only compact raw bytes (<= 256 KiB each)
+    // instead of retaining expanded `serde_json::Value` trees across the queue.
+    let compile_permit = state.schemas.acquire_candidate_compile().await?;
+    let body_bytes = raw.len();
+    let request: ToolPlanRequest = decode_candidate_json(state, raw).await?;
+    let (tool, _, current) = prepare_tool(
+        state,
+        credential,
+        slug,
+        request.candidate,
+        body_bytes,
+        true,
+        compile_permit,
+    )
+    .await?;
     let decision = tool.decide(current, None)?;
     Ok(ToolPlan {
         slug: tool.slug,
@@ -49,20 +73,29 @@ pub(crate) async fn put_tool(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    request: ToolPutRequest,
-    body_bytes: usize,
+    raw: RawApiJson,
 ) -> ApiResult<ToolPutResponse> {
+    let compile_permit = state.schemas.acquire_candidate_compile().await?;
+    let body_bytes = raw.len();
     let ToolPutRequest {
         candidate,
         expected,
         pins,
-    } = request;
+    } = decode_candidate_json(state, raw).await?;
     if let Err(error) = check_node_ids(&pins.node_ids, "/pins/node_ids") {
         state.drop_cpu(candidate, body_bytes).await;
         return Err(error);
     }
-    let (tool, mut selection, _) =
-        prepare_tool(state, credential, slug, candidate, body_bytes, false).await?;
+    let (tool, mut selection, _) = prepare_tool(
+        state,
+        credential,
+        slug,
+        candidate,
+        body_bytes,
+        false,
+        compile_permit,
+    )
+    .await?;
     if tool.pins != pins {
         return Err(conflict());
     }
@@ -165,6 +198,7 @@ async fn prepare_tool(
     candidate: ToolCandidate,
     body_bytes: usize,
     load_current: bool,
+    compile_permit: CandidateCompilePermit,
 ) -> ApiResult<(PreparedTool, Selection, Option<CurrentRevision>)> {
     let selector = candidate.definition.spec.target_selector().cloned();
     let pinned_node_ids = candidate.pinned_node_ids.clone();
@@ -208,17 +242,8 @@ async fn prepare_tool(
     };
 
     // Compile ephemeral candidate schemas, validate examples, and finish
-    // preparation inside the bounded CPU offload bulkhead under a dedicated
-    // candidate-compile concurrency cap so `/plan` and `PUT` bursts never
-    // HOL-block `efferian-schema` (reserved for cached cold `/test` compiles).
-    let compile_permit = match state.schemas.acquire_candidate_compile().await {
-        Ok(permit) => permit,
-        Err(error) => {
-            state.drop_cpu(candidate, body_bytes).await;
-            return Err(error);
-        }
-    };
-
+    // preparation inside the bounded CPU offload bulkhead under the dedicated
+    // candidate-compile concurrency cap acquired before JSON decoding.
     let vault = std::sync::Arc::clone(&state.vault);
     let max_runtime_ms = state.config.max_runtime_ms;
     let egress_policy = state.config.egress_policy();

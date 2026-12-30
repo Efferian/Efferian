@@ -1,17 +1,16 @@
 //! Bounded, non-blocking stderr diagnostics for `efferian-hub serve`.
 //!
-//! Tokio worker threads never lock `stderr`: events and lifecycle notices are
-//! formatted into a bounded line and enqueued with `try_send` to a dedicated
-//! writer thread, dropping excess lines when the queue is full.
+//! Delegates the bounded stderr writer thread, panic hook, and line
+//! sanitization to [`efferian_platform::stderr`], layering Hub's allowlisted
+//! `RUST_LOG` tracing subscriber on top.
 
 use std::fmt::{self, Write as _};
-use std::io::Write as _;
-use std::sync::{
-    OnceLock,
-    mpsc::{self, SyncSender},
-};
+use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
+use efferian_platform::stderr::{MAX_LOG_LINE_BYTES, push_bounded_sanitized};
 use tracing::{
     Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
@@ -19,48 +18,24 @@ use tracing::{
     span::{Attributes, Id, Record},
 };
 
-const MAX_QUEUED_LINES: usize = 64;
-const MAX_LOG_LINE_BYTES: usize = 512;
 const ALLOWED_FIELDS: &[&str] = &["node_id", "execution_id", "error", "timeout"];
 
-struct LogItem {
-    line: String,
-    flushed: Option<SyncSender<()>>,
-}
-
-static INSTALLED: OnceLock<()> = OnceLock::new();
-static PANIC_HOOK: OnceLock<()> = OnceLock::new();
-static LOG_TX: OnceLock<SyncSender<LogItem>> = OnceLock::new();
+static SUBSCRIBER_INSTALLED: OnceLock<()> = OnceLock::new();
 
 pub(crate) fn install_panic_hook() {
-    PANIC_HOOK.get_or_init(|| {
-        std::panic::set_hook(Box::new(|info| {
-            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
-        }));
-    });
+    efferian_platform::stderr::install_panic_hook();
 }
 
 pub(crate) fn install() {
-    INSTALLED.get_or_init(|| {
+    SUBSCRIBER_INSTALLED.get_or_init(|| {
         let filter = TargetFilter::parse(std::env::var("RUST_LOG").ok().as_deref());
-        let (tx, rx) = mpsc::sync_channel::<LogItem>(MAX_QUEUED_LINES);
-        let spawned = std::thread::Builder::new()
-            .name("efferian-hub-log".into())
-            .spawn(move || {
-                let mut stderr = std::io::stderr();
-                while let Ok(item) = rx.recv() {
-                    let _ = writeln!(stderr, "{}", item.line);
-                    if let Some(ack) = item.flushed {
-                        let _ = stderr.flush();
-                        let _ = ack.send(());
-                    }
-                }
+        if efferian_platform::stderr::install("eff-hub-log") {
+            let _ = tracing::subscriber::set_global_default(HubLogSubscriber {
+                filter,
+                #[cfg(test)]
+                test_sink: None,
             });
-        if spawned.is_ok() {
-            let _ = LOG_TX.set(tx.clone());
-            let _ = tracing::subscriber::set_global_default(HubLogSubscriber { filter, tx });
         }
-        install_panic_hook();
     });
 }
 
@@ -68,73 +43,14 @@ pub(crate) fn install() {
 /// `RUST_LOG` filtering (used for startup address announcement). Falls back to
 /// direct stderr only when `install()` was not called.
 pub(crate) fn emit_raw(message: &str) {
-    let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
-    push_bounded_sanitized(&mut line, message);
-    if let Some(tx) = LOG_TX.get() {
-        let _ = tx.try_send(LogItem {
-            line,
-            flushed: None,
-        });
-    } else if INSTALLED.get().is_none() {
-        let _ = writeln!(std::io::stderr(), "{line}");
-    }
+    efferian_platform::stderr::emit_raw(message);
 }
 
 /// Emit a final shutdown or fatal notice on stderr and wait up to `timeout`
 /// for the background writer thread to flush it before process exit, while
 /// staying strictly bounded when stderr is blocked or thread spawning fails.
 pub(crate) fn emit_raw_flushed(message: &str, timeout: Duration) {
-    let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
-    push_bounded_sanitized(&mut line, message);
-    if let Some(tx) = LOG_TX.get() {
-        send_flushed(tx, line, timeout);
-        return;
-    }
-    if INSTALLED.get().is_some() {
-        // `install()` already failed to spawn the background writer thread
-        // (for example under `RLIMIT_NPROC`); never fall back to a blocking write.
-        return;
-    }
-    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    if std::thread::Builder::new()
-        .name("efferian-hub-err".into())
-        .spawn(move || {
-            let mut stderr = std::io::stderr();
-            let _ = writeln!(stderr, "{line}");
-            let _ = stderr.flush();
-            let _ = ack_tx.send(());
-        })
-        .is_ok()
-    {
-        let _ = ack_rx.recv_timeout(timeout);
-    }
-}
-
-fn send_flushed(tx: &SyncSender<LogItem>, line: String, timeout: Duration) {
-    let deadline = std::time::Instant::now() + timeout;
-    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-    let mut item = LogItem {
-        line,
-        flushed: Some(ack_tx),
-    };
-    loop {
-        match tx.try_send(item) {
-            Ok(()) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let _ = ack_rx.recv_timeout(remaining);
-                return;
-            }
-            Err(mpsc::TrySendError::Full(unsent)) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return;
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(1)));
-                item = unsent;
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => return,
-        }
-    }
+    efferian_platform::stderr::emit_raw_flushed(message, timeout);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,13 +159,17 @@ fn target_matches(target: &str, prefix: &str) -> bool {
 
 struct HubLogSubscriber {
     filter: TargetFilter,
-    tx: SyncSender<LogItem>,
+    #[cfg(test)]
+    test_sink: Option<SyncSender<String>>,
 }
 
 impl HubLogSubscriber {
     #[cfg(test)]
-    fn new(filter: TargetFilter, tx: SyncSender<LogItem>) -> Self {
-        Self { filter, tx }
+    fn new(filter: TargetFilter, tx: SyncSender<String>) -> Self {
+        Self {
+            filter,
+            test_sink: Some(tx),
+        }
     }
 }
 
@@ -299,10 +219,12 @@ impl Subscriber for HubLogSubscriber {
         if !visitor.fields.is_empty() {
             push_bounded_sanitized(&mut line, &visitor.fields);
         }
-        let _ = self.tx.try_send(LogItem {
-            line,
-            flushed: None,
-        });
+        #[cfg(test)]
+        if let Some(tx) = &self.test_sink {
+            let _ = tx.try_send(line);
+            return;
+        }
+        efferian_platform::stderr::emit_raw_presanitized(line);
     }
 
     fn enter(&self, _span: &Id) {}
@@ -400,24 +322,12 @@ impl Visit for LineVisitor {
     }
 }
 
-fn push_bounded_sanitized(out: &mut String, text: &str) -> bool {
-    for ch in text.chars() {
-        let safe = if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            ' '
-        } else {
-            ch
-        };
-        if out.len() + safe.len_utf8() > MAX_LOG_LINE_BYTES {
-            return true;
-        }
-        out.push(safe);
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
 
     use super::*;
 
@@ -457,9 +367,9 @@ mod tests {
             );
             tracing::warn!("dropped when channel full");
         });
-        let first = rx.try_recv().ok().map(|item| item.line);
-        let second = rx.try_recv().ok().map(|item| item.line);
-        let third = rx.try_recv().ok().map(|item| item.line);
+        let first = rx.try_recv().ok();
+        let second = rx.try_recv().ok();
+        let third = rx.try_recv().ok();
         assert!(
             first
                 .as_deref()
@@ -494,89 +404,6 @@ mod tests {
             chunks.load(Ordering::Relaxed)
         );
         assert!(third.is_none());
-    }
-
-    #[test]
-    fn send_flushed_waits_for_writer_ack_and_bounds_stalled_pipe() {
-        let (tx, rx) = mpsc::sync_channel::<LogItem>(2);
-        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let drained_worker = std::sync::Arc::clone(&drained);
-        let worker = std::thread::spawn(move || {
-            let Ok(item) = rx.recv() else {
-                return;
-            };
-            assert_eq!(item.line, "final warning");
-            let Some(ack) = item.flushed else {
-                return;
-            };
-            // Start the delay strictly after receiving `item` so `started` is
-            // always captured before the 20 ms wait begins.
-            std::thread::sleep(Duration::from_millis(20));
-            drained_worker.store(true, Ordering::Release);
-            let _ = ack.send(());
-        });
-        let started = std::time::Instant::now();
-        send_flushed(&tx, "final warning".into(), Duration::from_secs(5));
-        let elapsed = started.elapsed();
-        assert!(drained.load(Ordering::Acquire));
-        assert!(
-            elapsed >= Duration::from_millis(15) && elapsed < Duration::from_secs(1),
-            "send_flushed must wait for writer ack and wake promptly on ack, elapsed={elapsed:?}"
-        );
-        assert!(worker.join().is_ok());
-
-        // Transiently full queue on a healthy pipe must wait within `timeout`
-        // for capacity instead of dropping the final notice immediately.
-        let (burst_tx, burst_rx) = mpsc::sync_channel::<LogItem>(1);
-        assert!(
-            burst_tx
-                .try_send(LogItem {
-                    line: "prior burst".into(),
-                    flushed: None,
-                })
-                .is_ok()
-        );
-        let burst_drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let burst_drained_worker = std::sync::Arc::clone(&burst_drained);
-        let burst_worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
-            let Ok(first) = burst_rx.recv() else {
-                return;
-            };
-            assert_eq!(first.line, "prior burst");
-            let Ok(second) = burst_rx.recv() else {
-                return;
-            };
-            assert_eq!(second.line, "post-burst notice");
-            burst_drained_worker.store(true, Ordering::Release);
-            if let Some(ack) = second.flushed {
-                let _ = ack.send(());
-            }
-        });
-        let burst_started = std::time::Instant::now();
-        send_flushed(
-            &burst_tx,
-            "post-burst notice".into(),
-            Duration::from_secs(2),
-        );
-        assert!(burst_drained.load(Ordering::Acquire));
-        assert!(burst_started.elapsed() < Duration::from_secs(1));
-        assert!(burst_worker.join().is_ok());
-
-        // When no writer drains the queue (simulating a blocked stderr pipe),
-        // `send_flushed` returns promptly at the timeout bound even when full.
-        let (stalled_tx, _stalled_rx) = mpsc::sync_channel::<LogItem>(1);
-        assert!(
-            stalled_tx
-                .try_send(LogItem {
-                    line: "fill".into(),
-                    flushed: None,
-                })
-                .is_ok()
-        );
-        let started = std::time::Instant::now();
-        send_flushed(&stalled_tx, "blocked".into(), Duration::from_millis(25));
-        assert!(started.elapsed() < Duration::from_millis(250));
 
         // Truncated writer stays strictly monotonic even if a caller ignores `Err`.
         let mut out = "a".repeat(MAX_LOG_LINE_BYTES - 1);

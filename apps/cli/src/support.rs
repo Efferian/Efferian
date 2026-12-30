@@ -440,8 +440,16 @@ mod tests {
             mpsc,
         };
 
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("efferian-cli-priv-{}", uuid::Uuid::now_v7()));
         let dir = PrivateFs::ensure_private_dir(&dir)?;
+        let _dir_guard = TempDirGuard(dir.clone());
         let path = dir.join("secret.json");
         PrivateFs::write_private_file_atomic(&dir, "secret.json", b"v0")?;
 
@@ -486,10 +494,11 @@ mod tests {
                     saw_updated = true;
                 }
             }
-            assert!(
-                saw_updated,
-                "expected to observe at least one replaced file"
-            );
+            if !saw_updated {
+                return Err(CliError::message(
+                    "expected to observe at least one replaced file",
+                ));
+            }
             Ok(())
         })();
         stop.store(true, Ordering::Relaxed);
@@ -505,7 +514,6 @@ mod tests {
         std::fs::hard_link(&path, &link)?;
         assert!(read_private_bounded(&path, 1024).is_err());
 
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

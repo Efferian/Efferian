@@ -47,6 +47,7 @@ pub enum Error {
 }
 
 pub fn run_cli() -> ExitCode {
+    diagnostics::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error)

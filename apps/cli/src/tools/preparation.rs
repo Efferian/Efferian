@@ -345,15 +345,16 @@ impl StageArgs {
 }
 
 fn report_saved(entries: &[Prepared]) {
-    use std::io::Write as _;
-    let mut stderr = std::io::stderr();
+    use std::fmt::Write as _;
+    let mut notice = String::new();
     for entry in entries {
         let _ = writeln!(
-            stderr,
+            notice,
             "Staged {} at {} version {} ({})",
             entry.slug, entry.tool_id, entry.tool_version, entry.definition_digest
         );
     }
+    efferian_platform::stderr::write_stderr_bounded(&notice, std::time::Duration::from_millis(100));
 }
 
 fn check_sizes(

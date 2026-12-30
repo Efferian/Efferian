@@ -505,6 +505,24 @@ fn open_sync_parent(parent: &Path) -> Result<File, PlatformError> {
 pub struct PrivateFs;
 
 impl PrivateFs {
+    /// Open an existing regular file with `O_NONBLOCK | O_CLOEXEC` so a path
+    /// replaced with a FIFO before `open(2)` cannot block the caller.
+    pub fn open_regular_file_nonblocking(path: &Path) -> Result<File, PlatformError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| open_file_error(path, "open_regular_file", error))?;
+        let metadata = fd_metadata(path, &file)?;
+        if !metadata.is_file() {
+            return Err(PlatformError::UnexpectedFileType {
+                path: path.to_owned(),
+                expected: "a regular file",
+            });
+        }
+        Ok(file)
+    }
+
     /// Create a private directory and return its canonical path, syncing each
     /// newly created entry's parent directory.
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {

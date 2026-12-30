@@ -38,7 +38,11 @@ pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
             max_aliases: 0,
         },
         merge_keys: serde_saphyr::MergeKeyPolicy::Error,
-        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        // Defer duplicate-key checks to `StrictJsonVisitor`, which resolves each
+        // key through `deserialize_any` (rejecting non-string scalars such as
+        // booleans/numbers/null while keeping string-decoded spellings like
+        // `0X10` and `1_6` distinct).
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
         reject_unsupported_tags: true,
         leading_zero_numbers_as_strings: true,
         underscored_numbers_as_strings: true,
@@ -581,6 +585,44 @@ mod tests {
         assert_eq!(value["i64_hex"].as_i64(), Some(i64::MIN));
         assert_eq!(value["u64_oct"].as_u64(), Some(u64::MAX));
         assert_eq!(value["u8_bin"].as_u64(), Some(255));
+
+        // Unquoted non-string YAML mapping keys (booleans, floats, integers,
+        // null) must be rejected instead of coerced to strings, while distinct
+        // string-decoded spellings (`0X10`, `1_6`) stay accepted as strings and
+        // exact duplicate string keys are still rejected.
+        for bad_keys in [
+            "{true: a, True: b}",
+            "{1.0: x, 1.00: y}",
+            "{0x10: a}",
+            "{null: a}",
+            "{\"dup\": 1, \"dup\": 2}",
+            "{dup: 1, dup: 2}",
+        ] {
+            let err = document(
+                format!(
+                    "name: k\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: 0\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value: {bad_keys}\n"
+                )
+                .as_bytes(),
+                "op.yaml",
+            );
+            assert!(
+                err.is_err(),
+                "expected non-string/duplicate YAML key rejection for {bad_keys}"
+            );
+        }
+        let distinct_str_keys = document(
+            b"name: k\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: 0\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value: {0X10: a, 1_6: b, \"true\": c, \"1.0\": d}\n",
+            "op.yaml",
+        )?;
+        let distinct_op: OperationFile = decode(&distinct_str_keys, "operation")?;
+        let Some(HttpBodyBinding::LiteralJson { value }) = distinct_op.http.and_then(|h| h.body)
+        else {
+            return Err(invalid("", "missing literal_json"));
+        };
+        assert_eq!(value["0X10"], serde_json::json!("a"));
+        assert_eq!(value["1_6"], serde_json::json!("b"));
+        assert_eq!(value["true"], serde_json::json!("c"));
+        assert_eq!(value["1.0"], serde_json::json!("d"));
         Ok(())
     }
 }

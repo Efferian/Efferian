@@ -1572,7 +1572,7 @@ fn check_schema_complexity(
         }
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     struct CostlyWeights {
         str: usize,
         num: usize,
@@ -1794,6 +1794,12 @@ fn check_schema_complexity(
         items: Option<Option<usize>>,
         unevaluated_items: Option<Option<usize>>,
         contains: Option<Option<usize>>,
+        // `jsonschema-0.60.2` compiles `contains` at `<loc>/minContains` or
+        // `<loc>/maxContains` when only one of `minContains`/`maxContains` is
+        // present, whereas `unevaluatedItems` compiles `contains` at
+        // `<loc>/contains` — creating two distinct compilation locations per
+        // parent compilation under an unshifted `unevaluatedItems` scope.
+        has_split_contains_loc: bool,
         has_dynamic_ref: bool,
         // Number of keywords on this schema object (bounds `KeywordMetadata`
         // and keyword validator `Location`/`Uri` copies on uncached expansion).
@@ -2153,6 +2159,8 @@ fn check_schema_complexity(
             }
             if let Some(child) = map.get("contains") {
                 e.contains = Some(idx_of(child));
+                e.has_split_contains_loc =
+                    map.contains_key("minContains") ^ map.contains_key("maxContains");
                 e.costly_arr = e.costly_arr.saturating_add(1);
             }
         }
@@ -2528,8 +2536,26 @@ fn check_schema_complexity(
             .copied()
             .unwrap_or(0)
     });
+    let mut uneval_items_scope = vec![false; node_count];
     let mut compile_mult = vec![0usize; node_count];
     for &u in &ast_order {
+        let e = &edges[u];
+        if e.unevaluated_items.is_some() {
+            uneval_items_scope[u] = true;
+        }
+        if uneval_items_scope[u] {
+            for v in e
+                .eval_and_mark
+                .iter()
+                .copied()
+                .chain(e.cond_children())
+                .flatten()
+            {
+                if reachable_eval[v] {
+                    uneval_items_scope[v] = true;
+                }
+            }
+        }
         compile_mult[u] = compile_mult[u]
             .saturating_add(usize::from(u == 0))
             .saturating_add(ref_aliases[u].len());
@@ -2537,7 +2563,6 @@ fn check_schema_complexity(
         if cur == 0 {
             continue;
         }
-        let e = &edges[u];
         let cond_if_compiled = e.cond.is_some_and(ConditionalEdge::has_branch) || mark_scope[u];
         let cond_children = e.cond.into_iter().flat_map(|c| {
             [
@@ -2569,6 +2594,13 @@ fn check_schema_complexity(
             if reachable_eval[v] {
                 compile_mult[v] = compile_mult[v].saturating_add(cur);
             }
+        }
+        if uneval_items_scope[u]
+            && e.has_split_contains_loc
+            && let Some(Some(v)) = e.contains
+            && reachable_eval[v]
+        {
+            compile_mult[v] = compile_mult[v].saturating_add(cur);
         }
     }
     for &u in &ast_order {
@@ -3513,6 +3545,7 @@ fn check_schema_complexity(
             curr_u_obj[u] = u_obj;
             curr_u_arr[u] = u_arr;
         }
+        let mut any_nonzero_next = false;
         for i in 0..node_count {
             if !reachable_eval[i] {
                 continue;
@@ -3530,6 +3563,16 @@ fn check_schema_complexity(
                 curr_r_obj[i].val.max(curr_r_arr[i].val)
             };
             prev_u_any[i] = curr_u_obj[i].val.max(curr_u_arr[i].val);
+            if prev_any[i] != 0 || prev_u_any[i] != 0 || prev_r_any[i] != CostlyWeights::default() {
+                any_nonzero_next = true;
+            }
+        }
+        // For `depth >= 2`, every base term is zero (`bool_same == 0` and
+        // `depth == 1` boolean/propertyNames seeds are inactive), so once all
+        // propagated states reach zero after `depth >= 1`, all deeper passes
+        // are identically zero.
+        if depth > 0 && !any_nonzero_next {
+            break;
         }
     }
     let has_union = (0..node_count).any(|i| {

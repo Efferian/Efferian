@@ -1,5 +1,4 @@
 use std::{
-    fs::File,
     io::{self, Read, Write},
     net::SocketAddr,
     path::Path,
@@ -7,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use efferian_platform::PrivateFs;
+use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
     API_CONTRACT_VERSION, EnrollmentId, ExchangeEnrollment, HEADER_CONTRACT_VERSION,
     HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId,
@@ -214,6 +213,9 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
         );
         return Err(error);
     }
+    // Release the exclusive state lock before writing to stdout so a stalled
+    // stdout pipe cannot keep `node.lock` held after durable publication.
+    drop(state);
     if let Err(error) = writeln!(
         io::stdout().lock(),
         "node_id={}\nhub_id={}\nhistory_id={}",
@@ -448,13 +450,12 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca {
         const LIMIT: u64 = 1024 * 1024;
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(Error::Invalid("CA certificate path must be a regular file"));
-        }
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Invalid("CA certificate path must be a regular file"));
-        }
+        let file = PrivateFs::open_regular_file_nonblocking(path).map_err(|error| match error {
+            PlatformError::UnexpectedFileType { .. } => {
+                Error::Invalid("CA certificate path must be a regular file")
+            }
+            other => Error::from(other),
+        })?;
         let mut bytes = Vec::new();
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > LIMIT {

@@ -166,8 +166,10 @@ impl TokenCommand {
                         result.token_id, result.token_id
                     ))
                 })?;
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "Token ID {}", result.token_id);
+                efferian_platform::stderr::write_stderr_bounded(
+                    &format!("Token ID {}\n", result.token_id),
+                    std::time::Duration::from_millis(100),
+                );
                 Ok(())
             }
             Self::Revoke { id } => {
