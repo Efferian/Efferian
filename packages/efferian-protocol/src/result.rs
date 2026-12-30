@@ -182,6 +182,58 @@ impl fmt::Debug for StoredResult {
     }
 }
 
+fn zeroize_json_value(root: &mut Value) {
+    let mut stack = vec![std::mem::take(root)];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::String(mut text) => crate::wire::zeroize_string(&mut text),
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => {
+                for (mut key, val) in map {
+                    crate::wire::zeroize_string(&mut key);
+                    stack.push(val);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
+impl Drop for StoredResult {
+    fn drop(&mut self) {
+        match self {
+            Self::TextStreams { stdout, stderr } => {
+                crate::wire::zeroize_string(stdout);
+                crate::wire::zeroize_string(stderr);
+            }
+            Self::Http { body } => {
+                crate::wire::zeroize_string(body);
+            }
+            Self::JsonValueAndStderr { value, stderr } => {
+                if let Some(value) = value {
+                    zeroize_json_value(value);
+                }
+                crate::wire::zeroize_string(stderr);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_json_value_clears_nested_strings_and_objects() {
+        let mut value = serde_json::json!({
+            "token": "sensitive-value",
+            "nested": [{"secret": "inner"}]
+        });
+        zeroize_json_value(&mut value);
+        assert_eq!(value, Value::Null);
+    }
+}
+
 crate::wire::string_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

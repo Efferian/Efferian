@@ -659,12 +659,7 @@ impl Maintenance {
                         SoftState::Exhausted { at_hard }
                     };
                 } else if force_hard {
-                    self.soft = if self.used_percent >= 85 {
-                        SoftState::Active {
-                            defer_next_work: false,
-                            force_hard: false,
-                        }
-                    } else if still_projected_hard {
+                    self.soft = if still_projected_hard {
                         SoftState::Active {
                             defer_next_work: false,
                             force_hard: true,

@@ -54,6 +54,10 @@ pub(crate) fn install() {
     });
 }
 
+pub(crate) fn is_installed() -> bool {
+    LOG_TX.get().is_some()
+}
+
 /// Emit a lifecycle notice on stderr without blocking the caller or respecting
 /// `RUST_LOG` filtering (used for startup address announcement). Falls back to
 /// direct stderr only when `install()` was not called.
@@ -66,33 +70,47 @@ pub(crate) fn emit_raw(message: &str) {
             flushed: None,
         });
     } else {
-        eprintln!("{line}");
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
 
-/// Emit a final shutdown notice on stderr and wait up to `timeout` for the
-/// background writer thread to flush it before process exit, while staying
-/// strictly bounded when stderr is blocked.
+/// Emit a final shutdown or fatal notice on stderr and wait up to `timeout`
+/// for the background writer thread to flush it before process exit, while
+/// staying strictly bounded when stderr is blocked.
 pub(crate) fn emit_raw_flushed(message: &str, timeout: Duration) {
     let mut line = String::with_capacity(message.len().min(MAX_LOG_LINE_BYTES));
     push_bounded_sanitized(&mut line, message);
     if let Some(tx) = LOG_TX.get() {
         send_flushed(tx, line, timeout);
     } else {
-        eprintln!("{line}");
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
 
 fn send_flushed(tx: &SyncSender<LogItem>, line: String, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
     let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-    if tx
-        .try_send(LogItem {
-            line,
-            flushed: Some(ack_tx),
-        })
-        .is_ok()
-    {
-        let _ = ack_rx.recv_timeout(timeout);
+    let mut item = LogItem {
+        line,
+        flushed: Some(ack_tx),
+    };
+    loop {
+        match tx.try_send(item) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = ack_rx.recv_timeout(remaining);
+                return;
+            }
+            Err(mpsc::TrySendError::Full(unsent)) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+                item = unsent;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
+        }
     }
 }
 
@@ -282,6 +300,9 @@ struct BoundedSanitizedWriter<'a> {
 
 impl fmt::Write for BoundedSanitizedWriter<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.truncated {
+            return Err(fmt::Error);
+        }
         if push_bounded_sanitized(self.out, text) {
             self.truncated = true;
             return Err(fmt::Error);
@@ -455,27 +476,99 @@ mod tests {
     #[test]
     fn send_flushed_waits_for_writer_ack_and_bounds_stalled_pipe() {
         let (tx, rx) = mpsc::sync_channel::<LogItem>(2);
+        let (allow_ack_tx, allow_ack_rx) = mpsc::sync_channel::<()>(1);
         let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drained_worker = std::sync::Arc::clone(&drained);
         let worker = std::thread::spawn(move || {
-            if let Ok(item) = rx.recv() {
-                assert_eq!(item.line, "final warning");
-                drained_worker.store(true, Ordering::Release);
-                if let Some(ack) = item.flushed {
-                    let _ = ack.send(());
-                }
+            let Ok(item) = rx.recv() else {
+                return;
+            };
+            assert_eq!(item.line, "final warning");
+            let Some(ack) = item.flushed else {
+                return;
+            };
+            let _ = allow_ack_rx.recv();
+            drained_worker.store(true, Ordering::Release);
+            let _ = ack.send(());
+        });
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = allow_ack_tx.send(());
+        });
+        let started = std::time::Instant::now();
+        send_flushed(&tx, "final warning".into(), Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(drained.load(Ordering::Acquire));
+        assert!(
+            elapsed >= Duration::from_millis(15) && elapsed < Duration::from_secs(1),
+            "send_flushed must wait for writer ack and wake promptly on ack, elapsed={elapsed:?}"
+        );
+        assert!(worker.join().is_ok());
+        assert!(releaser.join().is_ok());
+
+        // Transiently full queue on a healthy pipe must wait within `timeout`
+        // for capacity instead of dropping the final notice immediately.
+        let (burst_tx, burst_rx) = mpsc::sync_channel::<LogItem>(1);
+        assert!(
+            burst_tx
+                .try_send(LogItem {
+                    line: "prior burst".into(),
+                    flushed: None,
+                })
+                .is_ok()
+        );
+        let burst_drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let burst_drained_worker = std::sync::Arc::clone(&burst_drained);
+        let burst_worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let Ok(first) = burst_rx.recv() else {
+                return;
+            };
+            assert_eq!(first.line, "prior burst");
+            let Ok(second) = burst_rx.recv() else {
+                return;
+            };
+            assert_eq!(second.line, "post-burst notice");
+            burst_drained_worker.store(true, Ordering::Release);
+            if let Some(ack) = second.flushed {
+                let _ = ack.send(());
             }
         });
-        send_flushed(&tx, "final warning".into(), Duration::from_secs(1));
-        assert!(drained.load(Ordering::Acquire));
-        let _ = worker.join();
+        let burst_started = std::time::Instant::now();
+        send_flushed(
+            &burst_tx,
+            "post-burst notice".into(),
+            Duration::from_secs(2),
+        );
+        assert!(burst_drained.load(Ordering::Acquire));
+        assert!(burst_started.elapsed() < Duration::from_secs(1));
+        assert!(burst_worker.join().is_ok());
 
         // When no writer drains the queue (simulating a blocked stderr pipe),
-        // `send_flushed` returns promptly at the timeout bound.
-        let (stalled_tx, _stalled_rx) = mpsc::sync_channel(2);
+        // `send_flushed` returns promptly at the timeout bound even when full.
+        let (stalled_tx, _stalled_rx) = mpsc::sync_channel::<LogItem>(1);
+        assert!(
+            stalled_tx
+                .try_send(LogItem {
+                    line: "fill".into(),
+                    flushed: None,
+                })
+                .is_ok()
+        );
         let started = std::time::Instant::now();
         send_flushed(&stalled_tx, "blocked".into(), Duration::from_millis(25));
         assert!(started.elapsed() < Duration::from_millis(250));
+
+        // Truncated writer stays strictly monotonic even if a caller ignores `Err`.
+        let mut out = "a".repeat(MAX_LOG_LINE_BYTES - 1);
+        let mut writer = BoundedSanitizedWriter {
+            out: &mut out,
+            truncated: false,
+        };
+        assert!(writer.write_str("é").is_err());
+        assert!(writer.truncated);
+        assert!(writer.write_str("x").is_err());
+        assert_eq!(out.len(), MAX_LOG_LINE_BYTES - 1);
     }
 
     #[test]

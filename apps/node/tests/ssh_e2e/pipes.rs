@@ -411,25 +411,44 @@ async fn blocked_input(cause: State) {
     let mut peer = Peer::new().await;
     let mut node = peer.command().spawn().unwrap();
     let mut session = peer.connect(&[], 0).await;
-    let pad_len = pipe_plan().pad_len;
+    let plan = pipe_plan();
+    let pad_len = plan.pad_len;
+    let stdin_payload = format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len));
+    let stdin_len = stdin_payload.len();
+    let check_stdin_blocked = i32::from(plan.stdin_overflows_default);
     let mut req = script(
         &peer,
         &format!(
-            r#"import fcntl, os, resource, signal, sys, time
+            r#"import array, fcntl, os, resource, signal, sys, termios, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 target = max(resource.getpagesize(), 65536)
-for fd in (1, 2):
+for fd in (0, 1, 2):
     if fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) >= {pad_len}:
-        fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, target)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, target)
+        except OSError:
+            if fd != 0:
+                raise
 sys.stdout.buffer.write(b'0' * {pad_len})
 sys.stderr.buffer.write(b'e' * {pad_len})
+if {check_stdin_blocked} == 1:
+    # Confirm stdin capacity is smaller than the JSON payload and that the
+    # Node writer is genuinely blocked rather than already finished.
+    assert fcntl.fcntl(0, fcntl.F_GETPIPE_SZ) < {stdin_len}
+    queued = array.array('i', [0])
+    for _ in range(100):
+        fcntl.ioctl(0, termios.FIONREAD, queued, True)
+        if queued[0] > 0:
+            break
+        time.sleep(0.01)
+    assert 0 < queued[0] < {stdin_len}, (queued[0], {stdin_len})
 Path('pid').write_text(str(os.getpid()))
 Path('ready').touch()
 time.sleep(30)
 "#
         ),
-        &format!(r#"{{"arg":"{}"}}"#, "x".repeat(pad_len)),
+        &stdin_payload,
     );
     if cause == State::TimedOut {
         req.runtime_ms = 1000;

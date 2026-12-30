@@ -2059,4 +2059,63 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &cached));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn cloned_pattern_properties_pools_trigger_cache_eviction() -> TestResult {
+        let make_schema = |tag: usize| {
+            let mut props = serde_json::Map::new();
+            for i in 0..32 {
+                props.insert(
+                    format!("p{i:02}"),
+                    json!({ "$ref": "#/$defs/Inner", "unevaluatedProperties": false }),
+                );
+            }
+            json!({
+                "type": "object",
+                "$defs": {
+                    "Inner": {
+                        "allOf": [{
+                            "properties": {
+                                "k": {
+                                    "type": "object",
+                                    "patternProperties": {
+                                        format!("^[a-z]{{{},16}}$", tag + 1): true
+                                    },
+                                    "additionalProperties": false
+                                }
+                            }
+                        }]
+                    }
+                },
+                "properties": props
+            })
+        };
+
+        let cache = SchemaCache::with_limits(MAX_SCHEMAS, MAX_CACHE_BYTES);
+        let version = NonZeroU64::MIN;
+        let node = NodeId::new();
+        let tool_a = ToolId::new();
+        let tool_b = ToolId::new();
+        let (req_a, digest_a) = make_compile_request(tool_a, version, "a", node, make_schema(1))?;
+        let (req_b, digest_b) = make_compile_request(tool_b, version, "b", node, make_schema(2))?;
+        let _ = cache.compile_revision(req_a).await.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        assert!(cache.get(tool_a, version, "a", &digest_a).is_some());
+        let _ = cache.compile_revision(req_b).await.map_err(|err| {
+            format!(
+                "{:?}",
+                axum::response::IntoResponse::into_response(err).status()
+            )
+        })?;
+        assert!(
+            cache.get(tool_a, version, "a", &digest_a).is_none(),
+            "two 33-pool cloned patternProperties schemas must evict the older entry under MAX_CACHE_BYTES"
+        );
+        assert!(cache.get(tool_b, version, "b", &digest_b).is_some());
+        Ok(())
+    }
 }

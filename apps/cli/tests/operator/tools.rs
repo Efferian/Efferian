@@ -1,4 +1,4 @@
-use std::process::Stdio;
+use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
 use efferian_protocol::{
     AccountId, ExecutionId, HistoryId, MAX_API_BODY_BYTES, RequestId, ToolId, canonical_json_sha256,
@@ -377,6 +377,7 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
     let account_id = AccountId::new();
     let secret = json!({"kind":"secret_kv","entries":{"token":"confidential-account-value"}});
     f.write("key.json", &secret)?;
+    fs::set_permissions(f.path("key.json"), fs::Permissions::from_mode(0o600))?;
     let source = format!("file:{}", f.path("key.json"));
     let base = [
         "account",
@@ -454,6 +455,44 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
         assert!(!stderr(&output).contains("confidential-account-value"));
         assert!(output.stdout.is_empty());
     }
+
+    // Secret files with group/world permissions or extra hard links must be rejected locally.
+    f.write("key.json", &secret)?;
+    fs::set_permissions(f.path("key.json"), fs::Permissions::from_mode(0o644))?;
+    let (output, requests) = f
+        .hub
+        .run(&[base.as_slice(), &["--shared"]].concat(), vec![])?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    fs::set_permissions(f.path("key.json"), fs::Permissions::from_mode(0o600))?;
+    let hardlink = f.path("key.hardlink.json");
+    fs::hard_link(f.path("key.json"), &hardlink)?;
+    let (output, requests) = f
+        .hub
+        .run(&[base.as_slice(), &["--shared"]].concat(), vec![])?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    fs::remove_file(&hardlink)?;
+
+    // `account put` must never echo arbitrary server-supplied `detail`/`path` on 400.
+    let mut bad_problem =
+        ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+            .with_detail("reflected confidential-account-value");
+    bad_problem
+        .extensions
+        .insert("path".into(), json!("/secret/confidential-account-value"));
+    let (output, requests) = f.hub.run(
+        &[base.as_slice(), &["--shared"]].concat(),
+        vec![
+            f.hub.info()?,
+            Reply::problem("400 Bad Request", &bad_problem)?,
+        ],
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    let err = stderr(&output);
+    assert!(err.contains("invalid_input"), "{err}");
+    assert!(!err.contains("confidential-account-value"), "{err}");
     Ok(())
 }
 
@@ -1076,6 +1115,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     require_success(&staged_out)?;
     let secret_path = f.path("unverified-account.json");
     fs::write(&secret_path, r#"{"kind":"secret_kv","entries":{"a":"b"}}"#)?;
+    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600))?;
     let secret_arg = format!("file:{secret_path}");
     let node_arg = node.to_string();
     let unverified_cases: [Vec<String>; 4] = [
@@ -1358,6 +1398,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
     let acct_id_str = acct_id.to_string();
     let rot_secret = json!({"kind": "secret_kv", "entries": {"token": "x"}});
     f.write("rot.json", &rot_secret)?;
+    fs::set_permissions(f.path("rot.json"), fs::Permissions::from_mode(0o600))?;
     let rot_source = format!("file:{}", f.path("rot.json"));
     for (outcome, returned_version) in [("updated", 6u64), ("unchanged", 9u64), ("created", 1u64)] {
         let body = json!({

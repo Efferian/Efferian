@@ -1636,6 +1636,76 @@ fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestRes
             force_hard: false,
         }
     );
+
+    // 6. Multi-batch `force_hard` starting above 85% with active waiters still
+    //    projecting >= 85% after batch 1 (`>= 85%`) and batch 2 (`< 85%`) must
+    //    keep `force_hard: true` across batch 1 so batch 3 continues ungraced
+    //    eviction until projected hard clears.
+    let f_multi = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_multi.set_wall_ms(200_000);
+    let db_multi = f_multi.open(OpenMode::Offline)?;
+    fill_pages(&db_multi.conn, &f_multi, 480)?;
+    for _ in 0..70 {
+        seed_execution(
+            &db_multi.conn,
+            &f_multi,
+            f_multi.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    let active_multi = Arc::new(AtomicUsize::new(26));
+    let mut m_multi = Maintenance::new(
+        &db_multi,
+        Arc::clone(&active_multi),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(m_multi.used_percent >= 85, "{}", m_multi.used_percent);
+    m_multi.request_hard_reclamation();
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    assert!(
+        m_multi.used_percent >= 85,
+        "expected >= 85% after batch 1, got {}%",
+        m_multi.used_percent
+    );
+    assert_eq!(
+        m_multi.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "batch 1 staying >= 85% must preserve force_hard=true for subsequent batches"
+    );
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    assert!(
+        m_multi.used_percent < 85,
+        "expected < 85% after batch 2, got {}%",
+        m_multi.used_percent
+    );
+    assert_eq!(
+        m_multi.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "batch 2 crossing < 85% while still projected hard must keep force_hard=true"
+    );
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    let remaining_multi: i64 = db_multi.conn.query_row(
+        "SELECT COUNT(*) FROM executions WHERE sealed_result_blob IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        remaining_multi, 0,
+        "batch 3 must reclaim remaining ungraced blobs without latching Exhausted"
+    );
     Ok(())
 }
 

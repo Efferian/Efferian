@@ -1598,7 +1598,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         for _ in 0..depth {
             let branch = json!({"properties": {"a": node}});
             node = match combinator {
-                "if" => json!({"if": branch, "unevaluatedProperties": false}),
+                "if" => json!({"if": branch, "then": true, "unevaluatedProperties": false}),
                 other => json!({other: [branch], "unevaluatedProperties": false}),
             };
         }
@@ -1819,7 +1819,7 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
         for k in 1..=depth {
             let branch = json!({"properties": {"a": {"$ref": format!("#/$defs/l{}", k - 1)}}});
             let node = match combinator {
-                "if" => json!({"if": branch, "unevaluatedProperties": false}),
+                "if" => json!({"if": branch, "then": true, "unevaluatedProperties": false}),
                 other => json!({other: [branch], "unevaluatedProperties": false}),
             };
             defs.insert(format!("l{k}"), node);
@@ -1988,17 +1988,18 @@ fn input_schema_hardening_bounds_locations_branching_dynamic_refs_and_pointers()
             "input schema complexity",
         ),
         (
-            json!({"type": "object", "if": {"properties": {"a": {"$ref": "#"}}}, "unevaluatedProperties": false}),
+            json!({"type": "object", "if": {"properties": {"a": {"$ref": "#"}}}, "then": true, "unevaluatedProperties": false}),
+            "input schema complexity",
+        ),
+        (
+            json!({"type": "object", "allOf": [{"if": {"properties": {"a": {"$ref": "#"}}}}, {"if": {"properties": {"a": {"$ref": "#"}}}}], "unevaluatedProperties": false}),
             "input schema complexity",
         ),
         (
             make_cross_uneval_props("anyOf", 4),
             "input schema unevaluated complexity",
         ),
-        (
-            make_cross_uneval_props("if", 4),
-            "input schema unevaluated complexity",
-        ),
+        (make_cross_uneval_props("if", 4), "input schema complexity"),
         (make_defs_dag_uneval("anyOf", 22), "input schema complexity"),
         (make_defs_dag_uneval("oneOf", 22), "input schema complexity"),
         (make_defs_dag_uneval("if", 22), "input schema complexity"),
@@ -3307,5 +3308,162 @@ fn public_detail_redacts_egress_ip_literals() -> Result {
         assert_eq!(detail, "egress is disallowed to this IP address");
         assert!(!detail.contains(ip));
     }
+    Ok(())
+}
+
+#[test]
+fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_standalone_if()
+-> Result {
+    use efferian_protocol::summarize_input_schema;
+
+    // 1. `patternProperties` + non-`true` `additionalProperties` clones `Regex`
+    //    (allocating an extra `Pool<Cache>`) on both the main node and every
+    //    inline `unevaluatedProperties` re-walk, whereas `additionalProperties: true`
+    //    and plain `pattern` share `Arc<Regex>`.
+    let direct_clone = json!({
+        "type": "object",
+        "patternProperties": { "^[a-z]{1,8}$": { "type": "string" } },
+        "additionalProperties": false
+    });
+    let direct_summary = summarize_input_schema(&direct_clone)?;
+    assert_eq!(direct_summary.pattern_count, 1);
+    assert_eq!(direct_summary.extra_regex_cache_pools, 1);
+
+    let direct_true = json!({
+        "type": "object",
+        "patternProperties": { "^[a-z]{1,8}$": { "type": "string" } },
+        "additionalProperties": true
+    });
+    assert_eq!(
+        summarize_input_schema(&direct_true)?.extra_regex_cache_pools,
+        0
+    );
+
+    let make_clone_bomb = |sites: usize| {
+        let mut props = serde_json::Map::new();
+        for i in 0..sites {
+            props.insert(
+                format!("p{i:02}"),
+                json!({ "$ref": "#/$defs/Inner", "unevaluatedProperties": false }),
+            );
+        }
+        json!({
+            "type": "object",
+            "$defs": {
+                "Inner": {
+                    "allOf": [{
+                        "properties": {
+                            "k": {
+                                "type": "object",
+                                "patternProperties": { "^[a-z]{1,8}$": true },
+                                "additionalProperties": false
+                            }
+                        }
+                    }]
+                }
+            },
+            "properties": props
+        })
+    };
+    let bomb32 = summarize_input_schema(&make_clone_bomb(32))?;
+    assert_eq!(bomb32.pattern_count, 1);
+    assert_eq!(bomb32.extra_regex_cache_pools, 33);
+    assert!(
+        bomb32.cache_bytes(5) > 35 * 1024 * 1024,
+        "33 cloned pools must dominate SchemaCache weight: {}",
+        bomb32.cache_bytes(5)
+    );
+    assert!(
+        summarize_input_schema(&make_clone_bomb(33)).is_err(),
+        "33 inline cloned patternProperties pools must exceed cap"
+    );
+
+    // 2. Deduplicated plain `pattern` keywords inside `$defs` shared across
+    //    sibling `unevaluatedProperties` sites must not be falsely rejected.
+    let mut common_props = serde_json::Map::new();
+    for i in 0..17 {
+        common_props.insert(
+            format!("f{i:02}"),
+            json!({ "type": "string", "pattern": format!("^[a-z]{{{},32}}$", i + 1) }),
+        );
+    }
+    let shared_patterns = json!({
+        "type": "object",
+        "$defs": { "Common": { "allOf": [{ "properties": common_props }] } },
+        "properties": {
+            "src": { "$ref": "#/$defs/Common", "unevaluatedProperties": false },
+            "dst": { "$ref": "#/$defs/Common", "unevaluatedProperties": false }
+        }
+    });
+    let shared_summary = summarize_input_schema(&shared_patterns)?;
+    assert_eq!(shared_summary.pattern_count, 17);
+    assert_eq!(shared_summary.extra_regex_cache_pools, 0);
+
+    // 3. `$schema` is allowed only at the schema root; nested subschemas are
+    //    rejected while JSON data keys named `$schema` remain valid.
+    let nested_draft = json!({
+        "type": "object",
+        "properties": {
+            "x": { "$schema": "https://json-schema.org/draft/2020-12/schema" }
+        }
+    });
+    assert!(summarize_input_schema(&nested_draft).is_err());
+    let data_dollar_schema = json!({
+        "type": "object",
+        "properties": {
+            "$schema": { "type": "string" }
+        },
+        "const": { "$schema": "literal-data" }
+    });
+    assert!(summarize_input_schema(&data_dollar_schema).is_ok());
+
+    // 4. Duplicate anchors in standard Draft 2020-12 subschema positions are
+    //    rejected, while anchors under non-standard extension keywords remain
+    //    unindexed by referencing and unaddressable via `#anchor`.
+    let std_dup_anchor = json!({
+        "type": "object",
+        "$anchor": "dup",
+        "$defs": { "x": { "$dynamicAnchor": "dup" } },
+        "$ref": "#/$defs/x"
+    });
+    assert!(summarize_input_schema(&std_dup_anchor).is_err());
+
+    // 5. Standalone `if` without `then`/`else` is ignored by normal validation
+    //    (must not charge `V` budget or set `has_union`), yet remains bounded
+    //    when reached under `unevaluatedProperties`.
+    let standalone_if_ok = json!({
+        "type": "object",
+        "properties": {
+            "sku": {
+                "type": "string",
+                "pattern": "^[A-Z][0-9]$",
+                "if": {
+                    "pattern": "A",
+                    "allOf": [{ "pattern": "1" }],
+                    "anyOf": [{ "minLength": 1 }, { "maxLength": 10 }]
+                }
+            }
+        }
+    });
+    let standalone_summary = summarize_input_schema(&standalone_if_ok)?;
+    assert!(!standalone_summary.has_union);
+
+    let standalone_if_under_uneval = json!({
+        "type": "object",
+        "unevaluatedProperties": false,
+        "if": {
+            "properties": {
+                "sku": {
+                    "type": "string",
+                    "pattern": "^[A-Z]$",
+                    "allOf": [{ "pattern": "A" }, { "pattern": "B" }]
+                }
+            }
+        }
+    });
+    assert!(
+        summarize_input_schema(&standalone_if_under_uneval).is_err(),
+        "standalone `if` under `unevaluatedProperties` still runs and must stay bounded"
+    );
     Ok(())
 }

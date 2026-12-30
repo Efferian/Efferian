@@ -1062,6 +1062,78 @@ async fn incomplete_wal_checkpoint_warning_flushes_before_hub_exits() {
     );
 }
 
+#[test]
+fn serve_error_exits_bounded_on_blocked_and_closed_stderr() {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = RunDir::new();
+    let missing = dir.path("missing-state");
+
+    // 1. Full blocked stderr buffer: `serve` error exit must remain bounded by
+    //    diagnostics' flush timeout rather than hanging indefinitely in write(2).
+    let (reader_end, mut writer_end) = UnixStream::pair().unwrap();
+    writer_end.set_nonblocking(true).unwrap();
+    let chunk = [b'x'; 4096];
+    let mut filled = 0usize;
+    loop {
+        match writer_end.write(&chunk) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("failed to fill stderr buffer: {err}"),
+        }
+    }
+    assert!(filled > 0);
+    writer_end.set_nonblocking(false).unwrap();
+    let started = Instant::now();
+    let mut child = Server::command(&missing, "127.0.0.1:0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer_end)))
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(3));
+    drop(reader_end);
+    assert_eq!(status.code(), Some(1), "blocked stderr exit status");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "blocked stderr error exit must stay bounded, elapsed={:?}",
+        started.elapsed()
+    );
+
+    // 2. Closed stderr pipe (`EPIPE`): error exits must return exit code 1 or 2,
+    //    never Rust panic exit code 101.
+    for (args, expected_code) in [
+        (
+            vec![
+                "serve".to_owned(),
+                "--state-dir".to_owned(),
+                missing.to_string_lossy().into_owned(),
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+            ],
+            1,
+        ),
+        (vec!["--not-a-valid-flag".to_owned()], 2),
+    ] {
+        let (closed_rx, closed_tx) = UnixStream::pair().unwrap();
+        drop(closed_rx);
+        let mut child = hub()
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(OwnedFd::from(closed_tx)))
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            status.code(),
+            Some(expected_code),
+            "closed stderr exit for {args:?}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "writes a SQLite fixture over 4 GiB for the offline recovery acceptance check"]
 async fn offline_recovery_respects_page_budget_over_four_gib() {

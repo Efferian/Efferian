@@ -471,7 +471,7 @@ async fn maximum_escaped_http_output_fits_the_response_budget() -> TestResult {
     };
     let result = exchange(serve, client.get_execution(id, &query)).await??;
     assert!(matches!(
-        result.payload,
+        &result.payload,
         Some(efferian_protocol::StoredResult::Http { body }) if body.len() == limit as usize
     ));
     Ok(())

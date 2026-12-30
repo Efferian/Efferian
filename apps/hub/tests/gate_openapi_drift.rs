@@ -83,32 +83,34 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
         (
             "/v1/accounts/{slug}",
             "get",
-            &["200", "401", "403", "404", "409", "503"],
+            &["200", "401", "403", "404", "408", "409", "503"],
         ),
         (
             "/v1/accounts/{slug}",
             "put",
-            &["200", "201", "409", "413", "503"],
+            &["200", "201", "401", "408", "409", "413", "503"],
         ),
         (
             "/v1/tools/{slug}/plan",
             "post",
-            &["200", "400", "403", "409", "413", "503"],
+            &["200", "400", "401", "403", "408", "409", "413", "503"],
         ),
         (
             "/v1/tools/{slug}",
             "put",
-            &["200", "201", "400", "409", "413", "503"],
+            &["200", "201", "400", "401", "408", "409", "413", "503"],
         ),
         (
             "/v1/tools/{slug}/test",
             "post",
-            &["200", "202", "400", "404", "409", "413", "429", "503"],
+            &[
+                "200", "202", "400", "401", "404", "408", "409", "413", "429", "503",
+            ],
         ),
         (
             "/v1/executions/{id}",
             "get",
-            &["200", "401", "403", "404", "409", "503"],
+            &["200", "401", "403", "404", "408", "409", "503"],
         ),
         ("/v1/principals", "get", &["200", "410"]),
         ("/v1/tokens", "get", &["200", "410"]),
@@ -599,16 +601,27 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
         assert_eq!(allowed, &json!(["efferian-v2"]));
         assert!(upgrade["headers"].get("Sec-WebSocket-Version").is_none());
     }
-    if let Some(unauth) = responses.get("401") {
+    assert_eq!(
+        responses.get("401").is_some(),
+        !public,
+        "{method} {path}: 401 response presence"
+    );
+    if !public {
         assert_eq!(
-            unauth["headers"]["WWW-Authenticate"]["schema"]["enum"],
+            responses["401"]["headers"]["WWW-Authenticate"]["schema"]["enum"],
             json!(["Bearer"]),
             "{method} {path}: 401 WWW-Authenticate header"
         );
     }
-    if let Some(timeout) = responses.get("408") {
+    let expects_timeout = pins && !bridge;
+    assert_eq!(
+        responses.get("408").is_some(),
+        expects_timeout,
+        "{method} {path}: 408 response presence"
+    );
+    if expects_timeout {
         assert_eq!(
-            timeout["headers"]["Connection"]["schema"]["enum"],
+            responses["408"]["headers"]["Connection"]["schema"]["enum"],
             json!(["close"]),
             "{method} {path}: 408 Connection header"
         );

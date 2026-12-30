@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -139,7 +140,8 @@ pub fn run_cli() -> ExitCode {
             };
         }
         Err(_) => {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "error: invalid command line. See efferian-hub --help or the subcommand's --help."
             );
             return ExitCode::from(2);
@@ -149,13 +151,23 @@ pub fn run_cli() -> ExitCode {
         .install_default()
         .is_err()
     {
-        eprintln!("error: a TLS provider was already installed at startup");
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: a TLS provider was already installed at startup"
+        );
         return ExitCode::FAILURE;
     }
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            if crate::diagnostics::is_installed() {
+                crate::diagnostics::emit_raw_flushed(
+                    &format!("error: {error}"),
+                    Duration::from_millis(100),
+                );
+            } else {
+                let _ = writeln!(std::io::stderr(), "error: {error}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -188,6 +200,7 @@ fn run(command: Command) -> CommandResult {
             allowed_hosts,
             allowed_origins,
         } => {
+            crate::diagnostics::install();
             let config = Config::load(
                 settings.config.as_deref(),
                 Overrides {
@@ -199,7 +212,6 @@ fn run(command: Command) -> CommandResult {
                 },
             )?;
             config.validate_listen()?;
-            crate::diagnostics::install();
             tokio::runtime::Builder::new_multi_thread()
                 .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
                 .enable_all()

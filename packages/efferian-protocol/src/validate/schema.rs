@@ -47,6 +47,11 @@ pub struct InputSchemaSummary {
     pub structural_bytes: usize,
     /// Number of regex pattern occurrences in the schema.
     pub pattern_count: usize,
+    /// Extra independent regex `Pool<Cache>` instances cloned by `jsonschema`
+    /// when `patternProperties` coexists with non-`true` `additionalProperties`
+    /// (both on reachable schema nodes and across uncached
+    /// `unevaluatedProperties`/`unevaluatedItems` inline re-walks).
+    pub extra_regex_cache_pools: usize,
     /// True when any reachable schema node uses `anyOf` or `oneOf`.
     /// Consumers validating instances with `jsonschema` must use `is_valid`
     /// rather than `validate` when this is true so branch failures never
@@ -71,10 +76,11 @@ impl InputSchemaSummary {
         let per_thread_cache = INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES
             .saturating_mul(3)
             .saturating_add(INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES.saturating_mul(2));
-        let pattern_weight =
-            fixed_strategy.saturating_add(per_thread_cache.saturating_mul(fixed_validator_threads));
+        let pool_weight = per_thread_cache.saturating_mul(fixed_validator_threads);
+        let pattern_weight = fixed_strategy.saturating_add(pool_weight);
         self.structural_bytes
             .saturating_add(self.pattern_count.saturating_mul(pattern_weight))
+            .saturating_add(self.extra_regex_cache_pools.saturating_mul(pool_weight))
     }
 }
 
@@ -349,12 +355,14 @@ pub fn summarize_input_schema(schema: &Value) -> Result<InputSchemaSummary, Tool
         .saturating_add(walk.location_bytes.saturating_mul(3))
         .saturating_add(walk.uneval_compile_bytes)
         .max(4 * 1024);
-    // `jsonschema` deduplicates compiled `Arc<regex::Regex>` entries in its
-    // shared pattern cache across inline `unevaluated*` re-walks, so only the
-    // schema's own pattern entries contribute regex engine and cache memory.
+    // `jsonschema` shares `Arc<regex::Regex>` for `pattern`, `patternProperties`,
+    // and `unevaluatedProperties` across inline re-walks, but clones `Regex`
+    // (allocating an extra `Pool<Cache>` while sharing `Arc<RegexI>`) whenever
+    // `patternProperties` coexists with non-`true` `additionalProperties`.
     Ok(InputSchemaSummary {
         structural_bytes,
         pattern_count: walk.pattern_count,
+        extra_regex_cache_pools: walk.extra_regex_cache_pools,
         has_union: walk.has_union,
     })
 }
@@ -759,6 +767,7 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
     walk.has_union = complexity.has_union;
     walk.extra_clone_bytes = complexity.extra_clone_bytes;
     walk.uneval_compile_bytes = complexity.uneval_compile_bytes;
+    walk.extra_regex_cache_pools = complexity.extra_regex_cache_pools;
     Ok(walk)
 }
 
@@ -860,6 +869,7 @@ struct SchemaWalk<'a> {
     max_not_depth: usize,
     extra_clone_bytes: usize,
     uneval_compile_bytes: usize,
+    extra_regex_cache_pools: usize,
 }
 
 impl SchemaWalk<'_> {
@@ -1076,8 +1086,18 @@ fn check_schema_node<'a>(
                     Err(schema_issue("embedded input schema $id"))
                 }
             }
-            "$schema" if child.as_str() != Some(DRAFT_2020_12_SCHEMA_URI) => {
-                Err(schema_issue("input schema draft"))
+            "$schema" if schema => {
+                if charge_tree {
+                    walk.charge_node()?;
+                }
+                if charge_tree && depth == 0 && child.as_str() == Some(DRAFT_2020_12_SCHEMA_URI) {
+                    walk.string_bytes = walk
+                        .string_bytes
+                        .saturating_add(DRAFT_2020_12_SCHEMA_URI.len());
+                    Ok(())
+                } else {
+                    Err(schema_issue("input schema draft"))
+                }
             }
             "$ref" | "$dynamicRef" => {
                 if charge_tree {
@@ -1520,6 +1540,7 @@ struct SchemaComplexity {
     has_union: bool,
     extra_clone_bytes: usize,
     uneval_compile_bytes: usize,
+    extra_regex_cache_pools: usize,
 }
 
 fn check_schema_complexity(
@@ -1531,6 +1552,12 @@ fn check_schema_complexity(
         if_child: Option<usize>,
         then_child: Option<Option<usize>>,
         else_child: Option<Option<usize>>,
+    }
+
+    impl ConditionalEdge {
+        fn has_branch(self) -> bool {
+            self.then_child.is_some() || self.else_child.is_some()
+        }
     }
 
     #[derive(Clone, Copy, Default)]
@@ -1684,6 +1711,14 @@ fn check_schema_complexity(
             }
         }
 
+        fn add_standalone_if(&mut self, if_b: Self, mark_active: bool) {
+            if mark_active {
+                self.mark = self.mark.band_add(if_b.combined);
+                self.combined = self.combined.band_add(if_b.combined);
+                self.double_combined = self.double_combined.band_add(if_b.combined);
+            }
+        }
+
         fn add_not(&mut self, child_val: T) {
             self.val = self.val.band_add(child_val);
             self.combined = self.combined.band_add(child_val);
@@ -1734,6 +1769,7 @@ fn check_schema_complexity(
         pattern_properties: Vec<Option<usize>>,
         pattern_properties_seg_bytes: Vec<usize>,
         additional_properties: Option<Option<usize>>,
+        has_non_true_additional_properties: bool,
         unevaluated_properties: Option<Option<usize>>,
         property_names: Option<Option<usize>>,
         // Array child edges (evaluated at depth - 1 on Array instances).
@@ -1749,15 +1785,12 @@ fn check_schema_complexity(
         // patternProperty, or dependentSchemas key) for uncached
         // `PropertyValidators` compilation.
         own_prop_key_bytes: usize,
-        // Number of `patternProperties` entries compiled by `PropertyValidators`.
+        // Number of `patternProperties` entries on this node.
         own_pattern_prop_count: usize,
         // Estimated bytes cloned when `compiler::compile` builds this node
         // inline under a shifted `ctx.location()` (literals, annotations,
         // `not`, `contentSchema`, `format`, `content*`, keys, discriminators).
         own_compile_bytes: usize,
-        // Number of regex patterns (`pattern` + `patternProperties`) compiled
-        // directly by `compiler::compile` on this node.
-        own_patterns: usize,
         // Own costly evaluation weights split by JSON instance type so
         // mutually exclusive keywords on one node do not double-charge.
         costly_str: usize,
@@ -1768,8 +1801,24 @@ fn check_schema_complexity(
     }
 
     impl NodeEdges {
+        fn cloned_regex_pools(&self) -> usize {
+            if self.has_non_true_additional_properties {
+                self.own_pattern_prop_count
+            } else {
+                0
+            }
+        }
+
         fn cond_children(&self) -> impl Iterator<Item = Option<usize>> {
             self.cond
+                .into_iter()
+                .flat_map(|c| [Some(c.if_child), c.then_child, c.else_child])
+                .flatten()
+        }
+
+        fn cond_v_children(&self) -> impl Iterator<Item = Option<usize>> {
+            self.cond
+                .filter(|c| c.has_branch())
                 .into_iter()
                 .flat_map(|c| [Some(c.if_child), c.then_child, c.else_child])
                 .flatten()
@@ -1781,6 +1830,15 @@ fn check_schema_complexity(
                 .copied()
                 .chain(self.mark_only_any.iter().copied())
                 .chain(self.cond_children())
+                .chain(self.not_child)
+        }
+
+        fn all_same_v(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+            self.eval_and_mark
+                .iter()
+                .copied()
+                .chain(self.mark_only_any.iter().copied())
+                .chain(self.cond_v_children())
                 .chain(self.not_child)
         }
     }
@@ -1882,7 +1940,6 @@ fn check_schema_complexity(
             }
             if let Some(pat) = map.get("pattern").and_then(Value::as_str) {
                 e.costly_str = e.costly_str.saturating_add(3);
-                e.own_patterns = e.own_patterns.saturating_add(1);
                 e.own_compile_bytes = e
                     .own_compile_bytes
                     .saturating_add(pat.len().saturating_add(64));
@@ -2039,7 +2096,6 @@ fn check_schema_complexity(
                     e.own_prop_key_bytes = e.own_prop_key_bytes.saturating_add(key_cost);
                     e.own_compile_bytes = e.own_compile_bytes.saturating_add(key_cost);
                     e.own_pattern_prop_count = e.own_pattern_prop_count.saturating_add(1);
-                    e.own_patterns = e.own_patterns.saturating_add(1);
                     e.pattern_properties.push(idx_of(entry));
                     e.pattern_properties_seg_bytes.push(
                         kw_seg.saturating_add(pointer_segment_bytes_encoded(key, uri_encoded)),
@@ -2048,6 +2104,7 @@ fn check_schema_complexity(
             }
             if let Some(child) = map.get("additionalProperties") {
                 e.additional_properties = Some(idx_of(child));
+                e.has_non_true_additional_properties = child.as_bool() != Some(true);
             }
             if let Some(child) = map.get("unevaluatedProperties") {
                 e.unevaluated_properties = Some(idx_of(child));
@@ -2242,18 +2299,23 @@ fn check_schema_complexity(
             e.unevaluated_properties.is_some() && (own_nonstatic_props || ref_nonstatic);
     }
 
-    // Compute reachability from root `0` across active evaluation edges so
-    // inactive subschemas (unused `$defs`, standalone `then`/`else` without
-    // `if`) still undergo structural/negation/regex checks without tripping
-    // runtime evaluation budgets.
-    let mut reachable = vec![false; node_count];
+    // Compute V-reachability (`reachable_v`) from root `0` across active
+    // validation edges (excluding unused `$defs`, standalone `then`/`else`,
+    // and standalone `if` without `then`/`else`, which
+    // `jsonschema::keywords::if_::compile` skips). Then compute full
+    // evaluation reachability (`reachable_eval`), which additionally traverses
+    // same-instance annotation-marking edges (including standalone `if`) from
+    // reachable `unevaluatedProperties`/`unevaluatedItems` nodes, since
+    // `UnevaluatedPropertiesValidator`/`UnevaluatedItemsValidator` still
+    // compile and evaluate standalone `if` for annotations.
+    let mut reachable_v = vec![false; node_count];
     if node_count > 0 {
-        reachable[0] = true;
+        reachable_v[0] = true;
         let mut work = vec![0usize];
         while let Some(u) = work.pop() {
             let e = &edges[u];
             let next_edges = e
-                .all_same_any()
+                .all_same_v()
                 .chain(e.same_obj.iter().copied())
                 .chain(e.properties.iter().copied())
                 .chain(e.pattern_properties.iter().copied())
@@ -2265,9 +2327,71 @@ fn check_schema_complexity(
                 .chain(e.unevaluated_items)
                 .chain(e.contains);
             for v in next_edges.flatten() {
-                if !reachable[v] {
-                    reachable[v] = true;
+                if !reachable_v[v] {
+                    reachable_v[v] = true;
                     work.push(v);
+                }
+            }
+        }
+    }
+    let mut reachable_eval = reachable_v.clone();
+    {
+        let mut mark_scope = vec![false; node_count];
+        let mut mark_work = Vec::new();
+        for u in 0..node_count {
+            if reachable_eval[u]
+                && (edges[u].unevaluated_properties.is_some()
+                    || edges[u].unevaluated_items.is_some())
+            {
+                mark_scope[u] = true;
+                mark_work.push(u);
+            }
+        }
+        let mut eval_work = Vec::new();
+        while let Some(u) = mark_work.pop() {
+            let e = &edges[u];
+            let same_mark = e
+                .eval_and_mark
+                .iter()
+                .copied()
+                .chain(e.mark_only_any.iter().copied())
+                .chain(e.same_obj.iter().copied())
+                .chain(e.cond_children());
+            for v in same_mark.flatten() {
+                if !mark_scope[v] {
+                    mark_scope[v] = true;
+                    mark_work.push(v);
+                }
+                if !reachable_eval[v] {
+                    reachable_eval[v] = true;
+                    eval_work.push(v);
+                }
+            }
+            while let Some(w) = eval_work.pop() {
+                let ew = &edges[w];
+                if (ew.unevaluated_properties.is_some() || ew.unevaluated_items.is_some())
+                    && !mark_scope[w]
+                {
+                    mark_scope[w] = true;
+                    mark_work.push(w);
+                }
+                let next_edges = ew
+                    .all_same_v()
+                    .chain(ew.same_obj.iter().copied())
+                    .chain(ew.properties.iter().copied())
+                    .chain(ew.pattern_properties.iter().copied())
+                    .chain(ew.additional_properties)
+                    .chain(ew.unevaluated_properties)
+                    .chain(ew.property_names)
+                    .chain(ew.prefix_items.iter().copied())
+                    .chain(ew.items)
+                    .chain(ew.unevaluated_items)
+                    .chain(ew.contains);
+                for x in next_edges.flatten() {
+                    if !reachable_eval[x] {
+                        reachable_eval[x] = true;
+                        eval_work.push(x);
+                    }
                 }
             }
         }
@@ -2334,7 +2458,7 @@ fn check_schema_complexity(
         }
         if disc_total > 0 {
             edges[u].own_compile_bytes = edges[u].own_compile_bytes.saturating_add(disc_total);
-            if reachable[u] {
+            if reachable_v[u] {
                 extra_clone_bytes = extra_clone_bytes.saturating_add(disc_total);
                 if extra_clone_bytes > MAX_INPUT_SCHEMA_CLONED_BYTES {
                     return Err(schema_issue("input schema size"));
@@ -2364,7 +2488,7 @@ fn check_schema_complexity(
         item_active: Vec<bool>,
         expanded_nodes: usize,
         expanded_bytes: usize,
-        expanded_patterns: usize,
+        cloned_regex_pools: usize,
     }
 
     impl UnevalCompileTracker<'_> {
@@ -2372,14 +2496,14 @@ fn check_schema_complexity(
             &mut self,
             nodes: usize,
             bytes: usize,
-            patterns: usize,
+            cloned_pools: usize,
         ) -> Result<(), ToolValidationError> {
             self.expanded_nodes = self.expanded_nodes.saturating_add(nodes);
             self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
-            self.expanded_patterns = self.expanded_patterns.saturating_add(patterns);
+            self.cloned_regex_pools = self.cloned_regex_pools.saturating_add(cloned_pools);
             if self.expanded_nodes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_NODES
                 || self.expanded_bytes > MAX_INPUT_SCHEMA_UNEVALUATED_COMPILE_BYTES
-                || self.expanded_patterns > MAX_INPUT_SCHEMA_PATTERNS
+                || self.cloned_regex_pools > MAX_INPUT_SCHEMA_PATTERNS
             {
                 return Err(schema_issue("input schema unevaluated complexity"));
             }
@@ -2405,12 +2529,15 @@ fn check_schema_complexity(
             let e = &self.edges[u];
             // Each compiled `SchemaNode` and every keyword validator/metadata
             // entry retains up to two copies of the inherited location/URI.
+            // `pattern` and `patternProperties` share `Arc<regex::Regex>`,
+            // whereas `additionalProperties` (when not `true`) combined with
+            // `patternProperties` clones each `Regex` and its `Pool<Cache>`.
             let loc_cost = loc_bytes
                 .saturating_mul(2usize.saturating_add(e.own_keyword_count.saturating_mul(2)));
             self.charge(
                 1,
                 e.own_compile_bytes.saturating_add(loc_cost),
-                e.own_patterns,
+                e.cloned_regex_pools(),
             )?;
             for (&child, &seg) in e.properties.iter().zip(&e.properties_seg_bytes) {
                 self.compile_opt_inline(child, loc_bytes.saturating_add(seg))?;
@@ -2447,7 +2574,9 @@ fn check_schema_complexity(
                     )?;
                 }
             }
-            if let Some(cond) = e.cond {
+            if let Some(cond) = e.cond
+                && cond.has_branch()
+            {
                 self.compile_opt_inline(
                     cond.if_child,
                     loc_bytes.saturating_add(pointer_segment_bytes("if")),
@@ -2492,11 +2621,7 @@ fn check_schema_complexity(
 
         fn compile_props(&mut self, u: usize, loc_bytes: usize) -> Result<(), ToolValidationError> {
             let e = &self.edges[u];
-            self.charge(
-                1,
-                e.own_prop_key_bytes.saturating_add(loc_bytes),
-                e.own_pattern_prop_count,
-            )?;
+            self.charge(1, e.own_prop_key_bytes.saturating_add(loc_bytes), 0)?;
             let prev = self.prop_active[u];
             self.prop_active[u] = true;
             let result = (|| {
@@ -2630,10 +2755,10 @@ fn check_schema_complexity(
         item_active: vec![false; node_count],
         expanded_nodes: 0,
         expanded_bytes: 0,
-        expanded_patterns: 0,
+        cloned_regex_pools: 0,
     };
     for i in 0..node_count {
-        if !reachable[i] {
+        if !reachable_eval[i] {
             continue;
         }
         let base_loc = walk
@@ -2652,6 +2777,12 @@ fn check_schema_complexity(
         .expanded_nodes
         .saturating_mul(1_024)
         .saturating_add(tracker.expanded_bytes.saturating_mul(3));
+    let main_cloned_pools = (0..node_count)
+        .filter(|&i| reachable_v[i])
+        .fold(0usize, |acc, i| {
+            acc.saturating_add(edges[i].cloned_regex_pools())
+        });
+    let extra_regex_cache_pools = main_cloned_pools.saturating_add(tracker.cloned_regex_pools);
 
     // Step 3: Exact-depth coupled `(V, M, V+M, 2V+M)` DP over `0..=MAX_JSON_DEPTH`
     // tracking on reachable nodes:
@@ -2674,7 +2805,7 @@ fn check_schema_complexity(
     let mut base_scalar = vec![1usize; node_count];
 
     for &u in &topo {
-        if !reachable[u] {
+        if !reachable_eval[u] {
             continue;
         }
         let e = &edges[u];
@@ -2708,26 +2839,33 @@ fn check_schema_complexity(
             let b_branch = |branch: Option<Option<usize>>, arr: &[EvalBand<usize>]| {
                 branch.flatten().map_or_else(EvalBand::default, |v| arr[v])
             };
-            let if_str = cond.if_child.map_or(0, |v| r_val_str[v]);
-            str_r = str_r.saturating_add(if_str).saturating_add(
-                v_branch(cond.then_child, &r_val_str).max(v_branch(cond.else_child, &r_val_str)),
-            );
-            let if_num = cond.if_child.map_or(0, |v| r_val_num[v]);
-            num_r = num_r.saturating_add(if_num).saturating_add(
-                v_branch(cond.then_child, &r_val_num).max(v_branch(cond.else_child, &r_val_num)),
-            );
-            obj_r.add_cond(
-                b_branch(Some(cond.if_child), &r_val_obj),
-                b_branch(cond.then_child, &r_val_obj),
-                b_branch(cond.else_child, &r_val_obj),
-                true,
-            );
-            arr_r.add_cond(
-                b_branch(Some(cond.if_child), &r_val_arr),
-                b_branch(cond.then_child, &r_val_arr),
-                b_branch(cond.else_child, &r_val_arr),
-                arr_mark_active,
-            );
+            if cond.has_branch() {
+                let if_str = cond.if_child.map_or(0, |v| r_val_str[v]);
+                str_r = str_r.saturating_add(if_str).saturating_add(
+                    v_branch(cond.then_child, &r_val_str)
+                        .max(v_branch(cond.else_child, &r_val_str)),
+                );
+                let if_num = cond.if_child.map_or(0, |v| r_val_num[v]);
+                num_r = num_r.saturating_add(if_num).saturating_add(
+                    v_branch(cond.then_child, &r_val_num)
+                        .max(v_branch(cond.else_child, &r_val_num)),
+                );
+                obj_r.add_cond(
+                    b_branch(Some(cond.if_child), &r_val_obj),
+                    b_branch(cond.then_child, &r_val_obj),
+                    b_branch(cond.else_child, &r_val_obj),
+                    true,
+                );
+                arr_r.add_cond(
+                    b_branch(Some(cond.if_child), &r_val_arr),
+                    b_branch(cond.then_child, &r_val_arr),
+                    b_branch(cond.else_child, &r_val_arr),
+                    arr_mark_active,
+                );
+            } else {
+                obj_r.add_standalone_if(b_branch(Some(cond.if_child), &r_val_obj), true);
+                arr_r.add_standalone_if(b_branch(Some(cond.if_child), &r_val_arr), arr_mark_active);
+            }
         }
         for v in e.same_obj.iter().copied().flatten() {
             obj_r.add_mark_only(r_val_obj[v], true);
@@ -2766,7 +2904,9 @@ fn check_schema_complexity(
         {
             scalar = scalar.saturating_add(child.map_or(1, |v| base_scalar[v]));
         }
-        if let Some(cond) = e.cond {
+        if let Some(cond) = e.cond
+            && cond.has_branch()
+        {
             let if_s = cond.if_child.map_or(1, |v| base_scalar[v]);
             let then_s = cond
                 .then_child
@@ -2788,7 +2928,7 @@ fn check_schema_complexity(
     // after `r_val_str` is fully populated so container-edge `propertyNames`
     // targets are always initialized regardless of topological order.
     for &u in &topo {
-        if !reachable[u] {
+        if !reachable_eval[u] {
             continue;
         }
         let e = &edges[u];
@@ -2813,12 +2953,16 @@ fn check_schema_complexity(
                     .flatten()
                     .map_or_else(EvalBand::default, |v| r_obj_key[v])
             };
-            key_r.add_cond(
-                b_branch(Some(cond.if_child)),
-                b_branch(cond.then_child),
-                b_branch(cond.else_child),
-                true,
-            );
+            if cond.has_branch() {
+                key_r.add_cond(
+                    b_branch(Some(cond.if_child)),
+                    b_branch(cond.then_child),
+                    b_branch(cond.else_child),
+                    true,
+                );
+            } else {
+                key_r.add_standalone_if(b_branch(Some(cond.if_child)), true);
+            }
         }
         if let Some(Some(v)) = e.not_child {
             key_r.add_not(r_obj_key[v].val);
@@ -2851,7 +2995,7 @@ fn check_schema_complexity(
         let bool_same = usize::from(depth == 0);
         let bool_band = EvalBand::leaf(bool_same, 0);
         for &u in &topo {
-            if !reachable[u] {
+            if !reachable_eval[u] {
                 continue;
             }
             let e = &edges[u];
@@ -2913,42 +3057,60 @@ fn check_schema_complexity(
                     child.flatten().map_or_else(EvalBand::default, |v| arr[v])
                 };
 
-                obj.add_cond(
-                    eval_band(Some(cond.if_child), &curr_obj),
-                    eval_band(cond.then_child, &curr_obj),
-                    eval_band(cond.else_child, &curr_obj),
-                    true,
-                );
-                arr.add_cond(
-                    eval_band(Some(cond.if_child), &curr_arr),
-                    eval_band(cond.then_child, &curr_arr),
-                    eval_band(cond.else_child, &curr_arr),
-                    arr_mark_active,
-                );
-                r_ov.add_cond(
-                    w_band(Some(cond.if_child), &curr_r_obj),
-                    w_band(cond.then_child, &curr_r_obj),
-                    w_band(cond.else_child, &curr_r_obj),
-                    true,
-                );
-                r_ar.add_cond(
-                    w_band(Some(cond.if_child), &curr_r_arr),
-                    w_band(cond.then_child, &curr_r_arr),
-                    w_band(cond.else_child, &curr_r_arr),
-                    arr_mark_active,
-                );
-                u_obj.add_cond(
-                    zero_band(Some(cond.if_child), &curr_u_obj),
-                    zero_band(cond.then_child, &curr_u_obj),
-                    zero_band(cond.else_child, &curr_u_obj),
-                    true,
-                );
-                u_arr.add_cond(
-                    zero_band(Some(cond.if_child), &curr_u_arr),
-                    zero_band(cond.then_child, &curr_u_arr),
-                    zero_band(cond.else_child, &curr_u_arr),
-                    arr_mark_active,
-                );
+                if cond.has_branch() {
+                    obj.add_cond(
+                        eval_band(Some(cond.if_child), &curr_obj),
+                        eval_band(cond.then_child, &curr_obj),
+                        eval_band(cond.else_child, &curr_obj),
+                        true,
+                    );
+                    arr.add_cond(
+                        eval_band(Some(cond.if_child), &curr_arr),
+                        eval_band(cond.then_child, &curr_arr),
+                        eval_band(cond.else_child, &curr_arr),
+                        arr_mark_active,
+                    );
+                    r_ov.add_cond(
+                        w_band(Some(cond.if_child), &curr_r_obj),
+                        w_band(cond.then_child, &curr_r_obj),
+                        w_band(cond.else_child, &curr_r_obj),
+                        true,
+                    );
+                    r_ar.add_cond(
+                        w_band(Some(cond.if_child), &curr_r_arr),
+                        w_band(cond.then_child, &curr_r_arr),
+                        w_band(cond.else_child, &curr_r_arr),
+                        arr_mark_active,
+                    );
+                    u_obj.add_cond(
+                        zero_band(Some(cond.if_child), &curr_u_obj),
+                        zero_band(cond.then_child, &curr_u_obj),
+                        zero_band(cond.else_child, &curr_u_obj),
+                        true,
+                    );
+                    u_arr.add_cond(
+                        zero_band(Some(cond.if_child), &curr_u_arr),
+                        zero_band(cond.then_child, &curr_u_arr),
+                        zero_band(cond.else_child, &curr_u_arr),
+                        arr_mark_active,
+                    );
+                } else {
+                    obj.add_standalone_if(eval_band(Some(cond.if_child), &curr_obj), true);
+                    arr.add_standalone_if(
+                        eval_band(Some(cond.if_child), &curr_arr),
+                        arr_mark_active,
+                    );
+                    r_ov.add_standalone_if(w_band(Some(cond.if_child), &curr_r_obj), true);
+                    r_ar.add_standalone_if(
+                        w_band(Some(cond.if_child), &curr_r_arr),
+                        arr_mark_active,
+                    );
+                    u_obj.add_standalone_if(zero_band(Some(cond.if_child), &curr_u_obj), true);
+                    u_arr.add_standalone_if(
+                        zero_band(Some(cond.if_child), &curr_u_arr),
+                        arr_mark_active,
+                    );
+                }
             }
             if let Some(child) = e.not_child {
                 match child {
@@ -3172,7 +3334,7 @@ fn check_schema_complexity(
             curr_u_arr[u] = u_arr;
         }
         for i in 0..node_count {
-            if !reachable[i] {
+            if !reachable_eval[i] {
                 continue;
             }
             prev_any[i] = curr_obj[i].val.max(curr_arr[i].val);
@@ -3191,7 +3353,7 @@ fn check_schema_complexity(
         }
     }
     let has_union = (0..node_count).any(|i| {
-        reachable[i]
+        reachable_v[i]
             && walk.schema_nodes[i]
                 .as_object()
                 .is_some_and(|map| map.contains_key("anyOf") || map.contains_key("oneOf"))
@@ -3201,6 +3363,7 @@ fn check_schema_complexity(
         has_union,
         extra_clone_bytes,
         uneval_compile_bytes,
+        extra_regex_cache_pools,
     })
 }
 
