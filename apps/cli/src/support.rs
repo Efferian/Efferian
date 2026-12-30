@@ -437,6 +437,7 @@ mod tests {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         };
 
         let dir = std::env::temp_dir().join(format!("efferian-cli-priv-{}", uuid::Uuid::now_v7()));
@@ -445,6 +446,7 @@ mod tests {
         PrivateFs::write_private_file_atomic(&dir, "secret.json", b"v0")?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let (first_tx, first_rx) = mpsc::channel();
         let writer_stop = Arc::clone(&stop);
         let writer_dir = dir.clone();
         let writer = std::thread::spawn(move || -> std::result::Result<(), String> {
@@ -457,20 +459,46 @@ mod tests {
                     payload.as_bytes(),
                 )
                 .map_err(|error| error.to_string())?;
+                if n == 1 {
+                    let _ = first_tx.send(());
+                }
                 n = n.wrapping_add(1);
             }
             Ok(())
         });
 
-        for _ in 0..200 {
-            let data = read_private_bounded(&path, 1024)?;
-            assert!(data.starts_with(b"v"));
-        }
+        let read_result: Result<()> = (|| {
+            first_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| CliError::message("writer did not publish initial replacement"))?;
+            let mut saw_updated = false;
+            for _ in 0..200 {
+                let data = read_private_bounded(&path, 1024)?;
+                let text = std::str::from_utf8(&data)
+                    .map_err(|_| CliError::message("replacement bytes must stay valid UTF-8"))?;
+                let suffix = text
+                    .strip_prefix('v')
+                    .ok_or_else(|| CliError::message("missing replacement prefix"))?;
+                let version: usize = suffix
+                    .parse()
+                    .map_err(|_| CliError::message("invalid replacement version"))?;
+                if version >= 1 {
+                    saw_updated = true;
+                }
+            }
+            assert!(
+                saw_updated,
+                "expected to observe at least one replaced file"
+            );
+            Ok(())
+        })();
         stop.store(true, Ordering::Relaxed);
-        writer
+        let writer_result = writer
             .join()
             .map_err(|_| CliError::message("writer thread panicked"))?
-            .map_err(CliError::message)?;
+            .map_err(CliError::message);
+        read_result?;
+        writer_result?;
 
         // Multi-link files (`nlink >= 2`) must still be rejected immediately.
         let link = dir.join("extra-link");

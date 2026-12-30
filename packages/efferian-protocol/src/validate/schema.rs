@@ -762,6 +762,14 @@ fn analyze_input_schema<'a>(schema: &'a Value) -> Result<SchemaWalk<'a>, ToolVal
         }
     }
 
+    if walk
+        .checked_schemas
+        .iter()
+        .any(|ptr| walk.schema_containers.contains(ptr))
+    {
+        return Err(schema_issue("input schema reference"));
+    }
+
     let complexity = check_schema_complexity(schema, &walk)?;
     walk.max_not_depth = complexity.max_not_depth;
     walk.has_union = complexity.has_union;
@@ -858,6 +866,7 @@ struct SchemaWalk<'a> {
     refs: Vec<SchemaRef<'a>>,
     checked_schemas: HashSet<*const Value>,
     checked_non_schemas: HashSet<*const Value>,
+    schema_containers: HashSet<*const Value>,
     node_path_bytes: HashMap<*const Value, usize>,
     schema_nodes: Vec<&'a Value>,
     root_id_bytes: usize,
@@ -1200,6 +1209,7 @@ fn check_schema_node<'a>(
             },
             "dependentRequired" if schema => match child.as_object() {
                 Some(entries) => {
+                    walk.schema_containers.insert(child as *const Value);
                     if charge_tree {
                         walk.charge_node()?;
                     }
@@ -1303,6 +1313,7 @@ fn check_schema_node<'a>(
                 ),
                 SchemaKeyword::SchemaArray if schema => match child.as_array() {
                     Some(items) => {
+                        walk.schema_containers.insert(child as *const Value);
                         if charge_tree {
                             walk.charge_node()?;
                         }
@@ -1362,6 +1373,7 @@ fn check_schema_map<'a>(
     let Some(entries) = child.as_object() else {
         return Err(schema_issue("input subschema map"));
     };
+    walk.schema_containers.insert(child as *const Value);
     if charge_tree {
         walk.charge_node()?;
     }
@@ -1853,8 +1865,10 @@ fn check_schema_complexity(
     // literals, `not`, `contentSchema`, and annotation payloads accurately.
     let mut subtree_bytes: HashMap<*const Value, usize> =
         HashMap::with_capacity(walk.node_count.max(1));
-    let mut size_stack: Vec<(&Value, bool)> = vec![(root, false)];
-    while let Some((value, exiting)) = size_stack.pop() {
+    let mut ast_depth: HashMap<*const Value, usize> =
+        HashMap::with_capacity(walk.node_count.max(1));
+    let mut size_stack: Vec<(&Value, usize, bool)> = vec![(root, 0, false)];
+    while let Some((value, depth, exiting)) = size_stack.pop() {
         if exiting {
             let total = match value {
                 Value::Null | Value::Bool(_) | Value::Number(_) => 24,
@@ -1880,16 +1894,18 @@ fn check_schema_complexity(
             subtree_bytes.insert(value as *const Value, total);
             continue;
         }
-        size_stack.push((value, true));
+        ast_depth.insert(value as *const Value, depth);
+        size_stack.push((value, depth, true));
+        let child_depth = depth.saturating_add(1);
         match value {
             Value::Array(items) => {
                 for item in items {
-                    size_stack.push((item, false));
+                    size_stack.push((item, child_depth, false));
                 }
             }
             Value::Object(map) => {
                 for child in map.values() {
-                    size_stack.push((child, false));
+                    size_stack.push((child, child_depth, false));
                 }
             }
             _ => {}
@@ -2491,8 +2507,11 @@ fn check_schema_complexity(
     //    `$anchor`, `$dynamicAnchor`) can each enter compilation independently.
     // 3. Deferred `$ref` rounds only reuse unsettled inline descendants within
     //    the round that compiled them.
-    // Summing `1[a == 0] + distinct_ref_aliases(a)` along `u`'s inline-subschema
-    // AST ancestor chain (`compile_mult[u]`) bounds all three effects.
+    // Propagating `1[u == 0] + distinct_ref_aliases(u)` forward across all
+    // inline-compiled `edges[u]` children in ascending JSON AST depth order
+    // (guaranteed acyclic because every inline child has strictly greater AST
+    // depth than its parent) bounds all three effects without skipping any
+    // reachable schema node.
     let mut ref_aliases: Vec<HashSet<&str>> = vec![HashSet::new(); node_count];
     for u in 0..node_count {
         if !reachable_eval[u] {
@@ -2502,79 +2521,58 @@ fn check_schema_complexity(
             ref_aliases[*v].insert(alias.as_str());
         }
     }
-    let mut compile_mult = vec![1usize; node_count];
-    {
-        let mut mult_stack: Vec<(&Value, usize)> = vec![(root, 0)];
-        while let Some((value, active_roots)) = mult_stack.pop() {
-            if let Some(u) = idx_of(value)
-                && reachable_eval[u]
-            {
-                let next_roots = active_roots
-                    .saturating_add(usize::from(u == 0))
-                    .saturating_add(ref_aliases[u].len());
-                compile_mult[u] = next_roots.max(1);
-                if let Some(map) = value.as_object() {
-                    let cond_if_compiled =
-                        edges[u].cond.is_some_and(ConditionalEdge::has_branch) || mark_scope[u];
-                    let cond_branch_compiled = edges[u].cond.is_some();
-                    for (key, child) in map {
-                        match key.as_str() {
-                            "properties" | "patternProperties" | "dependentSchemas" => {
-                                if let Some(entries) = child.as_object() {
-                                    for entry in entries.values() {
-                                        mult_stack.push((entry, next_roots));
-                                    }
-                                }
-                            }
-                            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                                if let Some(items) = child.as_array() {
-                                    for item in items {
-                                        mult_stack.push((item, next_roots));
-                                    }
-                                }
-                            }
-                            "additionalProperties"
-                            | "propertyNames"
-                            | "items"
-                            | "contains"
-                            | "not" => {
-                                mult_stack.push((child, next_roots));
-                            }
-                            "if" => {
-                                mult_stack
-                                    .push((child, if cond_if_compiled { next_roots } else { 0 }));
-                            }
-                            "then" | "else" => {
-                                mult_stack.push((
-                                    child,
-                                    if cond_branch_compiled { next_roots } else { 0 },
-                                ));
-                            }
-                            "unevaluatedProperties" | "unevaluatedItems" => {
-                                if child.as_bool() != Some(true) {
-                                    mult_stack.push((child, next_roots));
-                                }
-                            }
-                            _ => mult_stack.push((child, 0)),
-                        }
-                    }
-                }
-                continue;
-            }
-            match value {
-                Value::Object(map) => {
-                    for child in map.values() {
-                        mult_stack.push((child, 0));
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        mult_stack.push((item, 0));
-                    }
-                }
-                _ => {}
+    let mut ast_order: Vec<usize> = (0..node_count).filter(|&u| reachable_eval[u]).collect();
+    ast_order.sort_unstable_by_key(|&u| {
+        ast_depth
+            .get(&(walk.schema_nodes[u] as *const Value))
+            .copied()
+            .unwrap_or(0)
+    });
+    let mut compile_mult = vec![0usize; node_count];
+    for &u in &ast_order {
+        compile_mult[u] = compile_mult[u]
+            .saturating_add(usize::from(u == 0))
+            .saturating_add(ref_aliases[u].len());
+        let cur = compile_mult[u];
+        if cur == 0 {
+            continue;
+        }
+        let e = &edges[u];
+        let cond_if_compiled = e.cond.is_some_and(ConditionalEdge::has_branch) || mark_scope[u];
+        let cond_children = e.cond.into_iter().flat_map(|c| {
+            [
+                cond_if_compiled.then_some(c.if_child).flatten(),
+                c.then_child.flatten(),
+                c.else_child.flatten(),
+            ]
+        });
+        let inline_children = e
+            .eval_and_mark
+            .iter()
+            .copied()
+            .chain(e.same_obj.iter().copied())
+            .chain(e.properties.iter().copied())
+            .chain(e.pattern_properties.iter().copied())
+            .chain(e.prefix_items.iter().copied())
+            .chain([
+                e.additional_properties.flatten(),
+                e.unevaluated_properties.flatten(),
+                e.property_names.flatten(),
+                e.items.flatten(),
+                e.unevaluated_items.flatten(),
+                e.contains.flatten(),
+                e.not_child.flatten(),
+            ])
+            .chain(cond_children)
+            .flatten();
+        for v in inline_children {
+            if reachable_eval[v] {
+                compile_mult[v] = compile_mult[v].saturating_add(cur);
             }
         }
+    }
+    for &u in &ast_order {
+        compile_mult[u] = compile_mult[u].max(1);
     }
     let mut recompiled_nodes = 0usize;
     let mut recompiled_cloned_pools = 0usize;

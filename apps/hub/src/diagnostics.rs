@@ -29,7 +29,16 @@ struct LogItem {
 }
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
+static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 static LOG_TX: OnceLock<SyncSender<LogItem>> = OnceLock::new();
+
+pub(crate) fn install_panic_hook() {
+    PANIC_HOOK.get_or_init(|| {
+        std::panic::set_hook(Box::new(|info| {
+            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
+        }));
+    });
+}
 
 pub(crate) fn install() {
     INSTALLED.get_or_init(|| {
@@ -51,9 +60,7 @@ pub(crate) fn install() {
             let _ = LOG_TX.set(tx.clone());
             let _ = tracing::subscriber::set_global_default(HubLogSubscriber { filter, tx });
         }
-        std::panic::set_hook(Box::new(|info| {
-            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
-        }));
+        install_panic_hook();
     });
 }
 

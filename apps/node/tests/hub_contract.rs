@@ -503,3 +503,63 @@ async fn transient_rejections_repeat_anonymous_preflight() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn enroll_exits_bounded_and_releases_lock_on_blocked_stderr() -> TestResult {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let peer = Peer::new().await?;
+    let (reader_end, mut writer_end) = UnixStream::pair()?;
+    writer_end.set_nonblocking(true)?;
+    let chunk = [b'x'; 4096];
+    let mut filled = 0usize;
+    loop {
+        match writer_end.write(&chunk) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert!(filled > 0);
+    writer_end.set_nonblocking(false)?;
+
+    let steps = vec![(Info, response(200, peer.info())), (New, stalled(503))];
+    let mut command = peer.enroll();
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer_end)));
+
+    let started = Instant::now();
+    let mut child = std::pin::pin!(command.status());
+    let mut sockets = vec![];
+    let status = timeout(Duration::from_secs(5), async {
+        for (step, reply) in steps {
+            let mut stream = tokio::select! {
+                conn = peer.listener.accept() => conn?.0,
+                result = &mut child => return Err(format!("exited before {step:?}: {:?}", result?).into()),
+            };
+            peer.check_request(&mut stream, step).await?;
+            stream.write_all(reply.as_bytes()).await?;
+            sockets.push(stream);
+        }
+        let status = child.await?;
+        Ok::<_, Box<dyn std::error::Error>>(status)
+    })
+    .await??;
+    drop(reader_end);
+
+    assert_eq!(status.code(), Some(1), "enroll on HTTP 503 must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "enroll must stay bounded on blocked stderr, elapsed={:?}",
+        started.elapsed()
+    );
+    // Exclusive `node.lock` must be released immediately on exit.
+    let _lock = efferian_platform::FileLock::acquire_exclusive(&peer.state().join("node.lock"))?;
+    Ok(())
+}

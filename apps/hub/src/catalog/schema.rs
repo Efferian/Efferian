@@ -1933,7 +1933,7 @@ mod tests {
     async fn regex_validation_pool_fails_fast_when_queue_full_and_handles_drop_without_self_join()
     -> TestResult {
         let cache = Arc::new(SchemaCache::default());
-        let entered = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
+        let (entered_tx, entered_rx) = mpsc::channel();
         let release = ReleaseSignal::default();
         let release_guard = ReleaseGuard(release.clone());
 
@@ -1943,23 +1943,28 @@ mod tests {
         let mut active = Vec::with_capacity(SCHEMA_REGEX_VALIDATORS);
         for _ in 0..SCHEMA_REGEX_VALIDATORS {
             let cache = Arc::clone(&cache);
-            let entered = Arc::clone(&entered);
+            let entered_tx = entered_tx.clone();
             let release = release.clone();
             active.push(tokio::spawn(async move {
                 cache
                     .run_regex_work(move || {
-                        entered.wait();
+                        let _ = entered_tx.send(());
                         release.wait();
                     })
                     .await
                     .map_err(|(err, _)| err)
             }));
         }
-        tokio::task::spawn_blocking({
-            let entered = Arc::clone(&entered);
-            move || entered.wait()
+        drop(entered_tx);
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            for idx in 0..SCHEMA_REGEX_VALIDATORS {
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .map_err(|err| format!("validator worker {idx} did not enter: {err}"))?;
+            }
+            Ok(())
         })
-        .await?;
+        .await??;
 
         let mut queued = Vec::with_capacity(MAX_PENDING_VALIDATIONS);
         for _ in 0..MAX_PENDING_VALIDATIONS {

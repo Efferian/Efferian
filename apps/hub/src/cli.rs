@@ -124,6 +124,7 @@ enum Admin {
 type CommandResult = Result<(), Box<dyn std::error::Error>>;
 
 pub fn run_cli() -> ExitCode {
+    crate::diagnostics::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error)

@@ -66,11 +66,7 @@ pub fn run_cli() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if matches!(cli.command, config::Command::Serve(_)) {
-        diagnostics::install();
-    } else {
-        diagnostics::install_panic_hook();
-    }
+    diagnostics::install();
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()

@@ -20,16 +20,7 @@ struct LogItem {
 }
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
-static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 static LOG_TX: OnceLock<SyncSender<LogItem>> = OnceLock::new();
-
-pub(crate) fn install_panic_hook() {
-    PANIC_HOOK.get_or_init(|| {
-        std::panic::set_hook(Box::new(|info| {
-            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
-        }));
-    });
-}
 
 pub(crate) fn install() {
     INSTALLED.get_or_init(|| {
@@ -49,7 +40,9 @@ pub(crate) fn install() {
         if spawned.is_ok() {
             let _ = LOG_TX.set(tx);
         }
-        install_panic_hook();
+        std::panic::set_hook(Box::new(|info| {
+            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
+        }));
     });
 }
 
@@ -127,7 +120,11 @@ fn send_flushed(tx: &SyncSender<LogItem>, line: String, timeout: Duration) {
 fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_LOG_LINE_BYTES));
     for ch in text.chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
+        let mapped = if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            ch
+        };
         let len = mapped.len_utf8();
         if out.len().saturating_add(len) > MAX_LOG_LINE_BYTES {
             break;
@@ -143,11 +140,15 @@ mod tests {
 
     #[test]
     fn sanitize_strips_controls_and_bounds_length() {
-        let long = format!("a\nb\rc\x1b{}", "x".repeat(600));
+        let long = format!("a\nb\rc\x1b\u{2028}d\u{2029}e{}", "x".repeat(600));
         let clean = sanitize_line(&long);
         assert_eq!(clean.len(), MAX_LOG_LINE_BYTES);
-        assert!(clean.starts_with("a b c x"));
-        assert!(!clean.chars().any(char::is_control));
+        assert!(clean.starts_with("a b c  d e"));
+        assert!(
+            !clean
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        );
     }
 
     #[test]
@@ -156,15 +157,21 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<LogItem>(1);
         let worker = std::thread::spawn(move || -> Result<(), String> {
             let item = rx.recv().map_err(|error| error.to_string())?;
+            let ack = item
+                .flushed
+                .ok_or_else(|| "missing flush ack channel".to_owned())?;
             std::thread::sleep(Duration::from_millis(20));
-            if let Some(ack) = item.flushed {
-                let _ = ack.send(());
-            }
+            ack.send(()).map_err(|error| error.to_string())?;
             Ok(())
         });
         let started = std::time::Instant::now();
         send_flushed(&tx, "node-flush".to_owned(), Duration::from_millis(200));
-        assert!(started.elapsed() >= Duration::from_millis(15));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(15), "elapsed={elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "expected prompt ACK wakeup before timeout, elapsed={elapsed:?}"
+        );
         worker
             .join()
             .map_err(|_| "worker panicked")?

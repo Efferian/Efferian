@@ -3790,5 +3790,44 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
             "input schema costly evaluation count"
         ))
     );
+
+    // 12. Overlapping `$ref` targets that treat a schema's own `SchemaMap`
+    //     container (`properties`, `patternProperties`, `dependentSchemas`,
+    //     `$defs`, `definitions`) or `dependentRequired` as a subschema must
+    //     be rejected uniformly even when reached through `x-*` extensions,
+    //     while a normal property literally named `"properties"` stays valid.
+    for kw in ["properties", "patternProperties", "dependentSchemas"] {
+        let overlap = json!({
+            "type": "object",
+            "x-@@@": {
+                kw: {
+                    "properties": {
+                        "p0": { "$ref": format!("#/x-@@@/{kw}") },
+                        "p1": { "$ref": format!("#/x-%40@@/{kw}") },
+                        "p2": { "$ref": format!("#/x-@%40@/{kw}") },
+                        "p3": { "$ref": format!("#/x-@@%40/{kw}") }
+                    },
+                    "x-pad": { "const": "P".repeat(160 * 1024) }
+                }
+            },
+            "properties": {
+                "a": { "$ref": format!("#/x-@@@/{kw}") },
+                "b": { "$ref": "#/x-@@@" }
+            }
+        });
+        assert_eq!(
+            summarize_input_schema(&overlap).err().map(|e| e.error),
+            Some(ValidationError::InvalidField("input schema reference")),
+            "overlapping x-* and {kw} schema-map $ref must be rejected"
+        );
+    }
+
+    let literal_properties_field = json!({
+        "type": "object",
+        "properties": {
+            "properties": { "type": "string" }
+        }
+    });
+    assert!(summarize_input_schema(&literal_properties_field).is_ok());
     Ok(())
 }
