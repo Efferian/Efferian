@@ -2541,4 +2541,134 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
     fixture.finish().await;
 }
 
+#[tokio::test]
+async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
+    let fixture = Fixture::new();
+    let app = router(fixture.state.clone(), 8101).unwrap();
+    let admin_hdr = fixture.api.clone();
+
+    // Exhaust all 64 pending slots of the general `large_json_decodes` bulkhead
+    // (used by `POST /v1/tokens`, `PUT /v1/principals`, and enrollment routes).
+    let mut held_general = Vec::with_capacity(MAX_PENDING_LARGE_JSON_DECODES);
+    for _ in 0..MAX_PENDING_LARGE_JSON_DECODES {
+        held_general.push(
+            fixture
+                .state
+                .large_json_decodes
+                .try_reserve_pending()
+                .unwrap(),
+        );
+    }
+
+    // 1. A large (>= 4 KiB) `POST /v1/tokens` sheds immediately with 503 overloaded.
+    let large_token_body = format!(
+        r#"{{"principal_id":"{}","label":"{}","limits":[]}}"#,
+        fixture.admin_id,
+        "a".repeat(JSON_OFFLOAD_BYTES + 256)
+    );
+    let mut req = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&admin_hdr),
+        Body::from(large_token_body),
+    );
+    req.headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let p = problem(
+        send(app.clone(), req).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+    assert!(p.retryable);
+
+    // 2. Declared >256 KiB still returns 413 ahead of 503 overloaded.
+    let mut too_big = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&admin_hdr),
+        Body::from(vec![b' '; API_LIMIT + 1]),
+    );
+    too_big
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let _ = problem(
+        send(app.clone(), too_big).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        code::BODY_TOO_LARGE,
+    )
+    .await;
+
+    // 3. Small (< 4 KiB) `POST /v1/tokens` bypasses the large-decode bulkhead.
+    let mut small_tok = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&admin_hdr),
+        Body::from(format!(
+            r#"{{"principal_id":"{}","label":"small-ok"}}"#,
+            fixture.admin_id
+        )),
+    );
+    small_tok
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    assert_eq!(
+        send(app.clone(), small_tok).await.status(),
+        StatusCode::CREATED
+    );
+
+    // 4. Large (>= 4 KiB) Admin `PUT /v1/accounts/{slug}` is isolated on
+    //    `admin_large_json_decodes` and succeeds without HOL blocking.
+    let large_account_body = format!(
+        r#"{{"expected":{{"kind":"absent"}},"secret":{{"kind":"secret_kv","entries":{{"K":"{}"}}}}}}"#,
+        "v".repeat(JSON_OFFLOAD_BYTES + 256)
+    );
+    let mut acct_req = fixture.request(
+        Method::PUT,
+        "/v1/accounts/isolated?visibility=shared",
+        Some(&admin_hdr),
+        Body::from(large_account_body.clone()),
+    );
+    acct_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    assert_eq!(
+        send(app.clone(), acct_req).await.status(),
+        StatusCode::CREATED
+    );
+
+    // 5. Exhausting `admin_large_json_decodes` sheds large `PUT /v1/accounts`
+    //    with 503 overloaded as well.
+    let mut held_admin = Vec::with_capacity(MAX_PENDING_LARGE_JSON_DECODES);
+    for _ in 0..MAX_PENDING_LARGE_JSON_DECODES {
+        held_admin.push(
+            fixture
+                .state
+                .admin_large_json_decodes
+                .try_reserve_pending()
+                .unwrap(),
+        );
+    }
+    let mut acct_overloaded = fixture.request(
+        Method::PUT,
+        "/v1/accounts/isolated2?visibility=shared",
+        Some(&admin_hdr),
+        Body::from(large_account_body),
+    );
+    acct_overloaded
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let p = problem(
+        send(app.clone(), acct_overloaded).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+    assert!(p.retryable);
+
+    drop(held_admin);
+    drop(held_general);
+    fixture.finish().await;
+}
+
 mod contract;

@@ -6,6 +6,7 @@
 //! Final fatal notices and CLI messages wait up to a bounded timeout for flush
 //! so a stalled `stderr` pipe never hangs process exit or holds exclusive locks.
 
+use std::cell::Cell;
 use std::io::Write as _;
 use std::sync::{
     OnceLock,
@@ -25,13 +26,41 @@ static INSTALLED: OnceLock<()> = OnceLock::new();
 static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 static LOG_TX: OnceLock<SyncSender<LogItem>> = OnceLock::new();
 
+thread_local! {
+    static EXIT_ON_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Install a bounded panic hook without spawning a background writer thread.
 pub fn install_panic_hook() {
     PANIC_HOOK.get_or_init(|| {
         std::panic::set_hook(Box::new(|info| {
             emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
+            if EXIT_ON_PANIC.with(Cell::get) {
+                #[allow(
+                    clippy::exit,
+                    reason = "avoid deadlocking inside Tokio BlockingPool::drop on partial worker startup"
+                )]
+                std::process::exit(1);
+            }
         }));
     });
+}
+
+/// Run `f` so that if the current thread panics inside `f` (for example during
+/// Tokio multi-thread worker startup where unwinding would deadlock in
+/// `BlockingPool::drop`), the panic hook flushes a bounded notice and exits
+/// cleanly with status 1 before unwinding begins.
+pub fn exit_on_panic_during<T>(f: impl FnOnce() -> T) -> T {
+    install_panic_hook();
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EXIT_ON_PANIC.with(|flag| flag.set(false));
+        }
+    }
+    EXIT_ON_PANIC.with(|flag| flag.set(true));
+    let _guard = Guard;
+    f()
 }
 
 /// Spawn the single bounded stderr writer thread and install the panic hook.

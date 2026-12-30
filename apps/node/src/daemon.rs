@@ -55,6 +55,7 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
     }));
     let state = LockedState::acquire(&settings.state_dir, false)?;
     let identity = storage::inspect(&state, settings.max_page_count)?;
+    storage::verify_writer_path(&state)?;
     let (credential_id, token) = read_token::<NodeId>(Some(&state.token()))?;
     if credential_id != identity.node_id {
         return Err(Error::Invalid(

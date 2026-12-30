@@ -81,22 +81,15 @@ pub fn run_cli() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let runtime = match std::panic::catch_unwind(|| {
+    let runtime = match efferian_platform::stderr::exit_on_panic_during(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
     }) {
-        Ok(Ok(runtime)) => runtime,
-        Ok(Err(error)) => {
+        Ok(runtime) => runtime,
+        Err(error) => {
             diagnostics::emit_raw_flushed(
                 &format!("efferian-node: {error}"),
-                Duration::from_millis(100),
-            );
-            return ExitCode::FAILURE;
-        }
-        Err(_) => {
-            diagnostics::emit_raw_flushed(
-                "efferian-node: failed to start Node async runtime",
                 Duration::from_millis(100),
             );
             return ExitCode::FAILURE;

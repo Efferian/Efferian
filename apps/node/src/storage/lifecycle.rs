@@ -19,8 +19,8 @@ const SIDECARS: [&str; 3] = [
 ];
 const STAGING: &str = ".node-sqlite-stage";
 const SCHEMA_VERSION: i64 = 2;
-const RW: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-const RO: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+const RW: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+const RO: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 
 pub struct LockedState {
     path: PathBuf,
@@ -268,6 +268,11 @@ fn validate(conn: &Connection, max_pages: u32) -> Result<Identity, Error> {
 pub fn open_existing(state: &LockedState, max_pages: u32) -> Result<(Connection, Identity), Error> {
     let identity = inspect(state, max_pages)?;
     Ok((open_validated_writer(state, max_pages)?, identity))
+}
+
+pub(crate) fn verify_writer_path(state: &LockedState) -> Result<(), Error> {
+    PrivateFs::verify_private_file_writable(&state.path().join(DATABASE))?;
+    Ok(())
 }
 
 pub(crate) fn open_validated_writer(

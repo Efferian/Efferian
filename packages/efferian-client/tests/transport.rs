@@ -1011,12 +1011,13 @@ async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
     let client = HubClient::builder(url)
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
-    for _ in 0..3 {
+    for (idx, max_column) in [usize::MAX, 150, usize::MAX].into_iter().enumerate() {
         let mut stream = client.stream_events(None, &[]).await?;
-        assert!(matches!(
-            stream.next_frame().await,
-            Err(ClientError::InvalidJson { .. })
-        ));
+        let err = stream.next_frame().await;
+        assert!(
+            matches!(err, Err(ClientError::InvalidJson { column, .. }) if column < max_column),
+            "frame {idx} must fail strict JSON pre-validation (max_column={max_column}), got: {err:?}"
+        );
     }
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())

@@ -634,3 +634,24 @@ async fn hub_client_enforces_strict_json_on_info_and_problem_details() -> TestRe
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn serve_rejects_readonly_database_before_contacting_hub() -> TestResult {
+    let peer = Peer::new().await?;
+    let enrolled = peer
+        .run(
+            &mut peer.enroll(),
+            vec![
+                (Info, response(200, peer.info())),
+                (New, response(200, peer.exchanged())),
+            ],
+        )
+        .await?;
+    assert!(enrolled.status.success());
+    let db = peer.state().join("node.sqlite3");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o400))?;
+    let out = peer.run(&mut peer.command("serve"), vec![]).await?;
+    let _ = fs::set_permissions(&db, fs::Permissions::from_mode(0o600));
+    assert_eq!(out.status.code(), Some(1));
+    Ok(())
+}

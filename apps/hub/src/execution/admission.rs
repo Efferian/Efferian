@@ -71,6 +71,15 @@ struct Preflight {
     node_epoch: ApiResult<u64>,
 }
 
+/// Owns decoded `/test` inputs alongside the `TestPreparePermit` so Rust's
+/// top-to-bottom struct field drop order always frees large values before
+/// releasing the permit — including on `.await` cancellation and dropped
+/// closures.
+struct HeldWork<T> {
+    value: T,
+    _permit: TestPreparePermit,
+}
+
 pub(crate) async fn admit(
     state: &AppState,
     credential: &Credential,
@@ -112,8 +121,12 @@ pub(crate) async fn admit(
             .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
             .transpose()
             .map_err(|_| ApiError::internal())?;
-        let arguments = Value::Object(request.arguments);
-        let prepared_arguments = arguments
+        let held = HeldWork {
+            value: Value::Object(request.arguments),
+            _permit: prep_permit,
+        };
+        let prepared_arguments = held
+            .value
             .as_object()
             .ok_or_else(ApiError::internal)
             .and_then(|map| PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments()))?;
@@ -128,9 +141,9 @@ pub(crate) async fn admit(
             binding_ref,
             arguments: prepared_arguments,
         };
-        Ok::<_, ApiError>((test, arguments, wait_ms, prep_permit))
+        Ok::<_, ApiError>((test, held, wait_ms))
     };
-    let (test, arguments, wait_ms, prep_permit) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
+    let (test, held, wait_ms) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
         decode_and_prepare()?
     } else {
         state.run_cpu(decode_and_prepare).await??
@@ -158,27 +171,25 @@ pub(crate) async fn admit(
     {
         Ok(pair) => pair,
         Err(error) => {
-            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            state.drop_cpu(held, arg_bytes).await;
             return Err(error);
         }
     };
 
     let preflight = match snapshot {
         Snapshot::Replay(original) => {
-            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            state.drop_cpu(held, arg_bytes).await;
             return Ok((original, wait_ms));
         }
         Snapshot::Prepare(result) => result,
     };
     let (test, decision) = match preflight {
         Ok(preflight) => {
-            let result = test
-                .prepare_async(state, preflight, arguments, arg_bytes, prep_permit)
-                .await;
+            let result = test.prepare_async(state, preflight, held, arg_bytes).await;
             (test, result)
         }
         Err(error) => {
-            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            state.drop_cpu(held, arg_bytes).await;
             (test, Err(error))
         }
     };
@@ -336,9 +347,8 @@ impl Test {
         &self,
         state: &AppState,
         preflight: Preflight,
-        arguments: Value,
+        held: HeldWork<Value>,
         arg_bytes: usize,
-        prep_permit: TestPreparePermit,
     ) -> ApiResult<Prepared> {
         let Preflight {
             revision,
@@ -346,11 +356,11 @@ impl Test {
             node_epoch,
         } = preflight;
         let Some(raw) = revision.body else {
-            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            state.drop_cpu(held, arg_bytes).await;
             return Err(ApiError::internal());
         };
         if raw.len() > MAX_TOOL_DEFINITION_BYTES {
-            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+            state.drop_cpu(held, arg_bytes).await;
             return Err(revision_conflict());
         }
         let policy = state.config.egress_policy();
@@ -370,7 +380,7 @@ impl Test {
             None => {
                 let raw = if raw.len() < crate::vault::CRYPTO_OFFLOAD_BYTES {
                     if sha256_hex(raw.as_bytes()) != self.definition_digest {
-                        state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+                        state.drop_cpu(held, arg_bytes).await;
                         return Err(revision_conflict());
                     }
                     raw
@@ -387,7 +397,7 @@ impl Test {
                     {
                         Ok(Ok(raw)) => raw,
                         Ok(Err(error)) | Err(error) => {
-                            state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+                            state.drop_cpu(held, arg_bytes).await;
                             return Err(error);
                         }
                     }
@@ -410,7 +420,7 @@ impl Test {
                 {
                     Ok((validator, raw)) => (validator, raw, true),
                     Err(error) => {
-                        state.drop_cpu((arguments, prep_permit), arg_bytes).await;
+                        state.drop_cpu(held, arg_bytes).await;
                         return Err(error);
                     }
                 }
@@ -420,8 +430,9 @@ impl Test {
         // Capture only the narrow handles needed inside the worker closure so
         // `SchemaCache`'s validator threads never retain an `Arc<SchemaCache>`
         // (which could otherwise self-join on shutdown if dropped last there).
-        // Move `prep_permit` into `work` so `arguments` is completely dropped
-        // off Tokio workers before the slot is released, even on disconnect.
+        // Keep `arguments`, `validator`, `raw`, and `TestPreparePermit` inside
+        // one `HeldWork` owner so `arguments` always drops before the slot is
+        // released — even when `work` is dropped without running.
         let vault = std::sync::Arc::clone(&state.vault);
         let bridge = std::sync::Arc::clone(&state.bridge);
         let shutdown = state.shutdown_receiver();
@@ -432,9 +443,17 @@ impl Test {
         let schema_digest = revision.schema_digest;
         let expected_digest = (!digest_verified).then(|| self.definition_digest.clone());
         let use_regex_pool = validator.has_patterns();
+        let HeldWork {
+            value: arguments,
+            _permit,
+        } = held;
+        let inputs = HeldWork {
+            value: (arguments, validator, raw),
+            _permit,
+        };
         let work = move || {
-            let _prep_permit = prep_permit;
-            let (arguments, validator, raw) = (arguments, validator, raw);
+            let inputs = inputs;
+            let (arguments, validator, raw) = &inputs.value;
             #[derive(Deserialize)]
             struct SpecOnly {
                 spec: ToolSpec,
@@ -448,14 +467,14 @@ impl Test {
             {
                 return Err(revision_conflict());
             }
-            let SpecOnly { spec } = serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+            let SpecOnly { spec } = serde_json::from_str(raw).map_err(|_| ApiError::internal())?;
             if spec.kind() != revision_kind
                 || spec.account_id() != account_pin.map(|pin| pin.account_id)
                 || !matches!(spec.target_selector(), Some(TargetSelector::Fixed { node_ids }) if node_ids.contains(&node))
             {
                 return Err(revision_conflict());
             }
-            SchemaCache::validate_with(&validator, &arguments)?;
+            SchemaCache::validate_with(validator, arguments)?;
             let definition = ToolDefinition {
                 description: None,
                 input_schema: None,

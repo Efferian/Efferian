@@ -14,6 +14,7 @@ use crate::{Error, now_ms};
 
 pub(crate) use lifecycle::checkpoint;
 pub(crate) use lifecycle::open_validated_writer;
+pub(crate) use lifecycle::verify_writer_path;
 pub use lifecycle::{LockedState, create_staged, inspect, open_existing};
 
 pub(crate) use efferian_protocol::RECEIPT_DELIVERY_MS as UNACKED_TTL_MS;
@@ -34,31 +35,46 @@ type Operation = Box<dyn FnOnce(&mut Connection) + Send>;
 
 pub(crate) struct Store {
     queue: mpsc::Sender<Operation>,
-    thread: thread::JoinHandle<Result<(), Error>>,
+    done: oneshot::Receiver<Result<(), Error>>,
+    thread: thread::JoinHandle<()>,
 }
 
 impl Store {
     pub async fn start(mut conn: Connection) -> Result<Self, Error> {
         let (queue, mut commands) = mpsc::channel::<Operation>(16);
         let (ready, initialized) = oneshot::channel();
+        let (done_tx, done) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("node-storage".into())
             .spawn(move || {
-                conn.execute(
-                    "UPDATE execution_receipts
-                     SET state='unknown', error_code=?1, loss_reason='node_restarted',
-                         effect_may_have_occurred=1, finished_at_ms=?2
-                     WHERE acked_by_hub=0 AND state='running'",
-                    params![error_codes::NODE_RESTARTED, now_ms()],
-                )?;
-                collect(&mut conn, &[])?;
-                let _ = ready.send(());
-                while let Some(operation) = commands.blocking_recv() {
-                    operation(&mut conn);
-                }
-                lifecycle::checkpoint(&conn)
+                let init = (|| -> Result<(), Error> {
+                    conn.execute(
+                        "UPDATE execution_receipts
+                         SET state='unknown', error_code=?1, loss_reason='node_restarted',
+                             effect_may_have_occurred=1, finished_at_ms=?2
+                         WHERE acked_by_hub=0 AND state='running'",
+                        params![error_codes::NODE_RESTARTED, now_ms()],
+                    )?;
+                    collect(&mut conn, &[])
+                })();
+                let result = match init {
+                    Ok(()) => {
+                        let _ = ready.send(());
+                        while let Some(operation) = commands.blocking_recv() {
+                            operation(&mut conn);
+                        }
+                        lifecycle::checkpoint(&conn)
+                    }
+                    Err(error) => Err(error),
+                };
+                drop(conn);
+                let _ = done_tx.send(result);
             })?;
-        let store = Self { queue, thread };
+        let store = Self {
+            queue,
+            done,
+            thread,
+        };
         if initialized.await.is_err() {
             store.close().await?;
             return Err(Error::Invalid("Node database worker failed to initialize"));
@@ -97,10 +113,12 @@ impl Store {
 
     pub async fn close(self) -> Result<(), Error> {
         drop(self.queue);
-        tokio::task::spawn_blocking(move || self.thread.join())
+        let result = self
+            .done
             .await
-            .map_err(|_| Error::Invalid("cannot join Node database worker"))?
-            .map_err(|_| Error::Invalid("Node database worker panicked"))?
+            .map_err(|_| Error::Invalid("Node database worker panicked"))?;
+        let _ = self.thread.join();
+        result
     }
 }
 

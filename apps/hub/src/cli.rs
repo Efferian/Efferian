@@ -208,13 +208,12 @@ fn run(command: Command) -> CommandResult {
                 },
             )?;
             config.validate_listen()?;
-            let runtime = std::panic::catch_unwind(|| {
+            let runtime = efferian_platform::stderr::exit_on_panic_during(|| {
                 tokio::runtime::Builder::new_multi_thread()
                     .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
                     .enable_all()
                     .build()
-            })
-            .map_err(|_| "failed to start Hub async runtime")??;
+            })?;
             runtime.block_on(serve(config))?;
         }
         Command::Admin {
@@ -270,14 +269,12 @@ async fn serve(config: Config) -> CommandResult {
     let storage_config = config.storage_config();
     let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new()?);
     let startup_clock = Arc::clone(&clock);
-    let (opened, vault) = tokio::task::spawn_blocking(move || {
-        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)
-    })
-    .await??;
+    let (opened, vault) =
+        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)?;
     if opened.hub_mode() == HubMode::Recovery && !config.listen.ip().is_loopback() {
         return Err("recovery requires a loopback listen address".into());
     }
-    let (storage, runtime) = tokio::task::spawn_blocking(move || opened.start_runtime()).await??;
+    let (storage, runtime) = opened.start_runtime()?;
     let bridge = Arc::new(LiveNodeBridge::new(
         storage.clone(),
         Arc::clone(&vault),

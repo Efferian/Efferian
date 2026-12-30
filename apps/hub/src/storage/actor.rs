@@ -56,7 +56,8 @@ pub struct StorageRuntime {
     mailbox: Arc<Mailbox>,
     readers: Arc<ReadPool>,
     stopped: watch::Receiver<bool>,
-    thread: Option<JoinHandle<(ShutdownReport, LockedStateDir)>>,
+    done: Option<oneshot::Receiver<(ShutdownReport, LockedStateDir)>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -80,16 +81,19 @@ impl StorageRuntime {
 
     pub async fn shutdown(mut self) -> ShutdownReport {
         self.begin_shutdown();
-        let Some(thread) = self.thread.take() else {
+        let (Some(done), Some(thread)) = (self.done.take(), self.thread.take()) else {
             return ShutdownReport::Failed(StorageError::ActorStopped);
         };
-        match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok((report, lock))) => {
+        match done.await {
+            Ok((report, lock)) => {
+                let _ = thread.join();
                 drop(lock);
                 report
             }
-            Ok(Err(_)) => ShutdownReport::Failed(StorageError::ActorStopped),
-            Err(error) => ShutdownReport::Failed(error.into()),
+            Err(_) => {
+                let _ = thread.join();
+                ShutdownReport::Failed(StorageError::ActorStopped)
+            }
         }
     }
 
@@ -334,6 +338,7 @@ impl OpenedDb {
         };
         let writer_mailbox = Arc::clone(&mailbox);
         let writer_readers = Arc::clone(&readers);
+        let (done_tx, done_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("hub-sqlite".into())
             .spawn(move || {
@@ -351,7 +356,7 @@ impl OpenedDb {
                 stopped_tx.send_replace(true);
                 writer_readers.wait_drained();
                 let (report, lock) = finish_writer(self, result);
-                (report, lock)
+                let _ = done_tx.send((report, lock));
             })?;
         Ok((
             handle,
@@ -359,6 +364,7 @@ impl OpenedDb {
                 mailbox,
                 readers,
                 stopped: stopped_rx,
+                done: Some(done_rx),
                 thread: Some(thread),
             },
         ))

@@ -55,10 +55,43 @@ pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
 /// small (`< 4 KiB`) requests.
 pub(crate) const MAX_LARGE_JSON_DECODES: usize = 4;
 
+/// Maximum queued large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
+/// requests per decode bulkhead before failing fast with `503 overloaded`.
+/// Matches `candidate_pending` and `test_prepare_pending` (`64 * 256 KiB <= 16 MiB`).
+pub(crate) const MAX_PENDING_LARGE_JSON_DECODES: usize = 64;
+
 /// Offload JSON parsing, sensitive detail serialization, and large JSON AST
 /// drops to `cpu_offload` once a payload reaches 4 KiB so dense sub-16 KiB
 /// bursts never stall Tokio workers on 2-vCPU hosts.
 pub(crate) const JSON_OFFLOAD_BYTES: usize = 4 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct DecodeBulkhead {
+    pending: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+}
+
+impl DecodeBulkhead {
+    fn new(active: usize, pending: usize) -> Self {
+        Self {
+            pending: Arc::new(Semaphore::new(pending)),
+            active: Arc::new(Semaphore::new(active)),
+        }
+    }
+
+    pub(crate) fn try_reserve_pending(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.pending)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())
+    }
+
+    pub(crate) async fn acquire_active(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.active)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -70,7 +103,8 @@ pub(crate) struct AppState {
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
-    pub large_json_decodes: Arc<Semaphore>,
+    pub large_json_decodes: DecodeBulkhead,
+    pub admin_large_json_decodes: DecodeBulkhead,
     shutdown: watch::Sender<bool>,
 }
 
@@ -86,7 +120,14 @@ impl AppState {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
-            large_json_decodes: Arc::new(Semaphore::new(MAX_LARGE_JSON_DECODES)),
+            large_json_decodes: DecodeBulkhead::new(
+                MAX_LARGE_JSON_DECODES,
+                MAX_PENDING_LARGE_JSON_DECODES,
+            ),
+            admin_large_json_decodes: DecodeBulkhead::new(
+                MAX_LARGE_JSON_DECODES,
+                MAX_PENDING_LARGE_JSON_DECODES,
+            ),
             storage,
             vault,
             clock,

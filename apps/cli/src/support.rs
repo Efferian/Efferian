@@ -120,7 +120,7 @@ fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Resu
         .custom_flags(flags)
         .open(path)
         .map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
+            if (flags & libc::O_NOFOLLOW) != 0 && error.raw_os_error() == Some(libc::ELOOP) {
                 CliError::message(format!("expected a regular file at {path:?}"))
             } else {
                 CliError::message(format!("could not open {path:?}: {error}"))

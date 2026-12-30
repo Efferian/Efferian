@@ -178,7 +178,9 @@ impl FromRequest<AppState> for RawApiJson {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, _state: &AppState) -> ApiResult<Self> {
-        read_raw_api_json(request).await.map(Self)
+        read_raw_api_json(request, None)
+            .await
+            .map(|held| Self(held.bytes))
     }
 }
 
@@ -195,7 +197,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        extract_api_json(request, state)
+        extract_api_json(request, state, &state.large_json_decodes)
             .await
             .map(|(value, _)| value)
     }
@@ -208,16 +210,42 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        extract_api_json(request, state)
+        extract_api_json(request, state, &state.admin_large_json_decodes)
             .await
             .map(|(ApiJson(value), len)| Self(value, len))
     }
 }
 
-async fn read_raw_api_json(request: Request) -> ApiResult<ZeroizingBytes> {
+/// Owns a raw request body alongside its optional pending decode permit so
+/// `bytes` always drops before `_pending` releases the queue slot.
+struct HeldDecodeBody {
+    bytes: ZeroizingBytes,
+    _pending: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Owns a large raw request body alongside both active and pending bulkhead
+/// permits so `bytes` is completely scrubbed and freed before either slot is
+/// released, including on dropped closures.
+struct HeldActiveDecode {
+    bytes: ZeroizingBytes,
+    _active: tokio::sync::OwnedSemaphorePermit,
+    _pending: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+async fn read_raw_api_json(
+    request: Request,
+    bulkhead: Option<&super::DecodeBulkhead>,
+) -> ApiResult<HeldDecodeBody> {
     let limit = body_limit(&request);
     check_json_content_type(request.headers())?;
     let declared = declared_length(request.headers(), limit)?;
+    let mut pending = if declared.is_some_and(|len| len as usize >= super::JSON_OFFLOAD_BYTES) {
+        bulkhead
+            .map(super::DecodeBulkhead::try_reserve_pending)
+            .transpose()?
+    } else {
+        None
+    };
     let cap_ceiling = declared.map_or(limit, |len| (len as usize).min(limit));
     let mut bytes = ZeroizingBytes::new();
     let mut body = request.into_body();
@@ -227,29 +255,48 @@ async fn read_raw_api_json(request: Request) -> ApiResult<ZeroizingBytes> {
         };
         let frame = frame.map_err(|error| ApiError::body_error(&error))?;
         if let Some(data) = frame.data_ref() {
+            if pending.is_none()
+                && bytes.len().saturating_add(data.len()) >= super::JSON_OFFLOAD_BYTES
+                && bytes.len().saturating_add(data.len()) <= limit
+            {
+                pending = bulkhead
+                    .map(super::DecodeBulkhead::try_reserve_pending)
+                    .transpose()?;
+            }
             append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
         }
     }
-    Ok(bytes)
+    Ok(HeldDecodeBody {
+        bytes,
+        _pending: pending,
+    })
 }
 
-async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
+async fn extract_api_json<T>(
+    request: Request,
+    state: &AppState,
+    bulkhead: &super::DecodeBulkhead,
+) -> ApiResult<(ApiJson<T>, usize)>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    let bytes = read_raw_api_json(request).await?;
-    let body_len = bytes.len();
+    let held = read_raw_api_json(request, Some(bulkhead)).await?;
+    let body_len = held.bytes.len();
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
-        decode_api_json(bytes)?
+        decode_api_json(held.bytes)?
     } else {
-        let decode_permit = std::sync::Arc::clone(&state.large_json_decodes)
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::internal())?;
+        let active = bulkhead.acquire_active().await?;
+        let HeldDecodeBody { bytes, _pending } = held;
+        let held_active = HeldActiveDecode {
+            bytes,
+            _active: active,
+            _pending,
+        };
         state
             .run_cpu(move || {
-                let _decode_permit = decode_permit;
-                decode_api_json(bytes)
+                let _pending = held_active._pending;
+                let _active = held_active._active;
+                decode_api_json(held_active.bytes)
             })
             .await??
     };

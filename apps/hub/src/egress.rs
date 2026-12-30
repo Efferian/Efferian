@@ -93,8 +93,19 @@ struct SystemResolver;
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((name.as_str().to_owned(), 0)).await?;
-            Ok(Box::new(addrs) as Addrs)
+            let host = name.as_str().to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("eff-dns".into())
+                .spawn(move || {
+                    let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                        .map(|addrs| addrs.collect::<Vec<_>>());
+                    let _ = tx.send(result);
+                })?;
+            let addrs = rx
+                .await
+                .map_err(|_| std::io::Error::other("DNS resolution worker stopped"))??;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
 }

@@ -219,25 +219,23 @@ fn select(
                     selected = Some((entry, operation));
                 }
             }
-            Ok(_) => {
+            Ok(_) | Err(_) => {
                 mismatch = Some(CliError::message(format!(
                     "{}: prepared revision does not match the deployment",
                     operation.slug
                 )));
             }
-            Err(error) => {
-                mismatch = Some(error);
-            }
         }
         Ok(())
     })?;
-    if prepared.fingerprint != fingerprint
-        || length_mismatch
-        || entries.next().is_some()
-        || count == 0
-    {
+    if prepared.fingerprint != fingerprint {
         return Err(CliError::message(
             "deployment changed. Run plan and stage again",
+        ));
+    }
+    if length_mismatch || entries.next().is_some() || count == 0 {
+        return Err(CliError::message(
+            "prepared revision does not match the deployment",
         ));
     }
     if let Some(error) = mismatch {

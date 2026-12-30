@@ -491,32 +491,45 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
             .with_root_certificates(roots)
             .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut builder = reqwest::Client::builder()
+    let loopback_only =
+        !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost");
+    reqwest::Client::builder()
         .http1_only()
         .use_preconfigured_tls(tls)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10));
-    if !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost") {
-        builder = builder.dns_resolver(Arc::new(LoopbackDns));
-    }
-    builder
+        .connect_timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(HubDns { loopback_only }))
         .build()
         .map_err(|_| Error::Invalid("could not configure the Hub connection"))
 }
 
-struct LoopbackDns;
+struct HubDns {
+    loopback_only: bool,
+}
 
-impl Resolve for LoopbackDns {
+impl Resolve for HubDns {
     fn resolve(&self, name: Name) -> Resolving {
+        let loopback_only = self.loopback_only;
         Box::pin(async move {
-            let addresses: Vec<SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addresses.is_empty()
-                || addresses
-                    .iter()
-                    .any(|address| !canonicalize_ip(address.ip()).is_loopback())
+            let host = name.as_str().to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("eff-dns".into())
+                .spawn(move || {
+                    let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                        .map(|addrs| addrs.collect::<Vec<SocketAddr>>());
+                    let _ = tx.send(result);
+                })?;
+            let addresses: Vec<SocketAddr> = rx
+                .await
+                .map_err(|_| std::io::Error::other("DNS resolution worker stopped"))??;
+            if loopback_only
+                && (addresses.is_empty()
+                    || addresses
+                        .iter()
+                        .any(|address| !canonicalize_ip(address.ip()).is_loopback()))
             {
                 return Err(std::io::Error::other(
                     "localhost did not resolve exclusively to loopback",
