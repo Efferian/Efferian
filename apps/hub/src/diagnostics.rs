@@ -51,6 +51,9 @@ pub(crate) fn install() {
             let _ = LOG_TX.set(tx.clone());
             let _ = tracing::subscriber::set_global_default(HubLogSubscriber { filter, tx });
         }
+        std::panic::set_hook(Box::new(|info| {
+            emit_raw_flushed(&format!("panic: {info}"), Duration::from_millis(100));
+        }));
     });
 }
 

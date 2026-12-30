@@ -1744,6 +1744,10 @@ fn check_schema_complexity(
         // Same-instance applicators where `mark_evaluated_*` invokes ONLY
         // `child.mark_evaluated_*` (`$ref`, `$dynamicRef`).
         mark_only_any: Vec<Option<usize>>,
+        // `(target_idx, normalized_local_fragment)` for every `$ref` and
+        // `$dynamicRef` on this node, matching `referencing::uri::normalize`
+        // so distinct RFC 3986 aliases targeting the same node are counted.
+        ref_alias_edges: Vec<(usize, String)>,
         // `$ref` targets only (used for `Discriminator::compile` analysis).
         ref_targets: Vec<usize>,
         // `allOf` children only (used for `Discriminator::compile` analysis).
@@ -1771,6 +1775,7 @@ fn check_schema_complexity(
         additional_properties: Option<Option<usize>>,
         has_non_true_additional_properties: bool,
         unevaluated_properties: Option<Option<usize>>,
+        has_any_unevaluated_properties: bool,
         property_names: Option<Option<usize>>,
         // Array child edges (evaluated at depth - 1 on Array instances).
         prefix_items: Vec<Option<usize>>,
@@ -2022,10 +2027,12 @@ fn check_schema_complexity(
                         }
                         let target_idx = idx_of(target);
                         e.mark_only_any.push(target_idx);
-                        if key == "$ref"
-                            && let Some(v) = target_idx
-                        {
-                            e.ref_targets.push(v);
+                        if let Some(v) = target_idx {
+                            e.ref_alias_edges
+                                .push((v, normalize_local_ref_fragment(fragment)));
+                            if key == "$ref" {
+                                e.ref_targets.push(v);
+                            }
                         }
                     }
                 }
@@ -2106,10 +2113,11 @@ fn check_schema_complexity(
                 e.additional_properties = Some(idx_of(child));
                 e.has_non_true_additional_properties = child.as_bool() != Some(true);
             }
-            if let Some(child) = map.get("unevaluatedProperties")
-                && child.as_bool() != Some(true)
-            {
-                e.unevaluated_properties = Some(idx_of(child));
+            if let Some(child) = map.get("unevaluatedProperties") {
+                e.has_any_unevaluated_properties = true;
+                if child.as_bool() != Some(true) {
+                    e.unevaluated_properties = Some(idx_of(child));
+                }
             }
             if let Some(child) = map.get("propertyNames") {
                 e.property_names = Some(idx_of(child));
@@ -2298,7 +2306,7 @@ fn check_schema_complexity(
             .flatten()
             .any(|v| descendant_nonstatic_props[v]);
         descendant_nonstatic_props[u] =
-            own_nonstatic_props || e.unevaluated_properties.is_some() || ref_nonstatic;
+            own_nonstatic_props || e.has_any_unevaluated_properties || ref_nonstatic;
         reval_props[u] =
             e.unevaluated_properties.is_some() && (own_nonstatic_props || ref_nonstatic);
     }
@@ -2471,19 +2479,27 @@ fn check_schema_complexity(
         }
     }
 
-    // Bound multi-round unsettled recompilation in `jsonschema::compiler`:
-    // when `$ref`/`$dynamicRef` nesting defers targets into later rounds,
-    // `find_compiled` only reuses an unsettled inline child within the round
-    // that compiled it. A node `u` can therefore be compiled inline at most
-    // once per distinct compile root (root `0` or reachable `$ref`/`$dynamicRef`
-    // target) along its inline-subschema AST ancestor chain (`compile_mult[u]`).
-    let mut is_ref_target = vec![false; node_count];
+    // Bound multi-round and multi-alias recompilation in `jsonschema::compiler`:
+    // 1. Root `0` compiles initially with `dynamic_scope = []`, whereas any
+    //    `$ref`/`$dynamicRef` evolves `dynamic_scope` to `[base_uri]`, so root
+    //    `0` and `$ref` entries occupy distinct cache partitions and add rather
+    //    than collapse.
+    // 2. `seen` / `alias_placeholders` / `alias_nodes` are keyed by RFC 3986
+    //    normalized alias URI while `location_nodes` is populated only after a
+    //    node finishes compiling; distinct normalized aliases targeting the
+    //    same node (`#/$defs/@` vs `#/$defs/%40`, `#/$defs/...` vs `#/%24defs/...`,
+    //    `$anchor`, `$dynamicAnchor`) can each enter compilation independently.
+    // 3. Deferred `$ref` rounds only reuse unsettled inline descendants within
+    //    the round that compiled them.
+    // Summing `1[a == 0] + distinct_ref_aliases(a)` along `u`'s inline-subschema
+    // AST ancestor chain (`compile_mult[u]`) bounds all three effects.
+    let mut ref_aliases: Vec<HashSet<&str>> = vec![HashSet::new(); node_count];
     for u in 0..node_count {
         if !reachable_eval[u] {
             continue;
         }
-        for v in edges[u].mark_only_any.iter().copied().flatten() {
-            is_ref_target[v] = true;
+        for (v, alias) in &edges[u].ref_alias_edges {
+            ref_aliases[*v].insert(alias.as_str());
         }
     }
     let mut compile_mult = vec![1usize; node_count];
@@ -2493,8 +2509,9 @@ fn check_schema_complexity(
             if let Some(u) = idx_of(value)
                 && reachable_eval[u]
             {
-                let next_roots =
-                    active_roots.saturating_add(usize::from(u == 0 || is_ref_target[u]));
+                let next_roots = active_roots
+                    .saturating_add(usize::from(u == 0))
+                    .saturating_add(ref_aliases[u].len());
                 compile_mult[u] = next_roots.max(1);
                 if let Some(map) = value.as_object() {
                     let cond_if_compiled =
@@ -2594,12 +2611,13 @@ fn check_schema_complexity(
 
     // Bound compile-time uncached DAG expansion inside `jsonschema`'s
     // `PropertyValidators` and `ItemsValidators` compilers, mirroring their
-    // exact traversal: both `then`/`else` branches and `$ref` sites expand
-    // under the caller's `ctx.location()`, causing inline container descendants
+    // exact traversal: `$ref`/`$dynamicRef` re-walks expand under the caller's
+    // shifted `ctx.location()`, causing inline container descendants
     // (`additionalProperties`, `patternProperties`, `unevaluatedProperties`,
     // `contains`, `unevaluatedItems`, `allOf`/`anyOf`/`oneOf`, `if`) and any
     // nested `unevaluated*` sites inside them to re-compile uncached with the
-    // caller's inherited `loc_bytes` (including any root `$id` base URI).
+    // caller's inherited `loc_bytes` (including any root `$id` base URI), while
+    // canonical inline `then`/`else` subtrees keep their canonical location.
     // Pending-node reuse applies only to `$ref`/`$dynamicRef` cycles
     // (`compile_props_ref`/`compile_items_ref`), while nested inline
     // `unevaluated*` sites shadow outer pending entries just as in
@@ -3761,6 +3779,33 @@ fn percent_decode_utf8(input: &str) -> Result<String, ()> {
         }
     }
     String::from_utf8(out).map_err(|_| ())
+}
+
+fn normalize_local_ref_fragment(fragment: &str) -> String {
+    let bytes = fragment.as_bytes();
+    let mut out = String::with_capacity(fragment.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(&b1), Some(&b2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex_digit(b1), hex_digit(b2))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+                out.push(decoded as char);
+            } else {
+                out.push('%');
+                out.push(b1.to_ascii_uppercase() as char);
+                out.push(b2.to_ascii_uppercase() as char);
+            }
+            i += 3;
+        } else {
+            let ch = fragment[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn unescape_pointer_segment(segment: &str) -> Result<String, ()> {

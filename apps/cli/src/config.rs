@@ -385,7 +385,7 @@ impl ContextStore {
                 .remove(&name)
                 .ok_or_else(|| missing_context(&name))?;
             let path = self.directory.join(&context.token_file);
-            let file = match PrivateFs::open_private_file(&path) {
+            let file = match crate::support::open_private_following_replace(&path) {
                 Ok(file) => file,
                 Err(error) if not_found(&error) && attempt + 1 < TOKEN_READ_ATTEMPTS => continue,
                 Err(error) => return Err(error.into()),

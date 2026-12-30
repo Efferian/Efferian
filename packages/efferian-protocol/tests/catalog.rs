@@ -3626,5 +3626,169 @@ fn schema_tracks_cloned_pattern_property_pools_nested_dollar_schema_anchors_and_
         summarize_input_schema(&make_nested_ref_chain(regex_leaf, 25)).is_err(),
         "multi-round cloned patternProperties amplification must be rejected"
     );
+
+    // 10. Distinct RFC 3986 normalized URI aliases (`%40`, `%24`, `$anchor`,
+    //     `$dynamicAnchor`) targeting the same node and root `dynamic_scope`
+    //     split (`"$ref": "#"`) must be accounted in `compile_mult`.
+    let alias_pad = json!({
+        "type": "object",
+        "$ref": "#/$defs/@@@@@@@@",
+        "$defs": {
+            "@@@@@@@@": {
+                "not": { "not": { "not": { "not": {
+                    "type": "object",
+                    "x-pad": "P".repeat(200 * 1024),
+                    "properties": {
+                        "p0": { "$ref": "#/$defs/@@@@@@@@" },
+                        "p1": { "$ref": "#/$defs/%40@@@@@@@" },
+                        "p2": { "$ref": "#/$defs/@%40@@@@@@" },
+                        "p3": { "$ref": "#/$defs/@@%40@@@@@" },
+                        "p4": { "$ref": "#/$defs/@@@%40@@@@" },
+                        "p5": { "$ref": "#/$defs/@@@@%40@@@" },
+                        "p6": { "$ref": "#/$defs/@@@@@%40@@" },
+                        "p7": { "$ref": "#/$defs/@@@@@@%40@" }
+                    }
+                }}}}
+            }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&alias_pad).err().map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let mut alias_chain = json!({
+        "type": "object",
+        "properties": {
+            "p0": { "$ref": "#/$defs/@@@@@@@@" },
+            "p1": { "$ref": "#/$defs/%40@@@@@@@" },
+            "p2": { "$ref": "#/$defs/@%40@@@@@@" },
+            "p3": { "$ref": "#/$defs/@@%40@@@@@" },
+            "p4": { "$ref": "#/$defs/@@@%40@@@@" },
+            "p5": { "$ref": "#/$defs/@@@@%40@@@" },
+            "p6": { "$ref": "#/$defs/@@@@@%40@@" },
+            "p7": { "$ref": "#/$defs/@@@@@@%40@" }
+        }
+    });
+    for lvl in 0..16 {
+        alias_chain = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": {
+                format!("^a{lvl}_[0-9]+$"): true,
+                format!("^b{lvl}_[0-9]+$"): true
+            },
+            "properties": { "next": alias_chain }
+        });
+    }
+    let alias_pools = json!({
+        "type": "object",
+        "$ref": "#/$defs/@@@@@@@@",
+        "$defs": { "@@@@@@@@": alias_chain }
+    });
+    assert!(
+        summarize_input_schema(&alias_pools).is_err(),
+        "8x URI-aliased cloned patternProperties pools must be rejected"
+    );
+
+    let root_split_not = json!({
+        "type": "object",
+        "properties": {
+            "a": { "not": { "not": { "not": { "not": { "x-pad": "P".repeat(200 * 1024) } } } } },
+            "z": { "$ref": "#" }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&root_split_not)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField("input schema size"))
+    );
+
+    let root_split_plain_1x = json!({
+        "type": "object",
+        "properties": { "a": { "x-pad": "P".repeat(160 * 1024) } }
+    });
+    let root_split_plain_2x = json!({
+        "type": "object",
+        "properties": {
+            "a": { "x-pad": "P".repeat(160 * 1024) },
+            "z": { "$ref": "#" }
+        }
+    });
+    let s1 = summarize_input_schema(&root_split_plain_1x)?;
+    let s2 = summarize_input_schema(&root_split_plain_2x)?;
+    assert!(
+        s2.structural_bytes >= s1.structural_bytes + 160 * 1024 * 3,
+        "root dynamic_scope split must account for the extra compiled copy ({} vs {})",
+        s2.structural_bytes,
+        s1.structural_bytes
+    );
+
+    let mut uneval_32_defs = serde_json::Map::new();
+    for idx in 0..16 {
+        uneval_32_defs.insert(
+            format!("k{idx:02}"),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "patternProperties": {
+                    format!("^a{idx}_[0-9]+$"): true,
+                    format!("^b{idx}_[0-9]+$"): true
+                }
+            }),
+        );
+    }
+    let uneval_no_split = json!({
+        "type": "object",
+        "properties": {
+            "u": { "$ref": "#/$defs/P", "unevaluatedProperties": false }
+        },
+        "$defs": { "P": { "additionalProperties": { "properties": uneval_32_defs } } }
+    });
+    assert_eq!(
+        summarize_input_schema(&uneval_no_split)?.extra_regex_cache_pools,
+        64
+    );
+    let uneval_root_split_2x = json!({
+        "type": "object",
+        "properties": {
+            "u": { "$ref": "#/$defs/P", "unevaluatedProperties": false },
+            "z": { "$ref": "#" }
+        },
+        "$defs": { "P": { "additionalProperties": { "properties": uneval_32_defs } } }
+    });
+    assert!(
+        summarize_input_schema(&uneval_root_split_2x).is_err(),
+        "root dynamic_scope split on 32 shifted unevaluatedProperties pools must be rejected"
+    );
+
+    // 11. Inner `"unevaluatedProperties": true` still disables
+    //     `PropertyValidators::collect_static` in `jsonschema`, forcing
+    //     dynamic re-evaluation of descendant `patternProperties` even when
+    //     the enclosing node declares `additionalProperties: {}`.
+    let inner_uneval_true = json!({
+        "type": "object",
+        "additionalProperties": {},
+        "$ref": "#/$defs/B",
+        "unevaluatedProperties": false,
+        "$defs": {
+            "B": {
+                "unevaluatedProperties": true,
+                "patternProperties": {
+                    "^a[0-9]+$": {},
+                    "^b[0-9]+$": {}
+                }
+            }
+        }
+    });
+    assert_eq!(
+        summarize_input_schema(&inner_uneval_true)
+            .err()
+            .map(|e| e.error),
+        Some(ValidationError::InvalidField(
+            "input schema costly evaluation count"
+        ))
+    );
     Ok(())
 }

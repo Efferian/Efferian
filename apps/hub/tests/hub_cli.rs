@@ -1170,6 +1170,62 @@ fn serve_error_exits_bounded_on_blocked_and_closed_stderr() {
             "closed stderr exit for {args:?}"
         );
     }
+
+    // 3. Offline `admin create-token` with a held SQLite reader (incomplete
+    //    WAL checkpoint) and a full blocked stderr pipe must emit its warning
+    //    through bounded diagnostics instead of hanging in write(2).
+    let state = dir.path("create-token-blocked");
+    let bootstrap = dir.path("create-token-bootstrap");
+    assert!(
+        success(
+            hub()
+                .args(["init", "--state-dir"])
+                .arg(&state)
+                .arg("--admin-token-out")
+                .arg(&bootstrap)
+                .output()
+                .unwrap()
+        )
+        .is_empty()
+    );
+    let reader = rusqlite::Connection::open_with_flags(
+        state.join("hub.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM auth_tokens;")
+        .unwrap();
+    let (reader_end, mut writer_end) = UnixStream::pair().unwrap();
+    writer_end.set_nonblocking(true).unwrap();
+    let chunk = [b'x'; 4096];
+    loop {
+        match writer_end.write(&chunk) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("failed to fill stderr buffer: {err}"),
+        }
+    }
+    writer_end.set_nonblocking(false).unwrap();
+    let minted_out = dir.path("minted-blocked-token");
+    let mut child = hub()
+        .args(["admin", "create-token", "--state-dir"])
+        .arg(&state)
+        .args(["--principal", "admin", "--out"])
+        .arg(&minted_out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer_end)))
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(12));
+    drop(reader_end);
+    drop(reader);
+    assert!(
+        status.success(),
+        "admin create-token must not hang on blocked stderr during incomplete WAL checkpoint: {status:?}"
+    );
+    assert!(fs::read_to_string(&minted_out).unwrap().starts_with("eff_"));
 }
 
 #[tokio::test]

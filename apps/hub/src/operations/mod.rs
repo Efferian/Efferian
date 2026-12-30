@@ -6,9 +6,10 @@ mod restore;
 pub(crate) use restore::{Restore, restore};
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use efferian_authz::{AuthContext, TokenScope, authorize_admin};
 use efferian_platform::{PlatformError, PrivateFs};
@@ -288,10 +289,12 @@ pub fn create_token(
 
     let published = output.write(&credential.secret);
     if !matches!(outcome.checkpoint, WalCheckpointOutcome::Truncated) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Warning: token committed, but WAL checkpoint did not complete: {:?}",
-            outcome.checkpoint,
+        crate::diagnostics::emit_raw_flushed(
+            &format!(
+                "Warning: token committed, but WAL checkpoint did not complete: {:?}",
+                outcome.checkpoint,
+            ),
+            Duration::from_millis(100),
         );
     }
     published.map_err(|error| OperationError::MintOutput(Box::new(error)))

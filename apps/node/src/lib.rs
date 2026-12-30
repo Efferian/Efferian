@@ -2,13 +2,13 @@
 // Losing the diagnostic stream must not interrupt cleanup or reconnection.
 macro_rules! diagnostic {
     ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+        crate::diagnostics::emit_raw(&format!($($arg)*));
     }};
 }
 
 mod config;
 mod daemon;
+mod diagnostics;
 mod executor;
 mod hub;
 pub mod storage;
@@ -16,9 +16,11 @@ pub mod storage;
 use std::{
     io::{self, Read},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    process::ExitCode,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use clap::{Parser, error::ErrorKind};
 use efferian_platform::PrivateFs;
 use zeroize::Zeroizing;
 
@@ -42,6 +44,74 @@ pub enum Error {
     Fatal(&'static str),
     #[error("Hub revoked or rotated this Node credential")]
     Revoked,
+}
+
+pub fn run_cli() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            return if error.print().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Err(error) => {
+            diagnostics::emit_raw_flushed(&error.to_string(), Duration::from_millis(100));
+            return ExitCode::from(2);
+        }
+    };
+    if matches!(cli.command, config::Command::Serve(_)) {
+        diagnostics::install();
+    } else {
+        diagnostics::install_panic_hook();
+    }
+    if rustls::crypto::ring::default_provider()
+        .install_default()
+        .is_err()
+    {
+        diagnostics::emit_raw_flushed(
+            "efferian-node: a TLS provider was already installed at startup",
+            Duration::from_millis(100),
+        );
+        return ExitCode::FAILURE;
+    }
+    let runtime = match std::panic::catch_unwind(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    }) {
+        Ok(Ok(runtime)) => runtime,
+        Ok(Err(error)) => {
+            diagnostics::emit_raw_flushed(
+                &format!("efferian-node: {error}"),
+                Duration::from_millis(100),
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            diagnostics::emit_raw_flushed(
+                "efferian-node: failed to start Node async runtime",
+                Duration::from_millis(100),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostics::emit_raw_flushed(
+                &format!("efferian-node: {error}"),
+                Duration::from_millis(100),
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 pub async fn run(cli: Cli) -> Result<(), Error> {

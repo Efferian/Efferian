@@ -181,6 +181,7 @@ pub(crate) struct SchemaCache {
     state: Arc<Mutex<CacheState>>,
     compiler: Mutex<Option<CompilerHandle>>,
     validators: Mutex<Option<ValidatorPoolHandle>>,
+    candidate_pending: Arc<tokio::sync::Semaphore>,
     candidate_compiles: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     compiles: Arc<AtomicUsize>,
@@ -188,6 +189,11 @@ pub(crate) struct SchemaCache {
     before_compile: Option<CompileHook>,
     #[cfg(test)]
     after_enqueue: Option<CompileHook>,
+}
+
+pub(super) struct CandidateCompilePermit {
+    _pending: tokio::sync::OwnedSemaphorePermit,
+    _compile: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Default for SchemaCache {
@@ -234,6 +240,7 @@ impl SchemaCache {
             state: Arc::new(Mutex::new(CacheState::new(max_entries, max_bytes))),
             compiler: Mutex::new(None),
             validators: Mutex::new(None),
+            candidate_pending: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COMPILES)),
             candidate_compiles: Arc::new(tokio::sync::Semaphore::new(MAX_CANDIDATE_COMPILES)),
             #[cfg(test)]
             compiles: Arc::new(AtomicUsize::new(0)),
@@ -409,13 +416,18 @@ impl SchemaCache {
     /// inserted into `SchemaCache`, compiling them inside `AppState::run_cpu`
     /// keeps the single `efferian-schema` thread dedicated to cached
     /// `compile_revision` misses while bounding peak transient compile RAM.
-    pub(super) async fn acquire_candidate_compile(
-        &self,
-    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.candidate_compiles)
+    pub(super) async fn acquire_candidate_compile(&self) -> ApiResult<CandidateCompilePermit> {
+        let pending = Arc::clone(&self.candidate_pending)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())?;
+        let compile = Arc::clone(&self.candidate_compiles)
             .acquire_owned()
             .await
-            .map_err(|_| ApiError::internal())
+            .map_err(|_| ApiError::internal())?;
+        Ok(CandidateCompilePermit {
+            _pending: pending,
+            _compile: compile,
+        })
     }
 
     /// Synchronously validates a candidate's source invariants and compiles
@@ -825,19 +837,36 @@ mod tests {
     use efferian_protocol::{IoMode, ToolSpec};
     use serde_json::json;
 
-    struct BarrierGuard(Option<Arc<std::sync::Barrier>>);
+    #[derive(Clone, Default)]
+    struct ReleaseSignal(Arc<(Mutex<bool>, std::sync::Condvar)>);
 
-    impl BarrierGuard {
-        fn release(&mut self) {
-            if let Some(barrier) = self.0.take() {
-                barrier.wait();
+    impl ReleaseSignal {
+        fn wait(&self) {
+            let (lock, cvar) = &*self.0;
+            let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*released {
+                released = cvar.wait(released).unwrap_or_else(PoisonError::into_inner);
             }
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
         }
     }
 
-    impl Drop for BarrierGuard {
+    struct ReleaseGuard(ReleaseSignal);
+
+    impl ReleaseGuard {
+        fn release(&self) {
+            self.0.release();
+        }
+    }
+
+    impl Drop for ReleaseGuard {
         fn drop(&mut self) {
-            self.release();
+            self.0.release();
         }
     }
 
@@ -1015,11 +1044,11 @@ mod tests {
         let first_started = Arc::new(tokio::sync::Notify::new());
         let all_enqueued = Arc::new(tokio::sync::Notify::new());
         let enqueued = Arc::new(AtomicUsize::new(0));
-        let release_first = Arc::new(std::sync::Barrier::new(2));
+        let release_first = ReleaseSignal::default();
         let hooked = Arc::new(AtomicBool::new(false));
 
         let hook_started = Arc::clone(&first_started);
-        let hook_release = Arc::clone(&release_first);
+        let hook_release = release_first.clone();
         let hook_once = Arc::clone(&hooked);
         let hook_enqueued = Arc::clone(&enqueued);
         let hook_all_enqueued = Arc::clone(&all_enqueued);
@@ -1037,6 +1066,7 @@ mod tests {
             }
         }));
         let cache = Arc::new(cache);
+        let release_guard = ReleaseGuard(release_first);
 
         let id = ToolId::new();
         let node = NodeId::new();
@@ -1059,7 +1089,6 @@ mod tests {
             SchemaCache::validate_with(&validator, &first_args)
         });
         first_started.notified().await;
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release_first)));
         assert!(
             cache
                 .get(id, NonZeroU64::MIN, &def_digest, &schema_digest)
@@ -1105,11 +1134,11 @@ mod tests {
         let first_started = Arc::new(tokio::sync::Notify::new());
         let all_enqueued = Arc::new(tokio::sync::Notify::new());
         let enqueued = Arc::new(AtomicUsize::new(0));
-        let release_first = Arc::new(std::sync::Barrier::new(2));
+        let release_first = ReleaseSignal::default();
         let hooked = Arc::new(AtomicBool::new(false));
 
         let hook_started = Arc::clone(&first_started);
-        let hook_release = Arc::clone(&release_first);
+        let hook_release = release_first.clone();
         let hook_once = Arc::clone(&hooked);
         let hook_enqueued = Arc::clone(&enqueued);
         let hook_all_enqueued = Arc::clone(&all_enqueued);
@@ -1127,6 +1156,7 @@ mod tests {
             }
         }));
         let cache = Arc::new(cache);
+        let release_first_guard = ReleaseGuard(release_first);
 
         let id = ToolId::new();
         let node = NodeId::new();
@@ -1139,7 +1169,6 @@ mod tests {
         let first_cache = Arc::clone(&cache);
         let first_task = tokio::spawn(async move { first_cache.compile_revision(first_req).await });
         first_started.notified().await;
-        let mut release_first_guard = BarrierGuard(Some(Arc::clone(&release_first)));
 
         let mut ok_tasks = vec![first_task];
         for _ in 0..3 {
@@ -1188,11 +1217,11 @@ mod tests {
         let b_enqueued = Arc::new(tokio::sync::Notify::new());
         let all_three = Arc::new(tokio::sync::Notify::new());
         let queued = Arc::new(AtomicUsize::new(0));
-        let release_a = Arc::new(std::sync::Barrier::new(2));
+        let release_a = ReleaseSignal::default();
         let a_hooked = Arc::new(AtomicBool::new(false));
 
         let ha_started = Arc::clone(&a_started);
-        let ha_release = Arc::clone(&release_a);
+        let ha_release = release_a.clone();
         let ha_once = Arc::clone(&a_hooked);
         let ha_queued = Arc::clone(&queued);
         let ha_b = Arc::clone(&b_enqueued);
@@ -1214,6 +1243,7 @@ mod tests {
             }
         }));
         let lru1 = Arc::new(lru1);
+        let release_a_guard = ReleaseGuard(release_a);
 
         let id_a = ToolId::new();
         let id_b = ToolId::new();
@@ -1226,7 +1256,6 @@ mod tests {
         let c1 = Arc::clone(&lru1);
         let t_a1 = tokio::spawn(async move { c1.compile_revision(req_a1).await });
         a_started.notified().await;
-        let mut release_a_guard = BarrierGuard(Some(Arc::clone(&release_a)));
         let c2 = Arc::clone(&lru1);
         let t_b = tokio::spawn(async move { c2.compile_revision(req_b).await });
         if queued.load(Ordering::Acquire) < 2 {
@@ -1252,10 +1281,10 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let follower_joined = Arc::new(tokio::sync::Notify::new());
         let queued = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(std::sync::Barrier::new(2));
+        let release = ReleaseSignal::default();
 
         let h_started = Arc::clone(&started);
-        let h_release = Arc::clone(&release);
+        let h_release = release.clone();
         let h_queued = Arc::clone(&queued);
         let h_joined = Arc::clone(&follower_joined);
 
@@ -1273,6 +1302,7 @@ mod tests {
             }
         }));
         let cache = Arc::new(cache);
+        let release_guard = ReleaseGuard(release);
         let id = ToolId::new();
         let node = NodeId::new();
         let schema = json!({"type": "object", "required": ["sku"]});
@@ -1289,7 +1319,6 @@ mod tests {
         let c1 = Arc::clone(&cache);
         let leader = tokio::spawn(async move { c1.compile_revision(req1).await });
         started.notified().await;
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
         let c2 = Arc::clone(&cache);
         let follower = tokio::spawn(async move { c2.compile_revision(req_follower).await });
         if queued.load(Ordering::Acquire) < 2 {
@@ -1349,11 +1378,11 @@ mod tests {
         let err_started = Arc::new(tokio::sync::Notify::new());
         let err_joined = Arc::new(tokio::sync::Notify::new());
         let err_queued = Arc::new(AtomicUsize::new(0));
-        let err_release = Arc::new(std::sync::Barrier::new(2));
+        let err_release = ReleaseSignal::default();
         let err_once = Arc::new(AtomicBool::new(false));
         let mut err_cache = SchemaCache::default();
         let es = Arc::clone(&err_started);
-        let er = Arc::clone(&err_release);
+        let er = err_release.clone();
         let eo = Arc::clone(&err_once);
         err_cache.before_compile = Some(Arc::new(move || {
             if !eo.swap(true, Ordering::AcqRel) {
@@ -1369,6 +1398,7 @@ mod tests {
             }
         }));
         let err_cache = Arc::new(err_cache);
+        let err_guard = ReleaseGuard(err_release);
         let bad_schema = json!({"type": "object", "properties": {"s": {"type": "string", "pattern": "[k-y][a-h]{16}[a-d][a-h]*ZZZZ[^\\s\\S]"}}});
         let bad_id = ToolId::new();
         let (bad_req1, _) = make_compile_request(
@@ -1383,7 +1413,6 @@ mod tests {
         let ec1 = Arc::clone(&err_cache);
         let bad_leader = tokio::spawn(async move { ec1.compile_revision(bad_req1).await });
         err_started.notified().await;
-        let mut err_guard = BarrierGuard(Some(Arc::clone(&err_release)));
         let ec2 = Arc::clone(&err_cache);
         let bad_follower = tokio::spawn(async move { ec2.compile_revision(bad_req2).await });
         if err_queued.load(Ordering::Acquire) < 2 {
@@ -1556,12 +1585,12 @@ mod tests {
     async fn compile_revision_returns_overloaded_when_queue_is_full_while_candidate_permits_stay_independent()
     -> TestResult {
         let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(std::sync::Barrier::new(2));
+        let release = ReleaseSignal::default();
         let armed = Arc::new(AtomicBool::new(true));
         let enqueued = Arc::new(AtomicUsize::new(0));
         let mut cache = SchemaCache::default();
         let entered_hook = Arc::clone(&entered);
-        let release_hook = Arc::clone(&release);
+        let release_hook = release.clone();
         let armed_hook = Arc::clone(&armed);
         cache.before_compile = Some(Arc::new(move || {
             if armed_hook.swap(false, Ordering::SeqCst) {
@@ -1574,6 +1603,7 @@ mod tests {
             enqueued_hook.fetch_add(1, Ordering::SeqCst);
         }));
         let cache = Arc::new(cache);
+        let release_guard = ReleaseGuard(release);
 
         let (blocking_req, _) = make_compile_request(
             ToolId::new(),
@@ -1588,10 +1618,10 @@ mod tests {
             tokio::spawn(async move { cache.compile_revision(blocking_req).await })
         };
         tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait).await?;
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         // Candidate compilation permits remain immediately available even while
-        // the dedicated `efferian-schema` revision compiler thread is blocked.
+        // the dedicated `efferian-schema` revision compiler thread is blocked,
+        // and the candidate pending queue fails fast beyond `MAX_PENDING_COMPILES`.
         let mut permits = Vec::with_capacity(MAX_CANDIDATE_COMPILES);
         for _ in 0..MAX_CANDIDATE_COMPILES {
             let permit = tokio::time::timeout(
@@ -1601,15 +1631,24 @@ mod tests {
             .await??;
             permits.push(permit);
         }
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(30),
-                cache.acquire_candidate_compile(),
-            )
-            .await
-            .is_err(),
-            "candidate compile semaphore must bound concurrent candidate compiles"
-        );
+        let mut waiting = Vec::with_capacity(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES);
+        for _ in 0..(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES) {
+            let mut fut = Box::pin(cache.acquire_candidate_compile());
+            assert!(
+                futures_util::poll!(fut.as_mut()).is_pending(),
+                "candidate compile semaphore must bound concurrent candidate compiles"
+            );
+            waiting.push(fut);
+        }
+        let mut candidate_overflow = std::pin::pin!(cache.acquire_candidate_compile());
+        match futures_util::poll!(candidate_overflow.as_mut()) {
+            std::task::Poll::Ready(Err(err)) => assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            ),
+            _ => return Err("expected immediate 503 when candidate compile queue is full".into()),
+        }
+        drop(waiting);
         drop(permits);
 
         // Fill all remaining `MAX_PENDING_COMPILES - 1` pending revision slots
@@ -1675,12 +1714,12 @@ mod tests {
     #[tokio::test]
     async fn compile_revision_prunes_closed_followers_before_overload() -> TestResult {
         let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(std::sync::Barrier::new(2));
+        let release = ReleaseSignal::default();
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
         let mut cache = SchemaCache::default();
         let entered_hook = Arc::clone(&entered);
-        let release_hook = Arc::clone(&release);
+        let release_hook = release.clone();
         let armed_hook = Arc::clone(&armed);
         cache.before_compile = Some(Arc::new(move || {
             if armed_hook.swap(false, Ordering::SeqCst) {
@@ -1689,6 +1728,7 @@ mod tests {
             }
         }));
         let cache = Arc::new(cache);
+        let release_guard = ReleaseGuard(release);
 
         let tool_a = ToolId::new();
         let node_a = NodeId::new();
@@ -1705,7 +1745,6 @@ mod tests {
             tokio::spawn(async move { cache.compile_revision(req_a).await })
         };
         tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait).await?;
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         // Attach `MAX_PENDING_COMPILES - 1` live followers so total pending
         // waiters equals `MAX_PENDING_COMPILES` and an unrelated revision
@@ -1895,7 +1934,8 @@ mod tests {
     -> TestResult {
         let cache = Arc::new(SchemaCache::default());
         let entered = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
-        let release = Arc::new(std::sync::Barrier::new(SCHEMA_REGEX_VALIDATORS + 1));
+        let release = ReleaseSignal::default();
+        let release_guard = ReleaseGuard(release.clone());
 
         // 1. Fill all `SCHEMA_REGEX_VALIDATORS` active threads + `MAX_PENDING_VALIDATIONS`
         //    queued slots and assert the next submission fails fast with `503 overloaded`
@@ -1904,7 +1944,7 @@ mod tests {
         for _ in 0..SCHEMA_REGEX_VALIDATORS {
             let cache = Arc::clone(&cache);
             let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
+            let release = release.clone();
             active.push(tokio::spawn(async move {
                 cache
                     .run_regex_work(move || {
@@ -1920,7 +1960,6 @@ mod tests {
             move || entered.wait()
         })
         .await?;
-        let mut release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
         let mut queued = Vec::with_capacity(MAX_PENDING_VALIDATIONS);
         for _ in 0..MAX_PENDING_VALIDATIONS {

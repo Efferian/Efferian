@@ -165,10 +165,27 @@ pub(crate) fn read_bounded(
     }
 }
 
+/// Open an owned, single-link private regular file (mode 0400 or 0600),
+/// retrying briefly when a concurrent atomic replacement or unlink drops the
+/// opened inode's hard-link count to 0 between `open` and `fstat`.
+pub(crate) fn open_private_following_replace(
+    path: &Path,
+) -> std::result::Result<std::fs::File, efferian_platform::PlatformError> {
+    for _ in 0..3 {
+        match PrivateFs::open_private_file(path) {
+            Err(efferian_platform::PlatformError::InvalidHardLinkCount { nlink: 0, .. }) => {
+                continue;
+            }
+            other => return other,
+        }
+    }
+    PrivateFs::open_private_file(path)
+}
+
 /// Read an owned, single-link private regular file (mode 0400 or 0600)
 /// directly into a zeroizing buffer without unzeroized intermediate Vec growth.
 pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
-    let file = PrivateFs::open_private_file(path)?;
+    let file = open_private_following_replace(path)?;
     let metadata = file.metadata()?;
     if metadata.len() > max_bytes {
         return Err(CliError::message(format!(
@@ -412,5 +429,55 @@ mod tests {
             format_problem_error(base_other_400, 400, &other_400),
             base_other_400
         );
+    }
+
+    #[test]
+    fn read_private_bounded_handles_concurrent_atomic_replace_and_rejects_hardlinks() -> Result<()>
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = std::env::temp_dir().join(format!("efferian-cli-priv-{}", uuid::Uuid::now_v7()));
+        let dir = PrivateFs::ensure_private_dir(&dir)?;
+        let path = dir.join("secret.json");
+        PrivateFs::write_private_file_atomic(&dir, "secret.json", b"v0")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let writer_dir = dir.clone();
+        let writer = std::thread::spawn(move || -> std::result::Result<(), String> {
+            let mut n = 1usize;
+            while !writer_stop.load(Ordering::Relaxed) {
+                let payload = format!("v{n}");
+                PrivateFs::write_private_file_atomic(
+                    &writer_dir,
+                    "secret.json",
+                    payload.as_bytes(),
+                )
+                .map_err(|error| error.to_string())?;
+                n = n.wrapping_add(1);
+            }
+            Ok(())
+        });
+
+        for _ in 0..200 {
+            let data = read_private_bounded(&path, 1024)?;
+            assert!(data.starts_with(b"v"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer
+            .join()
+            .map_err(|_| CliError::message("writer thread panicked"))?
+            .map_err(CliError::message)?;
+
+        // Multi-link files (`nlink >= 2`) must still be rejected immediately.
+        let link = dir.join("extra-link");
+        std::fs::hard_link(&path, &link)?;
+        assert!(read_private_bounded(&path, 1024).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

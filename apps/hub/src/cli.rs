@@ -207,11 +207,14 @@ fn run(command: Command) -> CommandResult {
                 },
             )?;
             config.validate_listen()?;
-            tokio::runtime::Builder::new_multi_thread()
-                .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
-                .enable_all()
-                .build()?
-                .block_on(serve(config))?;
+            let runtime = std::panic::catch_unwind(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
+                    .enable_all()
+                    .build()
+            })
+            .map_err(|_| "failed to start Hub async runtime")??;
+            runtime.block_on(serve(config))?;
         }
         Command::Admin {
             command:

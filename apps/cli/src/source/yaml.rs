@@ -554,6 +554,33 @@ mod tests {
             )?;
             assert!(decode::<OperationFile>(&doc, "operation").is_err());
         }
+
+        // In-range lowercase radix ints decode as JSON integers while leading-zero,
+        // underscored, uppercase-radix, and quoted literals decode as JSON strings.
+        let radix_doc = document(
+            b"name: r\ndescription: d\ninput: in.json\nexample: ex.json\nruntime_ms: 1000\nmax_output_bytes: 0\nhttp:\n  method: POST\n  base_url: api\n  path_segments: []\n  body:\n    kind: literal_json\n    value:\n      lead: 09007199254740993\n      under: 9007_199254740993.0\n      under_hex: 0x1_0000_0000_0000_0000\n      upper_hex: 0X10000000000000000\n      quoted_hex: \"0x10000000000000000\"\n      u64_hex: 0xffffffffffffffff\n      i64_hex: -0x8000000000000000\n      u64_oct: 0o1777777777777777777777\n      u8_bin: 0b11111111\n",
+            "op.yaml",
+        )?;
+        let radix_op: OperationFile = decode(&radix_doc, "operation")?;
+        let Some(HttpBodyBinding::LiteralJson { value }) = radix_op.http.and_then(|h| h.body)
+        else {
+            return Err(invalid("", "missing literal_json"));
+        };
+        assert_eq!(value["lead"], serde_json::json!("09007199254740993"));
+        assert_eq!(value["under"], serde_json::json!("9007_199254740993.0"));
+        assert_eq!(
+            value["under_hex"],
+            serde_json::json!("0x1_0000_0000_0000_0000")
+        );
+        assert_eq!(value["upper_hex"], serde_json::json!("0X10000000000000000"));
+        assert_eq!(
+            value["quoted_hex"],
+            serde_json::json!("0x10000000000000000")
+        );
+        assert_eq!(value["u64_hex"].as_u64(), Some(u64::MAX));
+        assert_eq!(value["i64_hex"].as_i64(), Some(i64::MIN));
+        assert_eq!(value["u64_oct"].as_u64(), Some(u64::MAX));
+        assert_eq!(value["u8_bin"].as_u64(), Some(255));
         Ok(())
     }
 }
