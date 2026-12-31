@@ -294,7 +294,7 @@ impl HubClientBuilder {
     }
 
     pub fn build(self) -> Result<HubClient, ClientError> {
-        self.build_with_localhost_resolver(TokioResolver)
+        self.build_with_localhost_resolver(SystemResolver::new())
     }
 
     fn build_with_localhost_resolver(
@@ -596,19 +596,28 @@ fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
 }
 
-struct TokioResolver;
+struct SystemResolver {
+    slots: Arc<tokio::sync::Semaphore>,
+}
 
-impl Resolve for TokioResolver {
+impl SystemResolver {
+    fn new() -> Self {
+        Self {
+            slots: Arc::clone(dns_lookup_slots()),
+        }
+    }
+}
+
+impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let permit = Arc::clone(dns_lookup_slots())
-                .try_acquire_owned()
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "DNS lookup concurrency limit reached",
-                    )
-                })?;
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
@@ -775,13 +784,13 @@ fn decode_object_with_depth<T: DeserializeOwned>(
     efferian_protocol::validate_strict_json_with_depth(&mut strict, max_depth)
         .map_err(ClientError::invalid_json)?;
     strict.end().map_err(ClientError::invalid_json)?;
-    let mut decoder = serde_json::Deserializer::from_slice(body);
-    let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
-    decoder.end().map_err(ClientError::invalid_json)?;
     if let Some(offset) = efferian_protocol::first_lossy_json_number_offset(body) {
         let (line, column) = byte_offset_line_column(body, offset);
         return Err(ClientError::InvalidJson { line, column });
     }
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
+    decoder.end().map_err(ClientError::invalid_json)?;
     Ok(value)
 }
 
@@ -812,7 +821,7 @@ pub(crate) async fn bounded_body(
         return Err(ClientError::ResponseTooLarge { limit });
     }
     let cap_ceiling = declared.map_or(limit, |length| (length as usize).min(limit));
-    let mut body = ZeroizingBytes::with_capacity(declared.unwrap_or_default() as usize);
+    let mut body = ZeroizingBytes::new();
     while let Some(chunk) = response.chunk().await.map_err(ClientError::http)? {
         if !body.append_capped(&chunk, cap_ceiling, limit) {
             return Err(ClientError::ResponseTooLarge { limit });
@@ -972,5 +981,29 @@ mod tests {
                 .is_ok_and(|res| res.is_ok_and(|inner| inner.is_ok())),
             "queued follower must discard the panicked probe and run a fresh check"
         );
+    }
+
+    #[tokio::test]
+    async fn system_resolver_rejects_immediately_when_concurrency_slots_are_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = SystemResolver {
+            slots: Arc::clone(&slots),
+        };
+        let held = slots.acquire_owned().await?;
+        let name: Name = "localhost".parse()?;
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("saturated DNS slots must fail fast")?;
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .ok_or("expected io::Error on DNS saturation")?;
+        assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let name: Name = "localhost".parse()?;
+        assert!(resolver.resolve(name).await.is_ok());
+        Ok(())
     }
 }

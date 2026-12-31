@@ -2636,7 +2636,7 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
         .insert(CONTENT_TYPE, value("text/plain"));
     bad_ct
         .headers_mut()
-        .insert(CONTENT_LENGTH, value(&JSON_OFFLOAD_BYTES.to_string()));
+        .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
     let _ = problem(
         send(app.clone(), bad_ct).await,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -2813,6 +2813,9 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
         bad_ct
             .headers_mut()
             .insert(CONTENT_TYPE, value("text/plain"));
+        bad_ct
+            .headers_mut()
+            .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
         let _ = problem(
             send(app.clone(), bad_ct).await,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -2851,6 +2854,7 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
     assert!(p.retryable);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 
+    fixture.state.stop();
     let (polls, body) = counted_body();
     let mut test_too_big = fixture.request(
         Method::POST,
@@ -2882,6 +2886,9 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
     test_bad_ct
         .headers_mut()
         .insert(CONTENT_TYPE, value("text/plain"));
+    test_bad_ct
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
     let _ = problem(
         send(app.clone(), test_bad_ct).await,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -2890,7 +2897,6 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
     .await;
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 
-    fixture.state.stop();
     let (polls, body) = counted_body();
     let mut test_closed = fixture.request(
         Method::POST,

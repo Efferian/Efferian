@@ -29,7 +29,10 @@ pub(super) fn client(policy: EgressPolicy) -> Result<reqwest::Client, Error> {
         .no_zstd()
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(0)
-        .dns_resolver(Arc::new(ValidatingDnsResolver(Arc::new(policy))))
+        .dns_resolver(Arc::new(ValidatingDnsResolver {
+            policy: Arc::new(policy),
+            slots: Arc::clone(dns_lookup_slots()),
+        }))
         .build()
         .map_err(|_| Error::Invalid("could not configure Node HTTP egress"))
 }
@@ -41,7 +44,10 @@ fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
 }
 
-struct ValidatingDnsResolver(Arc<EgressPolicy>);
+struct ValidatingDnsResolver {
+    policy: Arc<EgressPolicy>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("DNS answers violate Node egress policy")]
@@ -49,16 +55,15 @@ struct ResolutionRejected;
 
 impl Resolve for ValidatingDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let policy = Arc::clone(&self.0);
+        let policy = Arc::clone(&self.policy);
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let permit = Arc::clone(dns_lookup_slots())
-                .try_acquire_owned()
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "DNS lookup concurrency limit reached",
-                    )
-                })?;
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
@@ -295,10 +300,12 @@ mod tests {
     async fn dns_resolver_rejects_immediately_when_concurrency_slots_are_exhausted()
     -> Result<(), Box<dyn std::error::Error>> {
         let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32", "::1/128"], false)?;
-        let resolver = ValidatingDnsResolver(Arc::new(policy));
-        let held = Arc::clone(dns_lookup_slots())
-            .acquire_many_owned(MAX_CONCURRENT_DNS_LOOKUPS as u32)
-            .await?;
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = ValidatingDnsResolver {
+            policy: Arc::new(policy),
+            slots: Arc::clone(&slots),
+        };
+        let held = slots.acquire_owned().await?;
         let name: Name = "localhost".parse()?;
         let err = resolver
             .resolve(name)

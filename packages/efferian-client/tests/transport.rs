@@ -987,7 +987,11 @@ async fn decodes_strict_json_on_info_openapi_and_depth_64_execution_payload() ->
 async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let dup_frame = b"{\"type\":\"ping\",\"type\":\"ping\"}\n".to_vec();
+    let dup_frame = format!(
+        "{{\"type\":\"event\",\"next_cursor\":\"x\",\"event\":{{\"payload\":{{\"a\":1,\"a\":2,\"pad\":\"{}\"}}}}}}\n",
+        "x".repeat(200)
+    )
+    .into_bytes();
     let deep_frame = format!(
         "{{\"type\":\"event\",\"next_cursor\":\"x\",\"event\":{{\"payload\":{}{}}}}}\n",
         "[".repeat(80),
@@ -1023,7 +1027,7 @@ async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
     let client = HubClient::builder(url)
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
-    for (idx, (min_col, max_col)) in [(1, usize::MAX), (1, 150), (50, 56), (50, 69)]
+    for (idx, (min_col, max_col)) in [(55, 80), (115, 125), (50, 56), (50, 50)]
         .into_iter()
         .enumerate()
     {

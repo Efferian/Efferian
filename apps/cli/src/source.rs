@@ -7,6 +7,7 @@ mod yaml;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -23,7 +24,7 @@ use serde_json::{Map, Value};
 pub(crate) use report::{SourceSummary, check};
 use yaml::{Deployment, OperationFile};
 
-use crate::{CliError, Result, support::read_regular_file};
+use crate::{CliError, Result, support::read_regular_file_with_id};
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -74,7 +75,8 @@ pub(crate) fn visit_operations(
 ) -> Result<String> {
     let mut inputs = Inputs {
         remaining: MAX_DEPLOYMENT_BYTES as u64,
-        seen: BTreeMap::new(),
+        seen_paths: BTreeMap::new(),
+        seen_inodes: BTreeMap::new(),
     };
     let mut summary_budget = MAX_DEPLOYMENT_BYTES;
     let document = yaml::document(&inputs.read(path, "")?, "")?;
@@ -198,32 +200,56 @@ fn directory(path: &Path) -> &Path {
 
 struct Inputs {
     remaining: u64,
-    seen: BTreeMap<PathBuf, String>,
+    seen_paths: BTreeMap<PathBuf, String>,
+    seen_inodes: BTreeMap<(u64, u64), String>,
 }
 
 impl Inputs {
     // Charge every reference, even if a different operation already read the file,
-    // and reject torn reads if a shared source file changes mid-snapshot.
+    // and reject torn reads if a shared source file or hard-linked inode changes mid-snapshot.
     fn read(&mut self, file: &Path, pointer: &str) -> Result<ZeroizingBytes> {
-        let bytes = read_regular_file(file, self.remaining.min(MAX_FILE_BYTES))
+        let (bytes, file_id) = read_regular_file_with_id(file, self.remaining.min(MAX_FILE_BYTES))
             .map_err(|error| invalid(pointer, error))?;
         self.remaining -= bytes.len() as u64;
-        let canonical = fs::canonicalize(file).map_err(|error| {
+        let changed = || CliError::message("deployment changed while reading source files");
+        let meta = fs::symlink_metadata(file).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                CliError::message("deployment changed while reading source files")
+                changed()
             } else {
                 invalid(pointer, error)
             }
         })?;
+        if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != file_id {
+            return Err(changed());
+        }
+        let name = file
+            .file_name()
+            .ok_or_else(|| invalid(pointer, "expected a regular file"))?;
+        let canonical = fs::canonicalize(directory(file))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    changed()
+                } else {
+                    invalid(pointer, error)
+                }
+            })?
+            .join(name);
         let digest = sha256_hex(&bytes);
-        match self.seen.entry(canonical) {
+        match self.seen_paths.entry(canonical) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(digest.clone());
+            }
+            std::collections::btree_map::Entry::Occupied(slot) if *slot.get() != digest => {
+                return Err(changed());
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+        }
+        match self.seen_inodes.entry(file_id) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(digest);
             }
             std::collections::btree_map::Entry::Occupied(slot) if *slot.get() != digest => {
-                return Err(CliError::message(
-                    "deployment changed while reading source files",
-                ));
+                return Err(changed());
             }
             std::collections::btree_map::Entry::Occupied(_) => {}
         }
@@ -527,6 +553,27 @@ mod tests {
         })
         .err()
         .ok_or_else(|| CliError::message("expected torn-read failure"))?;
+        assert!(
+            err.to_string()
+                .contains("deployment changed while reading source files"),
+            "unexpected error: {err}"
+        );
+
+        // In-place overwrite through a hard-linked alias is also detected via (dev, ino).
+        let alias = dir.0.join("alias.py");
+        fs::hard_link(&shared, &alias)?;
+        fs::write(
+            dir.0.join("op2.yaml"),
+            "name: op-two\ndescription: second\ninput: schema.json\nexample: example.json\nruntime_ms: 1000\nmax_output_bytes: 4096\nscript:\n  interpreter: python\n  file: alias.py\n  io: text\n  cwd: work\n",
+        )?;
+        let err = visit_operations(&deploy, |op| {
+            if op.slug == "op-one" {
+                fs::write(&shared, "print('v3')\n")?;
+            }
+            Ok(())
+        })
+        .err()
+        .ok_or_else(|| CliError::message("expected hardlink torn-read failure"))?;
         assert!(
             err.to_string()
                 .contains("deployment changed while reading source files"),

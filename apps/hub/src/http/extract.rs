@@ -248,12 +248,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        let bulkhead = if request.extensions().get::<AdminDecodeTier>().is_some() {
-            &state.admin_large_json_decodes
-        } else {
-            &state.large_json_decodes
-        };
-        extract_api_json(request, state, bulkhead)
+        extract_api_json(request, state)
             .await
             .map(|(value, _)| value)
     }
@@ -266,7 +261,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        extract_api_json(request, state, &state.admin_large_json_decodes)
+        extract_api_json(request, state)
             .await
             .map(|(ApiJson(value), len)| Self(value, len))
     }
@@ -344,14 +339,15 @@ async fn read_raw_api_json(
     })
 }
 
-async fn extract_api_json<T>(
-    request: Request,
-    state: &AppState,
-    bulkhead: &super::DecodeBulkhead,
-) -> ApiResult<(ApiJson<T>, usize)>
+async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
 where
     T: DeserializeOwned + Send + 'static,
 {
+    let bulkhead = if request.extensions().get::<AdminDecodeTier>().is_some() {
+        &state.admin_large_json_decodes
+    } else {
+        &state.large_json_decodes
+    };
     let held = read_raw_api_json(request, bulkhead).await?;
     let body_len = held.bytes.len();
     let value = if body_len < super::JSON_OFFLOAD_BYTES {

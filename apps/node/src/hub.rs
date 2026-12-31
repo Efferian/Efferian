@@ -430,7 +430,7 @@ async fn read_response(mut response: reqwest::Response) -> Result<ZeroizingBytes
         return Err(Error::Fatal("Hub response exceeds the byte limit"));
     }
     let cap_ceiling = declared.map_or(RESPONSE_LIMIT, |size| (size as usize).min(RESPONSE_LIMIT));
-    let mut body = ZeroizingBytes::with_capacity(declared.unwrap_or_default() as usize);
+    let mut body = ZeroizingBytes::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::HubConnection)? {
         if !body.append_capped(&chunk, cap_ceiling, RESPONSE_LIMIT) {
             return Err(Error::Fatal("Hub response exceeds the byte limit"));

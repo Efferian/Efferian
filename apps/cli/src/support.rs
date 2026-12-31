@@ -1,7 +1,7 @@
 use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -104,9 +104,17 @@ impl Pagination {
 
 pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
     read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .map(|(bytes, _)| bytes)
 }
 
 pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    read_regular_file_with_id(path, max_bytes).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn read_regular_file_with_id(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
     read_file_with_flags(
         path,
         max_bytes,
@@ -114,7 +122,11 @@ pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Zeroizing
     )
 }
 
-fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Result<ZeroizingBytes> {
+fn read_file_with_flags(
+    path: &Path,
+    max_bytes: u64,
+    flags: libc::c_int,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags)
@@ -137,8 +149,9 @@ fn read_file_with_flags(path: &Path, max_bytes: u64, flags: libc::c_int) -> Resu
             "{path:?} exceeds the {max_bytes}-byte limit"
         )));
     }
+    let id = (metadata.dev(), metadata.ino());
     let initial = usize::try_from(metadata.len()).unwrap_or(0);
-    read_bounded(file, max_bytes, initial)
+    Ok((read_bounded(file, max_bytes, initial)?, id))
 }
 
 pub(crate) fn read_bounded(

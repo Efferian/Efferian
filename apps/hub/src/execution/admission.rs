@@ -90,10 +90,15 @@ pub(crate) async fn admit(
         return Err(ApiError::admission_closed());
     }
     // Wait for an active `/test` preparation slot while holding the pre-body
-    // pending slot alongside the compact raw bytes (`<= 256 KiB`), so queued
-    // requests never retain expanded `serde_json::Value` trees and cancellation
-    // scrubs `bytes` strictly before releasing `_pending`.
-    let active_slot = state.schemas.acquire_test_prepare_slot().await?;
+    // pending slot alongside the compact raw bytes (`<= 256 KiB`), waking
+    // immediately on shutdown so queued callers do not burn HTTP drain time
+    // and cancellation scrubs `bytes` strictly before releasing `_pending`.
+    let mut shutdown = state.shutdown_receiver();
+    let active_slot = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::admission_closed()),
+        slot = state.schemas.acquire_test_prepare_slot() => slot?,
+    };
     let body_bytes = raw.len();
     let (bytes, pending) = raw.into_parts();
     let held_raw = HeldWork {
