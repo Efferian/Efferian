@@ -10,7 +10,7 @@ From the repository root, run `make setup` online and `make doctor`. Run the fol
 | `make test app=hub` | Run the Hub unit, integration and documentation tests. |
 | `make test package=efferian-platform` | Test Platform with its default features and the nested process suite. |
 | `make e2e_cli_hub` | Build CLI, Hub and Node and check installation history in the offline Rust environment. |
-| `make test_ssh_e2e` | Build CLI, Hub and Node and run all assigned Node cases, including the two-Node walkthrough, in the offline OpenSSH and Python image. |
+| `make test_ssh_e2e` | Build CLI, Hub and Node and run all assigned Node cases, including the two-Node walkthrough, in the offline OpenSSH and Python image. The same run checks mixed deployments, loopback upstream discovery, concurrent profile publication, recovery from lost replies and reading archived editions. |
 | `make test-recovery` | Check the plan, prepare the Hub tests and run the disk-intensive recovery case separately. |
 
 Every pull request and push to `main` launches two independent jobs with their own checkout, setup, doctor and Cargo target. Only `verify` is required. It waits for both jobs and accepts only two successful results. After a failure you can rerun just the failed jobs on the same revision. A new automatic PR run supersedes other automatic first attempts for that PR. Pushes and manual reruns have distinct concurrency groups. Queue order does not guarantee commit order.

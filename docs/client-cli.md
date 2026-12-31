@@ -47,18 +47,25 @@ A ticket alone does not register a Node. The command on stderr includes `--hub-i
 
 ## Prepare a tool and run an example
 
-Start with `efferian check -f deployment.yaml`. This offline command checks all operations, their input schemas, their examples and the bindings before CLI context lookup. For a live installation use the [portable tool walkthrough](portable-tools.md) to set up a shared account and prepare a revision. The remaining steps use an unrestricted human administrator token.
+Start with `efferian check -f deployment.yaml`. This offline command checks operations and bindings before CLI context lookup. It checks managed input schemas and examples locally. Resolving upstream contracts requires the Hub. For a live installation use the [portable tool walkthrough](portable-tools.md) to set up a shared account and prepare a revision. The remaining steps use an unrestricted human administrator token.
 
 | Command | Effect |
 | --- | --- |
 | `account get SLUG --shared` | Read the ID, kind, secret version and availability. |
-| `account put SLUG --shared --secret-from file:PATH` | Create from a JSON secret. Supply both `--account-id ID` and `--secret-version N` to rotate. |
+| `account put SLUG --shared --secret-from file:PATH` | Create from a JSON secret. Include `--upstream-id ID` for an upstream credential. Supply both `--account-id ID` and `--secret-version N` to rotate. |
 | `plan -f deployment.yaml --out plan.json` | Resolve targets, validate and predict changes without writing Hub state. |
 | `stage -f deployment.yaml --plan plan.json --out prepared.json` | Recheck every entry, then conditionally store each revision in order. |
 | `test -f prepared.json --tool SLUG --node NODE_ID` | Run that revision's example once. This can have external effects. |
 | `execution get ID` | Read metadata. Add `--sensitive` to request captured output. |
+| `upstream add SLUG -f registration.yaml` | Register a destination. To change only its context approval, supply both `--upstream-id ID` and `--config-version N`. |
+| `upstream discover SLUG [--account ACCOUNT]` | Contact the service and replace the cached methods on success. |
+| `upstream get SLUG` | Read destination metadata and the last catalog without network access to the service. |
+| `profile plan -f prepared.json --profile profile.yaml --out release.json` | Review the complete next edition, differences and grant coverage. Save the report separately for later inspection. |
+| `publish -f prepared.json --plan release.json` | Publish exactly the reviewed edition. A lost response can be retried with those files. |
+| `profile get SLUG [--edition-id ID]` | Read the active state or an exact retained edition. |
+| `profile disable SLUG --profile-id ID --edition-id ID --access-revision N` | Disable the reviewed active edition. |
 
-Use `-o json` for machine-readable output. Keep the sources beside their deployment as the CLI rereads them during stage and test. Protect the plan and prepared files, which contain local paths and identifiers. Choose new output names. A failed stage may have saved earlier entries. Retry the original plan with unchanged inputs and a fresh output name.
+Use `-o json` for machine-readable output. Keep the sources beside their deployment as the CLI rereads them during stage, test, profile planning and publication. See [Profile editions](profile-editions.md) for a complete example and retry rules. Protect the plan, prepared and release files, which contain local paths and identifiers. Choose new output names. A failed stage may have saved earlier entries. Retry the original plan with unchanged inputs and a fresh output name.
 
 A test waits once for up to 15 seconds. It prints the execution ID if known and exits nonzero for pending, failed or unknown work and missing required results. Reading an execution exits successfully when the read succeeds. Always inspect its state and output availability. Do not retry a test automatically. A new CLI test requests another execution.
 
@@ -91,7 +98,7 @@ Expect `mode` to be `recovery`. Accepting the change updates this context only. 
 
 ## Use the Rust SDK
 
-`efferian-client` provides typed access to all 30 operations in the [OpenAPI document](../contracts/openapi-hub.json). Use the public `info()` call to inspect an endpoint. Verify the pair through a trusted channel, then use those IDs for the lifetime of a client. The following functions run inside a Tokio runtime.
+`efferian-client` provides typed access to all 37 operations in the [OpenAPI document](../contracts/openapi-hub.json). Use the public `info()` call to inspect an endpoint. Verify the pair through a trusted channel, then use those IDs for the lifetime of a client. The following functions run inside a Tokio runtime.
 
 ```rust
 use efferian_client::{
@@ -120,9 +127,9 @@ pub async fn register(
 }
 ```
 
-Clones share a connection pool, TLS settings and immutable pins. The SDK shares a successful anonymous pin check across `verify_identity()`, mutations and the six managed operations. It checks again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
+Clones share a connection pool, TLS settings and immutable pins. The SDK shares a successful anonymous pin check across `verify_identity()`, mutations and pinned catalog and execution reads. It checks again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
 
-Use `get_shared_account`, `put_shared_account`, `plan_tool`, `put_tool`, `test_tool` and `get_execution` with that pinned client. Build the PUT from the candidate you reviewed and the plan's `expected` and `pins`. Use the returned tool ID, version, digest and target when forming a test. Keep its request ID and original arguments if the outcome is uncertain. [Retry rules](portable-tools.md#api-and-retries) apply even after a timeout.
+Use `get_shared_account`, `put_shared_account`, `plan_tool`, `put_tool`, `test_tool` and `get_execution` with that pinned client. Build the PUT from the candidate you reviewed and the plan's `expected`, `proposed_version` and `pins`. Use the returned tool ID, version, digest and target when forming a test. Keep its request ID and original arguments if the outcome is uncertain. [Retry rules](portable-tools.md#api-and-retries) apply even after a timeout.
 
 ```rust
 use efferian_client::{ClientError, ExecutionDetail, ExecutionQuery, HubClient};
@@ -136,5 +143,30 @@ pub async fn read_test(
     hub.get_execution(id, &query).await
 }
 ```
+
+Register a destination with `put_upstream`, inspect it with `get_upstream` and refresh its catalog explicitly with `discover_upstream`. Keep review and publication separate. Store the returned `plan.publication` alongside the report and pass that exact object to the write after approval.
+
+```rust
+use efferian_client::{
+    ClientError, HubClient, ProfilePlan, ProfilePlanRequest, Publication, PublishResponse,
+};
+
+pub async fn review(
+    hub: &HubClient,
+    slug: &str,
+    selection: &ProfilePlanRequest,
+) -> Result<ProfilePlan, ClientError> {
+    hub.plan_profile(slug, selection).await
+}
+
+pub async fn publish_reviewed(
+    hub: &HubClient,
+    reviewed: &Publication,
+) -> Result<PublishResponse, ClientError> {
+    hub.publish_profile(&reviewed.slug, reviewed).await
+}
+```
+
+Use `get_profile(slug, None)` for the current state or `get_profile(slug, Some(edition_id))` for one retained edition. To disable, pass the reviewed active profile ID, edition ID and access revision in a `DisableProfileRequest` to `disable_profile`. The client checks the response against the requested installation and conditions. It never refreshes a plan or retries a write on your behalf.
 
 Use `events(Some(&cursor), None, &[])` for a page and `stream_events(Some(&cursor), &[])` followed by `next_frame()` for a stream. Event requests omit the history header to allow a precise `410` response. `ClientError::status()` and `problem()` expose server errors. Missing pins, local identity mismatches and incompatible info responses have distinct errors. A `409`, `410` or `426` never changes the pins. After verification of a new history, construct a new client and discard old cursors.

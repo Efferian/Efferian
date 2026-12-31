@@ -41,6 +41,7 @@ case "$suite" in
         [[ -f target/debug/efferian && -x target/debug/efferian ]] || fail "missing CLI"
         echo 'Node SSH tests (default features). Rerun with make test_ssh_e2e'
         options+=(--mount "type=bind,\"source=$root/tests/portable.py\",target=/workspace/tests/portable.py,readonly"
+            --mount "type=bind,\"source=$root/tests/profiles.py\",target=/workspace/tests/profiles.py,readonly"
             --mount "type=bind,\"source=$root/docs/examples/portable\",target=/workspace/docs/examples/portable,readonly"
             -e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian
             -e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub

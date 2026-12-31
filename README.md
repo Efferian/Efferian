@@ -32,6 +32,8 @@ This checks a GET request and a script against their input schemas and examples.
 
 The [two-Node walkthrough](docs/portable-tools.md) uses the same sources with different working directories. An administrator can preview the exact targets with `plan`, store immutable revisions with `stage`, then run one example on one selected Node with `test`. **A test can change external systems.** Planning and staging never execute the tool.
 
+To share a reviewed set of tools, [publish a profile edition](docs/profile-editions.md). Select exact revisions from a prepared deployment, inspect the changes and grant coverage, then publish the saved plan. A second author cannot silently replace the reviewed selection. The walkthrough uses a local Streamable HTTP service and needs no Node.
+
 ## Workspace boundaries
 
 | Component | Responsibility | Direct workspace dependencies |
@@ -77,7 +79,7 @@ efferian status -o json
 efferian events --follow=false
 ```
 
-Keep the state directory, token and CLI credentials private and out of version control. The Hub supports principals, API tokens, Node enrollment, the WebSocket bridge, events and local recovery. Unrestricted human administrators on a live Hub can also configure shared accounts, plan and stage managed tools, run tests and read individual results. Profile publication and invocation, grant management, upstreams and MCP remain unavailable. The [OpenAPI document](contracts/openapi-hub.json) describes all 30 operations on 25 paths. The [CLI and SDK guide](docs/client-cli.md) covers contexts, API access and resuming event streams.
+Keep the state directory, token and CLI credentials private and out of version control. The Hub supports principals, API tokens, Node enrollment, the WebSocket bridge, events and local recovery. Unrestricted human administrators on a live Hub can configure shared accounts, register and discover upstreams, stage tools, test managed revisions, read individual results and publish or disable profiles. Profile invocation, external tool calls, grant management and serving MCP remain unavailable. The [OpenAPI document](contracts/openapi-hub.json) describes all 37 operations on 31 paths. The [CLI and SDK guide](docs/client-cli.md) covers contexts, API access and resuming event streams.
 
 Use the same build for every component. Start with empty Hub and Node state, fresh registrations and a new CLI configuration. The REST prefix is `/v1`. The API contract, bridge, databases and CLI config use version 2. Intermediate builds can share that number despite incompatible formats. There is no migration or mixed-build operation. Before changing state, clients verify the contract and the expected `hub_id` and `history_id` against `GET /v1/info`. Restarting the same build preserves both IDs.
 

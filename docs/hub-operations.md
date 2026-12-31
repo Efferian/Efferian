@@ -19,12 +19,12 @@ Omit `--admin-token-out` or pass `-` to receive a token on stdout once. Choose a
 Deploy the same build of the Hub, Node, CLI and SDK with fresh state, CLI configuration and Node registrations. The HTTP prefix is `/v1`. The API contract, WebSocket bridge, both SQLite databases and CLI config use version 2. An equal version number cannot detect every incompatible intermediate build. Never mix builds or reuse their files. There is no migration.
 
 - Public `GET /v1/health` checks liveness. `GET /v1/info` returns `hub_id`, `history_id`, `contract_version` and the software `version`. `GET /v1/openapi.json` describes the available operations and credentials.
-- Before a mutation or a shared account or execution read, check anonymous info for contract 2 and the expected IDs. Verify the pair through a trusted channel on first contact. The Hub ID identifies the installation. Restarting keeps both IDs. Restoring a snapshot always starts another history.
-- Send `X-Efferian-Contract: 2` on every protected request. Include `X-Efferian-Hub: <hub_id>` and `X-Efferian-History: <history_id>` on every mutation, enrollment exchange and bridge Upgrade, plus both GET operations for shared accounts and executions. Other reads check supplied pins. For event reads send the Hub pin and omit the history header so the Hub can report cursor errors with current bounds.
+- Before a mutation or a shared account, execution, profile or upstream read, check anonymous info for contract 2 and the expected IDs. Verify the pair through a trusted channel on first contact. The Hub ID identifies the installation. Restarting keeps both IDs. Restoring a snapshot always starts another history.
+- Send `X-Efferian-Contract: 2` on every protected request. Include `X-Efferian-Hub: <hub_id>` and `X-Efferian-History: <history_id>` on every mutation, enrollment exchange and bridge Upgrade, plus GET and HEAD for shared accounts, executions, profiles and upstreams. Other reads check supplied pins. For event reads send the Hub pin and omit the history header so the Hub can report cursor errors with current bounds.
 - A missing or incompatible contract returns `426 incompatible_contract` and `Upgrade: efferian-v2`. Malformed headers and missing required pins return `400 invalid_input`. A different Hub or history returns `409 hub_identity_mismatch` or `409 history_changed`. Stop and verify the installation. Never substitute newly observed IDs automatically.
 - Use an API bearer token for `GET /v1/me`. An unrestricted human administrator with a global admin grant can use `GET /v1/admin/status` to check both IDs, `mode`, `access_revision`, `history_floor_seq`, event positions and storage pressure.
 
-The Hub rejects catalog and account growth that would reach 75% of the SQLite page budget, exceed the combined limit on definition and sealed secret bytes, or exceed the name limit. A `503 storage_pressure` leaves the rejected change unapplied. Check free disk space, the page budget and the catalog limits. Read-only planning and conditional writes that resolve to `unchanged` remain available.
+The Hub rejects catalog writes when predicted or actual use would reach 75% of the SQLite page budget, or the change would exceed the [catalog limits](#catalog-retention). A `503 storage_pressure` leaves the rejected change unapplied. Check free disk space, the page budget and the catalog limits. Read-only planning and conditional writes that resolve to `unchanged` remain available.
 
 At 85% of the SQLite page budget, the Hub reserves space for revocations and work already in progress. Creating principals, re-enabling disabled principals, adding allowed Node tags, issuing tokens or tickets through the API, exchanging tickets, registering new Node bridge sessions and accepting new tests are refused (`503 storage_pressure`, or WebSocket close `1013` on the bridge). A refused exchange leaves its ticket unspent. Check disk space and the configured `max_page_count` before retrying.
 
@@ -65,15 +65,28 @@ Serve, restore and offline token recovery accept a flat TOML file via `--config 
 
 The Hub serves HTTP/1. For external access to a live Hub, terminate TLS at a trusted reverse proxy and forward an allowed Host authority. A non-loopback listener requires explicit, nonempty `allowed_hosts`. Match the authority exactly, including the port when sent (canonical ports `1..=65535` without leading zeros). Loopback defaults are `127.0.0.1:<port>`, `localhost:<port>` and `[::1]:<port>`. Health probes accept any syntactically valid Host. Origin checks apply whenever supplied. Use HTTP or HTTPS origins with no path. Default scheme ports are normalized. Forward the authorization and contract headers, both pins and HTTP/1.1 WebSocket upgrades.
 
-Use `/v1/principals` and `/v1/tokens` for identity and token administration. Delegation stays within the caller's authority. A mutation that would remove the last active human administrator with a global admin grant returns `409 last_admin`. Disabled agents count towards quotas until removed. Omit `limits` for no additional target filter or send `[]` to exclude all targets. Nonempty target lists are unavailable. Only a live Hub accepts the [six managed tool operations](portable-tools.md#api-and-retries). They require an unrestricted token of an active human administrator with a global admin grant. This includes reading a result without its payload. Profiles, grants, general execution management, upstreams and MCP remain closed.
+Use `/v1/principals` and `/v1/tokens` for identity and token administration. Delegation stays within the caller's authority. A mutation that would remove the last active human administrator with a global admin grant returns `409 last_admin`. Disabled agents count towards quotas until removed. Omit `limits` for no additional target filter or send `[]` to exclude all targets. Nonempty target lists are unavailable. Only a live Hub accepts [catalog and test operations](portable-tools.md#api-and-retries) and [profile and upstream operations](profile-editions.md#http-operations). They require an unrestricted token of an active human administrator with a global admin grant, even for metadata reads. Managing grants, invoking profiles or external methods, general execution management and serving MCP remain unavailable.
 
 ### Preparing and testing tools
 
-Planning validates the example, the fixed or tagged registrations and the current shared credential on the Hub. A registered offline Node can be staged. Each stage stores a fixed Node set, the resolved definition and a 24-hour staging expiry. Repeating an unchanged write leaves the expiry alone. **This build retains staged revisions even after that time.** It does not reclaim the catalog automatically. Account secrets and test output are sealed with the Hub key. Definitions, including script code, are stored in clear text. Keep credentials and sensitive literals out of them.
+For managed tools, planning validates the example, the fixed or tagged registrations and the current shared credential on the Hub. A registered offline Node can be staged. Staging freezes the Node set for a managed action or the selected method contract for an upstream reference. Only explicit discovery sends requests to an external service. Account secrets and test output are sealed with the Hub key. Definitions, including script code, are stored in clear text. Keep credentials and sensitive literals out of them.
 
 A test needs the selected Node in `ready` state. New work fails fast with `503 node_offline` or `429 node_busy` at the smaller of the Hub and Node execution limits. A wait of up to 25 seconds consumes a waiter slot. At either waiter limit, the Hub returns the current state immediately. Losing the HTTP connection or stopping the Hub does not cancel dispatched work. Each execution has a deadline of acceptance time plus the configured tool runtime and 30 seconds. A bounded sweep runs every 10 seconds. An execution proven not to have been dispatched finishes past the deadline as `failed` (`deadline_exceeded`, `effect_may_have_occurred: false`); an execution whose dispatch may have been sent or was interrupted by a Hub restart becomes `unknown`, with possible external effects. Late evidence does not replace this outcome.
 
 Execution metadata is normally retained for 30 days. The Hub preserves active work and keeps terminal request keys through at least the deadline plus 24 hours and five minutes. Output normally expires after seven days and may be lost earlier under storage pressure. Inspect `access`, `summary` and `state` separately. [Restore](#back-up-and-restore) still requires empty catalog and execution tables.
+
+### Catalog retention
+
+The Hub can reclaim an unreferenced revision 24 hours after staging. An unchanged write or a plan leaves this deadline intact. Active editions retain their exact revisions indefinitely. Replacing or disabling an edition starts a 30-day archive period. Execution metadata, including a terminal test, holds its revision and any referenced edition until that metadata is removed. Events do not retain these bodies.
+
+Cleanup runs in bounded passes. A deadline makes a body eligible for collection. An exact read may still succeed until collection. Retained editions keep their revisions, which can in turn prevent deletion of a revoked Node. After collection, an old edition ID returns 404. Removing a revision never resets its tool version or releases a name. The next stage needs the version from a fresh plan.
+
+The Hub accounts for catalog use at startup and updates the totals on commit.
+
+- `max_catalog_slugs` counts all tool, account, profile and upstream names, including reserved ones.
+- `max_catalog_bytes` covers stored revision definitions, sealed secrets, edition bindings and dependencies, upstream URLs, modes, literal headers and cached catalogs. Each profile grant adds its stored string lengths plus 16 bytes. Global administrator grants are excluded.
+
+Disabling a profile remains available under catalog pressure. It archives the active edition, so it need not free any space immediately. Do not remove individual rows to free space.
 
 ## Enroll and run a Node
 
@@ -145,15 +158,23 @@ Node SQLite stores metadata only. Receipt retention covers the runtime from rese
 
 The Node reserves 30 MiB for pending raw output and 2 MiB for encoding one bridge frame, with up to three receipts awaiting acknowledgment. Losing output under this limit or on restart can set `loss_reason` to `ram_cap` or `node_restarted`. The Node never spools captured stdin, stdout or stderr to disk. A process still running when the Node dies has an unknown outcome. On orderly shutdown the Node stops its process groups and gives pending receipts a bounded delivery window.
 
-## Future Streamable HTTP upstream support
+## Streamable HTTP upstreams
 
-Upstream registration and MCP serving are unavailable in this build. The following deployment guidance applies when those features become available.
+Follow [the local discovery example](profile-editions.md) to register an endpoint. Its exact URL (including path and query), mode and literal headers identify the destination. Header names are case insensitive. Register a new destination and bind its own credentials for any change. Reads show the address without the query and a digest over the full destination. Never store credentials in the registration. Use a shared `http_auth` account bound to the exact upstream ID.
+
+To change only `context_approved`, repeat `upstream add` with the full file, `--upstream-id ID` and `--config-version N` from the last read. A change advances both configuration and access revisions. You can discover and stage while approval is false. Planning and publishing a profile require approval for every selected upstream.
+
+Explicit discovery uses stateless MCP 2026-07-28 over Streamable HTTP, with `server/discover` and paginated `tools/list`. The Hub checks the egress policy and credential, follows no redirects and never retries automatically. Allow only the required networks. The request sequence has 30 seconds, at most 512 pages and 512 methods. A JSON reply or SSE event is limited to 2 MiB. The stored catalog is limited to 1 MiB. A successful empty catalog removes all methods from discovery. Errors leave the previous complete catalog in place.
+
+For `502 upstream_auth_failed`, verify the account and service. Check the service's protocol, reply and size limits on `502 upstream_invalid_response`. Verify connectivity and the egress policy on `502 upstream_unavailable` or `504 upstream_timeout`. The Hub never forwards a provider's raw error.
 
 The Hub connects to upstream MCP servers only over Streamable HTTP. It never starts child processes for MCP servers or runs managed tools locally. For a stdio-only server, run a separate adapter alongside it, for example in a dedicated container, and register the adapter's Streamable HTTP endpoint as the upstream. Keep the server's credentials and filesystem access isolated from Hub state. To run managed tools on the same host as the Hub, enroll a separate Node.
 
 ## Resume events and stop the Hub
 
 `GET /v1/events` returns a JSON page. `GET /v1/events/stream` sends newline-delimited frames and pings every 15 seconds. Pass `next_cursor` unchanged as `after`, with the same principal and `kinds` filter. A page may advance past hidden events. Its `head_cursor` describes the end of the read snapshot. Using the head can skip unread events. Save the position only after processing the corresponding page or frame. See [cursor handling](client-cli.md#resume-events) for resynchronization after a `410`.
+
+Each new profile edition commits one `profile.published` event with the profile ID and an empty payload. Only unrestricted human administrators can read it. Use the edition ID from the publish response for an exact read. An unchanged retry or a disable emits no publication event.
 
 Disable proxy buffering for event streams. The Hub sets `X-Accel-Buffering: no`. `SIGTERM` and `SIGINT` stop admission, close event streams, drain bridge connections and storage, and attempt a final WAL checkpoint.
 
@@ -179,7 +200,7 @@ efferian-hub serve --state-dir ./recovery --listen 127.0.0.1:8080
 - Restore checks the snapshot on a private copy. Used pages must stay below 75% of the configured SQLite page budget, including the recovery changes. Allow space for the copy and WAL. Use `--config PATH` for a larger budget.
 - The Hub ID stays fixed. Each restore assigns a distinct history and sets `history_floor_seq` to the snapshot event head. Restored principals are disabled. Their grants are removed, and their API tokens, pending tickets and Node credentials are revoked.
 - A separate `recovery-admin` receives a new token. Set `--recovery-admin-name NAME` if that name already exists. Verify the new history locally before [accepting the change](client-cli.md#accept-a-restored-history).
-- Every restart retains `recovery` mode and requires loopback. Only local inspection of identity, status, principals, Nodes and events, plus recovery token management, is available. Enrollment, bridge and managed tool operations with current pins return `503 admission_closed`. There is no transition back to live operation.
+- Every restart retains `recovery` mode and requires loopback. Only local inspection of identity, status, principals, Nodes and events, plus recovery token management, is available. Enrollment, bridge, catalog, profile, upstream and test operations with current pins return `503 admission_closed`. There is no transition back to live operation.
 - On a failed or uncertain publication, keep the target isolated. Never reuse a partially created directory. Retry from the original snapshot in another new directory. If the Hub reports a completed restore with failed token delivery, recover a token offline for the recovery administrator.
 
 ## Recover administrator access offline
