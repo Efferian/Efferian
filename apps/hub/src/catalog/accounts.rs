@@ -1,16 +1,17 @@
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use efferian_protocol::{
-    AccountExpected, AccountId, AccountPin, AccountPutRequest, AccountPutResponse,
-    AccountSecretPayload, HttpAuthSecret, MAX_API_BODY_BYTES, MAX_SECRET_KV_ENTRIES, Outcome,
-    SecretString, SharedAccount, ZeroizingBytes,
+    AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest, AccountPutResponse,
+    AccountSecretPayload, AccountTarget, HttpAuthSecret, MAX_API_BODY_BYTES, MAX_SECRET_KV_ENTRIES,
+    Outcome, SecretString, SharedAccount, UpstreamId, ValidationError, ZeroizingBytes,
+    validate_upstream_mcp_auth_header_name,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
     http::{ApiError, ApiResult, AppState, refresh_admin},
-    storage::{CatalogWrite, WriteTxError, id, scalar, scalar_text},
+    storage::{CatalogWrite, WriteTxError, id, opt_id, scalar, scalar_text},
     vault::{AccountAad, Vault},
 };
 
@@ -195,8 +196,11 @@ pub(crate) async fn get_account(
 /// Return only public metadata, including for a disabled shared account.
 fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccount>> {
     conn.prepare_cached(
-        "SELECT account_id, kind, secret_version, disabled_at_ms IS NULL AND upstream_id IS NULL
-         FROM accounts WHERE visibility = 'shared' AND slug = ?1",
+        "SELECT a.account_id, a.kind, a.secret_version, a.disabled_at_ms IS NULL
+                    AND (a.upstream_id IS NULL OR (u.upstream_id IS NOT NULL AND u.disabled_at_ms IS NULL)),
+                a.upstream_id
+         FROM accounts a LEFT JOIN upstreams u ON u.upstream_id = a.upstream_id
+         WHERE a.visibility = 'shared' AND a.slug = ?1",
     )?
     .query_row([slug], |row| {
         Ok(SharedAccount {
@@ -206,6 +210,10 @@ fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccoun
             secret_version: NonZeroU64::new(row.get(2)?)
                 .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, 0))?,
             available: row.get(3)?,
+            target: match opt_id(row, 4)? {
+                Some(upstream_id) => AccountTarget::Upstream { upstream_id },
+                None => AccountTarget::Managed {},
+            },
         })
     })
     .optional()
@@ -228,6 +236,30 @@ pub(crate) fn check_account(conn: &Connection, pin: &AccountPin) -> ApiResult<()
     Ok(())
 }
 
+pub(super) fn check_upstream_account(
+    conn: &Connection,
+    upstream_id: UpstreamId,
+    pin: &AccountPin,
+) -> ApiResult<()> {
+    if pin.kind != AccountKind::HttpAuth
+        || !conn
+            .prepare_cached(
+                "SELECT 1 FROM accounts a JOIN upstreams u ON u.upstream_id = a.upstream_id
+             WHERE a.account_id = ?1 AND a.visibility = 'shared' AND a.kind = 'http_auth'
+               AND a.upstream_id = ?2 AND a.secret_version = ?3
+               AND a.disabled_at_ms IS NULL AND u.disabled_at_ms IS NULL",
+            )?
+            .exists(params![
+                pin.account_id.to_string(),
+                upstream_id.to_string(),
+                pin.secret_version.get(),
+            ])?
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 fn aad(pin: &AccountPin) -> AccountAad {
     AccountAad {
         account_id: pin.account_id,
@@ -238,7 +270,18 @@ fn aad(pin: &AccountPin) -> AccountAad {
 
 /// Only call in an authorized read snapshot, never on the database writer.
 pub(crate) fn read_sealed_account(conn: &Connection, pin: &AccountPin) -> ApiResult<Vec<u8>> {
-    check_account(conn, pin)?;
+    read_sealed_for(conn, AccountTarget::Managed {}, pin)
+}
+
+pub(super) fn read_sealed_for(
+    conn: &Connection,
+    target: AccountTarget,
+    pin: &AccountPin,
+) -> ApiResult<Vec<u8>> {
+    match target {
+        AccountTarget::Managed {} => check_account(conn, pin)?,
+        AccountTarget::Upstream { upstream_id } => check_upstream_account(conn, upstream_id, pin)?,
+    }
     conn.prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
         .query_row([pin.account_id.to_string()], |row| row.get(0))
         .map_err(Into::into)
@@ -274,8 +317,27 @@ impl PreparedAccount {
         conn: &Connection,
         slug: &str,
         expected: AccountExpected,
-        kind: efferian_protocol::AccountKind,
+        kind: AccountKind,
+        target: AccountTarget,
+        auth_header: Option<String>,
     ) -> ApiResult<AccountSnapshot> {
+        if let AccountTarget::Upstream { upstream_id } = target {
+            let collision = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM json_each(headers_template_json)
+                               WHERE key = ?2 COLLATE NOCASE)
+                 FROM upstreams WHERE upstream_id = ?1 AND disabled_at_ms IS NULL",
+                )?
+                .query_row(params![upstream_id.to_string(), auth_header], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .optional()?
+                .ok_or_else(conflict)?;
+            if collision {
+                return Err(invalid_input("/secret")
+                    .with_validation_error(ValidationError::HeaderCollision));
+            }
+        }
         let current = lookup(conn, slug)?;
         let previous = current.as_ref().map(SharedAccount::pin);
         match (current, expected) {
@@ -292,9 +354,10 @@ impl PreparedAccount {
             ) if account.account_id == account_id
                 && account.available
                 && account.kind == kind
+                && account.target == target
                 && account.secret_version == secret_version =>
             {
-                let sealed = read_sealed_account(conn, &account.pin())?;
+                let sealed = read_sealed_for(conn, target, &account.pin())?;
                 Ok(AccountSnapshot {
                     previous,
                     current: Some((account, sealed)),
@@ -307,6 +370,7 @@ impl PreparedAccount {
     fn finish(
         vault: &Vault,
         slug: String,
+        target: AccountTarget,
         secret: AccountSecretPayload,
         snapshot: AccountSnapshot,
     ) -> ApiResult<Self> {
@@ -315,6 +379,7 @@ impl PreparedAccount {
                 SharedAccount {
                     slug,
                     account_id: AccountId::new(),
+                    target,
                     kind: secret.kind(),
                     secret_version: NonZeroU64::MIN,
                     available: true,
@@ -352,8 +417,30 @@ pub(crate) async fn put_account(
     request: AccountPutRequest,
     body_bytes: usize,
 ) -> ApiResult<AccountPutResponse> {
-    let AccountPutRequest { expected, secret } = request;
+    let AccountPutRequest {
+        expected,
+        target,
+        secret,
+    } = request;
     let kind = secret.kind();
+    let auth_header = if let AccountTarget::Upstream { .. } = target {
+        let name = match &secret {
+            AccountSecretPayload::HttpAuth { auth } => {
+                validate_upstream_mcp_auth_header_name(auth.header_name())
+                    .map(|()| auth.header_name().to_owned())
+            }
+            _ => Err(ValidationError::InvalidAccount),
+        };
+        match name {
+            Ok(name) => Some(name),
+            Err(error) => {
+                state.drop_cpu(secret, body_bytes).await;
+                return Err(invalid_input("/secret").with_validation_error(error));
+            }
+        }
+    } else {
+        None
+    };
     let clock = state.clock.clone();
     let proof = credential.clone();
     let lookup_slug = slug.clone();
@@ -366,6 +453,8 @@ pub(crate) async fn put_account(
                 &lookup_slug,
                 expected,
                 kind,
+                target,
+                auth_header,
             ))
         })
         .await
@@ -385,7 +474,7 @@ pub(crate) async fn put_account(
                 .validate()
                 .map_err(|error| invalid_input("/secret").with_validation_error(error))?;
             let snapshot = snapshot?;
-            PreparedAccount::finish(&vault, slug, secret, snapshot)
+            PreparedAccount::finish(&vault, slug, target, secret, snapshot)
         })
         .await??;
 
@@ -401,7 +490,7 @@ pub(crate) async fn put_account(
         let PreparedAccount { previous, response, sealed } = prepared;
         let account = &response.account;
         let current = lookup(tx.conn(), &account.slug)?;
-        if current.as_ref().is_some_and(|a| !a.available)
+        if current.as_ref().is_some_and(|a| !a.available || a.target != account.target)
             || current.as_ref().map(SharedAccount::pin) != previous
         {
             return Err(conflict().into());
@@ -411,6 +500,18 @@ pub(crate) async fn put_account(
         };
 
         let id = account.account_id.to_string();
+        let upstream_id = match account.target {
+            AccountTarget::Managed {} => None,
+            AccountTarget::Upstream { upstream_id } => {
+                let id = upstream_id.to_string();
+                if !tx.conn().prepare_cached(
+                    "SELECT 1 FROM upstreams WHERE upstream_id = ?1 AND disabled_at_ms IS NULL"
+                )?.exists([&id])? {
+                    return Err(conflict().into());
+                }
+                Some(id)
+            }
+        };
         let previous_bytes = if previous.is_some() {
             Some(tx.conn().prepare_cached(
                 "SELECT length(sealed_secret_blob) FROM accounts WHERE account_id = ?1",
@@ -419,14 +520,15 @@ pub(crate) async fn put_account(
             None
         };
         let change = CatalogWrite::Account { sealed_bytes: sealed.len(), previous_bytes };
-        tx.write_catalog(change, |conn| {
+        tx.write_catalog(change, |tx| {
+            let conn = tx.conn();
             if previous.is_none() {
                 conn.prepare_cached(
                     "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
-                                          secret_version, created_at_ms, updated_at_ms, sealed_secret_blob)
-                     VALUES (?1, ?2, ?3, 'shared', ?4, 1, ?5, ?5, ?6)",
+                                          secret_version, created_at_ms, updated_at_ms, sealed_secret_blob, upstream_id)
+                     VALUES (?1, ?2, ?3, 'shared', ?4, 1, ?5, ?5, ?6, ?7)",
                 )?.execute(params![id, account.slug, ctx.caller.principal_id.to_string(),
-                                  scalar_text(account.kind)?, now, sealed])?;
+                                  scalar_text(account.kind)?, now, sealed, upstream_id])?;
             } else {
                 conn.prepare_cached(
                     "UPDATE accounts SET secret_version = ?2, updated_at_ms = ?3, sealed_secret_blob = ?4
@@ -541,6 +643,7 @@ mod tests {
         let max_payload = AccountSecretPayload::SecretKv { entries: max_kv };
         let req_json = serde_json::json!({
             "expected": {"kind": "absent"},
+            "target": {"kind": "managed"},
             "secret": &max_payload,
         });
         let http_len = serde_json::to_vec(&req_json)?.len();

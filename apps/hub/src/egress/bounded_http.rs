@@ -1,72 +1,66 @@
-//! Streamable HTTP framing and response budgets. This layer has no catalog,
-//! execution state, credentials or retry policy.
+//! Streamable HTTP for a single stateless discovery. No retries, background
+//! streams or HTTP sessions. JSON and SSE terminate at the same RPC decoder.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
-use efferian_protocol::EgressPolicy;
+use efferian_protocol::error_codes as code;
 use futures_util::StreamExt;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
 };
-use rmcp::model::{
-    ClientJsonRpcMessage, ClientRequest, ErrorCode, ErrorData, RequestId, ServerJsonRpcMessage,
-};
+use rmcp::model::{ClientJsonRpcMessage, RequestId};
 use rmcp::transport::streamable_http_client::{
-    AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpClient,
-    StreamableHttpError, StreamableHttpPostResponse as Post, StreamableHttpResponseLimits,
+    StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse as Post,
+    StreamableHttpResponseLimits,
 };
-use serde_json::{Value, json};
 
 use super::{EgressClient, EgressError};
+use crate::http::{ApiError, ApiResult};
 
+mod discovery;
+mod reply;
 mod sse;
+
+pub(crate) use discovery::discover;
+use discovery::{Expected, Scan};
+use reply::{Frame, Reply};
 use sse::SseStream;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const JSON: &str = "application/json";
 const EVENTS: &str = "text/event-stream";
-const SESSION: &str = "mcp-session-id";
 
 #[derive(Clone)]
-pub(crate) struct BoundedHttpClient(EgressClient);
-
-impl BoundedHttpClient {
-    #[cfg_attr(not(test), allow(dead_code, reason = "upstream dispatch is closed"))]
-    pub(crate) fn new(policy: EgressPolicy) -> std::result::Result<Self, EgressError> {
-        EgressClient::new(policy).map(Self)
-    }
+struct BoundedHttpClient {
+    egress: EgressClient,
+    scan: Arc<Scan>,
 }
 
+// The worker may log its transport error. Keep the specific, safe API failure
+// in the local scan and never pass provider text, headers or URLs to the SDK.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum BoundedHttpError {
-    #[error("invalid upstream request")]
-    InvalidRequest,
-    #[error("invalid upstream response")]
-    InvalidResponse,
-    #[error("upstream transport failed")]
-    Transport,
-}
+#[error("upstream discovery failed")]
+struct DiscoveryFailed;
 
-type HttpError = StreamableHttpError<BoundedHttpError>;
-type Result<T> = std::result::Result<T, HttpError>;
+type HttpError = StreamableHttpError<DiscoveryFailed>;
 type Headers = HashMap<HeaderName, HeaderValue>;
 
-fn invalid() -> HttpError {
-    HttpError::Client(BoundedHttpError::InvalidResponse)
+fn invalid() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, code::UPSTREAM_INVALID_RESPONSE)
 }
 
-fn invalid_request() -> HttpError {
-    HttpError::Client(BoundedHttpError::InvalidRequest)
+fn unavailable() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, code::UPSTREAM_UNAVAILABLE)
 }
 
-fn transport_error() -> HttpError {
-    HttpError::Client(BoundedHttpError::Transport)
+fn timed_out() -> ApiError {
+    ApiError::new(StatusCode::GATEWAY_TIMEOUT, code::UPSTREAM_TIMEOUT)
 }
 
 impl StreamableHttpClient for BoundedHttpClient {
-    type Error = BoundedHttpError;
+    type Error = DiscoveryFailed;
 
     async fn post_message(
         &self,
@@ -75,7 +69,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         session: Option<Arc<str>>,
         auth: Option<String>,
         headers: Headers,
-    ) -> Result<Post> {
+    ) -> Result<Post, HttpError> {
         self.post_message_with_response_limits(
             uri,
             message,
@@ -95,7 +89,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth: Option<String>,
         headers: Headers,
         max_sse: usize,
-    ) -> Result<Post> {
+    ) -> Result<Post, HttpError> {
         let mut limits = StreamableHttpResponseLimits::default();
         limits.max_sse_event_size = max_sse;
         self.post_message_with_response_limits(uri, message, session, auth, headers, limits)
@@ -110,21 +104,26 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth: Option<String>,
         headers: Headers,
         limits: StreamableHttpResponseLimits,
-    ) -> Result<Post> {
-        let mut headers = request_headers(
-            headers,
-            session.as_deref(),
-            auth,
-            "application/json, text/event-stream",
-        )?;
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
-        let body = serde_json::to_vec(&message).map_err(|_| invalid_request())?;
-        let response = self
-            .0
-            .send(Method::POST, &uri, headers, Some(body.into()))
-            .await
-            .map_err(|_| transport_error())?;
-        read_post(response, session.is_some(), &message, limits).await
+    ) -> Result<Post, HttpError> {
+        // rmcp's bootstrap worker can outlive its caller while waiting for
+        // response headers or SSE. Tie the whole POST to the owner's lifetime.
+        let result = tokio::select! {
+            biased;
+            _ = self.scan.owner.closed() => Err(unavailable()),
+            result = self.post(&uri, message, session, auth, headers, limits) => result,
+        };
+        match result {
+            Ok(reply) => {
+                if let Some(page) = reply.page {
+                    self.scan.received(page);
+                }
+                Ok(Post::Json(reply.message, None))
+            }
+            Err(error) => {
+                self.scan.failed(error);
+                Err(HttpError::Client(DiscoveryFailed))
+            }
+        }
     }
 
     async fn get_stream(
@@ -134,249 +133,158 @@ impl StreamableHttpClient for BoundedHttpClient {
         _: Option<String>,
         _: Option<String>,
         _: Headers,
-    ) -> Result<SseStream> {
-        // A peer-supplied event ID alone cannot authorize an RPC continuation.
+    ) -> Result<SseStream, HttpError> {
         Err(HttpError::ServerDoesNotSupportSse)
-    }
-
-    async fn get_stream_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        session: Option<Arc<str>>,
-        event_id: Option<String>,
-        auth: Option<String>,
-        headers: Headers,
-        _: usize,
-    ) -> Result<SseStream> {
-        self.get_stream(uri, session, event_id, auth, headers).await
     }
 
     async fn delete_session(
         &self,
-        uri: Arc<str>,
-        session: Arc<str>,
+        _: Arc<str>,
+        _: Arc<str>,
+        _: Option<String>,
+        _: Headers,
+    ) -> Result<(), HttpError> {
+        Err(HttpError::ServerDoesNotSupportDeleteSession)
+    }
+}
+
+impl BoundedHttpClient {
+    async fn post(
+        &self,
+        uri: &str,
+        message: ClientJsonRpcMessage,
+        session: Option<Arc<str>>,
         auth: Option<String>,
         headers: Headers,
-    ) -> Result<()> {
-        let headers = request_headers(headers, Some(&session), auth, JSON)?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            self.0.send(Method::DELETE, &uri, headers, None),
-        )
-        .await
-        .map_err(|_| HttpError::ControlRequestTimeout)?
-        .map_err(|_| transport_error())?;
-        match response.status() {
-            status if status.is_success() => Ok(()),
-            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND => {
-                Err(HttpError::ServerDoesNotSupportDeleteSession)
-            }
-            status => Err(HttpStatusError::new(status.as_u16(), None).into()),
-        }
-    }
-}
-
-fn request_headers(
-    sdk: Headers,
-    session: Option<&str>,
-    auth: Option<String>,
-    accept: &'static str,
-) -> Result<HeaderMap> {
-    if auth.is_some() {
-        return Err(invalid_request());
-    }
-    let mut headers = HeaderMap::from_iter(sdk);
-    headers.insert(ACCEPT, HeaderValue::from_static(accept));
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    if let Some(session) = session {
-        headers.insert(
-            SESSION,
-            HeaderValue::from_str(session).map_err(|_| invalid_request())?,
-        );
-    }
-    Ok(headers)
-}
-
-async fn read_post(
-    response: reqwest::Response,
-    had_session: bool,
-    message: &ClientJsonRpcMessage,
-    limits: StreamableHttpResponseLimits,
-) -> Result<Post> {
-    let status = response.status();
-    match status {
-        StatusCode::UNAUTHORIZED => {
-            return Err(HttpError::AuthRequired(AuthRequiredError::new(
-                String::new(),
-            )));
-        }
-        StatusCode::FORBIDDEN => {
-            return Err(HttpError::InsufficientScope(InsufficientScopeError::new(
-                String::new(),
-                None,
-            )));
-        }
-        StatusCode::NOT_FOUND if had_session => return Err(HttpError::SessionExpired),
-        StatusCode::TOO_MANY_REQUESTS => {
-            return Err(HttpStatusError::new(status.as_u16(), None).into());
-        }
-        status if !status.is_success() && !status.is_client_error() => {
-            return Err(HttpStatusError::new(status.as_u16(), None).into());
-        }
-        _ => {}
-    }
-    let ClientJsonRpcMessage::Request(request) = message else {
-        // One-way POST bodies must never answer an outstanding RPC.
-        return if status.is_success() {
-            Ok(Post::Accepted)
-        } else {
-            Err(HttpStatusError::new(status.as_u16(), None).into())
+        limits: StreamableHttpResponseLimits,
+    ) -> ApiResult<Reply> {
+        let ClientJsonRpcMessage::Request(request) = &message else {
+            return Err(invalid());
         };
-    };
-    let media = media_type(&response)?;
-    if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
-        return Err(invalid());
-    }
-    let json = media.is_some_and(|media| media.eq_ignore_ascii_case(JSON));
-    let mut limit = limits.max_json_response_size.min(MAX_RESPONSE_BYTES);
-    if status.is_client_error() {
-        limit = limit.min(limits.max_error_response_size);
-        if matches!(request.request, ClientRequest::DiscoverRequest(_)) && !had_session {
-            let body = if json {
-                read_json(response, limit).await?
-            } else {
-                Bytes::new()
-            };
-            return Ok(Post::Json(
-                discovery_rejection(&body, request.id.clone())?,
-                None,
-            ));
+        // Credentials come only from the verified account, outside the
+        // cloneable, Debug-printable SDK config (including its bearer field).
+        if session.is_some() || auth.is_some() {
+            return Err(invalid());
         }
+        let expected = self.scan.begin(&request.request)?;
+        let mut headers = HeaderMap::from_iter(headers);
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        let body = serde_json::to_vec(&message).map_err(|_| ApiError::internal())?;
+        self.scan.authorize(&mut headers).await?;
+        let response = self
+            .egress
+            .send(Method::POST, uri, headers, Some(body.into()))
+            .await
+            .map_err(|error| match error {
+                EgressError::Http(error) if error.is_timeout() => timed_out(),
+                _ => unavailable(),
+            })?;
+        self.read_post(response, &request.id, expected, limits)
+            .await
     }
-    let session = unique_header(response.headers(), SESSION)?
-        .map(|session| {
-            session
-                .to_str()
-                .ok()
-                .filter(|id| !id.is_empty() && id.bytes().all(|b| (0x21..=0x7e).contains(&b)))
-                .map(str::to_owned)
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
-    if status.is_success() && media.is_some_and(|media| media.eq_ignore_ascii_case(EVENTS)) {
-        return Ok(Post::Sse(
-            sse::bounded(response, request.id.clone(), limits.max_sse_event_size),
-            session,
-        ));
+
+    async fn read_post(
+        &self,
+        response: reqwest::Response,
+        id: &RequestId,
+        expected: Expected,
+        limits: StreamableHttpResponseLimits,
+    ) -> ApiResult<Reply> {
+        // Error bodies and authentication challenges are never drained or
+        // forwarded. In particular a protocol rejection cannot start negotiation.
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    code::UPSTREAM_AUTH_FAILED,
+                ));
+            }
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(timed_out()),
+            StatusCode::TOO_MANY_REQUESTS => return Err(unavailable()),
+            status if status.is_server_error() => return Err(unavailable()),
+            StatusCode::OK => {}
+            _ => return Err(invalid()),
+        }
+        let media = media_type(&response)?;
+        if media.eq_ignore_ascii_case(JSON) {
+            let raw = read_json(
+                response,
+                limits.max_json_response_size.min(MAX_RESPONSE_BYTES),
+            )
+            .await?;
+            return match self.decode(raw, id, expected).await? {
+                Frame::Response(reply) => Ok(*reply),
+                Frame::Notification(_) => Err(invalid()),
+            };
+        }
+        if !media.eq_ignore_ascii_case(EVENTS) {
+            return Err(invalid());
+        }
+
+        // One POST owns this response. Read one frame at a time and stop
+        // immediately at its reply, without reconnecting or accepting a later ID.
+        let mut expected = expected;
+        let mut frames = sse::bounded(response, limits.max_sse_event_size);
+        while let Some(frame) = frames.next().await {
+            let frame = frame.map_err(|_| invalid())?;
+            if !matches!(frame.event.as_deref(), None | Some("" | "message")) {
+                continue;
+            }
+            if let Some(data) = frame.data.filter(|data| !data.trim().is_empty()) {
+                match self.decode(data.into(), id, expected).await? {
+                    Frame::Response(reply) => return Ok(*reply),
+                    Frame::Notification(waiting) => expected = waiting,
+                }
+            }
+        }
+        Err(invalid())
     }
-    if !json {
-        return Err(invalid());
-    }
-    let raw = read_json(response, limit).await?;
-    let mut reply = decode(&raw)?;
-    if status.is_client_error() && !matches!(reply, ServerJsonRpcMessage::Error(_)) {
-        return Err(invalid());
-    }
-    if !validate_reply(&mut reply, &request.id)? {
-        return Err(invalid());
-    }
-    Ok(Post::Json(reply, session))
 }
 
-fn unique_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a HeaderValue>> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next();
-    if values.next().is_some() {
-        return Err(invalid());
-    }
-    Ok(value)
-}
-
-fn media_type(response: &reqwest::Response) -> Result<Option<&str>> {
+fn media_type(response: &reqwest::Response) -> ApiResult<&str> {
     let headers = response.headers();
-    if !headers.get_all(CONTENT_ENCODING).iter().all(|value| {
-        value
-            .to_str()
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-    }) {
+    let mut media = headers.get_all(CONTENT_TYPE).iter();
+    let content_type = media
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(invalid)?;
+    if media.next().is_some()
+        || headers.contains_key("mcp-session-id")
+        || !headers.get_all(CONTENT_ENCODING).iter().all(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+        })
+    {
         return Err(invalid());
     }
-    Ok(unique_header(headers, CONTENT_TYPE.as_str())?
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim))
+    Ok(content_type.split(';').next().unwrap_or_default().trim())
 }
 
-fn decode(raw: &[u8]) -> Result<ServerJsonRpcMessage> {
-    serde_json::from_slice(raw).map_err(|_| invalid())
-}
-
-fn discovery_rejection(raw: &[u8], id: RequestId) -> Result<ServerJsonRpcMessage> {
-    let mut message = match decode(raw) {
-        Ok(error @ ServerJsonRpcMessage::Error(_)) => error,
-        _ => {
-            return Ok(ServerJsonRpcMessage::error(
-                ErrorData::invalid_request("upstream rejected discovery", None),
-                Some(id),
-            ));
-        }
-    };
-    validate_reply(&mut message, &id)?;
-    Ok(message)
-}
-
-fn validate_reply(message: &mut ServerJsonRpcMessage, id: &RequestId) -> Result<bool> {
-    match message {
-        ServerJsonRpcMessage::Error(response) => {
-            response.error = match response.id.as_ref() {
-                Some(actual) if actual == id => safe_discovery_error(&response.error),
-                Some(_) => return Err(invalid()),
-                None => ErrorData::invalid_request("upstream rejected discovery", None),
-            };
-            response.id = Some(id.clone());
-        }
-        ServerJsonRpcMessage::Response(response) if response.id == *id => {}
-        ServerJsonRpcMessage::Response(_) => return Err(invalid()),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn safe_discovery_error(error: &ErrorData) -> ErrorData {
-    let supported = (error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION).then(|| {
-        let versions = error
-            .data
-            .as_ref()
-            .and_then(|data| data.get("supported"))
-            .and_then(Value::as_array);
-        let supported: Vec<_> = ["2026-07-28", "2025-11-25"]
-            .into_iter()
-            .filter(|version| {
-                versions.is_some_and(|versions| {
-                    versions
-                        .iter()
-                        .any(|value| value.as_str() == Some(*version))
-                })
-            })
-            .collect();
-        json!({"supported": supported})
-    });
-    ErrorData::new(error.code, "upstream rejected the request", supported)
-}
-
-async fn read_json(response: reqwest::Response, limit: usize) -> Result<Bytes> {
+async fn read_json(response: reqwest::Response, limit: usize) -> ApiResult<Bytes> {
     if response
         .content_length()
         .is_some_and(|size| size > limit as u64)
     {
-        return Err(HttpError::ResponseBodyTooLarge { max_size: limit });
+        return Err(invalid());
     }
     let mut stream = response.bytes_stream();
     let mut body = BytesMut::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| transport_error())?;
+        let chunk = chunk.map_err(|error| {
+            if error.is_timeout() {
+                timed_out()
+            } else {
+                invalid()
+            }
+        })?;
         if chunk.len() > limit - body.len() {
-            return Err(HttpError::ResponseBodyTooLarge { max_size: limit });
+            return Err(invalid());
         }
         body.extend_from_slice(&chunk);
     }

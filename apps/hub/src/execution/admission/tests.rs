@@ -348,6 +348,7 @@ async fn resolved_limit_includes_credentials_and_canonical_input_before_admissio
         Method::PUT, "/v1/accounts/reader?visibility=shared",
         Some(json!({
             "expected":{"kind":"existing","account_id":pin.account_id,"secret_version":pin.secret_version},
+            "target":{"kind":"managed"},
             "secret":{"kind":"secret_kv","entries":{"token":secret}}
         })),
     ).await?;
@@ -395,6 +396,7 @@ async fn rotation_cannot_silently_change_the_required_account_binding() -> TestR
         Method::PUT, "/v1/accounts/reader?visibility=shared",
         Some(json!({
             "expected":{"kind":"existing","account_id":pin.account_id,"secret_version":pin.secret_version},
+            "target":{"kind":"managed"},
             "secret":{"kind":"secret_kv","entries":{"unrelated":"replacement"}}
         })),
     ).await?;
@@ -427,6 +429,7 @@ async fn testing_a_retained_revision_uses_its_own_program_schema_and_account() -
         Method::PUT, "/v1/tools/example",
         Some(json!({
             "candidate":{
+                "kind":"managed",
                 "definition":{
                     "description":"Inspect numeric input",
                     "input_schema":{"type":"object","properties":{"sku":{"type":"integer"}},"required":["sku"]},
@@ -439,7 +442,7 @@ async fn testing_a_retained_revision_uses_its_own_program_schema_and_account() -
                 "example":{"sku":42}
             },
             "expected":{"kind":"existing","tool_id":f.request.tool_id,"last_version":1},
-            "pins":{"node_ids":[f.request.node_id]}
+            "proposed_version":2,"pins":{"kind":"managed","node_ids":[f.request.node_id]}
         })),
     ).await?;
     assert_eq!(status, StatusCode::OK, "{next}");

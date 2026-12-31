@@ -1,0 +1,534 @@
+//! Profile publication is a compare-and-swap on a single immutable edition.
+//! Keep the review and grant projection on the reader. Only compact proofs
+//! and the bytes to insert enter the writer queue.
+
+mod review;
+mod revisions;
+#[cfg(test)]
+mod tests;
+
+use std::{num::NonZeroU64, sync::Arc};
+
+use efferian_protocol::{
+    ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionBase, EditionId,
+    Event, MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileId, ProfilePlan, ProfilePlanRequest,
+    ProfileState, ProfileTarget, Publication, PublishResponse, canonical_json_bytes, error_codes,
+    json_fits_byte_limit,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use super::{Credential, conflict, next_version};
+use crate::{
+    http::{ApiError, ApiResult, AppState, refresh_admin},
+    storage::{
+        CatalogWrite, PriorityKind, RevocationReason, RevocationSignal, StorageError, WriteTx,
+        WriteTxError, access_revision,
+        cutover::{PlanValidationError, ProfileHead, PublicationGuard},
+        id, json, scalar, scalar_text,
+    },
+};
+
+const ARCHIVE_TTL_MS: i64 = 30 * 86_400_000;
+const RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+impl From<PlanValidationError> for ApiError {
+    fn from(error: PlanValidationError) -> Self {
+        use PlanValidationError as Error;
+        match error {
+            Error::InvalidShape(error) => Self::bad_input().with_validation_error(error),
+            Error::AdmissionClosed => Self::admission_closed(),
+            Error::HubIdentityMismatch => Self::conflict(error_codes::HUB_IDENTITY_MISMATCH),
+            Error::HistoryChanged => Self::conflict(error_codes::HISTORY_CHANGED),
+            Error::AccessRevisionConflict | Error::BaseEditionConflict => conflict(),
+            Error::Sqlite(error) => error.into(),
+        }
+    }
+}
+
+fn canonical(value: &impl Serialize) -> ApiResult<String> {
+    let value = serde_json::to_value(value).map_err(|_| ApiError::internal())?;
+    let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
+    String::from_utf8(bytes).map_err(|_| ApiError::internal())
+}
+
+fn read_edition(
+    conn: &Connection,
+    head: ProfileHead,
+    edition_id: EditionId,
+) -> ApiResult<(ProfileEdition, usize)> {
+    let (edition, bytes) = conn
+        .prepare_cached(
+            "SELECT history_id, version, discovery_mode, published_by, published_at_ms,
+                archive_expires_at_ms, bindings_json, dependencies_json
+         FROM profile_editions WHERE profile_id = ?1 AND edition_id = ?2",
+        )?
+        .query_row(
+            params![head.profile_id.to_string(), edition_id.to_string()],
+            |row| {
+                let bytes = row.get_ref(6)?.as_str()?.len() + row.get_ref(7)?.as_str()?.len();
+                Ok((
+                    ProfileEdition {
+                        profile_id: head.profile_id,
+                        edition_id,
+                        history_id: id(row, 0)?,
+                        version: NonZeroU64::new(row.get(1)?)
+                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
+                        discovery_mode: scalar(row, 2)?,
+                        published_by: id(row, 3)?,
+                        published_at_ms: row.get(4)?,
+                        archive_expires_at_ms: row.get(5)?,
+                        ordered_bindings: json(row, 6)?,
+                        dependencies: json(row, 7)?,
+                    },
+                    bytes,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            if head.active() == Some(edition_id) {
+                ApiError::internal()
+            } else {
+                ApiError::not_found()
+            }
+        })?;
+    let mut normalized = edition.composition();
+    normalized.normalize().map_err(|_| ApiError::internal())?;
+    if normalized.ordered_bindings != edition.ordered_bindings
+        || normalized.dependencies != edition.dependencies
+        || (edition.archive_expires_at_ms.is_none() != (head.active() == Some(edition_id)))
+        || (edition.version == head.last_version) != (edition_id == head.last_edition_id)
+        || edition.version > head.last_version
+    {
+        return Err(ApiError::internal());
+    }
+    Ok((edition, bytes))
+}
+
+pub(crate) async fn get_profile(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    requested: Option<EditionId>,
+) -> ApiResult<ProfileState> {
+    let proof = credential.clone();
+    let clock = state.clock.clone();
+    let hub_id = *state.storage.hub_id();
+    let history_id = *state.storage.history_id();
+    state
+        .storage
+        .read_snapshot(move |conn| {
+            refresh_admin(conn, &proof, clock.wall_now_ms())?;
+            let head = ProfileHead::read(conn, &slug)?
+                .filter(|h| !h.deleted)
+                .ok_or_else(ApiError::not_found)?;
+            let edition = requested
+                .or(head.active())
+                .map(|id| read_edition(conn, head, id).map(|(edition, _)| edition))
+                .transpose()?;
+            Ok(ProfileState {
+                hub_id,
+                history_id,
+                slug,
+                profile_id: head.profile_id,
+                active_edition_id: head.active(),
+                last_edition_id: head.last_edition_id,
+                last_version: head.last_version,
+                disabled_at_ms: head.disabled_at_ms,
+                access_revision: access_revision(conn)?,
+                edition,
+            })
+        })
+        .await
+}
+
+fn archive(tx: &WriteTx<'_>, head: ProfileHead) -> Result<(), StorageError> {
+    if let Some(active) = head.active() {
+        let changed = tx
+            .conn()
+            .prepare_cached(
+                "UPDATE profile_editions SET archive_expires_at_ms = ?3
+             WHERE profile_id = ?1 AND edition_id = ?2 AND archive_expires_at_ms IS NULL",
+            )?
+            .execute(params![
+                head.profile_id.to_string(),
+                active.to_string(),
+                tx.now_ms().saturating_add(ARCHIVE_TTL_MS),
+            ])?;
+        if changed != 1 {
+            return Err(StorageError::InvalidDatabase("missing active edition"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn disable_profile(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    request: DisableProfileRequest,
+) -> ApiResult<DisableProfileResponse> {
+    if i64::try_from(request.access_revision).is_err() {
+        return Err(ApiError::bad_input());
+    }
+    let proof = credential.clone();
+    state
+        .storage
+        .execute_priority(PriorityKind::DisableProfile, move |tx| {
+            disable(tx, &proof, slug, request)
+        })
+        .await
+        .map_err(Into::into)
+}
+
+fn disable(
+    tx: &mut WriteTx<'_>,
+    proof: &Credential,
+    slug: String,
+    request: DisableProfileRequest,
+) -> Result<DisableProfileResponse, WriteTxError<ApiError>> {
+    refresh_admin(tx.conn(), proof, tx.now_ms())?;
+    let head = ProfileHead::read(tx.conn(), &slug)?
+        .filter(|h| !h.deleted)
+        .ok_or_else(ApiError::not_found)?;
+    if head.profile_id != request.profile_id
+        || head.active() != Some(request.edition_id)
+        || access_revision(tx.conn())? != request.access_revision
+        || request.access_revision == i64::MAX as u64
+    {
+        return Err(conflict().into());
+    }
+    archive(tx, head)?;
+    tx.conn()
+        .prepare_cached(
+            "UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = ?2, updated_at_ms = ?2
+         WHERE profile_id = ?1",
+        )?
+        .execute(params![head.profile_id.to_string(), tx.now_ms()])?;
+    let revision = tx.bump_access_revision()?;
+    tx.stage_revocation(RevocationSignal {
+        reason: RevocationReason::ProfileDisabled(head.profile_id),
+        affected_principals: Vec::new(),
+        affected_nodes: Vec::new(),
+    });
+    Ok(DisableProfileResponse {
+        hub_id: tx.hub_id,
+        history_id: tx.history_id,
+        slug,
+        profile_id: request.profile_id,
+        edition_id: request.edition_id,
+        access_revision: revision as u64,
+        disabled_at_ms: tx.now_ms(),
+    })
+}
+
+enum Intent<'a> {
+    Plan(ProfilePlanRequest),
+    Publish(&'a Publication),
+}
+
+struct Inspection {
+    plan: ProfilePlan,
+    head: Option<ProfileHead>,
+    guard: PublicationGuard,
+    dependencies: revisions::Proofs,
+    archived_bytes: usize,
+}
+
+fn inspect(
+    conn: &Connection,
+    state: &AppState,
+    credential: &Credential,
+    slug: &str,
+    intent: Intent<'_>,
+) -> ApiResult<Inspection> {
+    refresh_admin(conn, credential, state.clock.wall_now_ms())?;
+    let hub_id = *state.storage.hub_id();
+    let history_id = *state.storage.history_id();
+    let access_revision = access_revision(conn)?;
+    let head = ProfileHead::read(conn, slug)?;
+    let preview = matches!(intent, Intent::Plan(_));
+    let mut publication = match intent {
+        Intent::Plan(request) => Publication {
+            hub_id,
+            history_id,
+            access_revision,
+            slug: slug.to_owned(),
+            profile: head.map_or(ProfileTarget::CreateIfAbsent {}, |h| {
+                ProfileTarget::Existing {
+                    profile_id: h.profile_id,
+                }
+            }),
+            base: head.map_or(EditionBase::Absent {}, |h| EditionBase::Edition {
+                edition_id: h.last_edition_id,
+            }),
+            discovery_mode: request.discovery_mode,
+            ordered_bindings: request.ordered_bindings,
+            dependencies: request.dependencies,
+        },
+        Intent::Publish(plan) => plan.clone(),
+    };
+    if publication.slug != slug {
+        return Err(ApiError::bad_input());
+    }
+    let guard = PublicationGuard::normalize(&mut publication)?;
+    if !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
+        return Err(ApiError::too_large());
+    }
+    guard.check_installation(
+        hub_id,
+        history_id,
+        state.storage.hub_mode(),
+        access_revision,
+    )?;
+    if head.is_some_and(|h| h.deleted) {
+        return Err(conflict());
+    }
+
+    let (previous, archived_bytes) = match head.and_then(|h| h.active().map(|id| (h, id))) {
+        Some((head, id)) => {
+            let (edition, bytes) = read_edition(conn, head, id)?;
+            (Some(edition), bytes)
+        }
+        None => (None, 0),
+    };
+    let unchanged = previous.as_ref().is_some_and(|edition| {
+        edition.discovery_mode == publication.discovery_mode
+            && edition.ordered_bindings == publication.ordered_bindings
+            && edition.dependencies == publication.dependencies
+    });
+    guard.check_base(head, unchanged)?;
+    let outcome = match head {
+        None => Outcome::Created,
+        Some(_) if unchanged => Outcome::Unchanged,
+        Some(h) => {
+            next_version(h.last_version)?;
+            Outcome::Updated
+        }
+    };
+    let mut budget = review::Budget::default();
+    let checked = revisions::inspect(
+        conn,
+        &state.config,
+        &publication,
+        previous.as_ref(),
+        preview,
+        &mut budget,
+    )?;
+    let (diff, impact) = review::project(
+        conn,
+        head,
+        previous.as_ref(),
+        &publication,
+        unchanged,
+        checked.facts,
+        &mut budget,
+    )?;
+    let plan = ProfilePlan {
+        publication,
+        outcome,
+        diff,
+        impact,
+    };
+    if preview && !json_fits_byte_limit(&plan, RESPONSE_BYTES) {
+        return Err(ApiError::too_large());
+    }
+    Ok(Inspection {
+        plan,
+        guard,
+        head,
+        dependencies: checked.proofs,
+        archived_bytes,
+    })
+}
+
+pub(crate) async fn plan_profile(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    request: ProfilePlanRequest,
+) -> ApiResult<ProfilePlan> {
+    let (app, proof) = (state.clone(), credential.clone());
+    state
+        .storage
+        .read_snapshot(move |conn| {
+            inspect(conn, &app, &proof, &slug, Intent::Plan(request)).map(|view| view.plan)
+        })
+        .await
+}
+
+struct Write {
+    guard: PublicationGuard,
+    head: Option<ProfileHead>,
+    dependencies: revisions::Proofs,
+    slug: String,
+    insert: Option<NewEdition>,
+}
+
+struct NewEdition {
+    archived_bytes: usize,
+    profile_id: ProfileId,
+    edition_id: EditionId,
+    version: NonZeroU64,
+    mode: DiscoveryMode,
+    bindings: String,
+    dependencies_json: String,
+}
+
+impl Inspection {
+    fn prepare(self) -> ApiResult<(Write, PublishResponse)> {
+        let ProfilePlan {
+            publication: plan,
+            impact,
+            outcome,
+            ..
+        } = self.plan;
+        let (profile_id, edition_id, version) = match self.head {
+            None => (ProfileId::new(), EditionId::new(), NonZeroU64::MIN),
+            Some(head) if outcome == Outcome::Unchanged => {
+                (head.profile_id, head.last_edition_id, head.last_version)
+            }
+            Some(head) => (
+                head.profile_id,
+                EditionId::new(),
+                next_version(head.last_version)?,
+            ),
+        };
+        let response = PublishResponse {
+            hub_id: plan.hub_id,
+            history_id: plan.history_id,
+            slug: plan.slug.clone(),
+            profile_id,
+            edition_id,
+            version,
+            access_revision: plan.access_revision,
+            outcome,
+            impact,
+        };
+        if !json_fits_byte_limit(&response, RESPONSE_BYTES) {
+            return Err(ApiError::too_large());
+        }
+        let insert = match outcome {
+            Outcome::Unchanged => None,
+            Outcome::Created | Outcome::Updated => Some(NewEdition {
+                profile_id,
+                edition_id,
+                version,
+                mode: plan.discovery_mode,
+                bindings: canonical(&plan.ordered_bindings)?,
+                dependencies_json: canonical(&plan.dependencies)?,
+                archived_bytes: self.archived_bytes,
+            }),
+        };
+        Ok((
+            Write {
+                guard: self.guard,
+                head: self.head,
+                dependencies: self.dependencies,
+                slug: plan.slug,
+                insert,
+            },
+            response,
+        ))
+    }
+}
+
+impl Write {
+    fn work_bytes(&self, proof: &Credential) -> usize {
+        size_of::<Self>()
+            + size_of::<Credential>()
+            + proof.verifier().len()
+            + self.slug.capacity()
+            + self.insert.as_ref().map_or(0, |row| {
+                row.bindings.capacity() + row.dependencies_json.capacity()
+            })
+            + self.dependencies.heap_bytes()
+    }
+
+    /// False asks for a fresh read of the original request. The savepoint
+    /// has made no changes in that case, even in a group commit.
+    fn commit(
+        self,
+        tx: &mut WriteTx<'_>,
+        proof: &Credential,
+    ) -> Result<bool, WriteTxError<ApiError>> {
+        let author = refresh_admin(tx.conn(), proof, tx.now_ms())?
+            .caller
+            .principal_id;
+        let head = tx
+            .publication_head(&self.guard, &self.slug)
+            .map_err(ApiError::from)?;
+        if head != self.head || !self.dependencies.confirm(tx.conn())? {
+            return Ok(false);
+        }
+        let Some(next) = self.insert else {
+            return Ok(true);
+        };
+        let charge = CatalogWrite::Edition {
+            bindings_bytes: next.bindings.len(),
+            dependencies_bytes: next.dependencies_json.len(),
+            archived_bytes: next.archived_bytes,
+            new_profile: head.is_none(),
+        };
+
+        tx.write_catalog(charge, |tx| {
+            let profile = next.profile_id.to_string();
+            let edition = next.edition_id.to_string();
+            let now = tx.now_ms();
+            if let Some(head) = head {
+                archive(tx, head)?;
+                tx.conn().prepare_cached(
+                    "UPDATE profiles SET active_edition_id = ?2, last_edition_id = ?2,
+                        last_version = ?3, disabled_at_ms = NULL, updated_at_ms = ?4 WHERE profile_id = ?1",
+                )?.execute(params![profile, edition, next.version.get(), now])?;
+            } else {
+                tx.conn().prepare_cached(
+                    "INSERT INTO profiles(profile_id, slug, active_edition_id, last_edition_id,
+                        last_version, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?3, 1, ?4, ?4)",
+                )?.execute(params![profile, self.slug, edition, now])?;
+            }
+            tx.conn().prepare_cached(
+                "INSERT INTO profile_editions(edition_id, profile_id, history_id, version,
+                    discovery_mode, published_by, published_at_ms, bindings_json, dependencies_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?.execute(params![
+                edition, profile, tx.history_id.to_string(), next.version.get(), scalar_text(next.mode)?,
+                author.to_string(), now, next.bindings, next.dependencies_json,
+            ])?;
+            tx.mark_published(self.dependencies.keys());
+            tx.append_event(ActorId::Principal(author), Event::ProfilePublished(next.profile_id))
+        })?;
+        Ok(true)
+    }
+}
+
+pub(crate) async fn publish_profile(
+    state: &AppState,
+    credential: &Credential,
+    slug: String,
+    request: Publication,
+) -> ApiResult<PublishResponse> {
+    let request = Arc::new(request);
+    for _ in 0..=2 {
+        let (app, proof) = (state.clone(), credential.clone());
+        let slug = slug.clone();
+        let original = Arc::clone(&request);
+        let (write, response) = state
+            .storage
+            .read_snapshot(move |conn| {
+                inspect(conn, &app, &proof, &slug, Intent::Publish(&original))?.prepare()
+            })
+            .await?;
+        let proof = credential.clone();
+        let bytes = write.work_bytes(&proof);
+        if state
+            .storage
+            .execute_work(bytes, move |tx| write.commit(tx, &proof))
+            .await?
+        {
+            return Ok(response);
+        }
+    }
+    Err(ApiError::overloaded())
+}

@@ -11,7 +11,7 @@ use efferian_protocol::{
     ExecutionSummary, HistoryId, HubId, HubMode, InvokeKind, NodeId, PrincipalId, ProfileId,
     RequestDigestInput, RequestId, RequestKey, Target, TargetSelector, TerminalExecutionState,
     TokenId, ToolDefinition, ToolId, ToolSpec, UpstreamAccountMode, UpstreamId,
-    canonical_json_sha256, compute_request_digest,
+    compute_request_digest,
 };
 use futures_util::poll;
 use rusqlite::{Connection, params};
@@ -256,27 +256,26 @@ pub(super) fn seed_revision(
         ..
     } = &spec
     {
-        let contract = serde_json::json!({"name": upstream_tool_name, "inputSchema": schema});
-        let digest = canonical_json_sha256(&contract)?;
+        let discovered = DiscoveredUpstreamTool {
+            name: upstream_tool_name.clone(),
+            description: None,
+            input_schema: schema.clone(),
+            output_schema: None,
+            annotations: None,
+        };
+        let digest = discovered.contract_digest()?;
         conn.execute(
             "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_at_ms,
-                 discovered_tools_json, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'explicit', 0, ?4, 0, 0)",
+                 discovered_tools_json, discovery_revision, context_approved, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'streamable_http', 0, ?4, 1, 1, 0, 0)",
             params![
                 upstream_id.to_string(),
                 format!("provider-{version}"),
                 format!("https://provider-{version}.example.test"),
-                serde_json::to_string(&[contract])?
+                String::from_utf8(efferian_protocol::canonical_json_bytes(&serde_json::json!([discovered]))?)?
             ],
         )?;
-        let discovered = DiscoveredUpstreamTool {
-            upstream_id: *upstream_id,
-            tool_name: upstream_tool_name.clone(),
-            description: None,
-            input_schema: schema.clone(),
-            annotations: None,
-        };
-        (Some(discovered), Some(digest))
+        (Some((*upstream_id, discovered)), Some(digest))
     } else {
         (None, None)
     };
@@ -286,16 +285,20 @@ pub(super) fn seed_revision(
         annotations: None,
         spec,
     };
-    let frozen =
-        definition.freeze_revision(discovered.as_ref(), 30_000, 30_000, &Default::default())?;
-    let data = serde_json::to_value(frozen.definition)?;
-    let digest = canonical_json_sha256(&data)?;
+    let frozen = definition.freeze_revision(
+        discovered.as_ref().map(|(id, tool)| (*id, tool)),
+        30_000,
+        30_000,
+        &Default::default(),
+    )?;
+    let data = String::from_utf8(frozen.canonical_bytes()?)?;
+    let digest = efferian_protocol::sha256_hex(data.as_bytes());
     conn.execute(
         "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
             upstream_id, contract_digest, account_id, created_at_ms, stage_expires_at_ms, definition_json)
          VALUES (?1, ?2, ?3, ?4, json_extract(?5, '$.spec.upstream_id'), ?6,
-            json_extract(?5, '$.spec.account_id'), 0, 100000, ?5)",
-        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data.to_string(), contract_digest],
+            ?7, 0, 100000, ?5)",
+        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data, contract_digest, frozen.definition.spec.account_id().map(|id| id.to_string())],
     )?;
     Ok(digest)
 }

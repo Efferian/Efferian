@@ -9,8 +9,8 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, EgressPolicy, NodeId, TargetSelector, ToolCandidate, ToolDefinition, ToolId,
-    ToolKind, compute_input_schema_sha256, error_codes, verify_deterministic_pattern,
+    AccountId, DiscoveredUpstreamTool, EgressPolicy, NodeId, TargetSelector, ToolDefinition,
+    ToolId, ToolKind, compute_input_schema_sha256, error_codes, verify_deterministic_pattern,
 };
 use hashlink::LruCache;
 use http::StatusCode;
@@ -493,31 +493,41 @@ impl SchemaCache {
 
     /// Synchronously validates a candidate's source invariants and compiles
     /// its Draft 2020-12 schema for immediate example validation.
-    pub(super) fn check_candidate_sync(
-        candidate: ToolCandidate,
-    ) -> ApiResult<(ToolCandidate, CompiledSchema)> {
-        let has_account = candidate.definition.spec.account_id().is_some();
-        let summary = candidate
-            .definition
+    pub(super) fn check_candidate_sync(definition: &ToolDefinition) -> ApiResult<CompiledSchema> {
+        let has_account = definition.spec.account_id().is_some();
+        let summary = definition
             .validate_source_with_summary(has_account)
             .map_err(|issue| {
                 invalid_input(format!("/candidate/definition{}", issue.path))
                     .with_validation_error(issue.error)
             })?;
-        let schema = candidate
-            .definition
+        let schema = definition
             .input_schema
             .as_ref()
             .ok_or_else(ApiError::internal)?;
-        let validator = compile(schema)?;
-        Ok((
-            candidate,
-            CompiledSchema {
-                validator,
-                has_union: summary.has_union,
-                has_patterns: summary.pattern_count > 0,
-            },
-        ))
+        Ok(CompiledSchema {
+            validator: compile(schema)?,
+            has_union: summary.has_union,
+            has_patterns: summary.pattern_count > 0,
+        })
+    }
+
+    /// The frozen contract has already passed the structural budgets. Compile
+    /// and discard each validator in turn under the same permit as managed
+    /// examples. Do not copy provider-controlled paths into diagnostics.
+    pub(super) fn check_upstream_schemas(tool: &DiscoveredUpstreamTool) -> ApiResult<()> {
+        for (schema, field) in [
+            (Some(&tool.input_schema), "input_schema"),
+            (tool.output_schema.as_ref(), "output_schema"),
+        ] {
+            if let Some(schema) = schema {
+                compile(schema).map_err(|_| {
+                    invalid_input(format!("/candidate/definition/{field}"))
+                        .with_detail("invalid JSON schema")
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler

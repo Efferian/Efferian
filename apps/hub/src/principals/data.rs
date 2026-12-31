@@ -571,10 +571,7 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
     if referenced {
         return Err(in_use().into());
     }
-    let result = tx
-        .conn()
-        .prepare_cached("DELETE FROM principals WHERE principal_id = ?1")?
-        .execute([target_id]);
+    let result = tx.delete_principal_row(&target_id);
     // SQLite reports an ON DELETE RESTRICT action as SQLITE_CONSTRAINT_TRIGGER.
     // The Hub schema has no application triggers.
     match result {

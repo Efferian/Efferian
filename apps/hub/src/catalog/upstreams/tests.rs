@@ -1,0 +1,650 @@
+use std::time::Duration;
+
+use axum::{Json, Router, routing::post};
+use efferian_protocol::{
+    MAX_API_BODY_BYTES, SharedAccount, UpstreamDetail, UpstreamId, error_codes,
+};
+use http::{HeaderMap, Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+
+use crate::{
+    catalog::accounts::{check_account, read_sealed_account},
+    config::Config,
+    storage::{StorageError, access_revision},
+    test_support::{TestHub, TestResult, send_json},
+};
+
+const ENDPOINT: &str = "/v1/upstreams/ci";
+const DISCOVER: &str = "/v1/upstreams/ci/discover";
+const ACCOUNT: &str = "/v1/accounts/reader?visibility=shared";
+const DEADLINE: Duration = Duration::from_secs(8);
+
+fn registration(url: &str) -> Value {
+    json!({
+        "expected":{"kind":"absent"},
+        "registration_mode":"streamable_http",
+        "url":url,
+        "headers":{"X-Tenant":"catalog-marker"},
+        "context_approved":false,
+    })
+}
+
+async fn put(hub: &TestHub, path: &str, body: Value, status: StatusCode) -> TestResult<Value> {
+    let (actual, response) = hub.request_admin(Method::PUT, path, Some(body)).await?;
+    assert_eq!(actual, status, "{response}");
+    if actual == StatusCode::CONFLICT {
+        assert_eq!(response["code"], error_codes::REVISION_CONFLICT);
+    }
+    let raw = response.to_string();
+    for marker in ["query-marker", "catalog-marker", "secret-marker"] {
+        assert!(!raw.contains(marker));
+    }
+    Ok(response)
+}
+
+async fn cached(hub: &TestHub) -> TestResult<Value> {
+    let (status, data) = hub.request_admin(Method::GET, ENDPOINT, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!data.to_string().contains("marker"));
+    Ok(data)
+}
+
+async fn revisions(hub: &TestHub) -> TestResult<(u64, u64)> {
+    Ok(hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            let discovery = conn.query_row(
+                "SELECT discovery_revision FROM upstreams WHERE slug = 'ci'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok::<_, StorageError>((access_revision(conn)?, discovery))
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn registration_requires_a_fixed_destination_and_an_explicit_approval_cas() -> TestResult {
+    let hub = TestHub::start("upstreams", Config::default(), 1000).await?;
+    let request = registration("https://ci.example/mcp?team=query-marker");
+    assert_eq!(
+        hub.request_admin(Method::GET, ENDPOINT, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    for url in [
+        "http://127.0.0.1/mcp",
+        "https://127.0.0.1/mcp",
+        "http://ci.example/mcp",
+        "https://a:b@ci.example/mcp",
+        "https://ci.example/mcp#fragment",
+    ] {
+        put(&hub, ENDPOINT, registration(url), StatusCode::BAD_REQUEST).await?;
+    }
+    for headers in [
+        json!({"authorization":"secret-marker"}),
+        json!({"x-tenant":"a","X-Tenant":"b"}),
+        json!({"mcp-session-id":"default"}),
+        json!({"x-client":"bad\r\nvalue"}),
+    ] {
+        let mut bad = request.clone();
+        bad["headers"] = headers;
+        put(&hub, ENDPOINT, bad, StatusCode::BAD_REQUEST).await?;
+    }
+    let first = put(&hub, ENDPOINT, request.clone(), StatusCode::CREATED).await?;
+    let upstream = &first["upstream"];
+    assert_eq!(upstream["address"], "https://ci.example/mcp");
+    let mut same = request.clone();
+    same["headers"] = json!({"x-tenant":"catalog-marker"});
+    let retry = put(&hub, ENDPOINT, same, StatusCode::OK).await?;
+    assert_eq!(retry, json!({"upstream":upstream, "outcome":"unchanged"}));
+    assert_eq!(
+        cached(&hub).await?,
+        json!({"upstream":upstream,"discovered_at_ms":null,"tools":[]})
+    );
+    let mut change = request.clone();
+    change["context_approved"] = json!(true);
+    put(&hub, ENDPOINT, change.clone(), StatusCode::CONFLICT).await?;
+    change["expected"] =
+        json!({"kind":"existing", "upstream_id":upstream["upstream_id"], "config_version":1});
+    let mut changed_text = change.clone();
+    changed_text["url"] = json!("https://CI.example/mcp?team=query-marker");
+    put(&hub, ENDPOINT, changed_text, StatusCode::CONFLICT).await?;
+    assert_eq!(revisions(&hub).await?, (1, 0));
+    let updated = put(&hub, ENDPOINT, change.clone(), StatusCode::OK).await?;
+    assert_eq!(updated["outcome"], "updated");
+    let new = &updated["upstream"];
+    assert_eq!(new["upstream_id"], upstream["upstream_id"]);
+    assert_eq!(new["destination_digest"], upstream["destination_digest"]);
+    assert_eq!(new["config_version"], 2);
+    put(&hub, ENDPOINT, change.clone(), StatusCode::CONFLICT).await?;
+    change["expected"]["config_version"] = json!(2);
+    let unchanged = put(&hub, ENDPOINT, change.clone(), StatusCode::OK).await?;
+    assert_eq!(unchanged, json!({"upstream":new, "outcome":"unchanged"}));
+    change["context_approved"] = json!(false);
+    put(&hub, ENDPOINT, change.clone(), StatusCode::OK).await?;
+    put(&hub, ENDPOINT, request, StatusCode::CONFLICT).await?;
+    assert_eq!(revisions(&hub).await?, (3, 0));
+
+    hub.write(|conn| {
+        conn.execute("UPDATE upstreams SET disabled_at_ms = 1", [])?;
+        Ok(())
+    })
+    .await?;
+    change["expected"]["config_version"] = json!(3);
+    put(&hub, ENDPOINT, change, StatusCode::CONFLICT).await?;
+    assert_eq!(cached(&hub).await?["upstream"]["available"], false);
+    hub.shutdown().await;
+    Ok(())
+}
+
+fn credential(upstream: &Value, value: &str, previous: Option<&SharedAccount>) -> Value {
+    let expected = match previous {
+        Some(a) => {
+            json!({"kind":"existing","account_id":a.account_id,"secret_version":a.secret_version})
+        }
+        None => json!({"kind":"absent"}),
+    };
+    json!({
+        "expected":expected,
+        "target":{"kind":"upstream","upstream_id":upstream["upstream_id"]},
+        "secret":{"kind":"http_auth","auth":{"kind":"header","name":"X-Account","value":value}},
+    })
+}
+
+async fn account(
+    hub: &TestHub,
+    upstream: &Value,
+    secret: &str,
+    previous: Option<&SharedAccount>,
+) -> TestResult<SharedAccount> {
+    let status = if previous.is_none() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let written = put(hub, ACCOUNT, credential(upstream, secret, previous), status).await?;
+    Ok(serde_json::from_value(written["account"].clone())?)
+}
+
+#[tokio::test]
+async fn shared_credentials_do_not_cross_immutable_targets() -> TestResult {
+    let hub = TestHub::start("upstream-account", Config::default(), 1000).await?;
+    let upstream = &put(
+        &hub,
+        ENDPOINT,
+        registration("https://ci.example/a"),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    let other = &put(
+        &hub,
+        "/v1/upstreams/other",
+        registration("https://ci.example/b"),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    let mut invalid = credential(upstream, "secret-marker", None);
+    invalid["secret"] = json!({"kind":"secret_kv","entries":{"token":"secret-marker"}});
+    put(&hub, ACCOUNT, invalid, StatusCode::BAD_REQUEST).await?;
+    for name in ["Mcp-Param-Team", "mcp-name", "x-Tenant"] {
+        let mut invalid = credential(upstream, "secret-marker", None);
+        invalid["secret"]["auth"]["name"] = json!(name);
+        put(&hub, ACCOUNT, invalid, StatusCode::BAD_REQUEST).await?;
+    }
+    let mut missing = credential(upstream, "secret-marker", None);
+    missing["target"]["upstream_id"] = json!(UpstreamId::new());
+    put(&hub, ACCOUNT, missing, StatusCode::CONFLICT).await?;
+    let mut untagged = credential(upstream, "secret-marker", None);
+    untagged.as_object_mut().ok_or("object")?.remove("target");
+    put(&hub, ACCOUNT, untagged, StatusCode::BAD_REQUEST).await?;
+
+    let first = account(&hub, upstream, "secret-marker", None).await?;
+    let pin = first.pin();
+    let incompatible = json!({
+        "upstream_id":upstream["upstream_id"], "config_version":1,
+        "account":{"kind":"ssh_key","account_id":pin.account_id,"secret_version":1},
+    });
+    let (status, error) = hub
+        .request_admin(Method::POST, DISCOVER, Some(incompatible))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["extensions"]["path"], "/account");
+    hub.state
+        .storage
+        .read_snapshot(move |conn| {
+            assert!(check_account(conn, &pin).is_err());
+            assert!(read_sealed_account(conn, &pin).is_err());
+            Ok::<_, StorageError>(())
+        })
+        .await?;
+    let mut managed = credential(upstream, "secret-marker-2", Some(&first));
+    managed["target"] = json!({"kind":"managed"});
+    put(&hub, ACCOUNT, managed, StatusCode::CONFLICT).await?;
+    put(
+        &hub,
+        ACCOUNT,
+        credential(other, "secret-marker-2", Some(&first)),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(
+        account(&hub, upstream, "secret-marker", Some(&first)).await?,
+        first
+    );
+    let second = account(&hub, upstream, "secret-marker-2", Some(&first)).await?;
+    assert_eq!(second.account_id, first.account_id);
+    assert_eq!(second.target, first.target);
+    assert_eq!(second.secret_version.get(), 2);
+    assert_eq!(revisions(&hub).await?, (2, 0));
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE upstreams SET disabled_at_ms = 1 WHERE slug = 'ci'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    put(
+        &hub,
+        ACCOUNT,
+        credential(upstream, "secret-marker-3", Some(&second)),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let (_, info) = hub.request_admin(Method::GET, ACCOUNT, None).await?;
+    assert_eq!(info["available"], false);
+    hub.shutdown().await;
+    Ok(())
+}
+
+// The test controls each response independently, so it can mutate real Hub
+// state between pages and complete two discoveries in the opposite order.
+struct Call {
+    method: Value,
+    headers: HeaderMap,
+    answer: oneshot::Sender<Value>,
+}
+
+struct Provider {
+    url: String,
+    requests: mpsc::Receiver<Call>,
+    serving: JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+impl Provider {
+    async fn start() -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp?key=query-marker", listener.local_addr()?);
+        let (send, requests) = mpsc::channel(8);
+        let routes = Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let send = send.clone();
+                async move {
+                    let (answer, response) = oneshot::channel();
+                    let call = Call {
+                        headers,
+                        method: body["method"].clone(),
+                        answer,
+                    };
+                    send.send(call)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    let result = response
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    Ok::<_, StatusCode>(Json(
+                        json!({"jsonrpc":"2.0","id":body["id"],"result":result}),
+                    ))
+                }
+            }),
+        );
+        let serving = tokio::spawn(async move { axum::serve(listener, routes).await });
+        Ok(Self {
+            url,
+            requests,
+            serving,
+        })
+    }
+
+    async fn call(
+        &mut self,
+        method: &str,
+        secret: Option<&str>,
+    ) -> TestResult<oneshot::Sender<Value>> {
+        let call = timeout(DEADLINE, self.requests.recv())
+            .await?
+            .ok_or("provider stopped")?;
+        assert_eq!(call.method, method);
+        assert!(call.headers.get("authorization").is_none());
+        assert_eq!(call.headers["x-tenant"], "catalog-marker");
+        assert_eq!(
+            call.headers
+                .get("x-account")
+                .map(|v| v.to_str())
+                .transpose()?,
+            secret
+        );
+        Ok(call.answer)
+    }
+
+    async fn begin(&mut self, secret: Option<&str>) -> TestResult<oneshot::Sender<Value>> {
+        self.call("server/discover", secret)
+            .await?
+            .send(capabilities())
+            .map_err(|_| "discovery request cancelled")?;
+        self.call("tools/list", secret).await
+    }
+}
+
+fn capabilities() -> Value {
+    json!({
+        "resultType":"complete", "supportedVersions":["2026-07-28"],
+        "capabilities":{"tools":{}}, "ttlMs":0, "cacheScope":"private",
+    })
+}
+
+fn discover(
+    hub: &TestHub,
+    upstream: &Value,
+    account: Option<&SharedAccount>,
+) -> JoinHandle<TestResult<(StatusCode, Value)>> {
+    let mut request = json!({
+        "upstream_id":upstream["upstream_id"], "config_version":upstream["config_version"],
+    });
+    if let Some(account) = account {
+        request["account"] = json!(account.pin());
+    }
+    let state = hub.state.clone();
+    let router = hub.router.clone();
+    let token = hub.admin_token.clone();
+    tokio::spawn(async move {
+        send_json(
+            &state,
+            &router,
+            Method::POST,
+            DISCOVER,
+            &token,
+            Some(request),
+        )
+        .await
+    })
+}
+
+async fn finish(
+    handle: JoinHandle<TestResult<(StatusCode, Value)>>,
+    expected: StatusCode,
+) -> TestResult<Value> {
+    let (status, data) = timeout(DEADLINE, handle).await???;
+    assert_eq!(status, expected, "{data}");
+    if expected == StatusCode::CONFLICT {
+        assert_eq!(data["code"], error_codes::REVISION_CONFLICT);
+    }
+    Ok(data)
+}
+
+fn page(name: &str) -> Value {
+    json!({"tools":[{"name":name,"inputSchema":{"type":"object"}}]})
+}
+
+fn loopback() -> TestResult<Config> {
+    Ok(toml::from_str("allowed_egress_cidrs=['127.0.0.1/32']")?)
+}
+
+#[tokio::test]
+async fn basic_auth_can_expand_beyond_the_account_body_limit() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-basic", loopback()?, 1000).await?;
+    let source = &put(
+        &hub,
+        ENDPOINT,
+        registration(&server.url),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    let mut body = credential(source, "", None);
+    body["secret"]["auth"] =
+        json!({"kind":"basic","username":"svc","password":"a".repeat(200 * 1024)});
+    let created = put(&hub, ACCOUNT, body, StatusCode::CREATED).await?;
+    let account = serde_json::from_value(created["account"].clone())?;
+    let run = discover(&hub, source, Some(&account));
+    for (method, result) in [
+        ("server/discover", capabilities()),
+        ("tools/list", page("reports")),
+    ] {
+        let call = timeout(DEADLINE, server.requests.recv())
+            .await?
+            .ok_or("provider stopped")?;
+        assert_eq!(call.method, method);
+        let auth = call.headers["authorization"].as_bytes();
+        assert!(auth.starts_with(b"Basic c3ZjOm"));
+        assert!(auth.len() > MAX_API_BODY_BYTES);
+        assert_eq!(call.headers.get_all("authorization").iter().count(), 1);
+        call.answer.send(result).map_err(|_| "request cancelled")?;
+    }
+    finish(run, StatusCode::OK).await?;
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_rotation_fences_the_next_page_and_reconfiguration_fences_commit() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-fence", loopback()?, 1000).await?;
+    let request = registration(&server.url);
+    let source = &put(&hub, ENDPOINT, request.clone(), StatusCode::CREATED).await?["upstream"];
+    let first = account(&hub, source, "secret-marker-1", None).await?;
+
+    let initial = discover(&hub, source, Some(&first));
+    server
+        .begin(Some("secret-marker-1"))
+        .await?
+        .send(page("original"))
+        .map_err(|_| "first request cancelled")?;
+    let before = finish(initial, StatusCode::OK).await?;
+    assert_eq!(before, cached(&hub).await?);
+    assert_eq!(revisions(&hub).await?, (1, 1));
+    assert_eq!(before["discovered_at_ms"], 1000);
+
+    let in_flight = discover(&hub, source, Some(&first));
+    let held = server.begin(Some("secret-marker-1")).await?;
+    // The writer must remain available while the provider holds its response.
+    let second = timeout(
+        DEADLINE,
+        account(&hub, source, "secret-marker-2", Some(&first)),
+    )
+    .await??;
+    let mut partial = page("partial");
+    partial["nextCursor"] = json!("next");
+    held.send(partial)
+        .map_err(|_| "interrupted before release")?;
+    finish(in_flight, StatusCode::CONFLICT).await?;
+    finish(discover(&hub, source, Some(&first)), StatusCode::CONFLICT).await?;
+    assert!(server.requests.is_empty());
+    assert_eq!(before, cached(&hub).await?);
+    assert_eq!(revisions(&hub).await?, (1, 1));
+
+    let late = discover(&hub, source, Some(&second));
+    let held = server.begin(Some("secret-marker-2")).await?;
+    let mut approval = request;
+    approval["expected"] =
+        json!({"kind":"existing","upstream_id":source["upstream_id"],"config_version":1});
+    approval["context_approved"] = json!(true);
+    let approved = put(&hub, ENDPOINT, approval, StatusCode::OK).await?;
+    held.send(page("late"))
+        .map_err(|_| "interrupted before commit")?;
+    finish(late, StatusCode::CONFLICT).await?;
+    let after = cached(&hub).await?;
+    assert_eq!(after["upstream"], approved["upstream"]);
+    assert_eq!(after["tools"], before["tools"]);
+    assert_eq!(after["discovered_at_ms"], before["discovered_at_ms"]);
+    assert_eq!(revisions(&hub).await?, (2, 1));
+    finish(discover(&hub, source, Some(&second)), StatusCode::CONFLICT).await?;
+
+    let revoked = discover(&hub, &approved["upstream"], Some(&second));
+    let held = server.begin(Some("secret-marker-2")).await?;
+    hub.write(|conn| {
+        conn.execute("UPDATE auth_tokens SET revoked_at_ms = 1001", [])?;
+        Ok(())
+    })
+    .await?;
+    held.send(page("withdrawn"))
+        .map_err(|_| "token cancelled")?;
+    finish(revoked, StatusCode::UNAUTHORIZED).await?;
+    assert_eq!(revisions(&hub).await?, (2, 1));
+    assert!(server.requests.is_empty());
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_discovery_cannot_overwrite_a_newer_observation_even_at_the_same_time() -> TestResult
+{
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-order", loopback()?, 1000).await?;
+    let source = &put(
+        &hub,
+        ENDPOINT,
+        registration(&server.url),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    let earlier = discover(&hub, source, None);
+    let earlier_page = server.begin(None).await?;
+    let later = discover(&hub, source, None);
+    server
+        .begin(None)
+        .await?
+        .send(page("new"))
+        .map_err(|_| "second request cancelled")?;
+    let committed = finish(later, StatusCode::OK).await?;
+    earlier_page
+        .send(page("old"))
+        .map_err(|_| "first request cancelled")?;
+    finish(earlier, StatusCode::CONFLICT).await?;
+    assert_eq!(committed["tools"][0]["tool"]["name"], "new");
+    assert_eq!(committed, cached(&hub).await?);
+    assert_eq!(revisions(&hub).await?, (1, 1));
+
+    let empty = discover(&hub, source, None);
+    server
+        .begin(None)
+        .await?
+        .send(json!({"tools":[]}))
+        .map_err(|_| "empty request cancelled")?;
+    assert_eq!(finish(empty, StatusCode::OK).await?["tools"], json!([]));
+    assert_eq!(revisions(&hub).await?, (1, 2));
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_proof_respects_current_policy_and_selected_contracts() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-proof", loopback()?, 1000).await?;
+    let mut request = registration(&server.url);
+    request["context_approved"] = json!(true);
+    let source = &put(&hub, ENDPOINT, request, StatusCode::CREATED).await?["upstream"];
+    let mut previous: Option<(super::DiscoveryProof, String)> = None;
+    for neighbor in ["users", "groups"] {
+        let run = discover(&hub, source, None);
+        server
+            .begin(None)
+            .await?
+            .send(json!({"tools":[page("jobs")["tools"][0], page(neighbor)["tools"][0]]}))
+            .map_err(|_| "request cancelled")?;
+        let current: UpstreamDetail = serde_json::from_value(finish(run, StatusCode::OK).await?)?;
+        let policy = hub.state.config.egress_policy();
+        let proof = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                let id = current.upstream.upstream_id;
+                let jobs = ("jobs", current.tools[0].contract_digest.as_str());
+                let other = (
+                    current.tools[1].tool.name.as_str(),
+                    current.tools[1].contract_digest.as_str(),
+                );
+                let proof = super::check_contracts(conn, id, [jobs, jobs, other], &policy)?;
+                assert!(proof.confirm(conn)?);
+                assert!(
+                    super::check_contracts(conn, id, [jobs], &Config::default().egress_policy())
+                        .is_err()
+                );
+                assert!(
+                    super::check_contracts(conn, id, [jobs, ("jobs", other.1)], &policy).is_err()
+                );
+                assert!(
+                    super::check_contracts(conn, id, [jobs, ("missing", other.1)], &policy)
+                        .is_err()
+                );
+                if let Some((old, digest)) = previous {
+                    assert!(!old.confirm(conn)?);
+                    assert_eq!(digest, jobs.1);
+                    assert_eq!(super::check_contracts(conn, id, [jobs], &policy)?, proof);
+                }
+                Ok::<_, crate::http::ApiError>((proof, jobs.1.to_owned()))
+            })
+            .await?;
+        previous = Some(proof);
+    }
+    assert!(server.requests.is_empty());
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_accounting_charges_exact_utf8_bytes_and_rolls_back_excess_growth() -> TestResult {
+    let mut server = Provider::start().await?;
+    let request = registration(&format!("{}&language=français", server.url));
+    let registration_bytes = request["url"].as_str().ok_or("url")?.len()
+        + "streamable_http".len()
+        + request["headers"].to_string().len();
+    let exact = json!([{"name":"jobs", "description":"café", "input_schema":{"type":"object"}}]);
+    let mut config = loopback()?;
+    config.max_catalog_bytes = (registration_bytes + exact.to_string().len()) as u64;
+    let hub = TestHub::start("discovery-quota", config, 1000).await?;
+    let source = &put(&hub, ENDPOINT, request.clone(), StatusCode::CREATED).await?["upstream"];
+    for (name, status, revision) in [
+        ("jobs", StatusCode::OK, 1),
+        ("jobs2", StatusCode::SERVICE_UNAVAILABLE, 1),
+        ("job", StatusCode::OK, 2),
+        ("jobs", StatusCode::OK, 3),
+    ] {
+        let handle = discover(&hub, source, None);
+        let mut result = page(name);
+        result["tools"][0]["description"] = json!("café");
+        server
+            .begin(None)
+            .await?
+            .send(result)
+            .map_err(|_| "request cancelled")?;
+        let data = finish(handle, status).await?;
+        if status.is_success() {
+            assert_eq!(data["tools"][0]["tool"]["name"], name);
+        } else {
+            assert_eq!(data["code"], error_codes::STORAGE_PRESSURE);
+            assert_eq!(cached(&hub).await?["tools"][0]["tool"], exact[0]);
+        }
+        assert_eq!(revisions(&hub).await?, (1, revision));
+    }
+    let retry = put(&hub, ENDPOINT, request, StatusCode::OK).await?;
+    assert_eq!(retry["outcome"], "unchanged");
+    assert_eq!(cached(&hub).await?["tools"][0]["tool"], exact[0]);
+    assert_eq!(revisions(&hub).await?, (1, 3));
+    hub.shutdown().await;
+    Ok(())
+}

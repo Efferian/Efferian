@@ -228,7 +228,7 @@
         "tags": [
           "Accounts"
         ],
-        "summary": "Create a shared account or rotate its secret at a known version.",
+        "summary": "Create a shared account or rotate its secret at a known version.\nThe account target is immutable. An upstream requires HTTP authentication.",
         "operationId": "put_v1_accounts_by_slug",
         "parameters": [
           {
@@ -374,7 +374,7 @@
             }
           },
           "409": {
-            "description": "revision_conflict for account identity, kind or secret version mismatch. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "description": "revision_conflict for account identity, target, kind or secret version mismatch. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4502,6 +4502,880 @@
         ]
       }
     },
+    "/v1/profiles/{slug}": {
+      "get": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Read profile state and either the active edition or an exact retained edition.",
+        "operationId": "get_v1_profiles_by_slug",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "edition_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/EditionId"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Profile state and requested edition, or null when disabled and no ID was requested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The profile does not exist or the requested edition is not retained under it",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/profiles/{slug}/disable": {
+      "post": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Disable exactly the named active edition while retaining its audit history.",
+        "operationId": "post_v1_profiles_by_slug_disable",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisableProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Disabled profile and new access revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisableProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Profile not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict for stale expectations or an already disabled profile. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A JSON content type is required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/profiles/{slug}/plan": {
+      "post": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Preview the ordered composition and affected grants on one read-only snapshot.\nNo plan is stored and no revisions are reserved.",
+        "operationId": "post_v1_profiles_by_slug_plan",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfilePlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Exact publication, predicted outcome, diff and target-specific grant impact",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilePlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict for a reserved name or a stale or unavailable dependency. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "body_too_large for an oversized normalized publication or impact report. The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A JSON content type is required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/profiles/{slug}/publish": {
+      "post": {
+        "tags": [
+          "Profiles"
+        ],
+        "summary": "Publish a reviewed composition at its expected base. A validated retry of the\nactive composition returns its ID without writing another edition or event.",
+        "operationId": "post_v1_profiles_by_slug_publish",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Publication"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unchanged active edition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "New edition on first publication or replacement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict for a stale base, access revision or dependency. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "body_too_large for an oversized normalized publication or impact report. The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A JSON content type is required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "storage_pressure or overloaded. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
+    },
     "/v1/tokens": {
       "get": {
         "tags": [
@@ -5121,7 +5995,7 @@
         "tags": [
           "Tools"
         ],
-        "summary": "Conditionally stage a managed revision without publishing or running it.",
+        "summary": "Stage the planned version without publishing or running it.",
         "operationId": "put_v1_tools_by_slug",
         "parameters": [
           {
@@ -5256,7 +6130,7 @@
             }
           },
           "409": {
-            "description": "revision_conflict for an unavailable target, stale account or incompatible tool. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "description": "revision_conflict for an unavailable target, stale version, account or upstream contract, or incompatible tool. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5345,7 +6219,7 @@
         "tags": [
           "Tools"
         ],
-        "summary": "Validate the example and resolve the target set without writes or execution.",
+        "summary": "Check a managed example or a cached upstream contract without writes or execution.",
         "operationId": "post_v1_tools_by_slug_plan",
         "parameters": [
           {
@@ -5470,7 +6344,7 @@
             }
           },
           "409": {
-            "description": "revision_conflict for an unavailable target, stale account or incompatible tool. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "description": "revision_conflict for an unavailable target, stale account or upstream contract, or incompatible tool. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5559,7 +6433,7 @@
         "tags": [
           "Tools"
         ],
-        "summary": "Run one fixed revision on one Node. This can cause external effects.",
+        "summary": "Run one fixed managed revision on one Node. This can cause external effects.",
         "operationId": "post_v1_tools_by_slug_test",
         "parameters": [
           {
@@ -5797,6 +6671,666 @@
           }
         ]
       }
+    },
+    "/v1/upstreams/{slug}": {
+      "get": {
+        "tags": [
+          "Upstreams"
+        ],
+        "summary": "Read registration metadata and the last successful catalog without network access.",
+        "operationId": "get_v1_upstreams_by_slug",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Upstream metadata and stored tool contracts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Upstream not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Upstreams"
+        ],
+        "summary": "Register an immutable destination or change its context approval.\nUse a new slug for a different URL, header set or transport.",
+        "operationId": "put_v1_upstreams_by_slug",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamPutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated or unchanged registration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamPutResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "New registration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamPutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict for a different destination, unavailable upstream or stale expectation. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A JSON content type is required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "storage_pressure or overloaded. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/upstreams/{slug}/discover": {
+      "post": {
+        "tags": [
+          "Upstreams"
+        ],
+        "summary": "Fetch the complete tool list and replace the cache only on success.\nAuthenticated discovery requires a shared HTTP account pinned to this upstream.",
+        "operationId": "post_v1_upstreams_by_slug_discover",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "X-Efferian-Contract",
+            "in": "header",
+            "description": "Exact contract version in canonical decimal form.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                2
+              ]
+            }
+          },
+          {
+            "name": "X-Efferian-Hub",
+            "in": "header",
+            "description": "Expected Hub identity.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HubId"
+            }
+          },
+          {
+            "name": "X-Efferian-History",
+            "in": "header",
+            "description": "Expected history.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamDiscoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Newly discovered catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_input for malformed headers, missing required identity pins or invalid input.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The credential is absent or inactive.",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request is forbidden.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The request body stalled while being read.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "close"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict for a stale destination, credential or concurrent discovery. hub_identity_mismatch or history_changed for a different Hub or history. Neither error is retryable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the route limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A JSON content type is required.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "incompatible_contract for a missing required or unsupported version. The non-retryable response includes extensions.expected_contract_version and the efferian-v2 Upgrade token.",
+            "headers": {
+              "Connection": {
+                "schema": {
+                  "type": "string",
+                  "description": "HTTP Connection token list containing Upgrade (may also include close).",
+                  "pattern": "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+                }
+              },
+              "Upgrade": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "efferian-v2"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The Hub could not complete the request.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_auth_failed, upstream_invalid_response or upstream_unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "storage_pressure or overloaded. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "upstream_timeout",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_bearer": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -5889,20 +7423,92 @@
         "additionalProperties": false
       },
       "AccountPutRequest": {
-        "type": "object",
-        "required": [
-          "expected",
-          "secret"
-        ],
-        "properties": {
-          "expected": {
-            "$ref": "#/components/schemas/AccountExpected"
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "expected",
+              "target",
+              "secret"
+            ],
+            "properties": {
+              "expected": {
+                "$ref": "#/components/schemas/AccountExpected"
+              },
+              "secret": {
+                "$ref": "#/components/schemas/AccountSecretPayload"
+              },
+              "target": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "managed"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           },
-          "secret": {
-            "$ref": "#/components/schemas/AccountSecretPayload"
+          {
+            "type": "object",
+            "required": [
+              "expected",
+              "target",
+              "secret"
+            ],
+            "properties": {
+              "expected": {
+                "$ref": "#/components/schemas/AccountExpected"
+              },
+              "secret": {
+                "type": "object",
+                "required": [
+                  "auth",
+                  "kind"
+                ],
+                "properties": {
+                  "auth": {
+                    "$ref": "#/components/schemas/HttpAuthSecret"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "http_auth"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "target": {
+                "type": "object",
+                "required": [
+                  "upstream_id",
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "upstream"
+                    ]
+                  },
+                  "upstream_id": {
+                    "$ref": "#/components/schemas/UpstreamId"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           }
-        },
-        "additionalProperties": false
+        ]
       },
       "AccountPutResponse": {
         "type": "object",
@@ -5989,6 +7595,44 @@
           }
         ]
       },
+      "AccountTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "managed"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "upstream_id",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream"
+                ]
+              },
+              "upstream_id": {
+                "$ref": "#/components/schemas/UpstreamId"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
       "AdminStatus": {
         "allOf": [
           {
@@ -6066,6 +7710,71 @@
           }
         ]
       },
+      "BindingChange": {
+        "type": "object",
+        "required": [
+          "public_name",
+          "before",
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BindingReview"
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BindingReview"
+              }
+            ]
+          },
+          "public_name": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "BindingReview": {
+        "type": "object",
+        "required": [
+          "position",
+          "binding",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StaticAccountDependency"
+              }
+            ]
+          },
+          "binding": {
+            "$ref": "#/components/schemas/PublicationBinding"
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 1024,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "BodyTruncationReason": {
         "type": "string",
         "description": "Why the Node captured only a prefix after receiving an HTTP status.",
@@ -6085,7 +7794,8 @@
         ],
         "properties": {
           "slug": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           },
           "upstream_id": {
             "$ref": "#/components/schemas/UpstreamId"
@@ -6146,6 +7856,107 @@
             "type": "boolean"
           }
         }
+      },
+      "DisableProfileRequest": {
+        "type": "object",
+        "required": [
+          "profile_id",
+          "edition_id",
+          "access_revision"
+        ],
+        "properties": {
+          "access_revision": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
+          "edition_id": {
+            "$ref": "#/components/schemas/EditionId"
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/ProfileId"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DisableProfileResponse": {
+        "type": "object",
+        "required": [
+          "hub_id",
+          "history_id",
+          "slug",
+          "profile_id",
+          "edition_id",
+          "access_revision",
+          "disabled_at_ms"
+        ],
+        "properties": {
+          "access_revision": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
+          "disabled_at_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "edition_id": {
+            "$ref": "#/components/schemas/EditionId"
+          },
+          "history_id": {
+            "$ref": "#/components/schemas/HistoryId"
+          },
+          "hub_id": {
+            "$ref": "#/components/schemas/HubId"
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/ProfileId"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DiscoveredUpstreamTool": {
+        "type": "object",
+        "description": "The exact upstream contract, before local description and annotation overrides.",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "annotations": {
+            "type": "object"
+          },
+          "description": {
+            "type": "string"
+          },
+          "input_schema": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9._-]+$"
+          },
+          "output_schema": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DiscoveryMode": {
+        "type": "string",
+        "enum": [
+          "full",
+          "curated",
+          "search"
+        ]
       },
       "EditionId": {
         "type": "string",
@@ -7200,6 +9011,7 @@
           "access_revision": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 0
           },
           "has_more": {
@@ -7617,6 +9429,38 @@
         },
         "additionalProperties": false
       },
+      "GrantId": {
+        "type": "string",
+        "pattern": "^grnt_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+      },
+      "GrantImpact": {
+        "type": "object",
+        "required": [
+          "grant_id",
+          "principal_id",
+          "capability",
+          "selector",
+          "stays_active"
+        ],
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/AccessCapability"
+          },
+          "grant_id": {
+            "$ref": "#/components/schemas/GrantId"
+          },
+          "principal_id": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "selector": {
+            "$ref": "#/components/schemas/EditionSelector"
+          },
+          "stays_active": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "HistoryId": {
         "type": "string",
         "pattern": "^hist_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
@@ -7828,6 +9672,13 @@
           "recovery"
         ]
       },
+      "IoMode": {
+        "type": "string",
+        "enum": [
+          "text",
+          "json"
+        ]
+      },
       "Limit": {
         "type": "object",
         "required": [
@@ -7848,6 +9699,45 @@
           },
           "target": {
             "$ref": "#/components/schemas/Target"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ManagedToolCandidate": {
+        "type": "object",
+        "required": [
+          "definition",
+          "example",
+          "kind"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/AccountPin"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/ToolDefinition"
+          },
+          "example": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "managed"
+            ]
+          },
+          "pinned_node_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeId"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "uniqueItems": true
           }
         },
         "additionalProperties": false
@@ -8430,9 +10320,587 @@
           }
         }
       },
+      "ProfileDiff": {
+        "type": "object",
+        "required": [
+          "previous_mode",
+          "disabled_at_ms",
+          "bindings",
+          "revisions"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BindingChange"
+            }
+          },
+          "disabled_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "previous_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiscoveryMode"
+              }
+            ]
+          },
+          "revisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RevisionReview"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProfileEdition": {
+        "type": "object",
+        "required": [
+          "profile_id",
+          "edition_id",
+          "history_id",
+          "version",
+          "published_by",
+          "published_at_ms",
+          "archive_expires_at_ms",
+          "discovery_mode",
+          "ordered_bindings",
+          "dependencies"
+        ],
+        "properties": {
+          "archive_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "dependencies": {
+            "$ref": "#/components/schemas/PublicationDependencies"
+          },
+          "discovery_mode": {
+            "$ref": "#/components/schemas/DiscoveryMode"
+          },
+          "edition_id": {
+            "$ref": "#/components/schemas/EditionId"
+          },
+          "history_id": {
+            "$ref": "#/components/schemas/HistoryId"
+          },
+          "ordered_bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationBinding"
+            },
+            "maxItems": 1024,
+            "minItems": 1
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/ProfileId"
+          },
+          "published_at_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "published_by": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "ProfileId": {
         "type": "string",
         "pattern": "^prof_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+      },
+      "ProfilePlan": {
+        "type": "object",
+        "required": [
+          "publication",
+          "outcome",
+          "diff",
+          "impact"
+        ],
+        "properties": {
+          "diff": {
+            "$ref": "#/components/schemas/ProfileDiff"
+          },
+          "impact": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetImpact"
+            }
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "publication": {
+            "$ref": "#/components/schemas/Publication"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProfilePlanRequest": {
+        "type": "object",
+        "required": [
+          "discovery_mode",
+          "ordered_bindings",
+          "dependencies"
+        ],
+        "properties": {
+          "dependencies": {
+            "$ref": "#/components/schemas/PublicationDependencies"
+          },
+          "discovery_mode": {
+            "$ref": "#/components/schemas/DiscoveryMode"
+          },
+          "ordered_bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationBinding"
+            },
+            "maxItems": 1024,
+            "minItems": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProfileState": {
+        "type": "object",
+        "required": [
+          "hub_id",
+          "history_id",
+          "slug",
+          "profile_id",
+          "active_edition_id",
+          "last_edition_id",
+          "last_version",
+          "disabled_at_ms",
+          "access_revision",
+          "edition"
+        ],
+        "properties": {
+          "access_revision": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
+          "active_edition_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EditionId"
+              }
+            ]
+          },
+          "disabled_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "edition": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProfileEdition"
+              }
+            ]
+          },
+          "history_id": {
+            "$ref": "#/components/schemas/HistoryId"
+          },
+          "hub_id": {
+            "$ref": "#/components/schemas/HubId"
+          },
+          "last_edition_id": {
+            "$ref": "#/components/schemas/EditionId"
+          },
+          "last_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/ProfileId"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Publication": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "hub_id",
+              "history_id",
+              "slug",
+              "profile",
+              "base",
+              "access_revision",
+              "discovery_mode",
+              "ordered_bindings",
+              "dependencies"
+            ],
+            "properties": {
+              "access_revision": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 0
+              },
+              "base": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "absent"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "dependencies": {
+                "$ref": "#/components/schemas/PublicationDependencies"
+              },
+              "discovery_mode": {
+                "$ref": "#/components/schemas/DiscoveryMode"
+              },
+              "history_id": {
+                "$ref": "#/components/schemas/HistoryId"
+              },
+              "hub_id": {
+                "$ref": "#/components/schemas/HubId"
+              },
+              "ordered_bindings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PublicationBinding"
+                },
+                "maxItems": 1024,
+                "minItems": 1
+              },
+              "profile": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "create_if_absent"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "slug": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "hub_id",
+              "history_id",
+              "slug",
+              "profile",
+              "base",
+              "access_revision",
+              "discovery_mode",
+              "ordered_bindings",
+              "dependencies"
+            ],
+            "properties": {
+              "access_revision": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 0
+              },
+              "base": {
+                "type": "object",
+                "required": [
+                  "edition_id",
+                  "kind"
+                ],
+                "properties": {
+                  "edition_id": {
+                    "$ref": "#/components/schemas/EditionId"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "edition"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "dependencies": {
+                "$ref": "#/components/schemas/PublicationDependencies"
+              },
+              "discovery_mode": {
+                "$ref": "#/components/schemas/DiscoveryMode"
+              },
+              "history_id": {
+                "$ref": "#/components/schemas/HistoryId"
+              },
+              "hub_id": {
+                "$ref": "#/components/schemas/HubId"
+              },
+              "ordered_bindings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PublicationBinding"
+                },
+                "maxItems": 1024,
+                "minItems": 1
+              },
+              "profile": {
+                "type": "object",
+                "required": [
+                  "profile_id",
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "existing"
+                    ]
+                  },
+                  "profile_id": {
+                    "$ref": "#/components/schemas/ProfileId"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "slug": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "PublicationBinding": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "public_name",
+              "execution_mode",
+              "tool_id",
+              "tool_version",
+              "definition_digest"
+            ],
+            "properties": {
+              "curated_featured": {
+                "type": "boolean",
+                "default": false
+              },
+              "definition_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "description_override": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "[^\\s\\u0085]"
+              },
+              "execution_mode": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              },
+              "inline_wait_ms": {
+                "type": "integer",
+                "format": "int32",
+                "default": 15000,
+                "maximum": 25000,
+                "minimum": 0
+              },
+              "public_name": {
+                "type": "string",
+                "pattern": "^(?!(?:\\.{1,2}|efferian_search|efferian_inspect|efferian_invoke|efferian_execution_get|efferian_execution_cancel)$)[a-zA-Z0-9._-]{1,128}$"
+              },
+              "tool_id": {
+                "$ref": "#/components/schemas/ToolId"
+              },
+              "tool_version": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "public_name",
+              "execution_mode",
+              "tool_id",
+              "tool_version",
+              "definition_digest"
+            ],
+            "properties": {
+              "curated_featured": {
+                "type": "boolean",
+                "default": false
+              },
+              "definition_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "description_override": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "[^\\s\\u0085]"
+              },
+              "execution_mode": {
+                "type": "string",
+                "enum": [
+                  "async"
+                ]
+              },
+              "public_name": {
+                "type": "string",
+                "pattern": "^(?!(?:\\.{1,2}|efferian_search|efferian_inspect|efferian_invoke|efferian_execution_get|efferian_execution_cancel)$)[a-zA-Z0-9._-]{1,128}$"
+              },
+              "tool_id": {
+                "$ref": "#/components/schemas/ToolId"
+              },
+              "tool_version": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "PublicationDependencies": {
+        "type": "object",
+        "required": [
+          "static_accounts",
+          "selected_upstreams"
+        ],
+        "properties": {
+          "selected_upstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamContractDependency"
+            },
+            "uniqueItems": true
+          },
+          "static_accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaticAccountDependency"
+            },
+            "uniqueItems": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "PublishResponse": {
+        "type": "object",
+        "required": [
+          "hub_id",
+          "history_id",
+          "slug",
+          "profile_id",
+          "edition_id",
+          "version",
+          "access_revision",
+          "outcome",
+          "impact"
+        ],
+        "properties": {
+          "access_revision": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
+          "edition_id": {
+            "$ref": "#/components/schemas/EditionId"
+          },
+          "history_id": {
+            "$ref": "#/components/schemas/HistoryId"
+          },
+          "hub_id": {
+            "$ref": "#/components/schemas/HubId"
+          },
+          "impact": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetImpact"
+            }
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/ProfileId"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "RegistrationMode": {
+        "type": "string",
+        "enum": [
+          "streamable_http"
+        ]
       },
       "RequestId": {
         "oneOf": [
@@ -8466,6 +10934,273 @@
           "storage_pressure"
         ]
       },
+      "RevisionDetails": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "program",
+              "cwd",
+              "io",
+              "kind"
+            ],
+            "properties": {
+              "cwd": {
+                "type": "string"
+              },
+              "io": {
+                "$ref": "#/components/schemas/IoMode"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "command"
+                ]
+              },
+              "program": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "interpreter",
+              "cwd",
+              "io",
+              "code_sha256",
+              "kind"
+            ],
+            "properties": {
+              "code_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "interpreter": {
+                "type": "string"
+              },
+              "io": {
+                "$ref": "#/components/schemas/IoMode"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "script"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "base_url",
+              "path_segments",
+              "kind"
+            ],
+            "properties": {
+              "base_url": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "http"
+                ]
+              },
+              "method": {
+                "$ref": "#/components/schemas/HttpMethod"
+              },
+              "path_segments": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ArgBinding"
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "host",
+              "port",
+              "user",
+              "known_hosts_file",
+              "identity_file",
+              "kind"
+            ],
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "identity_file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ssh"
+                ]
+              },
+              "known_hosts_file": {
+                "type": "string"
+              },
+              "port": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              "user": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "upstream_id",
+              "address",
+              "destination_digest",
+              "tool_name",
+              "contract_digest",
+              "account_mode",
+              "output_schema_sha256",
+              "kind"
+            ],
+            "properties": {
+              "account_mode": {
+                "$ref": "#/components/schemas/UpstreamAccountMode"
+              },
+              "address": {
+                "type": "string"
+              },
+              "contract_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "destination_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream_ref"
+                ]
+              },
+              "output_schema_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "tool_name": {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9._-]+$"
+              },
+              "upstream_id": {
+                "$ref": "#/components/schemas/UpstreamId"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "RevisionReview": {
+        "type": "object",
+        "description": "Arguments, bodies, header values, credentials and executable code stay private.",
+        "required": [
+          "tool_id",
+          "tool_version",
+          "definition_digest",
+          "input_schema_sha256",
+          "runtime_ms",
+          "node_ids",
+          "max_output_bytes",
+          "account_id",
+          "details",
+          "field_digests"
+        ],
+        "properties": {
+          "account_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountId"
+              }
+            ]
+          },
+          "definition_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "details": {
+            "$ref": "#/components/schemas/RevisionDetails"
+          },
+          "field_digests": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "input_schema_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "max_output_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "maximum": 1048576,
+            "minimum": 0
+          },
+          "node_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeId"
+            },
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "runtime_ms": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 86400000,
+            "minimum": 1
+          },
+          "tool_id": {
+            "$ref": "#/components/schemas/ToolId"
+          },
+          "tool_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "SecretString": {
         "type": "string",
         "format": "password",
@@ -8477,6 +11212,7 @@
           "slug",
           "account_id",
           "kind",
+          "target",
           "secret_version",
           "available"
         ],
@@ -8497,7 +11233,30 @@
             "minimum": 1
           },
           "slug": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "target": {
+            "$ref": "#/components/schemas/AccountTarget"
+          }
+        },
+        "additionalProperties": false
+      },
+      "StaticAccountDependency": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "secret_version"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "secret_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
           }
         },
         "additionalProperties": false
@@ -8531,6 +11290,7 @@
           "access_revision": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 0
           },
           "active_waiters_count": {
@@ -8693,6 +11453,46 @@
           }
         ]
       },
+      "TargetImpact": {
+        "type": "object",
+        "required": [
+          "target",
+          "before",
+          "after",
+          "changed",
+          "grants"
+        ],
+        "properties": {
+          "after": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "before": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantImpact"
+            }
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          }
+        },
+        "additionalProperties": false
+      },
       "TargetSelector": {
         "oneOf": [
           {
@@ -8831,36 +11631,14 @@
         "additionalProperties": false
       },
       "ToolCandidate": {
-        "type": "object",
-        "required": [
-          "definition",
-          "example"
-        ],
-        "properties": {
-          "account": {
-            "$ref": "#/components/schemas/AccountPin"
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ManagedToolCandidate"
           },
-          "definition": {
-            "$ref": "#/components/schemas/ToolDefinition"
-          },
-          "example": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "pinned_node_ids": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NodeId"
-            },
-            "maxItems": 64,
-            "minItems": 1,
-            "uniqueItems": true
+          {
+            "$ref": "#/components/schemas/UpstreamToolCandidate"
           }
-        },
-        "additionalProperties": false
+        ]
       },
       "ToolDefinition": {
         "type": "object",
@@ -8950,25 +11728,63 @@
         "pattern": "^tool_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
       },
       "ToolPins": {
-        "type": "object",
-        "required": [
-          "node_ids"
-        ],
-        "properties": {
-          "account": {
-            "$ref": "#/components/schemas/AccountPin"
-          },
-          "node_ids": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NodeId"
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "node_ids",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/AccountPin"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "managed"
+                ]
+              },
+              "node_ids": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/NodeId"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "uniqueItems": true
+              }
             },
-            "maxItems": 64,
-            "minItems": 1,
-            "uniqueItems": true
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "upstream_id",
+              "contract_digest",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/UpstreamAccountPin"
+              },
+              "contract_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream"
+                ]
+              },
+              "upstream_id": {
+                "$ref": "#/components/schemas/UpstreamId"
+              }
+            },
+            "additionalProperties": false
           }
-        },
-        "additionalProperties": false
+        ]
       },
       "ToolPlan": {
         "type": "object",
@@ -8980,8 +11796,7 @@
           "change",
           "definition_digest",
           "runtime_ms",
-          "max_output_bytes",
-          "output_budget"
+          "summary"
         ],
         "properties": {
           "change": {
@@ -8993,15 +11808,6 @@
           },
           "expected": {
             "$ref": "#/components/schemas/ToolExpected"
-          },
-          "max_output_bytes": {
-            "type": "integer",
-            "format": "int32",
-            "maximum": 1048576,
-            "minimum": 0
-          },
-          "output_budget": {
-            "$ref": "#/components/schemas/OutputBudget"
           },
           "pins": {
             "$ref": "#/components/schemas/ToolPins"
@@ -9019,7 +11825,11 @@
             "minimum": 1
           },
           "slug": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ToolSummary"
           }
         },
         "additionalProperties": false
@@ -9037,24 +11847,111 @@
         "additionalProperties": false
       },
       "ToolPutRequest": {
-        "type": "object",
-        "required": [
-          "candidate",
-          "expected",
-          "pins"
-        ],
-        "properties": {
-          "candidate": {
-            "$ref": "#/components/schemas/ToolCandidate"
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "candidate",
+              "expected",
+              "pins",
+              "proposed_version"
+            ],
+            "properties": {
+              "candidate": {
+                "$ref": "#/components/schemas/ManagedToolCandidate"
+              },
+              "expected": {
+                "$ref": "#/components/schemas/ToolExpected"
+              },
+              "pins": {
+                "type": "object",
+                "required": [
+                  "node_ids",
+                  "kind"
+                ],
+                "properties": {
+                  "account": {
+                    "$ref": "#/components/schemas/AccountPin"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "managed"
+                    ]
+                  },
+                  "node_ids": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/NodeId"
+                    },
+                    "maxItems": 64,
+                    "minItems": 1,
+                    "uniqueItems": true
+                  }
+                },
+                "additionalProperties": false
+              },
+              "proposed_version": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
           },
-          "expected": {
-            "$ref": "#/components/schemas/ToolExpected"
-          },
-          "pins": {
-            "$ref": "#/components/schemas/ToolPins"
+          {
+            "type": "object",
+            "required": [
+              "candidate",
+              "expected",
+              "pins",
+              "proposed_version"
+            ],
+            "properties": {
+              "candidate": {
+                "$ref": "#/components/schemas/UpstreamToolCandidate"
+              },
+              "expected": {
+                "$ref": "#/components/schemas/ToolExpected"
+              },
+              "pins": {
+                "type": "object",
+                "required": [
+                  "upstream_id",
+                  "contract_digest",
+                  "kind"
+                ],
+                "properties": {
+                  "account": {
+                    "$ref": "#/components/schemas/UpstreamAccountPin"
+                  },
+                  "contract_digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "upstream"
+                    ]
+                  },
+                  "upstream_id": {
+                    "$ref": "#/components/schemas/UpstreamId"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "proposed_version": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
           }
-        },
-        "additionalProperties": false
+        ]
       },
       "ToolPutResponse": {
         "type": "object",
@@ -9078,7 +11975,8 @@
             "$ref": "#/components/schemas/ToolPins"
           },
           "slug": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           },
           "tool_id": {
             "$ref": "#/components/schemas/ToolId"
@@ -9586,6 +12484,63 @@
           }
         ]
       },
+      "ToolSummary": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "max_output_bytes",
+              "output_budget",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "managed"
+                ]
+              },
+              "max_output_bytes": {
+                "type": "integer",
+                "format": "int32",
+                "maximum": 1048576,
+                "minimum": 0
+              },
+              "output_budget": {
+                "$ref": "#/components/schemas/OutputBudget"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "tool_name",
+              "account_mode",
+              "context_approved",
+              "kind"
+            ],
+            "properties": {
+              "account_mode": {
+                "$ref": "#/components/schemas/UpstreamAccountMode"
+              },
+              "context_approved": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream"
+                ]
+              },
+              "tool_name": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
       "ToolTestRequest": {
         "type": "object",
         "required": [
@@ -9651,9 +12606,436 @@
         "type": "string",
         "pattern": "^req_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
       },
+      "Upstream": {
+        "type": "object",
+        "required": [
+          "slug",
+          "upstream_id",
+          "config_version",
+          "registration_mode",
+          "context_approved",
+          "available",
+          "address",
+          "destination_digest"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "config_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          },
+          "context_approved": {
+            "type": "boolean"
+          },
+          "destination_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "registration_mode": {
+            "$ref": "#/components/schemas/RegistrationMode"
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "upstream_id": {
+            "$ref": "#/components/schemas/UpstreamId"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamAccountMode": {
+        "type": "string",
+        "enum": [
+          "none",
+          "shared_account",
+          "caller_bound"
+        ]
+      },
+      "UpstreamAccountPin": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "kind",
+          "secret_version"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "http_auth"
+            ]
+          },
+          "secret_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamContract": {
+        "type": "object",
+        "required": [
+          "tool",
+          "contract_digest"
+        ],
+        "properties": {
+          "contract_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "tool": {
+            "$ref": "#/components/schemas/DiscoveredUpstreamTool"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamContractDependency": {
+        "type": "object",
+        "required": [
+          "upstream_id",
+          "contract_digest"
+        ],
+        "properties": {
+          "contract_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "upstream_id": {
+            "$ref": "#/components/schemas/UpstreamId"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamDetail": {
+        "type": "object",
+        "required": [
+          "upstream",
+          "discovered_at_ms",
+          "tools"
+        ],
+        "properties": {
+          "discovered_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamContract"
+            },
+            "maxItems": 512
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/Upstream"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamDiscoverRequest": {
+        "type": "object",
+        "required": [
+          "upstream_id",
+          "config_version"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/UpstreamAccountPin"
+          },
+          "config_version": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          },
+          "upstream_id": {
+            "$ref": "#/components/schemas/UpstreamId"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamExpected": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "absent"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "upstream_id",
+              "config_version",
+              "kind"
+            ],
+            "properties": {
+              "config_version": {
+                "type": "integer",
+                "format": "int64",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "existing"
+                ]
+              },
+              "upstream_id": {
+                "$ref": "#/components/schemas/UpstreamId"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
       "UpstreamId": {
         "type": "string",
         "pattern": "^up_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+      },
+      "UpstreamPutRequest": {
+        "type": "object",
+        "required": [
+          "expected",
+          "url",
+          "registration_mode",
+          "context_approved"
+        ],
+        "properties": {
+          "context_approved": {
+            "type": "boolean"
+          },
+          "expected": {
+            "$ref": "#/components/schemas/UpstreamExpected"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "maxProperties": 4096
+          },
+          "registration_mode": {
+            "$ref": "#/components/schemas/RegistrationMode"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamPutResponse": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "upstream"
+        ],
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/Upstream"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpstreamToolCandidate": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "definition",
+              "contract_digest",
+              "kind"
+            ],
+            "properties": {
+              "contract_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "definition": {
+                "type": "object",
+                "required": [
+                  "spec"
+                ],
+                "properties": {
+                  "annotations": {
+                    "$ref": "#/components/schemas/ToolAnnotations"
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "[^\\s\\u0085]"
+                  },
+                  "spec": {
+                    "type": "object",
+                    "required": [
+                      "upstream_id",
+                      "upstream_tool_name",
+                      "account_mode",
+                      "runtime_ms",
+                      "kind"
+                    ],
+                    "properties": {
+                      "account_mode": {
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "caller_bound"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "upstream_ref"
+                        ]
+                      },
+                      "runtime_ms": {
+                        "type": "integer",
+                        "format": "int64",
+                        "maximum": 300000,
+                        "minimum": 1
+                      },
+                      "upstream_id": {
+                        "$ref": "#/components/schemas/UpstreamId"
+                      },
+                      "upstream_tool_name": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "pattern": "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "definition",
+              "contract_digest",
+              "kind",
+              "account"
+            ],
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/UpstreamAccountPin"
+              },
+              "contract_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "definition": {
+                "type": "object",
+                "required": [
+                  "spec"
+                ],
+                "properties": {
+                  "annotations": {
+                    "$ref": "#/components/schemas/ToolAnnotations"
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "[^\\s\\u0085]"
+                  },
+                  "spec": {
+                    "type": "object",
+                    "required": [
+                      "upstream_id",
+                      "upstream_tool_name",
+                      "account_mode",
+                      "runtime_ms",
+                      "kind",
+                      "shared_account_id"
+                    ],
+                    "properties": {
+                      "account_mode": {
+                        "type": "string",
+                        "enum": [
+                          "shared_account"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "upstream_ref"
+                        ]
+                      },
+                      "runtime_ms": {
+                        "type": "integer",
+                        "format": "int64",
+                        "maximum": 300000,
+                        "minimum": 1
+                      },
+                      "shared_account_id": {
+                        "$ref": "#/components/schemas/AccountId"
+                      },
+                      "upstream_id": {
+                        "$ref": "#/components/schemas/UpstreamId"
+                      },
+                      "upstream_tool_name": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "pattern": "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "upstream"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
       }
     },
     "securitySchemes": {

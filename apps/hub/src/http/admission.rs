@@ -123,12 +123,18 @@ pub(super) fn explicit_route_auth(method: &Method, path: &str) -> Option<RouteAu
     let is_get = matches!(*method, Method::GET | Method::HEAD);
     match (s0, s1, s2) {
         ("admin", Some("status"), None) if is_get => Some(RouteAuth::Admin),
-        ("accounts", Some(_), None) if is_get || *method == Method::PUT => Some(RouteAuth::Admin),
-        ("tools", Some(_), Some("plan" | "test")) if *method == Method::POST => {
+        ("accounts" | "upstreams", Some(_), None) if is_get || *method == Method::PUT => {
+            Some(RouteAuth::Admin)
+        }
+        ("tools", Some(_), Some("plan" | "test"))
+        | ("upstreams", Some(_), Some("discover"))
+        | ("profiles", Some(_), Some("plan" | "publish" | "disable"))
+            if *method == Method::POST =>
+        {
             Some(RouteAuth::Admin)
         }
         ("tools", Some(_), None) if *method == Method::PUT => Some(RouteAuth::Admin),
-        ("executions", Some(_), None) if is_get => Some(RouteAuth::Admin),
+        ("profiles" | "executions", Some(_), None) if is_get => Some(RouteAuth::Admin),
         ("nodes", Some(_), Some("reenroll-tokens")) if *method == Method::POST => {
             Some(RouteAuth::Admin)
         }

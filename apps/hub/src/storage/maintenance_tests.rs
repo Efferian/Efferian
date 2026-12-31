@@ -108,7 +108,11 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
         })
         .await?;
 
-    // Inject unforecast page allocations in the same savepoint.
+    // Inject unforecast page allocations in the same savepoint, including
+    // the journal head, staged event and access revision.
+    let mut events = handle.subscribe_events()?;
+    let author = efferian_protocol::ActorId::Principal(f.principal);
+    let node = f.node;
     let (entered, observed) = tokio::sync::oneshot::channel();
     let denied = handle
         .execute_work(bytes, move |tx| {
@@ -117,14 +121,16 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
                     definition_bytes: 2,
                     new_tool: true,
                 },
-                |conn| {
-                    conn.execute(
-                    "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
-                                          sealed_secret_blob, created_at_ms, updated_at_ms)
-                     SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
-                            zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
-                    [45 * PAGE_SIZE],
-                )?;
+                |tx| {
+                    tx.conn().execute(
+                        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                              sealed_secret_blob, created_at_ms, updated_at_ms)
+                         SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                                zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                        [45 * PAGE_SIZE],
+                    )?;
+                    tx.bump_access_revision()?;
+                    tx.append_event(author, efferian_protocol::Event::NodeConnected(node))?;
                     let _ = entered.send(());
                     Ok(())
                 },
@@ -140,6 +146,18 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
     let status = handle.status_snapshot().await?;
     assert_eq!(status.page_count - status.freelist_count, used);
     assert_eq!(status.storage_pressure, StoragePressure::Normal);
+    assert_eq!(status.access_revision, 0);
+    assert_eq!(status.events_head_seq, 0);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    handle
+        .execute_work(0, |tx| {
+            assert_eq!(tx.catalog, CatalogUsage::read(tx.conn())?);
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
@@ -610,7 +628,12 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         params![PrincipalId::new_user().to_string(), eligible],
     )?;
     let before = conn.total_changes();
-    assert!(gc_transaction(conn, |tx| purge_agent_children(tx, 20))?);
+    let mut catalog = CatalogUsage::read(conn)?;
+    assert!(gc_transaction(conn, |tx| purge_agent_children(
+        tx,
+        20,
+        &mut catalog
+    ))?);
     assert_eq!(conn.total_changes() - before, 32);
     drop(db);
 
@@ -715,6 +738,7 @@ fn agent_gc_counts_revisions_within_each_batch_and_rolls_back_together() -> Test
     };
     assert!(gc_transaction(conn, |tx| claim_agent(tx, 1, 0))?);
     assert_eq!(snapshot()?, [41, 41, 41, 1, 1]);
+    let mut catalog = CatalogUsage::read(conn)?;
     // Final deletion also clears the claim marker via ON DELETE SET NULL.
     for (changes, expected) in [
         (32, [9, 41, 41, 1, 1]),
@@ -728,14 +752,18 @@ fn agent_gc_counts_revisions_within_each_batch_and_rolls_back_together() -> Test
     ] {
         let initial = snapshot()?;
         let failed = gc_transaction(conn, |tx| {
-            purge_agent_children(tx, 2)?;
+            let mut scratch = catalog;
+            purge_agent_children(tx, 2, &mut scratch)?;
+            assert_eq!(scratch, CatalogUsage::read(tx)?);
             assert_eq!(snapshot()?, expected);
             Err::<(), _>(rusqlite::Error::InvalidQuery)
         });
         assert!(failed.is_err());
         assert_eq!(snapshot()?, initial);
         let before = conn.total_changes();
-        let pending = gc_transaction(conn, |tx| purge_agent_children(tx, 2))?;
+        assert_eq!(catalog, CatalogUsage::read(conn)?);
+        let pending = gc_transaction(conn, |tx| purge_agent_children(tx, 2, &mut catalog))?;
+        assert_eq!(catalog, CatalogUsage::read(conn)?);
         assert_eq!(conn.total_changes() - before, changes);
         assert_eq!(pending, expected[3] == 1);
         assert_eq!(snapshot()?, expected);
@@ -1314,12 +1342,23 @@ fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft
     // full-index soft scans on every writer turn.
     f.set_wall_ms(100_000);
     m.scheduled_steps.clear();
+    let mut wake = m.catalog_wake.subscribe();
     m.request_reclamation();
     for step in GcStep::SCHEDULED {
         assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
     }
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    for _ in GcStep::SCHEDULED {
+        m.tick(&db, Duration::ZERO, false)?;
+    }
+    assert!(wake.has_changed()?);
+    assert_eq!(*wake.borrow_and_update(), 100_000);
+    // A repeat rejection alone must not start another full binding scan.
     m.request_reclamation();
+    for _ in GcStep::SCHEDULED {
+        m.tick(&db, Duration::ZERO, false)?;
+    }
+    assert!(!wake.has_changed()?);
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
     assert!(has_blob(conn)?);
 
@@ -1801,8 +1840,8 @@ async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged()
                         definition_bytes: 2,
                         new_tool: true,
                     },
-                    |conn| {
-                        conn.execute(
+                    |tx| {
+                        tx.conn().execute(
                             "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
                                                   sealed_secret_blob, created_at_ms, updated_at_ms)
                              SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',

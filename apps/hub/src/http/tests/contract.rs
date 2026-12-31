@@ -4,6 +4,18 @@ use serde_json::{Value, json};
 
 use super::*;
 
+fn publication_routes() -> [(Method, &'static str); 7] {
+    [
+        (Method::GET, "/v1/profiles/demo"),
+        (Method::POST, "/v1/profiles/demo/plan"),
+        (Method::POST, "/v1/profiles/demo/publish"),
+        (Method::POST, "/v1/profiles/demo/disable"),
+        (Method::GET, "/v1/upstreams/ci"),
+        (Method::PUT, "/v1/upstreams/ci"),
+        (Method::POST, "/v1/upstreams/ci/discover"),
+    ]
+}
+
 async fn json_response(response: Response, expected: StatusCode) -> Value {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -330,10 +342,11 @@ async fn unfinished_routes_and_mcp_closed() {
         (Method::GET, "/mcp/ci"),
         (Method::POST, "/mcp/ci/v/1"),
         (Method::POST, scoped.as_str()),
-        (Method::PUT, "/v1/profiles/ci"),
+        (Method::GET, "/v1/profiles"),
         (Method::POST, "/v1/profiles/ci/enable"),
         (Method::POST, "/v1/profiles/ci/versions/1/disable"),
-        (Method::POST, "/v1/profiles/ci/publish"),
+        (Method::GET, "/v1/profiles/ci/versions"),
+        (Method::POST, "/v1/profiles/ci/draft"),
         (Method::POST, "/v1/profiles/ci/invoke"),
         (Method::GET, "/v1/tools"),
         (Method::GET, "/v1/upstreams"),
@@ -375,6 +388,93 @@ async fn unfinished_routes_and_mcp_closed() {
             req.headers_mut().remove(CONTRACT);
             incompatible(send(hub.clone(), req).await).await;
         }
+    }
+
+    for (method, path, allowed) in [
+        (Method::PUT, "/v1/profiles/ci", &["GET", "HEAD"][..]),
+        (Method::DELETE, "/v1/profiles/ci", &["GET", "HEAD"]),
+        (Method::DELETE, "/v1/upstreams/ci", &["GET", "HEAD", "PUT"]),
+    ] {
+        for (invalid, status, code) in [
+            (
+                None,
+                StatusCode::METHOD_NOT_ALLOWED,
+                code::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Some((ORIGIN, "null")),
+                StatusCode::FORBIDDEN,
+                code::FORBIDDEN,
+            ),
+            (
+                Some((CONTRACT, "1")),
+                StatusCode::UPGRADE_REQUIRED,
+                code::INCOMPATIBLE_CONTRACT,
+            ),
+        ] {
+            let (polls, body) = counted_body();
+            let mut req = fixture.request(method.clone(), path, Some(&fixture.api), body);
+            if let Some((header, bad)) = invalid {
+                req.headers_mut().insert(header, value(bad));
+            }
+            let response = send(hub.clone(), req).await;
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                let mut actual: Vec<_> = response.headers()[ALLOW]
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .map(str::trim)
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(actual, allowed);
+            } else {
+                assert!(!response.headers().contains_key(ALLOW));
+            }
+            problem(response, status, code).await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    let edition = efferian_protocol::EditionId::new();
+    let duplicate = format!("/v1/profiles/ci?edition_id={edition}&edition_id={edition}");
+    for (method, path) in [
+        (Method::GET, duplicate.as_str()),
+        (Method::GET, "/v1/profiles/ci?edition_id="),
+        (Method::GET, "/v1/profiles/ci?edition_id=1"),
+        (Method::GET, "/v1/profiles/ci?version=1"),
+        (Method::GET, "/v1/profiles/ci?visibility=private"),
+        (Method::POST, "/v1/profiles/ci/publish?version=1"),
+        (Method::POST, "/v1/profiles/ci/disable?version=1"),
+        (Method::GET, "/v1/upstreams/ci?visibility=private"),
+        (Method::PUT, "/v1/upstreams/ci?visibility=private"),
+        (Method::POST, "/v1/upstreams/ci/discover?account=personal"),
+    ] {
+        let (polls, body) = counted_body();
+        let req = fixture.request(method, path, Some(&fixture.api), body);
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0, "{path}");
+    }
+
+    for raw in ["", "{}", "[]", "null", r#"{"slug":"ci","version":1}"#] {
+        let mut req = fixture.request(
+            Method::POST,
+            "/v1/profiles/ci/publish",
+            Some(&fixture.api),
+            Body::from(raw),
+        );
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::BAD_REQUEST,
+            code::INVALID_INPUT,
+        )
+        .await;
     }
     fixture.finish().await;
 }
@@ -437,7 +537,10 @@ async fn recovery_admits_only_inspection_and_token_management() {
         (Method::PUT, "/v1/tools/stock"),
         (Method::POST, "/v1/tools/stock/test"),
         (Method::GET, "/v1/executions/id?sensitive=true"),
-    ] {
+    ]
+    .into_iter()
+    .chain(publication_routes())
+    {
         for (bearer, status, code) in [
             (None, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED),
             (
@@ -457,6 +560,15 @@ async fn recovery_admits_only_inspection_and_token_management() {
         }
     }
     drop(held);
+    for path in ["/v1/profiles/demo", "/v1/upstreams/ci"] {
+        let (polls, body) = counted_body();
+        let req = fixture.request(Method::HEAD, path, Some(&fixture.api), body);
+        assert_eq!(
+            send(hub.clone(), req).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
     for path in [
         "/v1/me",
         "/v1/tokens",
@@ -634,7 +746,7 @@ async fn pagination_real_continuations() {
 }
 
 #[tokio::test]
-async fn managed_routes_check_authority_and_both_pins_before_the_body() {
+async fn catalog_routes_check_authority_and_both_pins_before_the_body() {
     let fixture = Fixture::new();
     let hub = router(fixture.state.clone(), 8101).unwrap();
     let mut bearers = Vec::new();
@@ -678,6 +790,14 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
         bearers.push((bearer, expected_code));
     }
 
+    // Both the global and per-principal application slots are occupied.
+    // A denied caller must never reach either limit.
+    let held = send(
+        hub.clone(),
+        fixture.request(Method::GET, "/v1/me", Some(&fixture.api), Body::empty()),
+    )
+    .await;
+    assert_eq!(held.status(), StatusCode::OK);
     for (method, path) in [
         (Method::GET, "/v1/accounts/reader?visibility=shared"),
         (Method::PUT, "/v1/accounts/reader?visibility=shared"),
@@ -685,7 +805,10 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
         (Method::PUT, "/v1/tools/stock"),
         (Method::POST, "/v1/tools/stock/test"),
         (Method::GET, "/v1/executions/id?sensitive=true"),
-    ] {
+    ]
+    .into_iter()
+    .chain(publication_routes())
+    {
         for (bearer, expected_code) in &bearers {
             let (polls, body) = counted_body();
             let req = fixture.request(method.clone(), path, Some(bearer), body);
@@ -710,6 +833,77 @@ async fn managed_routes_check_authority_and_both_pins_before_the_body() {
             assert_eq!(polls.load(Ordering::Relaxed), 0);
         }
     }
+    for (method, path) in publication_routes() {
+        for (header, replacement, status, code) in [
+            (
+                CONTRACT,
+                "1".into(),
+                StatusCode::UPGRADE_REQUIRED,
+                code::INCOMPATIBLE_CONTRACT,
+            ),
+            (
+                HUB,
+                HubId::new().to_string(),
+                StatusCode::CONFLICT,
+                code::HUB_IDENTITY_MISMATCH,
+            ),
+            (
+                HISTORY,
+                HistoryId::new().to_string(),
+                StatusCode::CONFLICT,
+                code::HISTORY_CHANGED,
+            ),
+        ] {
+            let (polls, body) = counted_body();
+            let mut req = fixture.request(method.clone(), path, None, body);
+            req.headers_mut().insert(header, value(&replacement));
+            problem(send(hub.clone(), req).await, status, code).await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+        let (polls, body) = counted_body();
+        let req = fixture.request(method, path, None, body);
+        problem(
+            send(hub.clone(), req).await,
+            StatusCode::UNAUTHORIZED,
+            code::UNAUTHENTICATED,
+        )
+        .await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
+    for path in ["/v1/profiles/demo", "/v1/upstreams/ci"] {
+        for pin in [HUB, HISTORY] {
+            let (polls, body) = counted_body();
+            let mut req = fixture.request(Method::HEAD, path, Some(&fixture.api), body);
+            req.headers_mut().remove(pin);
+            assert_eq!(
+                send(hub.clone(), req).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+        }
+        let (polls, body) = counted_body();
+        let req = fixture.request(Method::HEAD, path, Some(&bearers[0].0), body);
+        assert_eq!(send(hub.clone(), req).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
+    // Profile removal uses control capacity even when application work is full.
+    let req = json_request(
+        &fixture,
+        Method::POST,
+        "/v1/profiles/demo/disable",
+        &json!({
+            "profile_id": ProfileId::new(),
+            "edition_id": efferian_protocol::EditionId::new(),
+            "access_revision": 0,
+        }),
+    );
+    problem(
+        send(hub.clone(), req).await,
+        StatusCode::NOT_FOUND,
+        code::NOT_FOUND,
+    )
+    .await;
+    drop(held);
     fixture.finish().await;
 }
 
@@ -750,6 +944,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             path,
             json!({
                 "expected":{"kind":"absent"},
+                "target":{"kind":"managed"},
                 "secret":{"kind":"secret_kv","entries":{"opaque-marker":["opaque-marker"]}}
             }),
             "/secret",
@@ -758,7 +953,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             Method::POST,
             "/v1/tools/stock/plan",
             json!({
-                "candidate":{"example":"opaque-marker"}
+                "candidate":{"kind":"managed","example":"opaque-marker"}
             }),
             "/candidate/example",
         ),
@@ -795,6 +990,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             "/v1/tools/stock/plan",
             json!({
                 "candidate": {
+                    "kind": "managed",
                     "definition": {
                         "description": "d",
                         "input_schema": {"type": "object"},
@@ -820,6 +1016,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             "/v1/tools/stock/plan",
             json!({
                 "candidate": {
+                    "kind": "managed",
                     "definition": {
                         "description": "d",
                         "input_schema": {"type": "object"},
@@ -845,6 +1042,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             "/v1/tools/stock/plan",
             json!({
                 "candidate": {
+                    "kind": "managed",
                     "definition": {
                         "description": "d",
                         "input_schema": {"type": "object"},
@@ -866,8 +1064,10 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             "/v1/tools/stock",
             json!({
                 "expected": {"kind": "existing", "tool_id": "bad", "last_version": 1},
-                "pins": {"node_ids": [efferian_protocol::NodeId::new()]},
+                "pins": {"kind":"managed", "node_ids": [efferian_protocol::NodeId::new()]},
+                "proposed_version": 1,
                 "candidate": {
+                    "kind": "managed",
                     "definition": {
                         "description": "d",
                         "input_schema": {"type": "object"},
@@ -968,7 +1168,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
         ),
         (
             "/v1/accounts/secret-num?visibility=shared",
-            r#"{"expected":{"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"SECRET_KEY_NAME":1e-500}}}"#.to_owned(),
+            r#"{"expected":{"kind":"absent"},"target":{"kind":"managed"},"secret":{"kind":"secret_kv","entries":{"SECRET_KEY_NAME":1e-500}}}"#.to_owned(),
             "/secret",
         ),
     ] {
@@ -1008,14 +1208,21 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
         (
             Method::POST,
             "/v1/tools/stock/plan",
-            r#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"bogus"}},"example":{}}}"#.to_owned(),
+            // All three tags come last. Each embedded JSON payload has its own depth budget.
+            r#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object","x":$deep},"spec":{"body":{"value":[$deep],"kind":"literal_json"},"runtime_ms":"bad","kind":"http"}},"example":{},"kind":"managed"}}"#.replace("$deep", &deep63),
+            "/candidate/definition/spec/runtime_ms",
+        ),
+        (
+            Method::POST,
+            "/v1/tools/stock/plan",
+            r#"{"candidate":{"kind":"managed","definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"bogus"}},"example":{}}}"#.to_owned(),
             "/candidate/definition/spec/kind",
         ),
         (
             Method::POST,
             "/v1/tools/stock/plan",
             format!(
-                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"bogus"}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                r#"{{"candidate":{{"kind":"managed","definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"bogus"}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
                 efferian_protocol::NodeId::new(),
             ),
             "/candidate/definition/spec/args/0/kind",
@@ -1024,7 +1231,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             Method::POST,
             "/v1/tools/stock/plan",
             format!(
-                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"literal","value":"a","extra":1}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                r#"{{"candidate":{{"kind":"managed","definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[{{"kind":"literal","value":"a","extra":1}}],"env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
                 efferian_protocol::NodeId::new(),
             ),
             "/candidate/definition/spec/args/0/extra",
@@ -1033,7 +1240,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             Method::POST,
             "/v1/tools/stock/plan",
             format!(
-                r#"{{"candidate":{{"definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[],"env":{{"FOO":{{"kind":"literal","value":"a","extra":1}}}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
+                r#"{{"candidate":{{"kind":"managed","definition":{{"description":"d","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/tmp","io":"text","args":[],"env":{{"FOO":{{"kind":"literal","value":"a","extra":1}}}},"target_selector":{{"kind":"fixed","node_ids":["{}"]}},"runtime_ms":1000,"max_output_bytes":1024}}}},"example":{{}}}}}}"#,
                 efferian_protocol::NodeId::new(),
             ),
             "/candidate/definition/spec/env/FOO/extra",
@@ -1042,7 +1249,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
             Method::PUT,
             "/v1/accounts/acct-ovf?visibility=shared",
             format!(
-                r#"{{"expected":{{"kind":"existing","account_id":"{}","secret_version":{overflow}}},"secret":{{"kind":"secret_kv","entries":{{"k":"v"}}}}}}"#,
+                r#"{{"expected":{{"kind":"existing","account_id":"{}","secret_version":{overflow}}},"target":{{"kind":"managed"}},"secret":{{"kind":"secret_kv","entries":{{"k":"v"}}}}}}"#,
                 efferian_protocol::AccountId::new(),
             ),
             "/expected/secret_version",
@@ -1050,7 +1257,7 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
         (
             Method::PUT,
             "/v1/accounts/acct-out-of-order?visibility=shared",
-            r#"{"expected":{"account_id":"bad","kind":"existing","secret_version":1},"secret":{"kind":"secret_kv","entries":{"TOP_SECRET_KEY":"TOP_SECRET_VALUE"}}}"#.to_owned(),
+            r#"{"expected":{"account_id":"bad","kind":"existing","secret_version":1},"target":{"kind":"managed"},"secret":{"kind":"secret_kv","entries":{"TOP_SECRET_KEY":"TOP_SECRET_VALUE"}}}"#.to_owned(),
             "/expected/account_id",
         ),
         (
@@ -1086,3 +1293,5 @@ async fn managed_requests_require_explicit_scope_and_report_only_safe_locations(
 
     fixture.finish().await;
 }
+
+mod publication;

@@ -135,6 +135,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ApiResourceName {
 
 pub struct ApiQuery<T>(pub T);
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoQuery {}
+
 impl<S, T> FromRequestParts<S> for ApiQuery<T>
 where
     S: Send + Sync,
@@ -819,6 +823,12 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor<'_> {
                 return Err(serde::de::Error::custom("duplicate object key"));
             }
             let value = match (self.0, key.as_str()) {
+                (EnvelopePos::Candidate, "definition") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Definition, self.1))?
+                }
+                (EnvelopePos::Definition, "spec") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Spec, self.1))?
+                }
                 (EnvelopePos::Spec, "body") => {
                     map.next_value_seed(EnvelopeSeed(EnvelopePos::Body, self.1))?
                 }
@@ -835,8 +845,8 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor<'_> {
 
 /// Zero-AST streaming probe checking whether the JSON object at `segments` is
 /// a non-kind-first tagged enum (its first key is NOT `"kind"` and a later key
-/// IS `"kind"`). Rejects non-enum structs (such as `/candidate`,
-/// `/candidate/definition`, and root structs missing a field) as well as
+/// IS `"kind"`). Rejects non-enum structs (such as `/candidate/definition`
+/// and root structs missing a field) as well as
 /// already-streamed kind-first tagged enums without allocating any `Value` AST.
 pub(super) fn target_is_non_kind_first_enum(bytes: &[u8], segments: &[TargetSegment<'_>]) -> bool {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
@@ -1221,6 +1231,7 @@ fn refine_json_rejection<T: DeserializeOwned>(
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let target_envelope = match primary_path.as_str() {
+        "/candidate" => Some(EnvelopePos::Candidate),
         "/candidate/definition/spec" => Some(EnvelopePos::Spec),
         "/candidate/definition/spec/body" => Some(EnvelopePos::Body),
         _ => None,

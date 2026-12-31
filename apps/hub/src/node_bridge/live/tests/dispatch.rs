@@ -21,6 +21,7 @@ impl Fixture {
                     "/v1/accounts/reader?visibility=shared",
                     Some(json!({
                         "expected":{"kind":"absent"},
+                        "target":{"kind":"managed"},
                         "secret":{"kind":"secret_kv","entries":{"token":"fixture-value"}}
                     })),
                 )

@@ -1,21 +1,29 @@
 //! HTTP authorization, admission and wire framing for the Hub API.
 
 mod admission;
+mod catalog_schemas;
 mod error;
 mod extract;
 mod headers;
 mod pagination;
+mod profiles;
 mod system;
 mod tools;
+mod upstreams;
 
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use admission::SlotMap;
-use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn_with_state};
+use axum::{
+    Extension, Router,
+    extract::DefaultBodyLimit,
+    middleware::from_fn_with_state,
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
 use efferian_protocol::{PrincipalKind, error_codes as code};
-use http::StatusCode;
+use http::{StatusCode, header::CONTENT_TYPE};
 use tokio::sync::{Semaphore, watch};
 use utoipa_axum::router::OpenApiRouter;
 
@@ -27,7 +35,7 @@ use crate::{
 };
 
 use admission::{Admission, ApiLane};
-use extract::BodyTier;
+use extract::{BodyTier, NoQuery};
 use headers::{HeaderPolicy, single_header};
 
 pub use error::{ApiError, ApiResult};
@@ -167,6 +175,20 @@ impl AppState {
         } else {
             let _ = self.run_cpu(move || drop(value)).await;
         }
+    }
+
+    /// Catalog snapshots and impact reports can contain megabytes of JSON.
+    /// Keep both encoding and destruction of the source tree off Tokio workers.
+    async fn catalog_response(
+        &self,
+        status: StatusCode,
+        body: impl serde::Serialize + Send + 'static,
+    ) -> ApiResult<Response> {
+        let bytes = self
+            .run_cpu(move || serde_json::to_vec(&body))
+            .await?
+            .map_err(|_| ApiError::internal())?;
+        Ok((status, [(CONTENT_TYPE, "application/json")], bytes).into_response())
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -331,6 +353,8 @@ fn check_operator_scope(
 fn production_routes() -> RouteGroups {
     system::admin_routes()
         .merge(tools::routes())
+        .merge(upstreams::routes())
+        .merge(profiles::routes())
         .merge(crate::principals::routes())
         .merge(crate::tokens::routes())
         .merge(crate::nodes::routes())

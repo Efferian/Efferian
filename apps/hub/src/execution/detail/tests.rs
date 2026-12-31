@@ -489,6 +489,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
             "/v1/tools/big-out",
             Some(json!({
                 "candidate":{
+                    "kind":"managed",
                     "definition":{
                         "description":"Large text output",
                         "input_schema":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
@@ -504,7 +505,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
                     "example":arguments
                 },
                 "expected":{"kind":"absent"},
-                "pins":{"node_ids":[node_id],"account":account}
+                "proposed_version":1,"pins":{"kind":"managed","node_ids":[node_id],"account":account}
             })),
         )
         .await?;

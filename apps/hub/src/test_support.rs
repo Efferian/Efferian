@@ -182,6 +182,8 @@ pub(crate) async fn send_bytes(
     let pinned = !matches!(method, Method::GET | Method::HEAD)
         || uri == "/v1/bridge/connect"
         || uri.starts_with("/v1/accounts/")
+        || uri.starts_with("/v1/upstreams/")
+        || uri.starts_with("/v1/profiles/")
         || uri.starts_with("/v1/executions/");
     let mut req = Request::builder()
         .method(method)

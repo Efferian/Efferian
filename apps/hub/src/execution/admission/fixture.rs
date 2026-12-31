@@ -61,6 +61,7 @@ impl Fixture {
                 "/v1/accounts/reader?visibility=shared",
                 Some(json!({
                     "expected":{"kind":"absent"},
+                    "target":{"kind":"managed"},
                     "secret":{"kind":"secret_kv","entries":{"token":"private-value"}}
                 })),
             )
@@ -74,6 +75,7 @@ impl Fixture {
             Method::PUT, "/v1/tools/example",
             Some(json!({
                 "candidate":{
+                    "kind":"managed",
                     "definition":{
                         "description":"Inspect input",
                         "input_schema":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
@@ -89,7 +91,7 @@ impl Fixture {
                     "example":arguments
                 },
                 "expected":{"kind":"absent"},
-                "pins":{"node_ids":[node_id],"account":account}
+                "proposed_version":1,"pins":{"kind":"managed","node_ids":[node_id],"account":account}
             })),
         ).await?;
         assert_eq!(status, StatusCode::CREATED, "{tool}");

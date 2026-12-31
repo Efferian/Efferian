@@ -72,7 +72,7 @@ pub(super) fn admin_routes() -> RouteGroups {
 }
 
 pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
-    super::tools::document_managed_schemas(doc);
+    super::catalog_schemas::complete(doc);
     for (template, path) in &mut doc.paths.paths {
         for (method, operation) in [
             (Method::GET, &mut path.get),

@@ -68,10 +68,28 @@ fn decode_frame(
 async fn append(hub: &TestHub, events: impl IntoIterator<Item = Event>) -> TestResult {
     let actor = ActorId::Hub(*hub.state.storage.hub_id());
     let events: Vec<_> = events.into_iter().collect();
+    let author = hub.admin_id;
     hub.state
         .storage
         .execute_work::<_, Infallible, _>(0, move |tx| {
             for event in events {
+                if let Event::ProfilePublished(profile) = &event {
+                    let edition = efferian_protocol::EditionId::new().to_string();
+                    let key = profile.to_string();
+                    if tx.conn().execute(
+                        "INSERT INTO profiles(profile_id, slug, active_edition_id, last_edition_id,
+                            last_version, created_at_ms, updated_at_ms)
+                         VALUES (?1, ?1, ?2, ?2, 1, 0, 0) ON CONFLICT(profile_id) DO NOTHING",
+                        params![key, edition],
+                    )? == 1 {
+                        tx.conn().execute(
+                            "INSERT INTO profile_editions(edition_id, profile_id, history_id, version,
+                                discovery_mode, published_by, published_at_ms, bindings_json, dependencies_json)
+                             VALUES (?1, ?2, ?3, 1, 'full', ?4, 0, '[]', '{}')",
+                            params![edition, key, tx.history_id.to_string(), author.to_string()],
+                        )?;
+                    }
+                }
                 tx.append_event(actor, event)?;
             }
             Ok(())

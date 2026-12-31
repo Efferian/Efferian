@@ -1,4 +1,4 @@
-//! Administrative routes for one managed revision and one explicit test.
+//! Administrative routes for staging tools and testing managed revisions.
 
 use axum::{
     Json,
@@ -7,8 +7,8 @@ use axum::{
 };
 use efferian_protocol::{
     AccountPutRequest, AccountPutResponse, ExecutionDetail, ExecutionId, MAX_WAIT_MS,
-    ProblemDetails, RequestId, SharedAccount, ToolPlan, ToolPlanRequest, ToolPutRequest,
-    ToolPutResponse, ToolTestRequest, ValidationError,
+    ProblemDetails, SharedAccount, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse,
+    ToolTestRequest, ValidationError,
 };
 use http::{StatusCode, request::Parts};
 use serde::Deserialize;
@@ -17,7 +17,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
     Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, CandidateRawJson, EmptyBody,
-    RouteGroups, SizedApiJson, TestRawJson, outcome_status,
+    NoQuery, RouteGroups, SizedApiJson, TestRawJson, outcome_status,
 };
 use crate::{
     catalog,
@@ -36,228 +36,6 @@ pub(super) fn routes() -> RouteGroups {
     }
 }
 
-// The storage types also describe upstream references. The only public
-// definitions are managed candidates, which require a schema and description.
-pub(super) fn document_managed_schemas(doc: &mut utoipa::openapi::OpenApi) {
-    use utoipa::openapi::{
-        RefOr,
-        schema::{ObjectBuilder, Schema, SchemaType, Type},
-    };
-
-    let Some(components) = &mut doc.components else {
-        return;
-    };
-    let schemas = &mut components.schemas;
-    if let Some(RefOr::T(Schema::OneOf(spec))) = schemas.get_mut("ToolSpec") {
-        let mut expanded = Vec::with_capacity(spec.items.len() + 2);
-        for variant in std::mem::take(&mut spec.items) {
-            let RefOr::T(Schema::Object(object)) = variant else {
-                continue;
-            };
-            let Some(RefOr::T(Schema::Object(tag))) = object.properties.get("kind") else {
-                continue;
-            };
-            let Some(kind) = tag.enum_values.as_deref().and_then(|values| match values {
-                [value] => value.as_str(),
-                _ => None,
-            }) else {
-                continue;
-            };
-            match kind {
-                "command" | "script" => {
-                    let mut text_variant = object.clone();
-                    text_variant.properties.insert(
-                        "io".into(),
-                        ObjectBuilder::new()
-                            .schema_type(Type::String)
-                            .enum_values(Some(["text"]))
-                            .into(),
-                    );
-                    let mut json_variant = object;
-                    json_variant.properties.insert(
-                        "io".into(),
-                        ObjectBuilder::new()
-                            .schema_type(Type::String)
-                            .enum_values(Some(["json"]))
-                            .into(),
-                    );
-                    if let Some(RefOr::T(Schema::Array(args))) =
-                        json_variant.properties.get_mut("args")
-                    {
-                        args.max_items = Some(0);
-                    }
-                    if let Some(RefOr::T(Schema::Object(max_output))) =
-                        json_variant.properties.get_mut("max_output_bytes")
-                    {
-                        max_output.minimum = Some(utoipa::Number::Int(1));
-                    }
-                    expanded.push(RefOr::T(Schema::Object(text_variant)));
-                    expanded.push(RefOr::T(Schema::Object(json_variant)));
-                }
-                "http" => expanded.push(RefOr::T(Schema::Object(object))),
-                "ssh" => {
-                    let mut identity_variant = object.clone();
-                    identity_variant.properties.remove("account_id");
-                    identity_variant
-                        .required
-                        .retain(|field| field != "account_id");
-                    if !identity_variant
-                        .required
-                        .iter()
-                        .any(|field| field == "identity_file")
-                    {
-                        identity_variant.required.push("identity_file".into());
-                    }
-                    let mut account_variant = object;
-                    account_variant.properties.remove("identity_file");
-                    account_variant
-                        .required
-                        .retain(|field| field != "identity_file");
-                    if !account_variant
-                        .required
-                        .iter()
-                        .any(|field| field == "account_id")
-                    {
-                        account_variant.required.push("account_id".into());
-                    }
-                    expanded.push(RefOr::T(Schema::Object(identity_variant)));
-                    expanded.push(RefOr::T(Schema::Object(account_variant)));
-                }
-                _ => {}
-            }
-        }
-        spec.items = expanded;
-        schemas.remove("UpstreamAccountMode");
-        schemas.remove("IoMode");
-    }
-    if let Some(RefOr::T(Schema::Object(def))) = schemas.get_mut("ToolDefinition") {
-        def.required
-            .extend(["description".into(), "input_schema".into()]);
-        def.properties.insert(
-            "description".into(),
-            ObjectBuilder::new()
-                .schema_type(Type::String)
-                .min_length(Some(1))
-                .pattern(Some("[^\\s\\u0085]"))
-                .into(),
-        );
-        def.properties.insert(
-            "input_schema".into(),
-            ObjectBuilder::new()
-                .description(Some(
-                    "Draft 2020-12 object schema with local references only.",
-                ))
-                .property(
-                    "type",
-                    ObjectBuilder::new()
-                        .schema_type(Type::String)
-                        .enum_values(Some(["object"])),
-                )
-                .required("type")
-                .additional_properties(Some(ObjectBuilder::new().schema_type(SchemaType::AnyValue)))
-                .into(),
-        );
-    }
-    if let Some(RefOr::T(Schema::Object(detail))) = schemas.get_mut("ExecutionDetail") {
-        detail
-            .properties
-            .insert("request_id".into(), RequestId::canonical_schema());
-        detail.properties.insert(
-            "invoke_kind".into(),
-            ObjectBuilder::new()
-                .schema_type(Type::String)
-                .enum_values(Some(["tool_test"]))
-                .into(),
-        );
-        detail.properties.insert(
-            "preview_truncated".into(),
-            ObjectBuilder::new()
-                .schema_type(Type::Boolean)
-                .enum_values(Some([false]))
-                .into(),
-        );
-    }
-    schemas.remove("InvokeKind");
-    if let Some(RefOr::T(Schema::OneOf(secret))) = schemas.get_mut("AccountSecretPayload") {
-        for variant in &mut secret.items {
-            let RefOr::T(Schema::Object(object)) = variant else {
-                continue;
-            };
-            let is_kv = matches!(
-                object.properties.get("kind"),
-                Some(RefOr::T(Schema::Object(tag)))
-                    if matches!(tag.enum_values.as_deref(), Some([value]) if value.as_str() == Some("secret_kv"))
-            );
-            if is_kv
-                && let Some(RefOr::T(Schema::Object(entries))) =
-                    object.properties.get_mut("entries")
-            {
-                entries.min_properties = Some(1);
-                entries.max_properties = Some(efferian_protocol::MAX_SECRET_KV_ENTRIES);
-            }
-        }
-    }
-    // Enforce uniqueItems on node ID arrays and exact int64 maximum on version fields.
-    let set_unique_items = |schema: &mut RefOr<Schema>| {
-        if let RefOr::T(Schema::Array(array)) = schema {
-            array.unique_items = true;
-        }
-    };
-    if let Some(RefOr::T(Schema::OneOf(selector))) = schemas.get_mut("TargetSelector") {
-        for variant in &mut selector.items {
-            if let RefOr::T(Schema::Object(object)) = variant
-                && let Some(node_ids) = object.properties.get_mut("node_ids")
-            {
-                set_unique_items(node_ids);
-            }
-        }
-    }
-    for (name, field) in [
-        ("ToolCandidate", "pinned_node_ids"),
-        ("ToolPins", "node_ids"),
-    ] {
-        if let Some(RefOr::T(Schema::Object(object))) = schemas.get_mut(name)
-            && let Some(prop) = object.properties.get_mut(field)
-        {
-            set_unique_items(prop);
-        }
-    }
-    let set_max_i64 = |schema: &mut RefOr<Schema>| {
-        if let RefOr::T(Schema::Object(prop)) = schema {
-            prop.maximum = Some(utoipa::Number::Int(i64::MAX as isize));
-        }
-    };
-    for (name, field) in [
-        ("SharedAccount", "secret_version"),
-        ("AccountPin", "secret_version"),
-        ("ToolPlan", "proposed_version"),
-        ("ToolPutResponse", "tool_version"),
-        ("ToolTestRequest", "tool_version"),
-        ("ExecutionDetail", "tool_version"),
-        ("ExecutionDetail", "credential_version"),
-    ] {
-        if let Some(RefOr::T(Schema::Object(object))) = schemas.get_mut(name)
-            && let Some(prop) = object.properties.get_mut(field)
-        {
-            set_max_i64(prop);
-        }
-    }
-    for (name, field) in [
-        ("AccountExpected", "secret_version"),
-        ("ToolExpected", "last_version"),
-    ] {
-        if let Some(RefOr::T(Schema::OneOf(tagged))) = schemas.get_mut(name) {
-            for variant in &mut tagged.items {
-                if let RefOr::T(Schema::Object(object)) = variant
-                    && let Some(prop) = object.properties.get_mut(field)
-                {
-                    set_max_i64(prop);
-                }
-            }
-        }
-    }
-}
-
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum SharedVisibility {
@@ -270,10 +48,6 @@ struct AccountQuery {
     #[serde(rename = "visibility")]
     _visibility: SharedVisibility,
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoQuery {}
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -322,6 +96,7 @@ async fn get_account(
 }
 
 /// Create a shared account or rotate its secret at a known version.
+/// The account target is immutable. An upstream requires HTTP authentication.
 #[utoipa::path(
     put, path = "/v1/accounts/{slug}", tag = "Accounts",
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"), ("visibility" = inline(SharedVisibility), Query)),
@@ -330,7 +105,7 @@ async fn get_account(
         (status = 200, description = "Updated or unchanged account", body = AccountPutResponse),
         (status = 201, description = "Created account", body = AccountPutResponse),
         (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "revision_conflict for account identity, kind or secret version mismatch", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "revision_conflict for account identity, target, kind or secret version mismatch", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure when storage budget is insufficient", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -346,7 +121,7 @@ async fn put_account(
     Ok((outcome_status(result.outcome), Json(result)))
 }
 
-/// Validate the example and resolve the target set without writes or execution.
+/// Check a managed example or a cached upstream contract without writes or execution.
 #[utoipa::path(
     post, path = "/v1/tools/{slug}/plan", tag = "Tools",
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$")),
@@ -354,7 +129,7 @@ async fn put_account(
     responses(
         (status = 200, description = "Predicted change with the current base and fixed dependencies", body = ToolPlan),
         (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "revision_conflict for an unavailable target, stale account or incompatible tool", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "revision_conflict for an unavailable target, stale account or upstream contract, or incompatible tool", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
 )]
@@ -370,7 +145,7 @@ async fn plan_tool(
         .map(Json)
 }
 
-/// Conditionally stage a managed revision without publishing or running it.
+/// Stage the planned version without publishing or running it.
 #[utoipa::path(
     put, path = "/v1/tools/{slug}", tag = "Tools",
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$")),
@@ -379,7 +154,7 @@ async fn plan_tool(
         (status = 200, description = "Updated or unchanged revision", body = ToolPutResponse),
         (status = 201, description = "First revision", body = ToolPutResponse),
         (status = 400, description = "invalid_input or invalid_arguments with a JSON pointer in extensions.path when applicable", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "revision_conflict for an unavailable target, stale account or incompatible tool", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "revision_conflict for an unavailable target, stale version, account or upstream contract, or incompatible tool", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure or overloaded while resolving the target set", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -395,7 +170,7 @@ async fn put_tool(
     Ok((outcome_status(result.outcome), Json(result)))
 }
 
-/// Run one fixed revision on one Node. This can cause external effects.
+/// Run one fixed managed revision on one Node. This can cause external effects.
 #[utoipa::path(
     post, path = "/v1/tools/{slug}/test", tag = "Tools",
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$")),

@@ -16,12 +16,11 @@ pub(super) enum Selection {
 }
 
 impl Selection {
-    pub(super) fn work_bytes(&self) -> usize {
-        size_of::<Self>()
-            + match self {
-                Self::Explicit { tag } => tag.as_ref().map_or(0, String::capacity),
-                Self::Expanded { tag, .. } => tag.capacity(),
-            }
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Explicit { tag } => tag.as_ref().map_or(0, String::capacity),
+            Self::Expanded { tag, .. } => tag.capacity(),
+        }
     }
 
     pub(super) fn resolve(
@@ -118,7 +117,7 @@ fn expand(conn: &Connection, tag: &str) -> ApiResult<Vec<NodeId>> {
     Ok(ids)
 }
 
-fn check_nodes(conn: &Connection, ids: &[NodeId], tag: Option<&str>) -> ApiResult<()> {
+pub(super) fn check_nodes(conn: &Connection, ids: &[NodeId], tag: Option<&str>) -> ApiResult<()> {
     let mut query = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM nodes n JOIN hub_meta h ON h.id = 1
                        WHERE n.node_id = ?1 AND n.history_id = h.history_id

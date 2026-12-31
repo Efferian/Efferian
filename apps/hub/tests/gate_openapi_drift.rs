@@ -1,3 +1,6 @@
+#[path = "gate_openapi_drift/publication.rs"]
+mod publication;
+
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
@@ -22,7 +25,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
     let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
     assert_eq!(doc["openapi"], "3.1.0");
     let paths = doc["paths"].as_object().ok_or("OpenAPI paths missing")?;
-    assert_eq!(paths.len(), 25);
+    assert_eq!(paths.len(), 31);
     let mut operations = BTreeSet::new();
     let mut operation_ids = BTreeSet::new();
     for (path, item) in paths {
@@ -65,7 +68,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
         }
     }
     let expected: BTreeSet<_> = OPERATIONS.lines().map(str::to_owned).collect();
-    assert_eq!(operations.len(), 30);
+    assert_eq!(operations.len(), 37);
     assert_eq!(operations, expected);
     assert_schema_references(&doc, &doc);
 
@@ -111,6 +114,49 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
             "/v1/executions/{id}",
             "get",
             &["200", "401", "403", "404", "408", "409", "503"],
+        ),
+        (
+            "/v1/upstreams/{slug}",
+            "put",
+            &[
+                "200", "201", "401", "403", "408", "409", "413", "415", "503",
+            ],
+        ),
+        (
+            "/v1/upstreams/{slug}",
+            "get",
+            &["200", "401", "403", "404", "408", "409", "503"],
+        ),
+        (
+            "/v1/upstreams/{slug}/discover",
+            "post",
+            &[
+                "200", "401", "403", "408", "409", "413", "415", "502", "503", "504",
+            ],
+        ),
+        (
+            "/v1/profiles/{slug}/plan",
+            "post",
+            &["200", "401", "403", "408", "409", "413", "415", "503"],
+        ),
+        (
+            "/v1/profiles/{slug}/publish",
+            "post",
+            &[
+                "200", "201", "401", "403", "408", "409", "413", "415", "503",
+            ],
+        ),
+        (
+            "/v1/profiles/{slug}",
+            "get",
+            &["200", "401", "403", "404", "408", "409", "503"],
+        ),
+        (
+            "/v1/profiles/{slug}/disable",
+            "post",
+            &[
+                "200", "401", "403", "404", "408", "409", "413", "415", "503",
+            ],
         ),
         ("/v1/principals", "get", &["200", "410"]),
         ("/v1/tokens", "get", &["200", "410"]),
@@ -221,7 +267,9 @@ fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
         assert!(properties.get("allowed_nodes").is_none(), "{name}");
     }
 
-    assert!(schemas.get("IoMode").is_none());
+    // Review metadata reports the frozen I/O mode, while authored process
+    // specs below split text and JSON so each mode can enforce its own bounds.
+    assert_eq!(schemas["IoMode"]["enum"], json!(["text", "json"]));
     let desc_schema = &schemas["ToolDefinition"]["properties"]["description"];
     assert_eq!(desc_schema["pattern"], "[^\\s\\u0085]");
     let desc_validator = jsonschema::options()
@@ -352,7 +400,7 @@ fn is_arbitrary_json_object_field(component: Option<&str>, field: Option<&str>) 
     matches!(
         (component, field),
         (Some("ToolDefinition"), Some("input_schema"))
-            | (Some("ToolCandidate"), Some("example"))
+            | (Some("ManagedToolCandidate"), Some("example"))
             | (Some("ToolTestRequest"), Some("arguments"))
     )
 }
@@ -514,7 +562,14 @@ put /v1/accounts/{slug}
 post /v1/tools/{slug}/plan
 put /v1/tools/{slug}
 post /v1/tools/{slug}/test
-get /v1/executions/{id}";
+get /v1/executions/{id}
+get /v1/upstreams/{slug}
+put /v1/upstreams/{slug}
+post /v1/upstreams/{slug}/discover
+get /v1/profiles/{slug}
+post /v1/profiles/{slug}/plan
+post /v1/profiles/{slug}/publish
+post /v1/profiles/{slug}/disable";
 
 fn check_cursor(schema: &Value) {
     assert_eq!(schema["maxLength"], 512);
@@ -524,8 +579,15 @@ fn check_cursor(schema: &Value) {
 fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
     let bridge = path == "/v1/bridge/connect";
     let public = matches!(path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
-    let pins =
-        method != "get" || bridge || matches!(path, "/v1/accounts/{slug}" | "/v1/executions/{id}");
+    let pins = method != "get"
+        || bridge
+        || matches!(
+            path,
+            "/v1/accounts/{slug}"
+                | "/v1/upstreams/{slug}"
+                | "/v1/profiles/{slug}"
+                | "/v1/executions/{id}"
+        );
     let params = operation["parameters"]
         .as_array()
         .ok_or("parameters missing")?;
@@ -736,6 +798,7 @@ fn managed_candidates_exclude_upstream_and_require_explicit_process_io() -> Test
 
     let node = efferian_protocol::NodeId::new();
     let candidate = json!({
+        "kind": "managed",
         "definition": {
             "description":"Inspect a sample", "input_schema":{"type":"object","properties":{"a":{}}},
             "spec":{"kind":"command","io":"json","program":"sample","args":[],"env":{},

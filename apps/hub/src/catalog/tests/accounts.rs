@@ -9,7 +9,10 @@ fn secret(value: &str, previous: Option<&Value>) -> Value {
         }),
         None => json!({"kind":"absent"}),
     };
-    json!({"expected":expected,"secret":{"kind":"secret_kv","entries":{"token":value}}})
+    json!({
+        "expected":expected, "target":{"kind":"managed"},
+        "secret":{"kind":"secret_kv","entries":{"token":value}},
+    })
 }
 
 async fn save(
@@ -59,6 +62,7 @@ async fn shared_secrets_are_conditional_sealed_and_independent_of_revision_ident
     let (status, data) = save(&hub, token, None).await?;
     assert_eq!(status, StatusCode::CREATED);
     let account = &data["account"];
+    assert_eq!(account["target"], json!({"kind":"managed"}));
     assert_eq!(account["secret_version"], 1);
     assert_eq!(account["kind"], "secret_kv");
     let sealed = blob(&hub).await?;
@@ -99,7 +103,7 @@ async fn shared_secrets_are_conditional_sealed_and_independent_of_revision_ident
 
     // The rotation commits ahead of a prepared replay in the same writer batch.
     let mutation = save(&hub, next, Some(account));
-    assert_conflict(stage::after_mutation(&hub, &request, mutation).await?);
+    assert_conflict(after_mutation(&hub, put(&hub, &request), mutation).await?);
     assert_ne!(blob(&hub).await?, sealed);
     assert_conflict(save(&hub, next, Some(account)).await?);
     assert_conflict(put(&hub, &request).await?);
@@ -185,6 +189,7 @@ async fn account_selection_requires_shared_visibility_and_active_pins() -> TestR
         (
             json!({
                 "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
                 "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "SECRET_BEARER\r\nbad"}}
             }),
             "invalid HTTP header value",
@@ -193,6 +198,7 @@ async fn account_selection_requires_shared_visibility_and_active_pins() -> TestR
         (
             json!({
                 "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
                 "secret": {"kind": "ssh_key", "private_key_pem": "NOT_A_PEM_SECRET_KEY"}
             }),
             "invalid SSH private key PEM envelope",
@@ -208,7 +214,7 @@ async fn account_selection_requires_shared_visibility_and_active_pins() -> TestR
         assert!(!problem.to_string().contains(sentinel), "{problem}");
     }
 
-    let duplicate = br#"{"expected":{"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"t":"secret-one","t":"secret-two"}}}"#;
+    let duplicate = br#"{"expected":{"kind":"absent"},"target":{"kind":"managed"},"secret":{"kind":"secret_kv","entries":{"t":"secret-one","t":"secret-two"}}}"#;
     let (status, problem) = hub
         .request_bytes(Method::PUT, ACCOUNT, &hub.admin_token, duplicate.to_vec())
         .await?;
@@ -312,6 +318,49 @@ async fn a_full_catalog_rejects_growth_but_preserves_reads_and_exact_retries() -
     assert_eq!(
         hub.request_admin(Method::GET, ACCOUNT, None).await?.1,
         *account
+    );
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_ahead_of_publication_fences_an_equal_retry_but_preserves_the_archive()
+-> TestResult {
+    use super::publication::{composition, publish, review, staged};
+
+    let (hub, _) = fixture(Config::default()).await?;
+    let (_, created) = save(&hub, "first-credential", None).await?;
+    let account = &created["account"];
+    let tool = staged(&hub, &with_account(account)).await?;
+    let mut source = composition(&tool, &["report"]);
+    source["dependencies"]["static_accounts"] = json!([{
+        "account_id":account["account_id"], "secret_version":1,
+    }]);
+    let first = review(&hub, &source).await?;
+    let (status, active) = publish(&hub, &first).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let before = counts(&hub).await?;
+    let rotate = save(&hub, "second-credential", Some(account));
+    assert_conflict(after_mutation(&hub, publish(&hub, &first), rotate).await?);
+    assert_eq!(counts(&hub).await?, before);
+
+    source["dependencies"]["static_accounts"][0]["secret_version"] = json!(2);
+    let next = review(&hub, &source).await?;
+    let change = &next["diff"]["bindings"][0];
+    assert_eq!(change["before"]["account"]["secret_version"], 1);
+    assert_eq!(change["after"]["account"]["secret_version"], 2);
+    assert_eq!(change["before"]["binding"], change["after"]["binding"]);
+    let (status, issued) = publish(&hub, &next).await?;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    assert_ne!(issued["edition_id"], active["edition_id"]);
+    let path = format!(
+        "/v1/profiles/reports?edition_id={}",
+        active["edition_id"].as_str().ok_or("ID")?
+    );
+    let (_, old) = hub.request_admin(Method::GET, &path, None).await?;
+    assert_eq!(
+        old["edition"]["dependencies"]["static_accounts"][0]["secret_version"],
+        1
     );
     hub.shutdown().await;
     Ok(())

@@ -1,15 +1,16 @@
 use efferian_protocol::{
-    EditionBase, EditionId, HubMode, InvokeRequest, PrincipalId, ProfileId, ProfileTarget,
-    Publication, RequestKey,
+    EditionBase, EditionId, HistoryId, HubId, HubMode, InvokeRequest, PrincipalId, ProfileId,
+    ProfileTarget, Publication, RequestKey, ValidationError,
 };
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
+use std::num::NonZeroU64;
 
 use super::{WriteTx, id};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PlanValidationError {
     #[error("invalid publication plan")]
-    InvalidShape,
+    InvalidShape(#[from] ValidationError),
     #[error("admission is closed")]
     AdmissionClosed,
     #[error("the plan is for another Hub")]
@@ -36,55 +37,130 @@ pub(crate) enum SubmissionValidationError {
     CallerMismatch,
 }
 
-impl WriteTx<'_> {
-    /// A disabled profile still owns its name and its last edition, even if the
-    /// archived body is gone. A deleted profile cannot release its name.
-    #[allow(
-        dead_code,
-        reason = "publication admission check before the publish route opens"
-    )]
-    pub(crate) fn validate_publication_plan(
+/// Retained identity, including after the last archived body is collected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProfileHead {
+    pub profile_id: ProfileId,
+    pub last_edition_id: EditionId,
+    pub last_version: NonZeroU64,
+    pub disabled_at_ms: Option<i64>,
+    pub deleted: bool,
+}
+
+impl ProfileHead {
+    pub fn read(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Self>> {
+        conn.prepare_cached(
+            "SELECT profile_id, last_edition_id, last_version, disabled_at_ms, deleted_at_ms IS NOT NULL
+             FROM profiles WHERE slug = ?1",
+        )?.query_row([slug], |row| Ok(Self {
+            profile_id: id(row, 0)?,
+            last_edition_id: id(row, 1)?,
+            last_version: NonZeroU64::new(row.get(2)?)
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, 0))?,
+            disabled_at_ms: row.get(3)?,
+            deleted: row.get(4)?,
+        })).optional()
+    }
+
+    pub fn active(self) -> Option<EditionId> {
+        self.disabled_at_ms
+            .is_none()
+            .then_some(self.last_edition_id)
+    }
+}
+
+/// A plan can outlive its base only when it describes the active edition.
+/// The caller proves equality by comparing all normalized fields on the
+/// snapshot with this exact head. Edition IDs can never be reactivated.
+#[derive(Clone, Copy)]
+pub(crate) struct PublicationGuard {
+    hub_id: HubId,
+    history_id: HistoryId,
+    access_revision: u64,
+    profile: ProfileTarget,
+    base: EditionBase,
+}
+
+impl PublicationGuard {
+    pub fn normalize(plan: &mut Publication) -> Result<Self, PlanValidationError> {
+        plan.normalize()?;
+        Ok(Self {
+            hub_id: plan.hub_id,
+            history_id: plan.history_id,
+            access_revision: plan.access_revision,
+            profile: plan.profile,
+            base: plan.base,
+        })
+    }
+
+    pub fn check_installation(
         &self,
-        plan: &Publication,
+        hub_id: HubId,
+        history_id: HistoryId,
+        mode: HubMode,
+        revision: u64,
     ) -> Result<(), PlanValidationError> {
         use PlanValidationError as Error;
 
-        plan.validate_shape().map_err(|_| Error::InvalidShape)?;
-        if self.hub_mode != HubMode::Live {
+        if mode != HubMode::Live {
             return Err(Error::AdmissionClosed);
         }
-        if self.hub_id != plan.hub_id {
+        if self.hub_id != hub_id {
             return Err(Error::HubIdentityMismatch);
         }
-        if self.history_id != plan.history_id {
+        if self.history_id != history_id {
             return Err(Error::HistoryChanged);
         }
-        if plan.access_revision != super::access_revision(self.conn())? {
+        if self.access_revision != revision {
             return Err(Error::AccessRevisionConflict);
         }
-        let profile = self
-            .conn()
-            .prepare_cached(
-                "SELECT profile_id, last_edition_id, deleted_at_ms IS NOT NULL
-                 FROM profiles WHERE slug = ?1",
-            )?
-            .query_row([&plan.slug], |row| {
-                Ok((
-                    id::<ProfileId>(row, 0)?,
-                    id::<EditionId>(row, 1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })
-            .optional()?;
-        match (plan.profile, plan.base, profile) {
-            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {}, None) => Ok(()),
+        Ok(())
+    }
+
+    pub fn check_base(
+        &self,
+        head: Option<ProfileHead>,
+        unchanged: bool,
+    ) -> Result<(), PlanValidationError> {
+        let valid = match (self.profile, self.base, head) {
+            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {}, None) => !unchanged,
+            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {}, Some(row)) => {
+                unchanged && !row.deleted && row.active().is_some()
+            }
             (
                 ProfileTarget::Existing { profile_id },
                 EditionBase::Edition { edition_id },
-                Some((actual_profile, last_edition, false)),
-            ) if profile_id == actual_profile && edition_id == last_edition => Ok(()),
-            _ => Err(Error::BaseEditionConflict),
-        }
+                Some(row),
+            ) => {
+                !row.deleted
+                    && row.profile_id == profile_id
+                    && if unchanged {
+                        row.active().is_some()
+                    } else {
+                        row.last_edition_id == edition_id
+                    }
+            }
+            _ => false,
+        };
+        valid
+            .then_some(())
+            .ok_or(PlanValidationError::BaseEditionConflict)
+    }
+}
+
+impl WriteTx<'_> {
+    pub(crate) fn publication_head(
+        &self,
+        guard: &PublicationGuard,
+        slug: &str,
+    ) -> Result<Option<ProfileHead>, PlanValidationError> {
+        guard.check_installation(
+            self.hub_id,
+            self.history_id,
+            self.hub_mode,
+            super::access_revision(self.conn())?,
+        )?;
+        Ok(ProfileHead::read(self.conn(), slug)?)
     }
 
     pub(crate) fn validate_submission(

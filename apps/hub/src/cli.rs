@@ -324,6 +324,7 @@ async fn serve_running(
         _ = terminate.recv() => (true, None),
         result = &mut server => (true, Some(result)),
         () = sweep_deadlines(&app), if app.storage.hub_mode() == HubMode::Live => (false, None),
+        () = app.storage.run_catalog_gc(), if app.storage.hub_mode() == HubMode::Live => (false, None),
     };
     app.stop();
     app.bridge.begin_shutdown();

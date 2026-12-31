@@ -114,6 +114,7 @@ CREATE TABLE upstreams (
     registration_mode     TEXT    NOT NULL,
     context_approved      INTEGER NOT NULL DEFAULT 0 CHECK (context_approved IN (0, 1)),
     config_version        INTEGER NOT NULL DEFAULT 1 CHECK (config_version > 0),
+    discovery_revision    INTEGER NOT NULL DEFAULT 0 CHECK (discovery_revision >= 0),
     discovered_at_ms      INTEGER,
     disabled_at_ms        INTEGER,
     created_at_ms         INTEGER NOT NULL,

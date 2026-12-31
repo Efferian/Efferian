@@ -1,0 +1,269 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use efferian_protocol::{
+    EgressPolicy, MAX_UPSTREAM_HEADERS, SecretString, sha256_hex, validate_http_header_value,
+    validate_upstream_mcp_auth_header_name, validate_upstream_mcp_header_name,
+};
+use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use rmcp::{
+    ClientCacheConfig, ClientLifecycleMode, ClientServiceExt, Peer, RoleClient,
+    model::{ClientRequest, PaginatedRequestParams, ProtocolVersion},
+    transport::{
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
+
+use super::{
+    ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
+};
+
+const MAX_PAGES: usize = 512;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+static CLIENT_SLOTS: Semaphore = Semaphore::const_new(512);
+
+pub(crate) async fn discover<F>(
+    policy: EgressPolicy,
+    cpu: Arc<Semaphore>,
+    url: String,
+    headers: BTreeMap<String, String>,
+    auth: Option<(String, SecretString)>,
+    check: impl Fn() -> F + Send + Sync + 'static,
+) -> ApiResult<Vec<u8>>
+where
+    F: Future<Output = ApiResult<()>> + Send + 'static,
+{
+    let (client, _owner) =
+        BoundedHttpClient::new(policy, cpu, headers, auth, check, &CLIENT_SLOTS)?;
+    tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url))
+        .await
+        .map_err(|_| timed_out())?
+}
+
+impl BoundedHttpClient {
+    pub(super) fn new<F>(
+        policy: EgressPolicy,
+        cpu: Arc<Semaphore>,
+        headers: BTreeMap<String, String>,
+        auth: Option<(String, SecretString)>,
+        check: impl Fn() -> F + Send + Sync + 'static,
+        slots: &'static Semaphore,
+    ) -> ApiResult<(Self, watch::Receiver<()>)>
+    where
+        F: Future<Output = ApiResult<()>> + Send + 'static,
+    {
+        let permit = slots.try_acquire().map_err(|_| ApiError::overloaded())?;
+        // Leave room for the SDK, authentication and HTTP framing headers.
+        if headers.len() > MAX_UPSTREAM_HEADERS {
+            return Err(ApiError::bad_input());
+        }
+        let (owner, guard) = watch::channel(());
+        let mut literals = HeaderMap::new();
+        for (name, value) in headers {
+            validate_upstream_mcp_header_name(&name).map_err(|_| ApiError::bad_input())?;
+            add_header(&mut literals, header_name(&name)?, header_value(&value)?)?;
+        }
+        let auth = match auth {
+            Some((name, value)) => {
+                validate_upstream_mcp_auth_header_name(&name).map_err(|_| ApiError::bad_input())?;
+                let name = header_name(&name)?;
+                if literals.contains_key(&name) {
+                    return Err(ApiError::bad_input());
+                }
+                Some((name, value))
+            }
+            None => None,
+        };
+        let scan = Arc::new(Scan {
+            _permit: permit,
+            owner,
+            cpu,
+            literals,
+            auth,
+            check: Box::new(move || Box::pin(check())),
+            exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
+        });
+        let egress = EgressClient::new(policy).map_err(|_| ApiError::internal())?;
+        Ok((Self { egress, scan }, guard))
+    }
+
+    pub(super) async fn run(self, url: String) -> ApiResult<Vec<u8>> {
+        let scan = self.scan.clone();
+        let config = StreamableHttpClientTransportConfig::with_uri(url)
+            .max_concurrent_requests(1)
+            .max_json_response_size(MAX_RESPONSE_BYTES)
+            .max_sse_event_size(MAX_RESPONSE_BYTES)
+            .reinit_on_expired_session(false);
+        let transport = StreamableHttpClientTransport::with_client(self, config);
+        let mut peer = ()
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .map_err(|_| scan.failure())?;
+        peer.set_response_cache_config(
+            ClientCacheConfig::disabled().with_serve_stale_on_error(false),
+        )
+        .await;
+        let tools = scan.collect(&peer).await;
+        peer.close().await.map_err(|_| ApiError::internal())?;
+        tools
+    }
+}
+
+fn header_name(name: &str) -> ApiResult<HeaderName> {
+    HeaderName::from_bytes(name.as_bytes()).map_err(|_| ApiError::bad_input())
+}
+
+fn header_value(value: &str) -> ApiResult<HeaderValue> {
+    validate_http_header_value(value).map_err(|_| ApiError::bad_input())?;
+    let mut value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| ApiError::bad_input())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn add_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> ApiResult<()> {
+    let Ok(http::header::Entry::Vacant(slot)) = headers.try_entry(name) else {
+        return Err(ApiError::bad_input());
+    };
+    slot.try_insert(value).map_err(|_| ApiError::bad_input())?;
+    Ok(())
+}
+
+// Move the same accumulator through every page. The driver receives it back
+// only with a valid response, after both wire budgets have been enforced.
+pub(super) struct Catalog {
+    pub seen: BTreeSet<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            bytes: vec![b'['],
+        }
+    }
+}
+
+pub(super) enum Expected {
+    Discover,
+    List(Catalog),
+}
+
+pub(super) struct Page {
+    pub names: Vec<String>,
+    pub catalog: Catalog,
+}
+
+// Exactly one RPC may cross the send boundary at a time. Only the driver
+// authorizes the next POST. Even a lifecycle negotiation retry is rejected.
+enum Exchange {
+    Ready(Expected),
+    Sent,
+    Received(Page),
+    Failed(ApiError),
+}
+
+pub(super) struct Scan {
+    _permit: SemaphorePermit<'static>,
+    pub owner: watch::Sender<()>,
+    pub cpu: Arc<Semaphore>,
+    literals: HeaderMap,
+    auth: Option<(HeaderName, SecretString)>,
+    check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
+    exchange: Mutex<Exchange>,
+}
+
+impl Scan {
+    fn exchange(&self) -> MutexGuard<'_, Exchange> {
+        self.exchange
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn begin(&self, request: &ClientRequest) -> ApiResult<Expected> {
+        let Exchange::Ready(expected) = std::mem::replace(&mut *self.exchange(), Exchange::Sent)
+        else {
+            return Err(invalid());
+        };
+        if !matches!(
+            (&expected, request),
+            (Expected::Discover, ClientRequest::DiscoverRequest(_))
+                | (Expected::List(_), ClientRequest::ListToolsRequest(_))
+        ) {
+            return Err(invalid());
+        }
+        Ok(expected)
+    }
+
+    pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
+        (self.check)().await?;
+        for (key, value) in &self.literals {
+            add_header(headers, key.clone(), value.clone())?;
+        }
+        if let Some((name, secret)) = &self.auth {
+            add_header(headers, name.clone(), header_value(secret.expose_secret())?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn received(&self, page: Page) {
+        *self.exchange() = Exchange::Received(page);
+    }
+
+    pub(super) fn failed(&self, error: ApiError) {
+        *self.exchange() = Exchange::Failed(error);
+    }
+
+    fn failure(&self) -> ApiError {
+        match &*self.exchange() {
+            Exchange::Failed(error) => error.clone(),
+            _ => invalid(),
+        }
+    }
+
+    async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<Vec<u8>> {
+        let mut catalog = Catalog::default();
+        let mut cursors = BTreeSet::new();
+        let mut params = None;
+        for _ in 0..MAX_PAGES {
+            *self.exchange() = Exchange::Ready(Expected::List(catalog));
+            let listed = peer.list_tools(params).await.map_err(|_| self.failure())?;
+            let Exchange::Received(page) = std::mem::replace(&mut *self.exchange(), Exchange::Sent)
+            else {
+                return Err(invalid());
+            };
+
+            // rmcp can silently omit tools with invalid header annotations.
+            // Compare the exact page before retaining the unfiltered projection.
+            if listed.tools.len() != page.names.len() {
+                return Err(invalid());
+            }
+            for (name, sdk) in page.names.into_iter().zip(listed.tools) {
+                if name != sdk.name {
+                    return Err(invalid());
+                }
+            }
+            catalog = page.catalog;
+            let Some(cursor) = listed.next_cursor else {
+                catalog.bytes.push(b']');
+                catalog.bytes.shrink_to_fit();
+                return Ok(catalog.bytes);
+            };
+            if !cursors.insert(sha256_hex(cursor.as_bytes())) {
+                return Err(invalid());
+            }
+            params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));
+        }
+        Err(invalid())
+    }
+}

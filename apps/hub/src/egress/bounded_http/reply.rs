@@ -1,0 +1,230 @@
+//! Validate the provider's JSON before rmcp can reinterpret a result or
+//! remove a method. Only the canonical contracts are retained across pages.
+
+use bytes::Bytes;
+use efferian_protocol::{
+    DiscoveredUpstreamTool, MAX_DISCOVERED_BYTES, MAX_DISCOVERED_TOOLS, MAX_JSON_DEPTH,
+    canonical_json_bytes, deserialize_strict_json_with_depth, first_lossy_json_number_offset,
+};
+use rmcp::model::{DiscoverResult, ListToolsResult, RequestId, ServerJsonRpcMessage, ServerResult};
+use serde_json::Value;
+
+use super::{
+    ApiError, ApiResult, BoundedHttpClient, Expected,
+    discovery::{Catalog, Page},
+    invalid,
+};
+use crate::http::JSON_OFFLOAD_BYTES;
+
+pub(super) struct Reply {
+    pub message: ServerJsonRpcMessage,
+    pub page: Option<Page>,
+}
+
+pub(super) enum Frame {
+    Notification(Expected),
+    Response(Box<Reply>),
+}
+
+impl BoundedHttpClient {
+    pub(super) async fn decode(
+        &self,
+        raw: Bytes,
+        id: &RequestId,
+        expected: Expected,
+    ) -> ApiResult<Frame> {
+        if raw.len() < JSON_OFFLOAD_BYTES {
+            return decode(&raw, id, expected);
+        }
+        let permit = self
+            .scan
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode(&raw, &id, expected)
+        })
+        .await
+        .map_err(|_| ApiError::internal())?
+    }
+}
+
+fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
+    // RPC object, result object, tools array and tool object precede each schema.
+    let mut decoder = serde_json::Deserializer::from_slice(raw);
+    let Value::Object(mut object) =
+        deserialize_strict_json_with_depth(&mut decoder, MAX_JSON_DEPTH + 4)
+            .map_err(|_| invalid())?
+    else {
+        return Err(invalid());
+    };
+    decoder.end().map_err(|_| invalid())?;
+    if first_lossy_json_number_offset(raw).is_some()
+        || object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || object.contains_key("error")
+    {
+        return Err(invalid());
+    }
+    if let Some(method) = object.get("method") {
+        // A notification on an SSE response cannot replace a page or trigger
+        // another refresh. This short-lived client accepts no server requests.
+        if !object.contains_key("id")
+            && !object.contains_key("result")
+            && method
+                .as_str()
+                .is_some_and(|s| s.starts_with("notifications/"))
+            && object.get("params").is_none_or(Value::is_object)
+        {
+            return Ok(Frame::Notification(expected));
+        }
+        return Err(invalid());
+    }
+    if object.contains_key("params") || object.remove("id") != Some(id.clone().into_json_value()) {
+        return Err(invalid());
+    }
+    let mut result = object
+        .remove("result")
+        .filter(Value::is_object)
+        .ok_or_else(invalid)?;
+    let (typed, page) = match expected {
+        Expected::Discover => {
+            if !result.get("capabilities").is_some_and(Value::is_object) {
+                return Err(invalid());
+            }
+            let mut hello: DiscoverResult =
+                serde_json::from_value(result).map_err(|_| invalid())?;
+            if !hello.result_type.is_complete() {
+                return Err(invalid());
+            }
+            // Peer info is retained and logged by rmcp. Drop arbitrary
+            // provider metadata, including extension configuration.
+            hello.meta = None;
+            hello.instructions = None;
+            let tools = hello.capabilities.tools;
+            hello.capabilities = Default::default();
+            hello.capabilities.tools = tools;
+            (ServerResult::DiscoverResult(hello), None)
+        }
+        Expected::List(catalog) => {
+            let page = project(&mut result, catalog)?;
+            let mut list: ListToolsResult =
+                serde_json::from_value(result).map_err(|_| invalid())?;
+            // Drop unneeded provider metadata before crossing back to the worker.
+            list.meta = None;
+            for tool in &mut list.tools {
+                let name = std::mem::take(&mut tool.name);
+                *tool = Default::default();
+                tool.name = name;
+            }
+            (ServerResult::ListToolsResult(list), Some(page))
+        }
+    };
+    Ok(Frame::Response(Box::new(Reply {
+        message: ServerJsonRpcMessage::response(typed, id.clone()),
+        page,
+    })))
+}
+
+fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
+    if result.get("resultType").is_some_and(|v| v != "complete")
+        || result.get("nextCursor").is_some_and(|v| !v.is_string())
+    {
+        return Err(invalid());
+    }
+    let tools = result
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(invalid)?;
+    if tools.len() > MAX_DISCOVERED_TOOLS - catalog.seen.len() {
+        return Err(invalid());
+    }
+    let mut names = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let tool = tool.as_object_mut().ok_or_else(invalid)?;
+        // Move the original trees into the checked contract. The SDK retains
+        // input schemas for parameter headers even with caching disabled.
+        // This client never calls tools, so an empty object suffices there.
+        let contract = DiscoveredUpstreamTool {
+            name: tool
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?
+                .to_owned(),
+            description: tool
+                .get("description")
+                .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
+                .transpose()?,
+            input_schema: tool
+                .insert("inputSchema".into(), Value::Object(Default::default()))
+                .ok_or_else(invalid)?,
+            output_schema: tool.remove("outputSchema"),
+            annotations: tool.remove("annotations"),
+        };
+        contract.validate_shape().map_err(|_| invalid())?;
+        let comma = !catalog.seen.is_empty();
+        if !catalog.seen.insert(contract.name.clone()) {
+            return Err(invalid());
+        }
+        let value = serde_json::to_value(&contract).map_err(|_| invalid())?;
+        let json = canonical_json_bytes(&value).map_err(|_| invalid())?;
+        // Include the closing bracket even if the provider sends more pages.
+        let additional = json.len() + usize::from(comma) + 1;
+        if catalog.bytes.len() + additional > MAX_DISCOVERED_BYTES {
+            return Err(invalid());
+        }
+        catalog.bytes.reserve(additional);
+        if comma {
+            catalog.bytes.push(b',');
+        }
+        catalog.bytes.extend_from_slice(&json);
+        names.push(contract.name);
+    }
+    Ok(Page { names, catalog })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestResult;
+    use serde_json::json;
+
+    #[test]
+    fn only_names_and_the_next_cursor_are_needed_in_the_sdk_page() -> TestResult {
+        let payload = json!({
+            "jsonrpc": "2.0", "id": 3,
+            "result": {
+                "ttlMs": 60000,
+                "_meta": {"private": "x".repeat(262144)},
+                "nextCursor": "next",
+                "tools": [{
+                    "name": "sample", "description": "help",
+                    "inputSchema": {"const": vec![0; 32768]},
+                    "_meta": {"private": "y".repeat(262144)}
+                }]
+            }
+        });
+        let raw = serde_json::to_vec(&payload)?;
+        let Frame::Response(reply) = decode(
+            &raw,
+            &RequestId::Number(3),
+            Expected::List(Catalog::default()),
+        )?
+        else {
+            return Err("missing reply".into());
+        };
+        assert!(serde_json::to_vec(&reply.message)?.len() < 256);
+        let page = reply.page.ok_or("missing raw projection")?;
+        let tool: DiscoveredUpstreamTool = serde_json::from_slice(&page.catalog.bytes[1..])?;
+        assert_eq!(
+            tool.input_schema,
+            payload["result"]["tools"][0]["inputSchema"]
+        );
+        assert_eq!(tool.description.as_deref(), Some("help"));
+        assert!(decode(&raw, &RequestId::Number(3), Expected::List(page.catalog)).is_err());
+        Ok(())
+    }
+}

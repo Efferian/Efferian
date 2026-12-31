@@ -16,6 +16,7 @@ use super::lifecycle::{
 };
 use super::maintenance::{Maintenance, StoragePressure};
 use super::readers::ReadPool;
+use super::retention::RevisionPass;
 use super::{OpenMode, StorageConfig, StorageError, WriteError};
 
 const PRIORITY_CAPACITY: usize = 128;
@@ -45,7 +46,8 @@ pub struct StorageHandle {
     hub_mode: HubMode,
     max_page_count: u32,
     pub(super) active_waiters: Arc<AtomicUsize>,
-    gc_errors: Arc<AtomicU64>,
+    pub(super) gc_errors: Arc<AtomicU64>,
+    pub(super) catalog_wake: watch::Receiver<i64>,
     mailbox: Arc<Mailbox>,
     readers: Arc<ReadPool>,
     events: broadcast::WeakSender<Arc<StoredEvent>>,
@@ -316,23 +318,25 @@ impl OpenedDb {
         let waiters = restore_waiters(&self.conn, self.history_id)?;
         let active_waiters = Arc::new(AtomicUsize::new(waiters.len()));
         let gc_errors = Arc::new(AtomicU64::new(0));
+        let maintenance = Maintenance::new(&self, active_waiters.clone(), gc_errors.clone())?;
         let handle = StorageHandle {
             hub_id: self.hub_id,
             history_id: self.history_id,
             hub_mode: self.hub_mode,
             max_page_count: self.config.max_page_count,
             active_waiters: Arc::clone(&active_waiters),
-            gc_errors: Arc::clone(&gc_errors),
+            gc_errors,
+            catalog_wake: maintenance.catalog_wake.subscribe(),
             mailbox: Arc::clone(&mailbox),
             readers: Arc::clone(&readers),
             events: events.downgrade(),
             revocations: revocations.downgrade(),
         };
         let mut actor = DbActor {
-            catalog: CatalogUsage::read(&self.conn)?,
+            revisions: RevisionPass::default(),
             waiters,
-            active_waiters: Arc::clone(&active_waiters),
-            maintenance: Maintenance::new(&self, active_waiters, gc_errors)?,
+            active_waiters,
+            maintenance,
             events,
             revocations,
         };
@@ -396,7 +400,7 @@ fn finish_writer(
 }
 
 struct DbActor {
-    catalog: CatalogUsage,
+    revisions: RevisionPass,
     waiters: Waiters,
     active_waiters: Arc<AtomicUsize>,
     maintenance: Maintenance,
@@ -443,7 +447,8 @@ impl DbActor {
         let mut probe = PressureProbe {
             cached: self.maintenance.level(),
             changed: false,
-            catalog: self.catalog,
+            catalog: self.maintenance.catalog,
+            revisions: self.revisions.clone(),
             catalog_pressure: false,
             hard_pressure_projected: false,
         };
@@ -451,9 +456,14 @@ impl DbActor {
             run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
         let mut appended = effects.events.len();
         let wrote_result_blob = effects.wrote_result_blob;
+        let reclaimed = effects.reclaimed;
         let committed = matches!(outcome, BatchOutcome::Committed);
         if committed {
-            self.catalog = probe.catalog;
+            self.maintenance.catalog = probe.catalog;
+            self.revisions = probe.revisions.clone();
+            if reclaimed {
+                self.maintenance.catalog_reclaimed();
+            }
         }
         let result = match (outcome, fatal_commit) {
             (BatchOutcome::Committed, _) => {
@@ -491,11 +501,12 @@ impl DbActor {
             bytes,
             wrote_result_blob,
             appended,
-            probe.changed || probe.catalog_pressure || probe.hard_pressure_projected,
+            probe.changed || probe.catalog_pressure || probe.hard_pressure_projected || reclaimed,
         )?;
         if probe.hard_pressure_projected {
             self.maintenance.request_hard_reclamation();
-        } else if probe.catalog_pressure {
+        }
+        if probe.catalog_pressure {
             self.maintenance.request_reclamation();
         }
         Ok(wrote_wal)
@@ -689,6 +700,7 @@ struct Effects {
     hooks: Vec<Box<dyn FnOnce() + Send>>,
     dispatches: Vec<Dispatch>,
     wrote_result_blob: bool,
+    reclaimed: bool,
 }
 
 impl Effects {
@@ -701,6 +713,7 @@ impl Effects {
         self.hooks.extend(other.hooks);
         self.dispatches.extend(other.dispatches);
         self.wrote_result_blob |= other.wrote_result_blob;
+        self.reclaimed |= other.reclaimed;
     }
 }
 
@@ -708,6 +721,7 @@ struct PressureProbe {
     cached: StoragePressure,
     changed: bool,
     catalog: CatalogUsage,
+    revisions: RevisionPass,
     catalog_pressure: bool,
     hard_pressure_projected: bool,
 }
@@ -716,6 +730,7 @@ pub(crate) struct WriteTx<'a> {
     savepoint: Savepoint<'a>,
     pub(super) config: &'a StorageConfig,
     pub(super) catalog: CatalogUsage,
+    pub(super) revisions: RevisionPass,
     pub(crate) hub_id: HubId,
     pub(crate) history_id: HistoryId,
     pub(crate) hub_mode: HubMode,
@@ -745,6 +760,7 @@ impl<'a> WriteTx<'a> {
             hub_mode: db.hub_mode,
             now_ms: db.clock.wall_now_ms(),
             catalog: probe.catalog,
+            revisions: probe.revisions.clone(),
             effects: Effects::default(),
             batch_waiters: &batch.registered,
             batch_finished: batch.finished.len(),
@@ -754,8 +770,10 @@ impl<'a> WriteTx<'a> {
         })
     }
 
-    fn commit(self) -> rusqlite::Result<Effects> {
+    fn commit(mut self) -> rusqlite::Result<Effects> {
         self.savepoint.commit()?;
+        self.probe.revisions = self.revisions;
+        self.effects.reclaimed |= self.catalog.bytes < self.probe.catalog.bytes;
         self.probe.catalog = self.catalog;
         Ok(self.effects)
     }
@@ -789,6 +807,10 @@ impl<'a> WriteTx<'a> {
 
     pub(super) fn note_catalog_pressure(&mut self) {
         self.probe.catalog_pressure = true;
+    }
+
+    pub(super) fn note_reclamation(&mut self) {
+        self.effects.reclaimed = true;
     }
 
     pub(super) fn note_hard_pressure_projected(&mut self) {
@@ -940,6 +962,7 @@ impl<E> WriteTxError<E> {
 pub(crate) enum PriorityKind {
     RevokeToken,
     DisablePrincipal,
+    DisableProfile,
     RevokeNode,
     RevokeGrant,
     CancelExecution,

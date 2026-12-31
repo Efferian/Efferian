@@ -19,8 +19,8 @@ fn write_account(
         sealed_bytes,
         previous_bytes,
     };
-    tx.write_catalog(change, |conn| {
-        conn.execute(
+    tx.write_catalog(change, |tx| {
+        tx.conn().execute(
             "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
                                  sealed_secret_blob, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, 'shared', 'secret_kv', zeroblob(?4), 0, 0)
@@ -70,8 +70,8 @@ async fn byte_budget_includes_utf8_revisions_and_replaces_rotated_blobs_across_r
                     definition_bytes: text.len(),
                     new_tool: false,
                 },
-                |conn| {
-                    conn.execute(
+                |tx| {
+                    tx.conn().execute(
                         "INSERT INTO tool_revisions(tool_id, version, definition_digest,
                              input_schema_sha256, created_at_ms, stage_expires_at_ms, definition_json)
                          VALUES (?1, 2, 'digest', 'schema', 0, 1, ?2)",
@@ -199,6 +199,76 @@ async fn slug_budget_follows_savepoint_and_outer_transaction_outcomes() -> TestR
     let current = usage(&handle).await?;
     assert_eq!(current.bytes, initial.bytes + 1);
     assert_eq!(current.slugs, 2);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_revocation_and_principal_cascade_return_only_profile_grant_bytes() -> TestResult {
+    use crate::storage::OpenMode;
+    use efferian_protocol::{EditionId, GrantId, ProfileId};
+
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let owner = f.principal.to_string();
+    let principal = PrincipalId::new_agent();
+    let agent = principal.to_string();
+    let profile = ProfileId::new().to_string();
+    let node = f.node.to_string();
+    db.conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id, disabled_at_ms,
+                                created_at_ms, updated_at_ms)
+         VALUES (?1, 'agent', 'cleanup', ?2, 0, 0, 0)",
+        params![agent, owner],
+    )?;
+    db.conn.execute(
+        "INSERT INTO profiles(profile_id, slug, last_edition_id, last_version, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'reports', ?2, 1, 0, 0, 0)",
+        params![profile, EditionId::new().to_string()],
+    )?;
+    let initial = CatalogUsage::read(&db.conn)?;
+    db.conn.execute(
+        "INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+         VALUES (?1, ?2, 'admin', ?2, 0)",
+        params![GrantId::new().to_string(), owner],
+    )?;
+    assert_eq!(CatalogUsage::read(&db.conn)?, initial);
+    let revoked = GrantId::new();
+    let fixed =
+        revoked.to_string().len() + agent.len() + profile.len() + node.len() + owner.len() + 16;
+    for (capability, grant) in [("discover", revoked), ("invoke", GrantId::new())] {
+        db.conn.execute(
+            "INSERT INTO grants(grant_id,principal_id,profile_id,follow,node_id,capability,created_by,created_at_ms)
+             VALUES (?1,?2,?3,1,?4,?5,?6,0)",
+            params![grant.to_string(), agent, profile, node, capability, owner],
+        )?;
+    }
+    let (storage, runtime) = db.start_runtime()?;
+    assert_eq!(
+        usage(&storage).await?.bytes,
+        initial.bytes + (2 * fixed + "discoverinvoke".len()) as u64
+    );
+    assert!(storage.revoke_grant(revoked).await?);
+    let after_one = usage(&storage).await?;
+    assert_eq!(
+        after_one.bytes,
+        initial.bytes + (fixed + "invoke".len()) as u64
+    );
+    let aborted = storage
+        .execute_work(0, move |tx| {
+            assert_eq!(tx.delete_principal_row(&principal.to_string())?, 1);
+            Err::<(), _>(WriteTxError::Domain("rollback"))
+        })
+        .await;
+    assert!(matches!(aborted, Err(WriteError::Domain("rollback"))));
+    assert_eq!(usage(&storage).await?, after_one);
+    storage
+        .execute_work(0, move |tx| {
+            assert_eq!(tx.delete_principal_row(&agent)?, 1);
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await?;
+    assert_eq!(usage(&storage).await?, initial);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

@@ -368,6 +368,7 @@ async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> Tes
             StatusCode::OK
         );
         let candidate = json!({
+            "kind":"managed",
             "definition": command_definition(json!({"kind":"fixed","node_ids":[node]})),
             "example": {}
         });
@@ -388,7 +389,7 @@ async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> Tes
                 Some(json!({
                     "candidate":candidate,
                     "expected":plan["expected"],
-                    "pins":plan["pins"],
+                    "proposed_version":plan["proposed_version"], "pins":plan["pins"],
                 })),
             )
             .await?;

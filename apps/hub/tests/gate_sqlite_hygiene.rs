@@ -147,6 +147,14 @@ async fn gate_sqlite_hygiene() -> TestResult {
                 ["result_expires_at_ms", "execution_id"].as_slice(),
             ),
             (
+                "idx_tool_revisions_stage",
+                ["stage_expires_at_ms", "tool_id", "version"].as_slice(),
+            ),
+            (
+                "idx_profile_editions_archive",
+                ["archive_expires_at_ms", "edition_id"].as_slice(),
+            ),
+            (
                 "idx_auth_tokens_principal",
                 ["principal_id", "token_id"].as_slice(),
             ),
@@ -353,7 +361,7 @@ fn v2_profile_and_grant_constraints(conn: &Connection) -> TestResult {
                                       published_by, published_at_ms, bindings_json, dependencies_json)
           VALUES ('ed', 'p', 'h', 1, 'full', 'alice', 0, '[]', '{}');
          INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
-          VALUES ('u', 'u', 'https://example.test', 'explicit', 0, 0);
+          VALUES ('u', 'u', 'https://example.test', 'streamable_http', 0, 0);
          INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
           VALUES ('admin', 'alice', 'admin', 'alice', 0);
          INSERT INTO grants(grant_id, principal_id, profile_id, edition_id, follow, node_id, upstream_id,
@@ -361,7 +369,15 @@ fn v2_profile_and_grant_constraints(conn: &Connection) -> TestResult {
           ('exact', 'bob', 'p', 'ed', 0, 'n1', NULL, 'invoke', 'alice', 0),
           ('follow', 'bob', 'p', NULL, 1, NULL, 'u', 'invoke', 'alice', 0);",
     )?;
+    let revision: u64 = conn.query_row(
+        "SELECT discovery_revision FROM upstreams WHERE upstream_id = 'u'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(revision, 0);
     for statement in [
+        "UPDATE upstreams SET discovery_revision = NULL",
+        "UPDATE upstreams SET discovery_revision = -1",
         "UPDATE profiles SET active_edition_id = NULL",
         "UPDATE profiles SET last_edition_id = 'other'",
         "UPDATE profiles SET disabled_at_ms = 1",

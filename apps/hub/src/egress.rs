@@ -1,6 +1,8 @@
 //! HTTP transport for Hub upstreams with URL and connection-time address checks.
 
-pub(crate) mod bounded_http;
+mod bounded_http;
+
+pub(crate) use bounded_http::discover;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

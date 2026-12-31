@@ -1,9 +1,8 @@
-use std::{convert::Infallible, num::NonZeroU64};
+use std::convert::Infallible;
 
 use efferian_protocol::{
-    DiscoveryMode, ExecutionId, ExecutionMode, HistoryId, HubId, InvokeKind,
-    PreparedArgumentsDigest, PublicationBinding, RequestDigestInput, RequestId, Target,
-    compute_request_digest,
+    DiscoveryMode, ExecutionId, ExecutionMode, InvokeKind, PreparedArgumentsDigest,
+    PublicationBinding, RequestDigestInput, RequestId, Target, compute_request_digest,
 };
 use rusqlite::params;
 
@@ -13,6 +12,11 @@ use crate::storage::{
     executions::{Invocation, InvokeWriteError, NewExecutionWrite},
     tests::{Fixture, TestResult},
 };
+
+fn validate_base(tx: &WriteTx<'_>, plan: &Publication) -> Result<(), PlanError> {
+    let guard = PublicationGuard::normalize(&mut plan.clone())?;
+    guard.check_base(tx.publication_head(&guard, &plan.slug)?, false)
+}
 
 fn plan(f: &Fixture) -> Publication {
     Publication {
@@ -81,28 +85,28 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
     })?;
     handle.execute_work(0, move |tx| {
         let changes = tx.conn().total_changes();
-        assert!(tx.validate_publication_plan(&new).is_ok());
-        assert!(matches!(tx.validate_publication_plan(&Publication {
+        assert!(validate_base(tx, &new).is_ok());
+        assert!(matches!(validate_base(tx, &Publication {
             base: EditionBase::Edition { edition_id }, ..new.clone()
-        }), Err(PlanError::InvalidShape)));
-        assert!(matches!(tx.validate_publication_plan(&Publication {
+        }), Err(PlanError::InvalidShape(_))));
+        assert!(matches!(validate_base(tx, &Publication {
             hub_id: HubId::new(), ..new.clone()
         }), Err(PlanError::HubIdentityMismatch)));
-        assert!(matches!(tx.validate_publication_plan(&Publication {
+        assert!(matches!(validate_base(tx, &Publication {
             history_id: HistoryId::new(), ..new.clone()
         }), Err(PlanError::HistoryChanged)));
         assert_eq!(tx.conn().total_changes(), changes);
 
         tx.bump_access_revision()?;
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::AccessRevisionConflict)));
-        let new = Publication { access_revision: 1, ..new };
-        assert!(tx.validate_publication_plan(&new).is_ok());
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::AccessRevisionConflict)));
+        let mut new = Publication { access_revision: 1, ..new };
+        assert!(validate_base(tx, &new).is_ok());
         let existing = Publication {
             profile: ProfileTarget::Existing { profile_id },
             base: EditionBase::Edition { edition_id },
             ..new.clone()
         };
-        assert!(matches!(tx.validate_publication_plan(&existing), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &existing), Err(PlanError::BaseEditionConflict)));
 
         // No archived body is needed to validate a disabled profile's base.
         tx.conn().execute(
@@ -111,14 +115,14 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             params![profile_id.to_string(), edition_id.to_string()],
         )?;
         let changes = tx.conn().total_changes();
-        assert!(tx.validate_publication_plan(&existing).is_ok());
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::BaseEditionConflict)));
+        assert!(validate_base(tx, &existing).is_ok());
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::BaseEditionConflict)));
         for stale in [
             Publication { slug: "other".to_owned(), ..existing.clone() },
             Publication { profile: ProfileTarget::Existing { profile_id: ProfileId::new() }, ..existing.clone() },
             Publication { base: EditionBase::Edition { edition_id: EditionId::new() }, ..existing.clone() },
         ] {
-            assert!(matches!(tx.validate_publication_plan(&stale), Err(PlanError::BaseEditionConflict)));
+            assert!(matches!(validate_base(tx, &stale), Err(PlanError::BaseEditionConflict)));
         }
         assert_eq!(tx.conn().total_changes(), changes);
 
@@ -129,6 +133,9 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             params![edition_id.to_string(), profile_id.to_string(), tx.history_id.to_string(), caller.to_string(), bindings],
         )?;
         tx.conn().execute("UPDATE profiles SET active_edition_id = last_edition_id, disabled_at_ms = NULL", [])?;
+        assert!(PublicationGuard::normalize(&mut new).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
         let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
             tx.insert_execution(caller, NewExecutionWrite {
                 execution_id: ExecutionId::new(),
@@ -215,8 +222,8 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
 
         // A retained tombstone blocks both changing and reusing the name.
         tx.conn().execute("UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = 1, deleted_at_ms = 1", [])?;
-        assert!(matches!(tx.validate_publication_plan(&existing), Err(PlanError::BaseEditionConflict)));
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &existing), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::BaseEditionConflict)));
         Ok::<_, WriteTxError<InvokeWriteError>>(())
     }).await?;
     assert_eq!(handle.status_snapshot().await?.events_head_seq, 0);
@@ -241,7 +248,7 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
         .execute_work(0, move |tx| {
             let changes = tx.conn().total_changes();
             assert!(matches!(
-                tx.validate_publication_plan(&new),
+                validate_base(tx, &new),
                 Err(PlanError::AdmissionClosed)
             ));
             assert_eq!(

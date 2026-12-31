@@ -1,9 +1,8 @@
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
-use rmcp::model::{RequestId, ServerJsonRpcMessage};
 use sse_stream::{Error as SseError, Sse, SseStream as Parser};
 
-use super::{MAX_RESPONSE_BYTES, decode, validate_reply};
+use super::MAX_RESPONSE_BYTES;
 
 pub(super) type SseStream = stream::BoxStream<'static, Result<Sse, SseError>>;
 
@@ -13,11 +12,9 @@ enum HubSseByteError {
     EventTooLarge,
     #[error("upstream SSE response was interrupted")]
     Transport,
-    #[error("invalid upstream SSE event")]
-    InvalidEvent,
 }
 
-pub(super) fn bounded(response: reqwest::Response, id: RequestId, limit: usize) -> SseStream {
+pub(super) fn bounded(response: reqwest::Response, limit: usize) -> SseStream {
     let source = Box::pin(response.bytes_stream());
     let wire = stream::unfold(
         Some((source, WireBytes::new(limit.min(MAX_RESPONSE_BYTES)))),
@@ -29,19 +26,7 @@ pub(super) fn bounded(response: reqwest::Response, id: RequestId, limit: usize) 
         },
     )
     .boxed();
-    let parser = Parser::from_bytes_stream(wire);
-    stream::unfold(Some((parser, id)), |state| async move {
-        let (mut parser, id) = state?;
-        let mut frame = match parser.next().await? {
-            Ok(frame) => frame,
-            Err(error) => return Some((Err(error), None)),
-        };
-        match filter_frame(&mut frame, &id) {
-            Ok(terminal) => Some((Ok(frame), (!terminal).then_some((parser, id)))),
-            Err(error) => Some((Err(SseError::Body(Box::new(error))), None)),
-        }
-    })
-    .boxed()
+    Parser::from_bytes_stream(wire).boxed()
 }
 
 struct WireBytes {
@@ -93,27 +78,6 @@ impl WireBytes {
             joined.freeze()
         };
     }
-}
-
-// End the stream at the first response for this RPC. A trailing frame
-// can never answer another in-flight request.
-fn filter_frame(frame: &mut Sse, id: &RequestId) -> Result<bool, HubSseByteError> {
-    frame.retry = frame.retry.map(|retry| retry.min(5_000));
-    if !matches!(frame.event.as_deref(), None | Some("" | "message")) {
-        // The SDK treats every nonempty data field during bootstrap as RPC.
-        frame.data = None;
-        return Ok(false);
-    }
-    let Some(data) = frame.data.as_ref().filter(|data| !data.trim().is_empty()) else {
-        return Ok(false);
-    };
-    let mut message = decode(data.as_bytes()).map_err(|_| HubSseByteError::InvalidEvent)?;
-    let terminal = validate_reply(&mut message, id).map_err(|_| HubSseByteError::InvalidEvent)?;
-    if matches!(message, ServerJsonRpcMessage::Error(_)) {
-        frame.data =
-            Some(serde_json::to_string(&message).map_err(|_| HubSseByteError::InvalidEvent)?);
-    }
-    Ok(terminal)
 }
 
 struct EventBudget {

@@ -1,9 +1,11 @@
-//! Shared accounts and immutable revisions of managed tools.
+//! Administrative preparation of immutable revisions and profile editions.
 
 mod accounts;
+mod profiles;
 mod schema;
 mod targets;
 mod tools;
+mod upstreams;
 
 use std::num::NonZeroU64;
 
@@ -17,8 +19,10 @@ use crate::{
 pub(crate) use accounts::{
     check_account, decrypt_account, get_account, put_account, read_sealed_account,
 };
+pub(crate) use profiles::{disable_profile, get_profile, plan_profile, publish_profile};
 pub(crate) use schema::{RevisionCompileRequest, SchemaCache, TestPreparePermit};
 pub(crate) use tools::{plan_tool, put_tool};
+pub(crate) use upstreams::{discover_upstream, get_upstream, put_upstream};
 
 type Credential = VerifiedCredential<TokenId>;
 
