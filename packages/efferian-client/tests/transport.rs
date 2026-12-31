@@ -994,11 +994,23 @@ async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
         "]".repeat(80)
     )
     .into_bytes();
-    let lossy_frame = b"{\"type\":\"ping\",\"extra\":1e309}\n".to_vec();
+    let non_finite_frame =
+        b"{\"type\":\"resync_required\",\"oldest_available_seq\":1e309,\"latest_seq\":2}\n"
+            .to_vec();
+    let lossy_float_frame = b"{\"type\":\"resync_required\",\"oldest_available_seq\":9007199254740993.0,\"latest_seq\":2}\n"
+        .to_vec();
+    let valid_resync_frame =
+        b"{\"type\":\"resync_required\",\"oldest_available_seq\":1,\"latest_seq\":2}\n".to_vec();
 
     let server = tokio::spawn(async move {
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        for frame in [dup_frame, deep_frame, lossy_frame] {
+        for frame in [
+            dup_frame,
+            deep_frame,
+            non_finite_frame,
+            lossy_float_frame,
+            valid_resync_frame,
+        ] {
             let (mut stream, _) = listener.accept().await?;
             let _ = read_request(&mut stream).await?;
             stream.write_all(header).await?;
@@ -1011,14 +1023,25 @@ async fn event_stream_enforces_strict_json_on_ndjson_frames() -> TestResult {
     let client = HubClient::builder(url)
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
-    for (idx, max_column) in [usize::MAX, 150, usize::MAX].into_iter().enumerate() {
+    for (idx, (min_col, max_col)) in [(1, usize::MAX), (1, 150), (50, 56), (50, 69)]
+        .into_iter()
+        .enumerate()
+    {
         let mut stream = client.stream_events(None, &[]).await?;
         let err = stream.next_frame().await;
         assert!(
-            matches!(err, Err(ClientError::InvalidJson { column, .. }) if column < max_column),
-            "frame {idx} must fail strict JSON pre-validation (max_column={max_column}), got: {err:?}"
+            matches!(err, Err(ClientError::InvalidJson { line: 1, column }) if (min_col..=max_col).contains(&column)),
+            "frame {idx} must fail strict JSON validation within columns {min_col}..={max_col}, got: {err:?}"
         );
     }
+    let mut control_stream = client.stream_events(None, &[]).await?;
+    assert_eq!(
+        control_stream.next_frame().await?,
+        Some(EventStreamFrame::ResyncRequired {
+            oldest_available_seq: 1,
+            latest_seq: 2,
+        })
+    );
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }

@@ -5,7 +5,7 @@ mod report;
 mod yaml;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -14,7 +14,8 @@ use efferian_protocol::{
     CanonicalHasher, MAX_API_BODY_BYTES, MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate,
     ToolDefinition, ToolPlanRequest, ToolSpec, ToolValidationError, ValidationError,
     ZeroizingBytes, canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
-    json_fits_byte_limit, truncate_json_pointer, validate_slug, verify_deterministic_pattern,
+    json_fits_byte_limit, sha256_hex, truncate_json_pointer, validate_slug,
+    verify_deterministic_pattern,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -73,6 +74,7 @@ pub(crate) fn visit_operations(
 ) -> Result<String> {
     let mut inputs = Inputs {
         remaining: MAX_DEPLOYMENT_BYTES as u64,
+        seen: BTreeMap::new(),
     };
     let mut summary_budget = MAX_DEPLOYMENT_BYTES;
     let document = yaml::document(&inputs.read(path, "")?, "")?;
@@ -196,14 +198,35 @@ fn directory(path: &Path) -> &Path {
 
 struct Inputs {
     remaining: u64,
+    seen: BTreeMap<PathBuf, String>,
 }
 
 impl Inputs {
-    // Charge every reference, even if a different operation already read the file.
+    // Charge every reference, even if a different operation already read the file,
+    // and reject torn reads if a shared source file changes mid-snapshot.
     fn read(&mut self, file: &Path, pointer: &str) -> Result<ZeroizingBytes> {
         let bytes = read_regular_file(file, self.remaining.min(MAX_FILE_BYTES))
             .map_err(|error| invalid(pointer, error))?;
         self.remaining -= bytes.len() as u64;
+        let canonical = fs::canonicalize(file).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                CliError::message("deployment changed while reading source files")
+            } else {
+                invalid(pointer, error)
+            }
+        })?;
+        let digest = sha256_hex(&bytes);
+        match self.seen.entry(canonical) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(digest);
+            }
+            std::collections::btree_map::Entry::Occupied(slot) if *slot.get() != digest => {
+                return Err(CliError::message(
+                    "deployment changed while reading source files",
+                ));
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+        }
         Ok(bytes)
     }
 
@@ -440,4 +463,75 @@ fn invalid(path: &str, error: impl fmt::Display) -> CliError {
         "{}: {error}",
         crate::support::sanitize_problem_text(pointer)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_fixture(root: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(root.join("sub"))?;
+        let node = NodeId::new();
+        fs::write(
+            root.join("deploy.yaml"),
+            format!(
+                "operations:\n  - op1.yaml\n  - op2.yaml\nnode_ids:\n  - {node}\nbindings:\n  python: /bin/python3\n  work: /tmp\n"
+            ),
+        )?;
+        fs::write(root.join("schema.json"), r#"{"type":"object"}"#)?;
+        fs::write(root.join("example.json"), "{}")?;
+        fs::write(root.join("shared.py"), "print('v1')\n")?;
+        fs::write(
+            root.join("op1.yaml"),
+            "name: op-one\ndescription: first\ninput: schema.json\nexample: example.json\nruntime_ms: 1000\nmax_output_bytes: 4096\nscript:\n  interpreter: python\n  file: shared.py\n  io: text\n  cwd: work\n",
+        )?;
+        fs::write(
+            root.join("op2.yaml"),
+            "name: op-two\ndescription: second\ninput: schema.json\nexample: example.json\nruntime_ms: 1000\nmax_output_bytes: 4096\nscript:\n  interpreter: python\n  file: sub/../shared.py\n  io: text\n  cwd: work\n",
+        )?;
+        Ok(root.join("deploy.yaml"))
+    }
+
+    #[test]
+    fn shared_source_file_rejects_mid_load_atomic_replacement() -> Result<()> {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("efferian-cli-torn-{}", uuid::Uuid::now_v7())),
+        );
+        let deploy = write_fixture(&dir.0)?;
+
+        // Unchanged shared file read via distinct relative paths succeeds.
+        let mut slugs = Vec::new();
+        let _ = visit_operations(&deploy, |op| {
+            slugs.push(op.slug);
+            Ok(())
+        })?;
+        assert_eq!(slugs, vec!["op-one", "op-two"]);
+
+        // Atomic replacement of `shared.py` between reading op1 and op2 fails.
+        let shared = dir.0.join("shared.py");
+        let tmp = dir.0.join("shared.py.tmp");
+        let err = visit_operations(&deploy, |op| {
+            if op.slug == "op-one" {
+                fs::write(&tmp, "print('v2')\n")?;
+                fs::rename(&tmp, &shared)?;
+            }
+            Ok(())
+        })
+        .err()
+        .ok_or_else(|| CliError::message("expected torn-read failure"))?;
+        assert!(
+            err.to_string()
+                .contains("deployment changed while reading source files"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
 }

@@ -452,11 +452,12 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
         .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
     let put_err = {
+        let pending = hub.state.schemas.try_reserve_candidate_pending()?;
         let fut = crate::catalog::put_tool(
             &hub.state,
             &revoked_cred,
             "good-slug".to_owned(),
-            crate::http::RawApiJson::from_bytes(&put_bytes),
+            crate::http::CandidateRawJson::from_bytes(&put_bytes, pending),
         );
         tokio::pin!(fut);
         assert!(
@@ -473,64 +474,63 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     };
     assert_eq!(put_err.into_response().status(), StatusCode::BAD_REQUEST);
 
-    // 3. `plan_tool` acquires the candidate-compile slot BEFORE decoding JSON:
-    //    when all candidate-pending slots are saturated, an extra request fails
-    //    fast with `503 overloaded` even while `cpu_offload` is completely full
-    //    and without parsing the raw JSON payload.
+    // 3. `plan_tool` reserves a pre-body `candidate_pending` slot BEFORE
+    //    buffering or decoding JSON: when all 64 pending slots are saturated
+    //    (4 active + 60 queued) AND `cpu_offload` is completely occupied, an
+    //    extra HTTP `/plan` fails fast with `503 overloaded` without waiting
+    //    to decode JSON.
+    let mut held_pending = Vec::new();
     let mut held_compiles = Vec::new();
     for _ in 0..4 {
-        held_compiles.push(hub.state.schemas.acquire_candidate_compile().await?);
+        held_pending.push(hub.state.schemas.try_reserve_candidate_pending()?);
+        held_compiles.push(hub.state.schemas.acquire_candidate_compile_slot().await?);
     }
     let mut waiting = Vec::with_capacity(60);
     for _ in 0..60 {
-        let mut fut = Box::pin(hub.state.schemas.acquire_candidate_compile());
+        held_pending.push(hub.state.schemas.try_reserve_candidate_pending()?);
+        let mut fut = Box::pin(hub.state.schemas.acquire_candidate_compile_slot());
         assert!(
             futures_util::poll!(fut.as_mut()).is_pending(),
             "queued candidate compile must wait on candidate_compiles"
         );
         waiting.push(fut);
     }
-    // With all 64 `candidate_pending` slots held (4 active + 60 queued) AND
-    // `cpu_offload` completely occupied, an additional large `plan_tool` must
-    // fail fast with `503 overloaded` without waiting to decode JSON.
     let held_cpu = hub
         .state
         .cpu_offload
         .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
-    let mut huge_bad = vec![b' '; crate::http::JSON_OFFLOAD_BYTES + 1024];
-    huge_bad[0] = b'{';
-    let overloaded = tokio::time::timeout(
+    let (status, body) = tokio::time::timeout(
         Duration::from_millis(200),
-        crate::catalog::plan_tool(
-            &hub.state,
-            &revoked_cred,
-            "good-slug".to_owned(),
-            crate::http::RawApiJson::from_bytes(&huge_bad),
+        hub.request_admin(
+            Method::POST,
+            "/v1/tools/good-slug/plan",
+            Some(json!({"pad": "x".repeat(crate::http::JSON_OFFLOAD_BYTES)})),
         ),
     )
-    .await?
-    .err()
-    .ok_or("saturated candidate_pending must fail fast with 503")?;
-    assert_eq!(
-        overloaded.into_response().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    .await??;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "overloaded");
     drop(held_cpu);
     drop(waiting);
     drop(held_compiles);
+    drop(held_pending);
 
-    // 4. `test_tool` (`admission::admit`) acquires its dedicated `/test`
-    //    preparation slot BEFORE decoding JSON: when all 64 pending slots
-    //    are saturated (4 active + 60 queued), an extra request fails fast
-    //    with `503 overloaded` without waiting on `cpu_offload` or parsing JSON.
+    // 4. `test_tool` reserves a pre-body `test_prepare_pending` slot BEFORE
+    //    buffering or decoding JSON: when all 64 pending slots are saturated
+    //    (4 active + 60 queued) AND `cpu_offload` is completely occupied, an
+    //    extra HTTP `/test` fails fast with `503 overloaded` without waiting
+    //    on `cpu_offload` or parsing JSON.
+    let mut held_test_pending = Vec::new();
     let mut held_test_preps = Vec::new();
     for _ in 0..4 {
-        held_test_preps.push(hub.state.schemas.acquire_test_prepare().await?);
+        held_test_pending.push(hub.state.schemas.try_reserve_test_prepare_pending()?);
+        held_test_preps.push(hub.state.schemas.acquire_test_prepare_slot().await?);
     }
     let mut waiting_test_preps = Vec::with_capacity(60);
     for _ in 0..60 {
-        let mut fut = Box::pin(hub.state.schemas.acquire_test_prepare());
+        held_test_pending.push(hub.state.schemas.try_reserve_test_prepare_pending()?);
+        let mut fut = Box::pin(hub.state.schemas.acquire_test_prepare_slot());
         assert!(
             futures_util::poll!(fut.as_mut()).is_pending(),
             "queued test prepare must wait on test_prepares"
@@ -542,25 +542,21 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
         .cpu_offload
         .acquire_many(crate::http::MAX_APP_CPU_OFFLOAD as u32)
         .await?;
-    let test_overloaded = tokio::time::timeout(
+    let (status, body) = tokio::time::timeout(
         Duration::from_millis(200),
-        crate::execution::admission::admit(
-            &hub.state,
-            &revoked_cred,
-            "good-slug".to_owned(),
-            crate::http::RawApiJson::from_bytes(&huge_bad),
+        hub.request_admin(
+            Method::POST,
+            "/v1/tools/good-slug/test",
+            Some(json!({"pad": "x".repeat(crate::http::JSON_OFFLOAD_BYTES)})),
         ),
     )
-    .await?
-    .err()
-    .ok_or("saturated test_prepare_pending must fail fast with 503")?;
-    assert_eq!(
-        test_overloaded.into_response().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    .await??;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "overloaded");
     drop(held_cpu);
     drop(waiting_test_preps);
     drop(held_test_preps);
+    drop(held_test_pending);
 
     // 5. Rejected non-kind-first tagged enum with a large unknown field fails
     //    immediately at `/expected/extra` without materializing the value AST.

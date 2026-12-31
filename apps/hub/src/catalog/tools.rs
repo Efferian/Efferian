@@ -14,33 +14,63 @@ use super::{
     read_sealed_account, schema::CandidateCompilePermit, targets::Selection,
 };
 use crate::{
-    http::{ApiError, ApiResult, AppState, RawApiJson, refresh_admin},
+    http::{ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin},
     storage::{CatalogWrite, WriteTx, WriteTxError, id, opt_id, scalar, scalar_text},
 };
 
 const STAGE_TTL_MS: i64 = 86_400_000;
 const MAX_TAG_RECHECKS: usize = 2;
 
+/// Owns a decoded candidate value alongside its `CandidateCompilePermit` so
+/// Rust's top-to-bottom struct field drop order always scrubs raw bytes or
+/// frees large candidate ASTs strictly before releasing the permit — including
+/// on `.await` cancellation and dropped closures.
+struct HeldCandidate<T = ToolCandidate> {
+    value: T,
+    _permit: CandidateCompilePermit,
+}
+
 async fn decode_candidate_json<T>(
     state: &AppState,
-    raw: RawApiJson,
-    compile_permit: CandidateCompilePermit,
-) -> ApiResult<(T, CandidateCompilePermit)>
+    raw: CandidateRawJson,
+) -> ApiResult<(HeldCandidate<T>, usize)>
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    if raw.len() < crate::http::JSON_OFFLOAD_BYTES {
-        Ok((raw.decode()?, compile_permit))
+    // Wait for an active candidate-compile slot while holding the pre-body
+    // pending permit alongside compact raw bytes (`<= 256 KiB`), so queued
+    // callers never retain expanded `serde_json::Value` trees and cancellation
+    // scrubs `bytes` strictly before releasing `_pending`.
+    let compile_slot = state.schemas.acquire_candidate_compile_slot().await?;
+    let body_bytes = raw.len();
+    let (bytes, pending) = raw.into_parts();
+    let held_raw = HeldCandidate {
+        value: bytes,
+        _permit: CandidateCompilePermit::new(compile_slot, pending),
+    };
+    if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
+        let value = decode_raw_api_json(held_raw.value)?;
+        Ok((
+            HeldCandidate {
+                value,
+                _permit: held_raw._permit,
+            },
+            body_bytes,
+        ))
     } else {
-        // Move `compile_permit` into the blocking task so client disconnects
-        // cannot release the slot early while the detached decode is still
-        // allocating or dropping an expanded JSON AST.
-        state
+        // Capture `held_raw` as a single struct so client disconnects or
+        // dropped closures always scrub raw bytes before releasing permits.
+        let held = state
             .run_cpu(move || {
-                let value = raw.decode()?;
-                Ok((value, compile_permit))
+                let held_raw = held_raw;
+                let value = decode_raw_api_json(held_raw.value)?;
+                Ok::<_, ApiError>(HeldCandidate {
+                    value,
+                    _permit: held_raw._permit,
+                })
             })
-            .await?
+            .await??;
+        Ok((held, body_bytes))
     }
 }
 
@@ -48,25 +78,15 @@ pub(crate) async fn plan_tool(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    raw: RawApiJson,
+    raw: CandidateRawJson,
 ) -> ApiResult<ToolPlan> {
-    // Acquire the candidate-compile concurrency slot BEFORE decoding the JSON
-    // payload so pending waiters keep only compact raw bytes (<= 256 KiB each)
-    // instead of retaining expanded `serde_json::Value` trees across the queue.
-    let compile_permit = state.schemas.acquire_candidate_compile().await?;
-    let body_bytes = raw.len();
-    let (request, compile_permit): (ToolPlanRequest, CandidateCompilePermit) =
-        decode_candidate_json(state, raw, compile_permit).await?;
-    let (tool, _, current) = prepare_tool(
-        state,
-        credential,
-        slug,
-        request.candidate,
-        body_bytes,
-        true,
-        compile_permit,
-    )
-    .await?;
+    let (held_req, body_bytes): (HeldCandidate<ToolPlanRequest>, usize) =
+        decode_candidate_json(state, raw).await?;
+    let held = HeldCandidate {
+        value: held_req.value.candidate,
+        _permit: held_req._permit,
+    };
+    let (tool, _, current) = prepare_tool(state, credential, slug, held, body_bytes, true).await?;
     let decision = tool.decide(current, None)?;
     Ok(ToolPlan {
         slug: tool.slug,
@@ -86,34 +106,29 @@ pub(crate) async fn put_tool(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    raw: RawApiJson,
+    raw: CandidateRawJson,
 ) -> ApiResult<ToolPutResponse> {
-    let compile_permit = state.schemas.acquire_candidate_compile().await?;
-    let body_bytes = raw.len();
-    let (
-        ToolPutRequest {
-            candidate,
-            expected,
-            pins,
-        },
-        compile_permit,
-    ) = decode_candidate_json(state, raw, compile_permit).await?;
+    let (held_req, body_bytes): (HeldCandidate<ToolPutRequest>, usize) =
+        decode_candidate_json(state, raw).await?;
+    let HeldCandidate {
+        value:
+            ToolPutRequest {
+                candidate,
+                expected,
+                pins,
+            },
+        _permit,
+    } = held_req;
+    let held = HeldCandidate {
+        value: candidate,
+        _permit,
+    };
     if let Err(error) = check_node_ids(&pins.node_ids, "/pins/node_ids") {
-        state
-            .drop_cpu((candidate, compile_permit), body_bytes)
-            .await;
+        state.drop_cpu(held, body_bytes).await;
         return Err(error);
     }
-    let (tool, mut selection, _) = prepare_tool(
-        state,
-        credential,
-        slug,
-        candidate,
-        body_bytes,
-        false,
-        compile_permit,
-    )
-    .await?;
+    let (tool, mut selection, _) =
+        prepare_tool(state, credential, slug, held, body_bytes, false).await?;
     if tool.pins != pins {
         return Err(conflict());
     }
@@ -213,17 +228,17 @@ async fn prepare_tool(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    candidate: ToolCandidate,
+    held: HeldCandidate<ToolCandidate>,
     body_bytes: usize,
     load_current: bool,
-    compile_permit: CandidateCompilePermit,
 ) -> ApiResult<(PreparedTool, Selection, Option<CurrentRevision>)> {
-    let selector = candidate.definition.spec.target_selector().cloned();
-    let pinned_node_ids = candidate.pinned_node_ids.clone();
-    let read_account = candidate
+    let selector = held.value.definition.spec.target_selector().cloned();
+    let pinned_node_ids = held.value.pinned_node_ids.clone();
+    let read_account = held
+        .value
         .account
-        .filter(|pin| candidate.definition.spec.account_id() == Some(pin.account_id))
-        .filter(|pin| candidate.definition.spec.expected_account_kind() == Some(pin.kind));
+        .filter(|pin| held.value.definition.spec.account_id() == Some(pin.account_id))
+        .filter(|pin| held.value.definition.spec.expected_account_kind() == Some(pin.kind));
     let clock = state.clock.clone();
     let proof = credential.clone();
     let lookup_slug = slug.clone();
@@ -254,9 +269,7 @@ async fn prepare_tool(
     {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            state
-                .drop_cpu((candidate, compile_permit), body_bytes)
-                .await;
+            state.drop_cpu(held, body_bytes).await;
             return Err(error);
         }
     };
@@ -269,8 +282,9 @@ async fn prepare_tool(
     let egress_policy = state.config.egress_policy();
     state
         .run_cpu(move || {
-            let _compile_permit = compile_permit;
-            let (mut candidate, validator) = super::SchemaCache::check_candidate_sync(candidate)?;
+            let held = held;
+            let _compile_permit = held._permit;
+            let (mut candidate, validator) = super::SchemaCache::check_candidate_sync(held.value)?;
             let example = serde_json::Value::Object(std::mem::take(&mut candidate.example));
             let validation = super::SchemaCache::validate_example(&validator, &example);
             drop(validator);

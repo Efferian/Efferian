@@ -16,8 +16,8 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
-    Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, EmptyBody, RawApiJson,
-    RouteGroups, SizedApiJson, outcome_status,
+    Admin, ApiError, ApiPath, ApiQuery, ApiResult, ApiSlug, AppState, CandidateRawJson, EmptyBody,
+    RouteGroups, SizedApiJson, TestRawJson, outcome_status,
 };
 use crate::{
     catalog,
@@ -363,7 +363,7 @@ async fn plan_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    raw: RawApiJson,
+    raw: CandidateRawJson,
 ) -> ApiResult<Json<ToolPlan>> {
     catalog::plan_tool(&state, &credential, slug, raw)
         .await
@@ -389,7 +389,7 @@ async fn put_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    raw: RawApiJson,
+    raw: CandidateRawJson,
 ) -> ApiResult<(StatusCode, Json<ToolPutResponse>)> {
     let result = catalog::put_tool(&state, &credential, slug, raw).await?;
     Ok((outcome_status(result.outcome), Json(result)))
@@ -416,7 +416,7 @@ async fn test_tool(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    raw: RawApiJson,
+    raw: TestRawJson,
 ) -> ApiResult<Response> {
     let (outcome, wait_ms) = admission::admit(&state, &credential, slug, raw).await?;
     let result = detail::after_admission(&state, &credential, outcome, wait_ms).await?;

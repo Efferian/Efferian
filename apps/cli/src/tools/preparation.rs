@@ -260,12 +260,13 @@ impl StageArgs {
         let (plan, deployment) =
             Document::<Planned>::load_header(&self.plan, &runtime.context, Some(&self.input.file))?;
         let snapshot = source::load_snapshot(&deployment)?;
-        if plan.fingerprint != snapshot.fingerprint
-            || plan.entries.len() != snapshot.operations.len()
-        {
+        if plan.fingerprint != snapshot.fingerprint {
             return Err(CliError::message(
                 "deployment changed. Run plan and stage again",
             ));
+        }
+        if plan.entries.len() != snapshot.operations.len() {
+            return Err(CliError::message("plan does not match the deployment"));
         }
         let out = Destination::reserve(&self.input.out)?;
         runtime.client.verify_identity().await?;

@@ -113,12 +113,9 @@ impl Store {
 
     pub async fn close(self) -> Result<(), Error> {
         drop(self.queue);
-        let result = self
-            .done
-            .await
-            .map_err(|_| Error::Invalid("Node database worker panicked"))?;
+        let result = self.done.await;
         let _ = self.thread.join();
-        result
+        result.map_err(|_| Error::Invalid("Node database worker panicked"))?
     }
 }
 

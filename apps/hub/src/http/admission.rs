@@ -220,6 +220,11 @@ pub(super) async fn api(
     }
     let principal_id = authenticated.principal_id;
     let is_global_admin = authenticated.is_global_admin();
+    if is_global_admin {
+        request
+            .extensions_mut()
+            .insert(super::extract::AdminDecodeTier);
+    }
     request.extensions_mut().insert(ApiCaller(authenticated));
 
     if matches!(lane, ApiLane::Control) {

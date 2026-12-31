@@ -196,13 +196,37 @@ pub(crate) struct SchemaCache {
 }
 
 pub(super) struct CandidateCompilePermit {
-    _pending: tokio::sync::OwnedSemaphorePermit,
     _compile: tokio::sync::OwnedSemaphorePermit,
+    _pending: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl CandidateCompilePermit {
+    pub(super) fn new(
+        compile: tokio::sync::OwnedSemaphorePermit,
+        pending: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            _compile: compile,
+            _pending: pending,
+        }
+    }
 }
 
 pub(crate) struct TestPreparePermit {
-    _pending: tokio::sync::OwnedSemaphorePermit,
     _active: tokio::sync::OwnedSemaphorePermit,
+    _pending: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl TestPreparePermit {
+    pub(crate) fn new(
+        active: tokio::sync::OwnedSemaphorePermit,
+        pending: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            _active: active,
+            _pending: pending,
+        }
+    }
 }
 
 impl Default for SchemaCache {
@@ -422,42 +446,49 @@ impl SchemaCache {
         )
     }
 
-    /// Acquire a bounded concurrency permit for ephemeral candidate schema
-    /// compilation (`/plan` and `PUT`). Because candidate validators are never
-    /// inserted into `SchemaCache`, compiling them inside `AppState::run_cpu`
-    /// keeps the single `efferian-schema` thread dedicated to cached
-    /// `compile_revision` misses while bounding peak transient compile RAM.
-    pub(super) async fn acquire_candidate_compile(&self) -> ApiResult<CandidateCompilePermit> {
-        let pending = Arc::clone(&self.candidate_pending)
+    /// Reserve a pending queue slot for candidate schema compilation (`/plan`
+    /// and `PUT`) before reading the HTTP request body so slow-trickle bursts
+    /// fail fast with `503 overloaded` and zero bytes buffered.
+    pub(crate) fn try_reserve_candidate_pending(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.candidate_pending)
             .try_acquire_owned()
-            .map_err(|_| ApiError::overloaded())?;
-        let compile = Arc::clone(&self.candidate_compiles)
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::internal())?;
-        Ok(CandidateCompilePermit {
-            _pending: pending,
-            _compile: compile,
-        })
+            .map_err(|_| ApiError::overloaded())
     }
 
-    /// Acquire a bounded concurrency permit for `/test` JSON decoding, argument
-    /// digesting, and schema validation. Kept strictly separate from
-    /// `candidate_compiles` so `/plan`/`PUT` bursts never head-of-line block
-    /// `/test`, while holding queued callers to compact `RawApiJson` bytes
-    /// (`<= 256 KiB`) until a decode slot is available.
-    pub(crate) async fn acquire_test_prepare(&self) -> ApiResult<TestPreparePermit> {
-        let pending = Arc::clone(&self.test_prepare_pending)
-            .try_acquire_owned()
-            .map_err(|_| ApiError::overloaded())?;
-        let active = Arc::clone(&self.test_prepares)
+    /// Wait for an active candidate-compile slot while the caller holds its
+    /// pre-body pending permit alongside the compact raw bytes (`<= 256 KiB`).
+    pub(super) async fn acquire_candidate_compile_slot(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.candidate_compiles)
             .acquire_owned()
             .await
-            .map_err(|_| ApiError::internal())?;
-        Ok(TestPreparePermit {
-            _pending: pending,
-            _active: active,
-        })
+            .map_err(|_| ApiError::internal())
+    }
+
+    /// Reserve a pending queue slot for `/test` JSON decoding, argument
+    /// digesting, and schema validation before reading the HTTP request body.
+    /// Kept strictly separate from `candidate_pending` so `/plan`/`PUT` bursts
+    /// never head-of-line block `/test`.
+    pub(crate) fn try_reserve_test_prepare_pending(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.test_prepare_pending)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())
+    }
+
+    /// Wait for an active `/test` preparation slot while the caller holds its
+    /// pre-body pending permit alongside the compact raw bytes (`<= 256 KiB`).
+    pub(crate) async fn acquire_test_prepare_slot(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.test_prepares)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())
     }
 
     /// Synchronously validates a candidate's source invariants and compiles
@@ -1679,31 +1710,36 @@ mod tests {
         // and the candidate pending queue fails fast beyond `MAX_PENDING_COMPILES`.
         let mut permits = Vec::with_capacity(MAX_CANDIDATE_COMPILES);
         for _ in 0..MAX_CANDIDATE_COMPILES {
-            let permit = tokio::time::timeout(
+            let pending = cache.try_reserve_candidate_pending()?;
+            let compile = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                cache.acquire_candidate_compile(),
+                cache.acquire_candidate_compile_slot(),
             )
             .await??;
-            permits.push(permit);
+            permits.push(CandidateCompilePermit::new(compile, pending));
         }
-        let mut waiting = Vec::with_capacity(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES);
+        let mut waiting_pending = Vec::with_capacity(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES);
+        let mut waiting_active = Vec::with_capacity(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES);
         for _ in 0..(MAX_PENDING_COMPILES - MAX_CANDIDATE_COMPILES) {
-            let mut fut = Box::pin(cache.acquire_candidate_compile());
+            waiting_pending.push(cache.try_reserve_candidate_pending()?);
+            let mut fut = Box::pin(cache.acquire_candidate_compile_slot());
             assert!(
                 futures_util::poll!(fut.as_mut()).is_pending(),
                 "candidate compile semaphore must bound concurrent candidate compiles"
             );
-            waiting.push(fut);
+            waiting_active.push(fut);
         }
-        let mut candidate_overflow = std::pin::pin!(cache.acquire_candidate_compile());
-        match futures_util::poll!(candidate_overflow.as_mut()) {
-            std::task::Poll::Ready(Err(err)) => assert_eq!(
+        match cache.try_reserve_candidate_pending() {
+            Err(err) => assert_eq!(
                 axum::response::IntoResponse::into_response(err).status(),
                 StatusCode::SERVICE_UNAVAILABLE
             ),
-            _ => return Err("expected immediate 503 when candidate compile queue is full".into()),
+            Ok(_) => {
+                return Err("expected immediate 503 when candidate compile queue is full".into());
+            }
         }
-        drop(waiting);
+        drop(waiting_active);
+        drop(waiting_pending);
         drop(permits);
 
         // Fill all remaining `MAX_PENDING_COMPILES - 1` pending revision slots

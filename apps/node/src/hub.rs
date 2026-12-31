@@ -2,7 +2,7 @@ use std::{
     io::{self, Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -505,6 +505,13 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
         .map_err(|_| Error::Invalid("could not configure the Hub connection"))
 }
 
+const MAX_CONCURRENT_HUB_DNS_LOOKUPS: usize = 8;
+
+fn hub_dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HUB_DNS_LOOKUPS)))
+}
+
 struct HubDns {
     loopback_only: bool,
 }
@@ -513,11 +520,20 @@ impl Resolve for HubDns {
     fn resolve(&self, name: Name) -> Resolving {
         let loopback_only = self.loopback_only;
         Box::pin(async move {
+            let permit = Arc::clone(hub_dns_lookup_slots())
+                .try_acquire_owned()
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "DNS lookup concurrency limit reached",
+                    )
+                })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("eff-dns".into())
                 .spawn(move || {
+                    let _permit = permit;
                     let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
                         .map(|addrs| addrs.collect::<Vec<SocketAddr>>());
                     let _ = tx.send(result);

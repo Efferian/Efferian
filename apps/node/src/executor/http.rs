@@ -1,4 +1,9 @@
-use std::{error::Error as _, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    error::Error as _,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use efferian_protocol::{
     BodyTruncationReason, EgressPolicy, ExecuteReqPayload, HttpMethod, ResolvedAction,
@@ -29,6 +34,13 @@ pub(super) fn client(policy: EgressPolicy) -> Result<reqwest::Client, Error> {
         .map_err(|_| Error::Invalid("could not configure Node HTTP egress"))
 }
 
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+
+fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
+}
+
 struct ValidatingDnsResolver(Arc<EgressPolicy>);
 
 #[derive(Debug, thiserror::Error)]
@@ -39,11 +51,20 @@ impl Resolve for ValidatingDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let policy = Arc::clone(&self.0);
         Box::pin(async move {
+            let permit = Arc::clone(dns_lookup_slots())
+                .try_acquire_owned()
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "DNS lookup concurrency limit reached",
+                    )
+                })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("eff-dns".into())
                 .spawn(move || {
+                    let _permit = permit;
                     let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
                         .map(|addrs| addrs.collect::<Vec<_>>());
                     let _ = tx.send(result);
@@ -267,6 +288,30 @@ mod tests {
         assert!(validate_answers(&[permitted], &policy).is_ok());
         assert!(validate_answers(&[], &policy).is_err());
         assert!(validate_answers(&[permitted, denied], &policy).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_resolver_rejects_immediately_when_concurrency_slots_are_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = EgressPolicy::from_cidrs(&["127.0.0.1/32", "::1/128"], false)?;
+        let resolver = ValidatingDnsResolver(Arc::new(policy));
+        let held = Arc::clone(dns_lookup_slots())
+            .acquire_many_owned(MAX_CONCURRENT_DNS_LOOKUPS as u32)
+            .await?;
+        let name: Name = "localhost".parse()?;
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("saturated DNS slots must fail fast")?;
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .ok_or("expected std::io::Error on DNS saturation")?;
+        assert_eq!(io_err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(held);
+        let name: Name = "localhost".parse()?;
+        assert!(resolver.resolve(name).await.is_ok());
         Ok(())
     }
 

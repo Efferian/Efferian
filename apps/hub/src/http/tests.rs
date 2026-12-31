@@ -2547,8 +2547,42 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
     let app = router(fixture.state.clone(), 8101).unwrap();
     let admin_hdr = fixture.api.clone();
 
+    // Create a non-admin Member principal + unrestricted token so we can test
+    // non-admin large-JSON shedding and Global Admin isolation directly.
+    let member_id = PrincipalId::new_for_kind(PrincipalKind::Member);
+    let member_tok_id = TokenId::new_for_kind(PrincipalKind::Member);
+    let member_issued = fixture.state.vault.issue_token(member_tok_id).unwrap();
+    let member_verifier = member_issued.verifier.as_str().to_owned();
+    let now = fixture.state.clock.wall_now_ms();
+    fixture
+        .state
+        .storage
+        .execute_work(0, move |tx| {
+            tx.conn().execute(
+                "INSERT INTO principals(principal_id, name, kind, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'bulkhead-member', 'member', ?2, ?2)",
+                params![member_id.to_string(), now],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, created_at_ms)
+                 VALUES (?1, ?2, ?2, 'bulkhead-member', ?3, ?4)",
+                params![
+                    member_tok_id.to_string(),
+                    member_id.to_string(),
+                    member_verifier,
+                    now
+                ],
+            )?;
+            Ok::<_, crate::storage::WriteTxError<Infallible>>(())
+        })
+        .await
+        .unwrap();
+    let mut member_hdr =
+        HeaderValue::from_str(&format!("Bearer {}", member_issued.secret.expose_secret())).unwrap();
+    member_hdr.set_sensitive(true);
+
     // Exhaust all 64 pending slots of the general `large_json_decodes` bulkhead
-    // (used by `POST /v1/tokens`, `PUT /v1/principals`, and enrollment routes).
+    // (used by non-admin `ApiJson` callers).
     let mut held_general = Vec::with_capacity(MAX_PENDING_LARGE_JSON_DECODES);
     for _ in 0..MAX_PENDING_LARGE_JSON_DECODES {
         held_general.push(
@@ -2560,20 +2594,14 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
         );
     }
 
-    // 1. A large (>= 4 KiB) `POST /v1/tokens` sheds immediately with 503 overloaded.
-    let large_token_body = format!(
-        r#"{{"principal_id":"{}","label":"{}","limits":[]}}"#,
-        fixture.admin_id,
-        "a".repeat(JSON_OFFLOAD_BYTES + 256)
-    );
-    let mut req = fixture.request(
-        Method::POST,
-        "/v1/tokens",
-        Some(&admin_hdr),
-        Body::from(large_token_body),
-    );
+    // 1. Declared >= 4 KiB non-admin `POST /v1/tokens` sheds with 503 overloaded
+    //    and ZERO body polls.
+    let (polls, body) = counted_body();
+    let mut req = fixture.request(Method::POST, "/v1/tokens", Some(&member_hdr), body);
     req.headers_mut()
         .insert(CONTENT_TYPE, value("application/json"));
+    req.headers_mut()
+        .insert(CONTENT_LENGTH, value(&JSON_OFFLOAD_BYTES.to_string()));
     let p = problem(
         send(app.clone(), req).await,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2581,32 +2609,74 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
     )
     .await;
     assert!(p.retryable);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
 
-    // 2. Declared >256 KiB still returns 413 ahead of 503 overloaded.
-    let mut too_big = fixture.request(
-        Method::POST,
-        "/v1/tokens",
-        Some(&admin_hdr),
-        Body::from(vec![b' '; API_LIMIT + 1]),
-    );
+    // 2. Declared >256 KiB returns 413 ahead of 503 overloaded with ZERO body polls.
+    let (polls, body) = counted_body();
+    let mut too_big = fixture.request(Method::POST, "/v1/tokens", Some(&member_hdr), body);
     too_big
         .headers_mut()
         .insert(CONTENT_TYPE, value("application/json"));
+    too_big
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
     let _ = problem(
         send(app.clone(), too_big).await,
         StatusCode::PAYLOAD_TOO_LARGE,
         code::BODY_TOO_LARGE,
     )
     .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
 
-    // 3. Small (< 4 KiB) `POST /v1/tokens` bypasses the large-decode bulkhead.
+    // 3. Invalid Content-Type returns 415 ahead of 413/503 with ZERO body polls.
+    let (polls, body) = counted_body();
+    let mut bad_ct = fixture.request(Method::POST, "/v1/tokens", Some(&member_hdr), body);
+    bad_ct
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("text/plain"));
+    bad_ct
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value(&JSON_OFFLOAD_BYTES.to_string()));
+    let _ = problem(
+        send(app.clone(), bad_ct).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        code::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    // 4. Streaming (no Content-Length) >= 4 KiB non-admin `POST /v1/tokens` also
+    //    sheds with 503 overloaded once bytes cross the offload threshold.
+    let large_member_token = format!(
+        r#"{{"principal_id":"{}","label":"stream-shed"}}{}"#,
+        member_id,
+        " ".repeat(JSON_OFFLOAD_BYTES)
+    );
+    let mut stream_req = fixture.request(
+        Method::POST,
+        "/v1/tokens",
+        Some(&member_hdr),
+        Body::from(large_member_token),
+    );
+    stream_req
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    let p = problem(
+        send(app.clone(), stream_req).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::OVERLOADED,
+    )
+    .await;
+    assert!(p.retryable);
+
+    // 5. Small (< 4 KiB) non-admin `POST /v1/tokens` bypasses the large-decode bulkhead.
     let mut small_tok = fixture.request(
         Method::POST,
         "/v1/tokens",
-        Some(&admin_hdr),
+        Some(&member_hdr),
         Body::from(format!(
             r#"{{"principal_id":"{}","label":"small-ok"}}"#,
-            fixture.admin_id
+            member_id
         )),
     );
     small_tok
@@ -2617,28 +2687,52 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
         StatusCode::CREATED
     );
 
-    // 4. Large (>= 4 KiB) Admin `PUT /v1/accounts/{slug}` is isolated on
-    //    `admin_large_json_decodes` and succeeds without HOL blocking.
-    let large_account_body = format!(
-        r#"{{"expected":{{"kind":"absent"}},"secret":{{"kind":"secret_kv","entries":{{"K":"{}"}}}}}}"#,
-        "v".repeat(JSON_OFFLOAD_BYTES + 256)
-    );
-    let mut acct_req = fixture.request(
-        Method::PUT,
-        "/v1/accounts/isolated?visibility=shared",
-        Some(&admin_hdr),
-        Body::from(large_account_body.clone()),
-    );
-    acct_req
-        .headers_mut()
-        .insert(CONTENT_TYPE, value("application/json"));
-    assert_eq!(
-        send(app.clone(), acct_req).await.status(),
-        StatusCode::CREATED
-    );
+    // 6. All Global Admin >= 4 KiB routes (`ApiJson` and `SizedApiJson`) are
+    //    isolated onto `admin_large_json_decodes` and succeed while non-admin
+    //    `large_json_decodes` is completely saturated.
+    let pad = " ".repeat(JSON_OFFLOAD_BYTES);
+    let admin_cases = [
+        (
+            Method::POST,
+            "/v1/tokens",
+            format!(
+                r#"{{"principal_id":"{}","label":"adm-isolated"}}{pad}"#,
+                fixture.admin_id
+            ),
+        ),
+        (
+            Method::POST,
+            "/v1/enrollment/tokens",
+            format!(r#"{{"target_node_name":"adm-isolated-node"}}{pad}"#),
+        ),
+        (
+            Method::PUT,
+            "/v1/principals/adm-isolated-member",
+            format!(r#"{{"kind":"member"}}{pad}"#),
+        ),
+        (
+            Method::PUT,
+            "/v1/accounts/isolated?visibility=shared",
+            format!(
+                r#"{{"expected":{{"kind":"absent"}},"secret":{{"kind":"secret_kv","entries":{{"K":"{}"}}}}}}"#,
+                "v".repeat(JSON_OFFLOAD_BYTES + 256)
+            ),
+        ),
+    ];
+    for (method, path, body) in admin_cases {
+        let mut req = fixture.request(method, path, Some(&admin_hdr), Body::from(body));
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        assert_eq!(
+            send(app.clone(), req).await.status(),
+            StatusCode::CREATED,
+            "Global Admin route {path} must not be starved by non-admin large_json_decodes"
+        );
+    }
 
-    // 5. Exhausting `admin_large_json_decodes` sheds large `PUT /v1/accounts`
-    //    with 503 overloaded as well.
+    // 7. Exhausting `admin_large_json_decodes` sheds Global Admin >= 4 KiB
+    //    requests on both `ApiJson` and `SizedApiJson` routes with 503 overloaded
+    //    and ZERO body polls.
     let mut held_admin = Vec::with_capacity(MAX_PENDING_LARGE_JSON_DECODES);
     for _ in 0..MAX_PENDING_LARGE_JSON_DECODES {
         held_admin.push(
@@ -2649,23 +2743,177 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
                 .unwrap(),
         );
     }
-    let mut acct_overloaded = fixture.request(
-        Method::PUT,
-        "/v1/accounts/isolated2?visibility=shared",
+    for (method, path) in [
+        (Method::POST, "/v1/tokens"),
+        (Method::POST, "/v1/enrollment/tokens"),
+        (Method::PUT, "/v1/accounts/isolated2?visibility=shared"),
+    ] {
+        let (polls, body) = counted_body();
+        let mut req = fixture.request(method, path, Some(&admin_hdr), body);
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        req.headers_mut()
+            .insert(CONTENT_LENGTH, value(&JSON_OFFLOAD_BYTES.to_string()));
+        let p = problem(
+            send(app.clone(), req).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::OVERLOADED,
+        )
+        .await;
+        assert!(p.retryable);
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "{path} must shed before polling body"
+        );
+    }
+
+    // 8. Candidate endpoints (`POST /plan`, `PUT /tools`) reserve pending slots
+    //    before reading body bytes (0 body polls on 503, 413, and 415).
+    let mut held_candidate = Vec::new();
+    while let Ok(permit) = fixture.state.schemas.try_reserve_candidate_pending() {
+        held_candidate.push(permit);
+    }
+    for (method, path) in [
+        (Method::POST, "/v1/tools/bulkhead-slug/plan"),
+        (Method::PUT, "/v1/tools/bulkhead-slug"),
+    ] {
+        let (polls, body) = counted_body();
+        let mut req = fixture.request(method.clone(), path, Some(&admin_hdr), body);
+        req.headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        req.headers_mut().insert(CONTENT_LENGTH, value("16"));
+        let p = problem(
+            send(app.clone(), req).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::OVERLOADED,
+        )
+        .await;
+        assert!(p.retryable);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        let (polls, body) = counted_body();
+        let mut too_big = fixture.request(method.clone(), path, Some(&admin_hdr), body);
+        too_big
+            .headers_mut()
+            .insert(CONTENT_TYPE, value("application/json"));
+        too_big
+            .headers_mut()
+            .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
+        let _ = problem(
+            send(app.clone(), too_big).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            code::BODY_TOO_LARGE,
+        )
+        .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        let (polls, body) = counted_body();
+        let mut bad_ct = fixture.request(method, path, Some(&admin_hdr), body);
+        bad_ct
+            .headers_mut()
+            .insert(CONTENT_TYPE, value("text/plain"));
+        let _ = problem(
+            send(app.clone(), bad_ct).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code::UNSUPPORTED_MEDIA_TYPE,
+        )
+        .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    // 9. `POST /test` reserves `test_prepare_pending` before reading body bytes
+    //    and preserves 415 -> 413 -> admission_closed -> 503 overloaded precedence
+    //    with ZERO body polls.
+    let mut held_test = Vec::new();
+    while let Ok(permit) = fixture.state.schemas.try_reserve_test_prepare_pending() {
+        held_test.push(permit);
+    }
+    let (polls, body) = counted_body();
+    let mut test_overloaded = fixture.request(
+        Method::POST,
+        "/v1/tools/bulkhead-slug/test",
         Some(&admin_hdr),
-        Body::from(large_account_body),
+        body,
     );
-    acct_overloaded
+    test_overloaded
         .headers_mut()
         .insert(CONTENT_TYPE, value("application/json"));
+    test_overloaded
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value("16"));
     let p = problem(
-        send(app.clone(), acct_overloaded).await,
+        send(app.clone(), test_overloaded).await,
         StatusCode::SERVICE_UNAVAILABLE,
         code::OVERLOADED,
     )
     .await;
     assert!(p.retryable);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
 
+    let (polls, body) = counted_body();
+    let mut test_too_big = fixture.request(
+        Method::POST,
+        "/v1/tools/bulkhead-slug/test",
+        Some(&admin_hdr),
+        body,
+    );
+    test_too_big
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    test_too_big
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value(&(API_LIMIT + 1).to_string()));
+    let _ = problem(
+        send(app.clone(), test_too_big).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        code::BODY_TOO_LARGE,
+    )
+    .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    let (polls, body) = counted_body();
+    let mut test_bad_ct = fixture.request(
+        Method::POST,
+        "/v1/tools/bulkhead-slug/test",
+        Some(&admin_hdr),
+        body,
+    );
+    test_bad_ct
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("text/plain"));
+    let _ = problem(
+        send(app.clone(), test_bad_ct).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        code::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    fixture.state.stop();
+    let (polls, body) = counted_body();
+    let mut test_closed = fixture.request(
+        Method::POST,
+        "/v1/tools/bulkhead-slug/test",
+        Some(&admin_hdr),
+        body,
+    );
+    test_closed
+        .headers_mut()
+        .insert(CONTENT_TYPE, value("application/json"));
+    test_closed
+        .headers_mut()
+        .insert(CONTENT_LENGTH, value("16"));
+    let _ = problem(
+        send(app.clone(), test_closed).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::ADMISSION_CLOSED,
+    )
+    .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    drop(held_test);
+    drop(held_candidate);
     drop(held_admin);
     drop(held_general);
     fixture.finish().await;

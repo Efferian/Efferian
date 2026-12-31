@@ -19,6 +19,9 @@ pub const API_LIMIT: usize = efferian_protocol::MAX_API_BODY_BYTES;
 #[derive(Clone, Copy)]
 pub(super) struct BodyTier(pub usize);
 
+#[derive(Clone, Copy)]
+pub(super) struct AdminDecodeTier;
+
 #[derive(Clone)]
 pub struct ApiCaller(pub AuthenticatedApi);
 
@@ -151,37 +154,85 @@ pub struct ApiJson<T>(pub T);
 
 pub(crate) struct SizedApiJson<T>(pub T, pub usize);
 
-/// Bounded raw JSON request body validated for `Content-Type` and byte limit
-/// before JSON AST decoding so candidate endpoints can queue compact bytes
-/// under `SchemaCache::acquire_candidate_compile` instead of expanded
-/// `serde_json::Value` trees.
-pub(crate) struct RawApiJson(pub ZeroizingBytes);
+/// Bounded raw JSON request body for candidate endpoints (`POST /plan`,
+/// `PUT /tools`) that reserves a `candidate_pending` slot before reading body
+/// bytes so slow-trickle bursts fail fast with `503 overloaded` and zero bytes
+/// buffered, and `bytes` always drops before `pending` releases the queue slot.
+pub(crate) struct CandidateRawJson {
+    bytes: ZeroizingBytes,
+    pending: tokio::sync::OwnedSemaphorePermit,
+}
 
-impl RawApiJson {
+impl CandidateRawJson {
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
-    pub(crate) fn decode<T: DeserializeOwned>(self) -> ApiResult<T> {
-        decode_api_json::<T>(self.0).map(|ApiJson(value)| value)
+    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
+        (self.bytes, self.pending)
     }
 
     #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_bytes(bytes: &[u8], pending: tokio::sync::OwnedSemaphorePermit) -> Self {
         let mut buf = ZeroizingBytes::with_capacity(bytes.len());
         let _ = buf.append_capped(bytes, bytes.len(), bytes.len());
-        Self(buf)
+        Self {
+            bytes: buf,
+            pending,
+        }
     }
 }
 
-impl FromRequest<AppState> for RawApiJson {
+impl FromRequest<AppState> for CandidateRawJson {
     type Rejection = ApiError;
 
-    async fn from_request(request: Request, _state: &AppState) -> ApiResult<Self> {
-        read_raw_api_json(request, None)
-            .await
-            .map(|held| Self(held.bytes))
+    async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
+        let limit = body_limit(&request);
+        check_json_content_type(request.headers())?;
+        let declared = declared_length(request.headers(), limit)?;
+        let pending = state.schemas.try_reserve_candidate_pending()?;
+        let bytes = read_bounded_json_body(request, declared, limit).await?;
+        Ok(Self { bytes, pending })
     }
+}
+
+/// Bounded raw JSON request body for `POST /test` that checks admission
+/// acceptance and reserves a `test_prepare_pending` slot before reading body
+/// bytes so slow-trickle bursts fail fast with `503` and zero bytes buffered,
+/// and `bytes` always drops before `pending` releases the queue slot.
+pub(crate) struct TestRawJson {
+    bytes: ZeroizingBytes,
+    pending: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl TestRawJson {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
+        (self.bytes, self.pending)
+    }
+}
+
+impl FromRequest<AppState> for TestRawJson {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
+        let limit = body_limit(&request);
+        check_json_content_type(request.headers())?;
+        let declared = declared_length(request.headers(), limit)?;
+        if !state.is_accepting() {
+            return Err(ApiError::admission_closed());
+        }
+        let pending = state.schemas.try_reserve_test_prepare_pending()?;
+        let bytes = read_bounded_json_body(request, declared, limit).await?;
+        Ok(Self { bytes, pending })
+    }
+}
+
+pub(crate) fn decode_raw_api_json<T: DeserializeOwned>(bytes: ZeroizingBytes) -> ApiResult<T> {
+    decode_api_json::<T>(bytes).map(|ApiJson(value)| value)
 }
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for ApiJson<T> {
@@ -197,7 +248,12 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState) -> ApiResult<Self> {
-        extract_api_json(request, state, &state.large_json_decodes)
+        let bulkhead = if request.extensions().get::<AdminDecodeTier>().is_some() {
+            &state.admin_large_json_decodes
+        } else {
+            &state.large_json_decodes
+        };
+        extract_api_json(request, state, bulkhead)
             .await
             .map(|(value, _)| value)
     }
@@ -232,17 +288,35 @@ struct HeldActiveDecode {
     _pending: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+async fn read_bounded_json_body(
+    request: Request,
+    declared: Option<u64>,
+    limit: usize,
+) -> ApiResult<ZeroizingBytes> {
+    let cap_ceiling = declared.map_or(limit, |len| (len as usize).min(limit));
+    let mut bytes = ZeroizingBytes::new();
+    let mut body = request.into_body();
+    while !body.is_end_stream() {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|error| ApiError::body_error(&error))?;
+        if let Some(data) = frame.data_ref() {
+            append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
+        }
+    }
+    Ok(bytes)
+}
+
 async fn read_raw_api_json(
     request: Request,
-    bulkhead: Option<&super::DecodeBulkhead>,
+    bulkhead: &super::DecodeBulkhead,
 ) -> ApiResult<HeldDecodeBody> {
     let limit = body_limit(&request);
     check_json_content_type(request.headers())?;
     let declared = declared_length(request.headers(), limit)?;
     let mut pending = if declared.is_some_and(|len| len as usize >= super::JSON_OFFLOAD_BYTES) {
-        bulkhead
-            .map(super::DecodeBulkhead::try_reserve_pending)
-            .transpose()?
+        Some(bulkhead.try_reserve_pending()?)
     } else {
         None
     };
@@ -259,9 +333,7 @@ async fn read_raw_api_json(
                 && bytes.len().saturating_add(data.len()) >= super::JSON_OFFLOAD_BYTES
                 && bytes.len().saturating_add(data.len()) <= limit
             {
-                pending = bulkhead
-                    .map(super::DecodeBulkhead::try_reserve_pending)
-                    .transpose()?;
+                pending = Some(bulkhead.try_reserve_pending()?);
             }
             append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
         }
@@ -280,7 +352,7 @@ async fn extract_api_json<T>(
 where
     T: DeserializeOwned + Send + 'static,
 {
-    let held = read_raw_api_json(request, Some(bulkhead)).await?;
+    let held = read_raw_api_json(request, bulkhead).await?;
     let body_len = held.bytes.len();
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
         decode_api_json(held.bytes)?
@@ -294,9 +366,11 @@ where
         };
         state
             .run_cpu(move || {
-                let _pending = held_active._pending;
-                let _active = held_active._active;
-                decode_api_json(held_active.bytes)
+                let held_active = held_active;
+                let result = decode_api_json(held_active.bytes);
+                drop(held_active._active);
+                drop(held_active._pending);
+                result
             })
             .await??
     };

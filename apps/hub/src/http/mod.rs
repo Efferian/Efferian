@@ -36,8 +36,8 @@ pub use extract::{
     EnrollmentCaller, NodeCaller,
 };
 pub(crate) use extract::{
-    Admin, ApiResourceName, ApiSlug, NodeOperatorCaller, RawApiJson, SizedApiJson,
-    SubjectOperatorCaller, TokenMintCaller,
+    Admin, ApiResourceName, ApiSlug, CandidateRawJson, NodeOperatorCaller, SizedApiJson,
+    SubjectOperatorCaller, TestRawJson, TokenMintCaller, decode_raw_api_json,
 };
 pub(crate) use pagination::{
     Page, PagePosition, PageQuery, PageScope, checked_page_limit, cursor_schema,

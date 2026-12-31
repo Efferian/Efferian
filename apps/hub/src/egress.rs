@@ -2,7 +2,7 @@
 
 pub(crate) mod bounded_http;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use efferian_protocol::{
@@ -88,16 +88,32 @@ fn client_builder(policy: Arc<EgressPolicy>, resolver: Arc<dyn Resolve>) -> Clie
         .dns_resolver(Arc::new(ValidatingDnsResolver { policy, resolver }))
 }
 
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+
+fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
+}
+
 struct SystemResolver;
 
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
+            let permit = Arc::clone(dns_lookup_slots())
+                .try_acquire_owned()
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "DNS lookup concurrency limit reached",
+                    )
+                })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("eff-dns".into())
                 .spawn(move || {
+                    let _permit = permit;
                     let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
                         .map(|addrs| addrs.collect::<Vec<_>>());
                     let _ = tx.send(result);

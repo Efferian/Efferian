@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::{
     catalog::{self, SchemaCache, TestPreparePermit},
-    http::{ApiError, ApiResult, AppState, RawApiJson, refresh_admin},
+    http::{ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin},
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
         Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
@@ -84,20 +84,31 @@ pub(crate) async fn admit(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    raw: RawApiJson,
+    raw: TestRawJson,
 ) -> ApiResult<(InvokeOutcome, u32)> {
     if !state.is_accepting() {
         return Err(ApiError::admission_closed());
     }
-    // Acquire the `/test` preparation slot BEFORE decoding the JSON payload so
-    // queued requests retain only compact raw bytes (<= 256 KiB each) instead
-    // of piling up expanded `serde_json::Value` trees across admission queues.
-    let prep_permit = state.schemas.acquire_test_prepare().await?;
+    // Wait for an active `/test` preparation slot while holding the pre-body
+    // pending slot alongside the compact raw bytes (`<= 256 KiB`), so queued
+    // requests never retain expanded `serde_json::Value` trees and cancellation
+    // scrubs `bytes` strictly before releasing `_pending`.
+    let active_slot = state.schemas.acquire_test_prepare_slot().await?;
     let body_bytes = raw.len();
+    let (bytes, pending) = raw.into_parts();
+    let held_raw = HeldWork {
+        value: bytes,
+        _permit: TestPreparePermit::new(active_slot, pending),
+    };
     let expected_hub_id = *state.storage.hub_id();
     let expected_history_id = *state.storage.history_id();
     let decode_and_prepare = move || {
-        let request: ToolTestRequest = raw.decode()?;
+        let held_raw = held_raw;
+        let HeldWork {
+            value: bytes,
+            _permit: prep_permit,
+        } = held_raw;
+        let request: ToolTestRequest = decode_raw_api_json(bytes)?;
         if request.hub_id != expected_hub_id {
             return Err(ApiError::conflict(code::HUB_IDENTITY_MISMATCH));
         }
