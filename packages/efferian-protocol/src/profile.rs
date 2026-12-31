@@ -1,8 +1,9 @@
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 use crate::{
-    AccountId, DiscoveryMode, EditionId, ExecutionMode, HistoryId, HubId, ProfileId, ToolId,
-    UpstreamId, ValidationError,
+    AccessCapability, AccountId, DiscoveryMode, EditionId, EditionSelector, ExecutionMode, GrantId,
+    HistoryId, HttpMethod, HubId, IoMode, Outcome, PrincipalId, ProfileId, Target, ToolId,
+    UpstreamAccountMode, UpstreamId, ValidationError,
     digest::is_sha256_hex,
     validate_public_tool_name, validate_slug,
     wire::{strict_enum, strict_struct},
@@ -41,27 +42,26 @@ strict_enum! {
 }
 
 strict_struct! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct StaticAccountDependency {
         pub account_id: AccountId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub secret_version: NonZeroU64 => (value_type = u64, minimum = 1),
     }
 }
 
 strict_struct! {
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct UpstreamContractDependency {
         pub upstream_id: UpstreamId,
-        pub contract_digest: String,
+        pub contract_digest: String => (pattern = "^[0-9a-f]{64}$"),
     }
 }
 
 strict_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct PublicationDependencies {
-        #[serde(default)]
         pub static_accounts: Vec<StaticAccountDependency>,
-        #[serde(default)]
         pub selected_upstreams: Vec<UpstreamContractDependency>,
     }
 }
@@ -69,17 +69,18 @@ strict_struct! {
 strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct PublicationBinding {
-        pub public_name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub description_override: Option<String>,
+        pub public_name: String => (pattern = "^[a-zA-Z0-9._-]{1,128}$"),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub description_override: Option<String> => (nullable = false, min_length = 1),
         #[serde(default)]
         pub curated_featured: bool,
         pub execution_mode: ExecutionMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub inline_wait_ms: Option<u32> => (maximum = 25_000),
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+        pub inline_wait_ms: Option<u32> => (nullable = false, maximum = 25_000),
         pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
-        pub definition_digest: String,
+        pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
     }
 }
 
@@ -93,7 +94,7 @@ strict_struct! {
         pub base: EditionBase,
         pub access_revision: u64,
         pub discovery_mode: DiscoveryMode,
-        pub ordered_bindings: Vec<PublicationBinding>,
+        pub ordered_bindings: Vec<PublicationBinding> => (min_items = 1, max_items = 1024),
         pub dependencies: PublicationDependencies,
     }
 }
@@ -110,22 +111,17 @@ impl Publication {
             return Err(ValidationError::InvalidField("publication base"));
         }
         validate_publication_bindings(&self.ordered_bindings)?;
-        if self
-            .dependencies
-            .selected_upstreams
-            .iter()
-            .any(|entry| !is_sha256_hex(&entry.contract_digest))
-        {
-            return Err(ValidationError::InvalidField("upstream contract digest"));
+        if i64::try_from(self.access_revision).is_err() {
+            return Err(ValidationError::InvalidField("access revision"));
         }
-        Ok(())
+        self.dependencies.validate()
     }
 }
 
 pub fn validate_publication_bindings(
     bindings: &[PublicationBinding],
 ) -> Result<(), ValidationError> {
-    if bindings.len() > MAX_PROFILE_BINDINGS {
+    if !(1..=MAX_PROFILE_BINDINGS).contains(&bindings.len()) {
         return Err(ValidationError::InvalidField("profile bindings count"));
     }
     let mut names = BTreeSet::new();
@@ -133,6 +129,16 @@ pub fn validate_publication_bindings(
         validate_public_tool_name(&binding.public_name)?;
         if !names.insert(&binding.public_name) {
             return Err(ValidationError::InvalidField("duplicate public tool name"));
+        }
+        if binding
+            .description_override
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(ValidationError::InvalidField("description override"));
+        }
+        if i64::try_from(binding.tool_version.get()).is_err() {
+            return Err(ValidationError::InvalidField("tool version"));
         }
         if !is_sha256_hex(&binding.definition_digest) {
             return Err(ValidationError::InvalidField("tool definition digest"));
@@ -144,4 +150,264 @@ pub fn validate_publication_bindings(
         }
     }
     Ok(())
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfilePlanRequest {
+        pub discovery_mode: DiscoveryMode,
+        pub ordered_bindings: Vec<PublicationBinding> => (min_items = 1, max_items = 1024),
+        pub dependencies: PublicationDependencies,
+    }
+}
+
+impl PublicationDependencies {
+    fn validate(&self) -> Result<(), ValidationError> {
+        let mut accounts = BTreeSet::new();
+        for entry in &self.static_accounts {
+            if i64::try_from(entry.secret_version.get()).is_err()
+                || !accounts.insert(entry.account_id)
+            {
+                return Err(ValidationError::InvalidField("static account dependency"));
+            }
+        }
+        let mut contracts = BTreeSet::new();
+        for entry in &self.selected_upstreams {
+            if !is_sha256_hex(&entry.contract_digest) || !contracts.insert(entry) {
+                return Err(ValidationError::InvalidField(
+                    "upstream contract dependency",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalize(bindings: &mut [PublicationBinding], dependencies: &mut PublicationDependencies) {
+    for binding in bindings {
+        if binding.execution_mode == ExecutionMode::Auto {
+            binding.inline_wait_ms.get_or_insert(DEFAULT_INLINE_WAIT_MS);
+        }
+    }
+    dependencies.static_accounts.sort_unstable();
+    dependencies.selected_upstreams.sort_unstable();
+}
+
+impl ProfilePlanRequest {
+    /// Expand defaults and order sets. Binding order is part of the reviewed content.
+    pub fn normalize(&mut self) -> Result<(), ValidationError> {
+        validate_publication_bindings(&self.ordered_bindings)?;
+        self.dependencies.validate()?;
+        normalize(&mut self.ordered_bindings, &mut self.dependencies);
+        Ok(())
+    }
+}
+
+impl Publication {
+    pub fn composition(&self) -> ProfilePlanRequest {
+        ProfilePlanRequest {
+            discovery_mode: self.discovery_mode,
+            ordered_bindings: self.ordered_bindings.clone(),
+            dependencies: self.dependencies.clone(),
+        }
+    }
+
+    pub fn normalize(&mut self) -> Result<(), ValidationError> {
+        self.validate_shape()?;
+        normalize(&mut self.ordered_bindings, &mut self.dependencies);
+        Ok(())
+    }
+}
+
+strict_enum! {
+    tag = "kind", decode = object,
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum RevisionDetails {
+        Command { program: String, cwd: String, io: IoMode },
+        Script { interpreter: String, cwd: String, io: IoMode, code_sha256: String },
+        Http { method: HttpMethod, base_url: String, path_segments: Vec<crate::ArgBinding> },
+        Ssh {
+            host: String, port: u16, user: String, command: String, known_hosts_file: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            identity_file: Option<String> => (required = true),
+        },
+        UpstreamRef {
+            upstream_id: UpstreamId, address: String, destination_digest: String,
+            tool_name: String, contract_digest: String, account_mode: UpstreamAccountMode,
+            #[serde(deserialize_with = "Option::deserialize")]
+            output_schema_sha256: Option<String> => (required = true),
+        },
+    }
+}
+
+strict_struct! {
+    /// Arguments, bodies, header values, credentials and executable code stay private.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RevisionReview {
+        pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
+        pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
+        pub definition_digest: String,
+        pub input_schema_sha256: String,
+        pub runtime_ms: u64,
+        pub node_ids: Vec<crate::NodeId>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub max_output_bytes: Option<u32> => (required = true),
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub account_id: Option<AccountId> => (required = true),
+        pub details: RevisionDetails,
+        #[serde(deserialize_with = "crate::wire::deserialize_unique_map")]
+        pub field_digests: std::collections::BTreeMap<String, String>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BindingReview {
+        pub position: u32,
+        pub binding: PublicationBinding,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub account: Option<StaticAccountDependency> => (required = true),
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BindingChange {
+        pub public_name: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub before: Option<BindingReview> => (required = true),
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub after: Option<BindingReview> => (required = true),
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfileDiff {
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub previous_mode: Option<DiscoveryMode> => (required = true),
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub disabled_at_ms: Option<i64> => (required = true),
+        pub bindings: Vec<BindingChange>,
+        pub revisions: Vec<RevisionReview>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct GrantImpact {
+        pub grant_id: GrantId,
+        pub principal_id: PrincipalId,
+        pub capability: AccessCapability,
+        pub selector: EditionSelector,
+        pub stays_active: bool,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TargetImpact {
+        pub target: Target,
+        pub before: Vec<String>,
+        pub after: Vec<String>,
+        pub changed: Vec<String>,
+        pub grants: Vec<GrantImpact>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfilePlan {
+        pub publication: Publication,
+        pub outcome: Outcome,
+        pub diff: ProfileDiff,
+        pub impact: Vec<TargetImpact>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PublishResponse {
+        pub hub_id: HubId,
+        pub history_id: HistoryId,
+        pub slug: String,
+        pub profile_id: ProfileId,
+        pub edition_id: EditionId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
+        pub version: NonZeroU64 => (value_type = u64, minimum = 1),
+        pub access_revision: u64,
+        pub outcome: Outcome,
+        pub impact: Vec<TargetImpact>,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfileEdition {
+        pub profile_id: ProfileId,
+        pub edition_id: EditionId,
+        pub history_id: HistoryId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
+        pub version: NonZeroU64 => (value_type = u64, minimum = 1),
+        pub published_by: PrincipalId,
+        pub published_at_ms: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub archive_expires_at_ms: Option<i64> => (required = true),
+        pub discovery_mode: DiscoveryMode,
+        pub ordered_bindings: Vec<PublicationBinding> => (min_items = 1, max_items = 1024),
+        pub dependencies: PublicationDependencies,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProfileState {
+        pub hub_id: HubId,
+        pub history_id: HistoryId,
+        pub slug: String,
+        pub profile_id: ProfileId,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub active_edition_id: Option<EditionId> => (required = true),
+        pub last_edition_id: EditionId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
+        pub last_version: NonZeroU64 => (value_type = u64, minimum = 1),
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub disabled_at_ms: Option<i64> => (required = true),
+        pub access_revision: u64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub edition: Option<ProfileEdition> => (required = true),
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DisableProfileRequest {
+        pub profile_id: ProfileId,
+        pub edition_id: EditionId,
+        pub access_revision: u64,
+    }
+}
+
+strict_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DisableProfileResponse {
+        pub hub_id: HubId,
+        pub history_id: HistoryId,
+        pub slug: String,
+        pub profile_id: ProfileId,
+        pub edition_id: EditionId,
+        pub access_revision: u64,
+        pub disabled_at_ms: i64,
+    }
+}
+
+impl ProfileEdition {
+    pub fn composition(&self) -> ProfilePlanRequest {
+        ProfilePlanRequest {
+            discovery_mode: self.discovery_mode,
+            ordered_bindings: self.ordered_bindings.clone(),
+            dependencies: self.dependencies.clone(),
+        }
+    }
 }

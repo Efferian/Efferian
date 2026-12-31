@@ -159,6 +159,8 @@ fn publication_shape_validation() -> Result {
         ordered_bindings: vec![],
         dependencies: PublicationDependencies::default(),
     };
+    assert!(plan.validate_shape().is_err());
+    plan.ordered_bindings.push(binding());
     plan.validate_shape()?;
     plan.base = EditionBase::Edition {
         edition_id: EditionId::new(),
@@ -348,5 +350,92 @@ fn hub_modes_agree_on_disk_and_on_the_wire() -> Result {
     for text in ["", "Live", "live ", "unknown"] {
         assert!(text.parse::<HubMode>().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn review_normalizes_defaults_and_sets_without_sorting_bindings() -> Result {
+    let upstream_id = UpstreamId::new();
+    let account_id = AccountId::new();
+    let first = binding();
+    let mut second = first.clone();
+    second.public_name = "Tool".into();
+    second.inline_wait_ms = Some(15_000);
+    let mut request = ProfilePlanRequest {
+        discovery_mode: DiscoveryMode::Curated,
+        ordered_bindings: vec![first, second],
+        dependencies: PublicationDependencies {
+            static_accounts: vec![StaticAccountDependency {
+                account_id,
+                secret_version: NonZeroU64::MIN,
+            }],
+            selected_upstreams: ["fe", "ab"]
+                .map(|v| UpstreamContractDependency {
+                    upstream_id,
+                    contract_digest: v.repeat(32),
+                })
+                .into(),
+        },
+    };
+    request.normalize()?;
+    assert_eq!(request.ordered_bindings[0].public_name, "tool");
+    assert_eq!(request.ordered_bindings[0].inline_wait_ms, Some(15_000));
+    assert_eq!(
+        request.dependencies.selected_upstreams[0].contract_digest,
+        "ab".repeat(32)
+    );
+    let mut retry = request.clone();
+    retry.ordered_bindings[1].inline_wait_ms = None;
+    retry.dependencies.selected_upstreams.reverse();
+    retry.normalize()?;
+    assert_eq!(retry, request);
+    retry.ordered_bindings.reverse();
+    retry.normalize()?;
+    assert_ne!(retry, request);
+    for version in [1, 2] {
+        let mut bad = request.clone();
+        bad.dependencies
+            .static_accounts
+            .push(StaticAccountDependency {
+                account_id,
+                secret_version: NonZeroU64::new(version).ok_or("invalid version")?,
+            });
+        assert!(bad.normalize().is_err());
+    }
+    let mut bad = request.clone();
+    bad.dependencies
+        .selected_upstreams
+        .push(request.dependencies.selected_upstreams[1].clone());
+    assert!(bad.normalize().is_err());
+
+    for field in ["static_accounts", "selected_upstreams"] {
+        let mut wire = json!(request);
+        wire["dependencies"]
+            .as_object_mut()
+            .ok_or("dependencies")?
+            .remove(field);
+        assert!(serde_json::from_value::<ProfilePlanRequest>(wire).is_err());
+    }
+    for (field, value) in [
+        ("description_override", Value::Null),
+        ("inline_wait_ms", Value::Null),
+        ("tool_version", json!(1_u64 << 63)),
+        ("tool_version", json!(1.0)),
+        ("tool", json!("latest")),
+    ] {
+        let mut wire = json!(request);
+        wire["ordered_bindings"][0][field] = value;
+        assert!(serde_json::from_value::<ProfilePlanRequest>(wire).is_err());
+    }
+    for name in RESERVED_CONTROL_TOOL_NAMES
+        .into_iter()
+        .chain(["", ".", "..", "a/b", "α"])
+    {
+        let mut bad = request.clone();
+        bad.ordered_bindings[0].public_name = name.into();
+        assert!(bad.normalize().is_err());
+    }
+    request.ordered_bindings[0].description_override = Some(" \t".into());
+    assert!(request.normalize().is_err());
     Ok(())
 }
