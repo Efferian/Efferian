@@ -36,6 +36,8 @@ macro_rules! check {
     };
 }
 
+#[path = "contract/publication.rs"]
+mod publication;
 #[path = "contract/tools.rs"]
 mod tools;
 
@@ -48,6 +50,7 @@ async fn sdk_exchanges_all_openapi_operations() -> TestResult {
     tokens(&mut contract, &client).await?;
     events(&mut contract, &client).await?;
     tools::exercise(&mut contract, &client).await?;
+    publication::exercise(&mut contract, &client).await?;
     contract.assert_complete()?;
     Ok(())
 }

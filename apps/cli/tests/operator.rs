@@ -3,6 +3,8 @@ mod history;
 mod support;
 #[path = "operator/tools.rs"]
 mod tools;
+#[path = "operator/upstreams.rs"]
+mod upstreams;
 
 use std::{
     fs::{self, Permissions},
@@ -523,9 +525,7 @@ fn check_preflight(harness: &Harness, requests: &[Request]) {
 #[test]
 fn old_commands_and_token_options_are_rejected_before_network_access() -> TestResult {
     let harness = Harness::new()?;
-    for name in [
-        "apply", "upstream", "tool", "profile", "grant", "tools", "call",
-    ] {
+    for name in ["apply", "tool", "grant", "tools", "call"] {
         let (output, requests) = harness.run(&[name, "--help"], vec![])?;
         assert!(!output.status.success(), "{name}");
         assert!(stderr(&output).contains("unrecognized subcommand"));
@@ -534,6 +534,15 @@ fn old_commands_and_token_options_are_rejected_before_network_access() -> TestRe
     for (resource, verb) in [
         ("account", "list"),
         ("account", "rm"),
+        ("profile", "list"),
+        ("profile", "enable"),
+        ("profile", "put"),
+        ("profile", "publish"),
+        ("profile", "rm"),
+        ("upstream", "list"),
+        ("upstream", "enable"),
+        ("upstream", "disable"),
+        ("upstream", "rm"),
         ("execution", "list"),
         ("execution", "by-request"),
         ("execution", "cancel"),

@@ -82,6 +82,14 @@ enum Command {
     Stage(tools::StageArgs),
     /// Run one prepared example on an exact node. This can have external effects.
     Test(tools::TestArgs),
+    /// Review, inspect or disable one profile.
+    #[command(subcommand)]
+    Profile(tools::ProfileCommand),
+    /// Publish exactly the edition reviewed with profile plan.
+    Publish(tools::PublishArgs),
+    /// Register an upstream or explicitly discover its tools.
+    #[command(subcommand)]
+    Upstream(tools::UpstreamCommand),
     /// Manage shared tool accounts.
     #[command(subcommand)]
     Account(tools::AccountCommand),
@@ -122,6 +130,9 @@ impl Cli {
             Command::Plan(args) => args.run(&connect()?).await,
             Command::Stage(args) => args.run(&connect()?).await,
             Command::Test(args) => args.run(&connect()?).await,
+            Command::Profile(command) => command.run(&connect()?).await,
+            Command::Publish(args) => args.run(&connect()?).await,
+            Command::Upstream(command) => command.run(&connect()?).await,
             Command::Execution(command) => command.run(&connect()?).await,
             Command::Events(args) => args.run(&connect()?.client).await,
         }

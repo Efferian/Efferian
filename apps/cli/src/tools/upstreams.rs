@@ -1,0 +1,119 @@
+use std::{num::NonZeroU64, path::PathBuf};
+
+use clap::Subcommand;
+use efferian_protocol::{
+    AccountKind, AccountTarget, UpstreamDiscoverRequest, UpstreamExpected, UpstreamId,
+    UpstreamPutRequest, validate_slug,
+};
+
+use super::{accounts::SharedAccounts, check_body};
+use crate::{
+    CliError, Result, Runtime,
+    source::{MAX_FILE_BYTES, yaml},
+    support::read_regular_file,
+};
+
+#[derive(Subcommand)]
+pub(crate) enum UpstreamCommand {
+    /// Register a destination or change its context approval at an exact version.
+    Add {
+        slug: String,
+        /// Registration YAML with URL, literal headers, mode and explicit approval.
+        #[arg(short = 'f', long, value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long, requires = "config_version")]
+        upstream_id: Option<UpstreamId>,
+        #[arg(long, requires = "upstream_id")]
+        config_version: Option<NonZeroU64>,
+    },
+    /// Read the destination and last successful catalog without refreshing it.
+    Get { slug: String },
+    /// Contact the upstream and replace its catalog on success.
+    Discover {
+        slug: String,
+        /// Send this upstream's shared HTTP credential. Omit for anonymous discovery.
+        #[arg(long, value_name = "SLUG")]
+        account: Option<String>,
+    },
+}
+
+impl UpstreamCommand {
+    pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
+        let slug = match &self {
+            Self::Add { slug, .. } | Self::Get { slug } | Self::Discover { slug, .. } => slug,
+        };
+        validate_slug(slug).map_err(|_| CliError::message("invalid upstream slug"))?;
+        let client = &runtime.client;
+        match self {
+            Self::Add {
+                slug,
+                file,
+                upstream_id,
+                config_version,
+            } => {
+                let expected = match (upstream_id, config_version) {
+                    (None, None) => UpstreamExpected::Absent {},
+                    (Some(upstream_id), Some(config_version)) => UpstreamExpected::Existing {
+                        upstream_id,
+                        config_version,
+                    },
+                    _ => {
+                        return Err(CliError::message(
+                            "supply both --upstream-id and --config-version",
+                        ));
+                    }
+                };
+                let mut input = yaml::document(&read_regular_file(&file, MAX_FILE_BYTES)?, "")?;
+                // Only explicit command-line arguments can authorize an update.
+                if input.get("expected").is_some() {
+                    return Err(CliError::message(
+                        "unexpected field /expected in registration",
+                    ));
+                }
+                input["expected"] = serde_json::to_value(expected)?;
+                let mut request: UpstreamPutRequest = yaml::decode(&input, "registration")?;
+                request
+                    .normalize()
+                    .map_err(|error| CliError::message(error.public_detail()))?;
+                check_body(&slug, "upstream", &request)?;
+                runtime
+                    .output
+                    .print_catalog(&client.put_upstream(&slug, &request).await?)
+            }
+            Self::Get { slug } => runtime
+                .output
+                .print_catalog(&client.get_upstream(&slug).await?),
+            Self::Discover { slug, account } => {
+                if let Some(name) = &account {
+                    validate_slug(name).map_err(|_| CliError::message("invalid account slug"))?;
+                }
+                let upstream = client.get_upstream(&slug).await?.upstream;
+                if !upstream.available {
+                    return Err(CliError::message("upstream is unavailable"));
+                }
+                let upstream_id = upstream.upstream_id;
+                let account = match account {
+                    None => None,
+                    Some(name) => Some(
+                        SharedAccounts::default()
+                            .resolve(
+                                runtime,
+                                &name,
+                                Some(AccountKind::HttpAuth),
+                                AccountTarget::Upstream { upstream_id },
+                            )
+                            .await?,
+                    ),
+                };
+                let request = UpstreamDiscoverRequest {
+                    upstream_id,
+                    config_version: upstream.config_version,
+                    account,
+                };
+                runtime
+                    .output
+                    .print_catalog(&client.discover_upstream(&slug, &request).await?)
+            }
+        }
+    }
+}

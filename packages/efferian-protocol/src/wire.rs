@@ -944,7 +944,12 @@ pub(crate) enum BoundedJsonError {
 
 /// Check the serialized byte budget without allocating a JSON buffer.
 pub fn json_fits_byte_limit(value: &impl serde::Serialize, limit: usize) -> bool {
-    bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).is_ok()
+    json_byte_len(value, limit).is_some()
+}
+
+/// Return the exact serialized length without allocating or exceeding the limit.
+pub fn json_byte_len(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).ok()
 }
 
 /// Count the serialized bytes before allocating the final, non-growing buffer.

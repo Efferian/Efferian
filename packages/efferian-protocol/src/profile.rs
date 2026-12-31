@@ -133,7 +133,7 @@ pub fn validate_publication_bindings(
         if binding
             .description_override
             .as_ref()
-            .is_some_and(|text| text.trim().is_empty())
+            .is_some_and(|text| !crate::tool::has_description_text(text))
         {
             return Err(ValidationError::InvalidField("description override"));
         }
@@ -224,18 +224,25 @@ strict_enum! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum RevisionDetails {
         Command { program: String, cwd: String, io: IoMode },
-        Script { interpreter: String, cwd: String, io: IoMode, code_sha256: String },
+        Script {
+            interpreter: String, cwd: String, io: IoMode,
+            code_sha256: String => (pattern = "^[0-9a-f]{64}$"),
+        },
         Http { method: HttpMethod, base_url: String, path_segments: Vec<crate::ArgBinding> },
         Ssh {
-            host: String, port: u16, user: String, command: String, known_hosts_file: String,
+            host: String, port: u16 => (minimum = 1, maximum = 65_535),
+            user: String, known_hosts_file: String,
             #[serde(deserialize_with = "Option::deserialize")]
             identity_file: Option<String> => (required = true),
         },
         UpstreamRef {
-            upstream_id: UpstreamId, address: String, destination_digest: String,
-            tool_name: String, contract_digest: String, account_mode: UpstreamAccountMode,
+            upstream_id: UpstreamId, address: String,
+            destination_digest: String => (pattern = "^[0-9a-f]{64}$"),
+            tool_name: String => (min_length = 1, max_length = 128, pattern = "^[a-zA-Z0-9._-]+$"),
+            contract_digest: String => (pattern = "^[0-9a-f]{64}$"),
+            account_mode: UpstreamAccountMode,
             #[serde(deserialize_with = "Option::deserialize")]
-            output_schema_sha256: Option<String> => (required = true),
+            output_schema_sha256: Option<String> => (required = true, pattern = "^[0-9a-f]{64}$"),
         },
     }
 }
@@ -247,12 +254,12 @@ strict_struct! {
         pub tool_id: ToolId,
         #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
-        pub definition_digest: String,
-        pub input_schema_sha256: String,
-        pub runtime_ms: u64,
-        pub node_ids: Vec<crate::NodeId>,
+        pub definition_digest: String => (pattern = "^[0-9a-f]{64}$"),
+        pub input_schema_sha256: String => (pattern = "^[0-9a-f]{64}$"),
+        pub runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
+        pub node_ids: Vec<crate::NodeId> => (max_items = 64),
         #[serde(deserialize_with = "Option::deserialize")]
-        pub max_output_bytes: Option<u32> => (required = true),
+        pub max_output_bytes: Option<u32> => (required = true, maximum = 1_048_576),
         #[serde(deserialize_with = "Option::deserialize")]
         pub account_id: Option<AccountId> => (required = true),
         pub details: RevisionDetails,
@@ -264,7 +271,7 @@ strict_struct! {
 strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct BindingReview {
-        pub position: u32,
+        pub position: u32 => (minimum = 1, maximum = 1024),
         pub binding: PublicationBinding,
         #[serde(deserialize_with = "Option::deserialize")]
         pub account: Option<StaticAccountDependency> => (required = true),
@@ -274,7 +281,7 @@ strict_struct! {
 strict_struct! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct BindingChange {
-        pub public_name: String,
+        pub public_name: String => (pattern = "^[a-zA-Z0-9._-]{1,128}$"),
         #[serde(deserialize_with = "Option::deserialize")]
         pub before: Option<BindingReview> => (required = true),
         #[serde(deserialize_with = "Option::deserialize")]

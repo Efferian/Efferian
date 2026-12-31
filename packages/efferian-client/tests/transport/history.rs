@@ -65,6 +65,8 @@ async fn each_missing_pin_fails_before_network_io() -> TestResult {
             client.delete_node(NodeId::new()).await,
             client.revoke_node(NodeId::new()).await,
             client.get_shared_account("reports").await.map(drop),
+            client.get_upstream("reports").await.map(drop),
+            client.get_profile("reports", None).await.map(drop),
             client
                 .get_execution(ExecutionId::new(), &ExecutionQuery::default())
                 .await

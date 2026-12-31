@@ -558,14 +558,21 @@ pub fn validate_node_tag(tag: &str) -> Result<(), ValidationError> {
     )
 }
 
-pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
+/// Upstream method names are independent of the public profile namespace.
+pub fn validate_upstream_tool_name(name: &str) -> Result<(), ValidationError> {
     if !(1..=128).contains(&name.len())
         || matches!(name, "." | "..")
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || RESERVED_CONTROL_TOOL_NAMES.contains(&name)
     {
+        return Err(ValidationError::InvalidField("upstream tool name"));
+    }
+    Ok(())
+}
+
+pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
+    if validate_upstream_tool_name(name).is_err() || RESERVED_CONTROL_TOOL_NAMES.contains(&name) {
         return Err(ValidationError::InvalidField("public tool name"));
     }
     Ok(())

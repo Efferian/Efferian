@@ -1,4 +1,6 @@
-use efferian_client::{ExecutionQuery, ToolPlanRequest, ToolTestRequest};
+use efferian_client::{
+    AccountPutRequest, ExecutionQuery, ToolPlanRequest, ToolPutRequest, ToolTestRequest,
+};
 use efferian_protocol::{ExecutionState, ResultAccess, canonical_json_sha256};
 
 use super::*;
@@ -14,12 +16,13 @@ fn account() -> Expected<'static> {
 fn account_body(expected: Value) -> Value {
     json!({
         "expected": expected,
+        "target": {"kind":"managed"},
         "secret": {"kind": "secret_kv", "entries": {"token": "fixture-value"}}
     })
 }
 
 fn stage_body(expected: Value) -> Value {
-    json!({"candidate": candidate(), "expected": expected, "pins": tool_pins()})
+    json!({"candidate": candidate(), "expected": expected, "pins": tool_pins(), "proposed_version":1})
 }
 
 pub(super) async fn exercise(contract: &mut Contract, client: &HubClient) -> TestResult {
@@ -133,6 +136,23 @@ async fn rotation_stage_replay_and_pending_test_match_the_contract() -> TestResu
 
 #[test]
 fn candidate_and_test_require_strict_managed_objects() -> TestResult {
+    let absent = json!({"kind":"absent"});
+    let mut account = account_body(absent.clone());
+    account.as_object_mut().ok_or("account")?.remove("target");
+    assert!(dto::<AccountPutRequest>(&account).is_err());
+    for (object, field) in [
+        ("", "proposed_version"),
+        ("/candidate", "kind"),
+        ("/pins", "kind"),
+    ] {
+        let mut stage = stage_body(absent.clone());
+        stage
+            .pointer_mut(object)
+            .and_then(Value::as_object_mut)
+            .ok_or("stage")?
+            .remove(field);
+        assert!(dto::<ToolPutRequest>(&stage).is_err(), "{object}/{field}");
+    }
     let mut operation = json!({"candidate":candidate()});
     operation["candidate"]["definition"]["spec"]
         .as_object_mut()

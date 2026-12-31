@@ -1,9 +1,14 @@
-use std::{collections::BTreeMap, env, num::NonZeroU64, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    num::NonZeroU64,
+    path::Path,
+};
 
 use clap::Subcommand;
 use efferian_protocol::{
     AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest, AccountSecretPayload,
-    MAX_API_BODY_BYTES, ZeroizingBytes, validate_slug,
+    AccountTarget, MAX_API_BODY_BYTES, SharedAccount, UpstreamId, ZeroizingBytes, validate_slug,
 };
 
 use crate::{CliError, Result, Runtime, support::read_private_bounded};
@@ -21,6 +26,9 @@ pub(crate) enum AccountCommand {
         slug: String,
         #[arg(long, required = true)]
         shared: bool,
+        /// Restrict this HTTP credential to one upstream. Omit for managed tools.
+        #[arg(long)]
+        upstream_id: Option<UpstreamId>,
         /// Read the complete account secret JSON from a named variable or file.
         #[arg(long, value_name = "env:NAME|file:PATH")]
         secret_from: String,
@@ -44,6 +52,7 @@ impl AccountCommand {
             Self::Put {
                 slug,
                 secret_from,
+                upstream_id,
                 account_id,
                 secret_version,
                 ..
@@ -65,12 +74,24 @@ impl AccountCommand {
                         ));
                     }
                 };
+                let secret = read_secret(&secret_from)?;
+                let target = match upstream_id {
+                    Some(upstream_id) if secret.kind() == AccountKind::HttpAuth => {
+                        AccountTarget::Upstream { upstream_id }
+                    }
+                    Some(_) => {
+                        return Err(CliError::message(
+                            "an upstream account requires an http_auth secret",
+                        ));
+                    }
+                    None => AccountTarget::Managed {},
+                };
                 let request = AccountPutRequest {
                     expected,
-                    secret: read_secret(&secret_from)?,
+                    target,
+                    secret,
                 };
                 super::check_body(&slug, "account", &request)?;
-                runtime.client.verify_identity().await?;
                 let response = runtime.client.put_shared_account(&slug, &request).await?;
                 runtime.output.print(&response)
             }
@@ -118,7 +139,10 @@ fn read_secret(source: &str) -> Result<AccountSecretPayload> {
 // Within a single command, every reference to a slug must use the same
 // credential version. The Hub independently checks this pin on every request.
 #[derive(Default)]
-pub(super) struct SharedAccounts(BTreeMap<String, AccountPin>);
+pub(super) struct SharedAccounts {
+    by_slug: BTreeMap<String, SharedAccount>,
+    ids: BTreeSet<AccountId>,
+}
 
 impl SharedAccounts {
     pub async fn resolve(
@@ -126,9 +150,10 @@ impl SharedAccounts {
         runtime: &Runtime,
         slug: &str,
         expected_kind: Option<AccountKind>,
+        target: AccountTarget,
     ) -> Result<AccountPin> {
-        let pin = if let Some(pin) = self.0.get(slug) {
-            *pin
+        let account = if let Some(account) = self.by_slug.get(slug) {
+            account
         } else {
             let account = runtime.client.get_shared_account(slug).await?;
             if !account.available {
@@ -136,24 +161,24 @@ impl SharedAccounts {
                     "shared account {slug} is unavailable"
                 )));
             }
-            if self
-                .0
-                .iter()
-                .any(|(other, pin)| pin.account_id == account.account_id && other != slug)
-            {
+            if !self.ids.insert(account.account_id) {
                 return Err(CliError::message(format!(
                     "shared account {slug} returned duplicate account_id {}",
                     account.account_id
                 )));
             }
-            self.0.insert(slug.to_owned(), account.pin());
-            account.pin()
+            self.by_slug.entry(slug.to_owned()).or_insert(account)
         };
-        if expected_kind != Some(pin.kind) {
+        if account.target != target {
+            return Err(CliError::message(format!(
+                "shared account {slug} has a different target"
+            )));
+        }
+        if expected_kind != Some(account.kind) {
             return Err(CliError::message(format!(
                 "shared account {slug} has the wrong kind"
             )));
         }
-        Ok(pin)
+        Ok(account.pin())
     }
 }

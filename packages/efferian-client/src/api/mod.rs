@@ -1,14 +1,20 @@
 mod identity;
+mod profiles;
 mod tools;
+mod upstreams;
 
 use std::time::Duration;
 
-use efferian_protocol::API_CONTRACT_VERSION;
-use reqwest::{
-    Method, StatusCode as Status,
-    header::{ETAG, IF_NONE_MATCH},
+use bytes::Bytes;
+use efferian_protocol::{
+    API_CONTRACT_VERSION, MAX_API_BODY_BYTES, ValidationError, encode_api_body,
+    json_fits_byte_limit, validate_slug,
 };
-use serde::Deserialize;
+use reqwest::{
+    Method, RequestBuilder, StatusCode as Status,
+    header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AdminStatus, ClientError, HubClient, HubHealth, HubInfo, OpenApiResponse,
@@ -22,7 +28,35 @@ const UPSERT: &[Status] = &[Status::OK, Status::CREATED];
 const CREATED: &[Status] = &[Status::CREATED];
 const NO_CONTENT: &[Status] = &[Status::NO_CONTENT];
 
+fn check_slug(slug: &str) -> Result<(), ClientError> {
+    validate_slug(slug).map_err(|_| ClientError::InvalidPathSegment)
+}
+
+// Bound the copy used to expand defaults. catalog_request checks the normalized bytes too.
+fn bounded_copy<T: Serialize + Clone>(body: &T) -> Result<T, ClientError> {
+    if !json_fits_byte_limit(body, MAX_API_BODY_BYTES) {
+        return Err(ClientError::InvalidRequest(ValidationError::BodyLimit));
+    }
+    Ok(body.clone())
+}
+
 impl HubClient {
+    async fn catalog_request(
+        &self,
+        method: Method,
+        path: &[&str],
+        body: &impl Serialize,
+    ) -> Result<RequestBuilder, ClientError> {
+        // Check the final JSON byte count before any network call. Keep the
+        // zeroizing buffer as the owner of the actual bytes sent to the Hub.
+        let bytes = encode_api_body(body).map_err(ClientError::InvalidRequest)?;
+        Ok(self
+            .request(method, path, Auth::PinnedApi)
+            .await?
+            .header(CONTENT_TYPE, "application/json")
+            .body(Bytes::from_owner(bytes)))
+    }
+
     /// Check whether the Hub is alive.
     pub async fn health(&self) -> Result<HubHealth, ClientError> {
         let request = self.public_get("health")?;

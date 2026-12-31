@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
 };
 
-use efferian_protocol::{NodeId, canonical_json_sha256};
+use efferian_protocol::{NodeId, sha256_hex};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -117,9 +117,9 @@ fn nested_files_and_remote_paths_work_without_configuration_or_execution() -> Te
     assert_eq!(
         task["summary"],
         json!({
-            "action": {
+            "kind":"managed", "action": {
                 "kind":"script","io":"json","cwd":"/other/work","interpreter":"/missing/python",
-                "code_digest":canonical_json_sha256(&json!(code))?,
+                "code_sha256":sha256_hex(code.as_bytes()),
             },
             "runtime_ms":1000,"max_output_bytes":4096,"stdout_bytes":3072,"stderr_bytes":1024
         })
@@ -420,6 +420,7 @@ fn offline_plan_sizing_includes_the_candidate_envelope_at_the_last_byte() -> Tes
     let f = Fixture::new()?;
     let request = json!({
         "candidate":{
+            "kind":"managed",
             "definition":{
                 "description":"Check only",
                 "input_schema":{"type":"object"},
@@ -806,5 +807,152 @@ fn yaml_rejects_numeric_string_duplicate_keys_null_annotations_and_formats_rfc69
         ),
     )?;
     f.error("relative file path")?;
+    Ok(())
+}
+
+#[test]
+fn upstream_sources_are_checked_without_a_node_or_catalog() -> TestResult {
+    let f = Fixture::new()?;
+    f.file(
+        "deploy.yaml",
+        "operations: [ops/tool.yaml]\nbindings: {ci: build-server, reader: build-reader}\n",
+    )?;
+    let file = "ops/tool.yaml";
+    for mode in ["none", "shared_account", "caller_bound"] {
+        let mut op = json!({
+            "name":"jobs", "runtime_ms":300000,
+            "upstream_ref":{"upstream":"ci","tool_name":"list_jobs","account_mode":mode},
+            "description":"Local override", "annotations":{"read_only_hint":true}
+        });
+        if mode == "shared_account" {
+            op["account"] = json!("reader");
+        }
+        f.file(file, serde_json::to_vec(&op)?)?;
+        let report = f.success()?;
+        let action = &report["operations"][0];
+        assert_eq!(
+            action["summary"],
+            json!({
+                "kind":"upstream", "upstream":"build-server", "tool_name":"list_jobs",
+                "account_mode":mode, "runtime_ms":300000
+            })
+        );
+        for field in ["selector", "pinned_node_ids", "example", "input"] {
+            assert!(action.get(field).is_none());
+        }
+        let deferred = report["deferred_checks"].as_array().ok_or("checks")?;
+        assert!(deferred.contains(&json!("upstream_catalog")));
+        assert!(!deferred.contains(&json!("node_environment")));
+        if mode == "shared_account" {
+            assert_eq!(action["account"], "build-reader");
+            op.as_object_mut().ok_or("object")?.remove("account");
+        } else {
+            assert!(action.get("account").is_none());
+            op["account"] = json!("reader");
+        }
+        f.file(file, serde_json::to_vec(&op)?)?;
+        f.error("/account")?;
+    }
+
+    let mut op = json!({
+        "name":"jobs", "runtime_ms":1000,
+        "upstream_ref":{"upstream":"ci","tool_name":"jobs","account_mode":"none"}
+    });
+    for (key, value) in [
+        ("input", json!("input.json")),
+        ("example", json!("example.json")),
+        ("max_output_bytes", json!(4096)),
+        ("env", json!({})),
+        ("selector", json!({"kind":"tag","tag":"ci"})),
+        ("command", json!({})),
+        ("account", Value::Null),
+        ("description", Value::Null),
+        ("description", json!("  ")),
+        ("annotations", Value::Null),
+        ("annotations", json!([])),
+        ("runtime_ms", json!(0)),
+        ("runtime_ms", json!(300001)),
+        ("runtime_ms", json!(1.0)),
+        ("upstream_ref", json!(["ci", "jobs", "none"])),
+        ("upstream_ref", json!({"upstream":"ci","tool_name":"jobs"})),
+        (
+            "upstream_ref",
+            json!({"upstream":"unbound","tool_name":"jobs","account_mode":"none"}),
+        ),
+        (
+            "upstream_ref",
+            json!({"upstream":"ci","tool_name":"..","account_mode":"none"}),
+        ),
+        (
+            "upstream_ref",
+            json!({"upstream":"ci","tool_name":"jobs","account_mode":"none","other":1}),
+        ),
+    ] {
+        let mut bad = op.clone();
+        bad[key] = value;
+        f.file(file, serde_json::to_vec(&bad)?)?;
+        f.error("/")?;
+    }
+    op["upstream_ref"]["account_mode"] = json!("shared_account");
+    op["account"] = json!("undeclared");
+    f.file(file, serde_json::to_vec(&op)?)?;
+    f.error("/account")?;
+    Ok(())
+}
+
+#[test]
+fn upstream_check_measures_the_encoded_candidate_even_without_a_catalog() -> TestResult {
+    let f = Fixture::new()?;
+    f.deployment("ci: build-server")?;
+    let request = json!({
+        "candidate":{
+            "kind":"upstream",
+            "definition":{
+                "description":"",
+                "spec":{
+                    "kind":"upstream_ref","upstream_id":efferian_protocol::UpstreamId::new(),
+                    "upstream_tool_name":"jobs","runtime_ms":1000,"account_mode":"none"
+                }
+            },
+            "contract_digest":"0".repeat(64)
+        }
+    });
+    let maximum = 256 * 1024 - serde_json::to_vec(&request)?.len();
+    for length in [maximum, maximum + 1] {
+        let op = json!({
+            "name":"jobs", "runtime_ms":1000, "description":"x".repeat(length),
+            "upstream_ref":{"upstream":"ci","tool_name":"jobs","account_mode":"none"}
+        });
+        f.file("ops/tool.yaml", serde_json::to_vec(&op)?)?;
+        if length > maximum {
+            f.error("plan request")?;
+        } else {
+            f.success()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_shared_account_cannot_target_two_different_upstreams() -> TestResult {
+    let f = Fixture::new()?;
+    f.file(
+        "deploy.yaml",
+        "operations: [ops/a.yaml, ops/b.yaml]\nbindings: {a: ci-a, b: ci-b, key: shared-reader, alias: shared-reader}\n",
+    )?;
+    for (name, account) in [("a", "key"), ("b", "alias")] {
+        f.file(
+            &format!("ops/{name}.yaml"),
+            format!(
+                "name: {name}\nruntime_ms: 1000\naccount: {account}\nupstream_ref: {{upstream: {name}, tool_name: jobs, account_mode: shared_account}}\n"
+            ),
+        )?;
+    }
+    f.error("incompatible uses of a shared account")?;
+    f.file(
+        "deploy.yaml",
+        "operations: [ops/a.yaml, ops/b.yaml]\nbindings: {a: ci-a, b: ci-a, key: shared-reader, alias: shared-reader}\n",
+    )?;
+    f.success()?;
     Ok(())
 }

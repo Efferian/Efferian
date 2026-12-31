@@ -2,7 +2,7 @@
 //! All later steps use this same snapshot, including the example sent to a test.
 
 mod report;
-mod yaml;
+pub(crate) mod yaml;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,11 +12,11 @@ use std::{
 };
 
 use efferian_protocol::{
-    CanonicalHasher, MAX_API_BODY_BYTES, MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate,
-    ToolDefinition, ToolPlanRequest, ToolSpec, ToolValidationError, ValidationError,
-    ZeroizingBytes, canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
-    json_fits_byte_limit, sha256_hex, truncate_json_pointer, validate_slug,
-    verify_deterministic_pattern,
+    AccountId, AccountKind, AccountPin, CanonicalHasher, MAX_API_BODY_BYTES,
+    MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest, ToolSpec,
+    ToolValidationError, UpstreamId, ValidationError, ZeroizingBytes, canonical_json_sha256,
+    deserialize_strict_json, find_lossy_json_number_path, json_fits_byte_limit, sha256_hex,
+    truncate_json_pointer, validate_slug, verify_deterministic_pattern,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -26,29 +26,118 @@ use yaml::{Deployment, OperationFile};
 
 use crate::{CliError, Result, support::read_regular_file_with_id};
 
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_DEPLOYMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DEPLOYMENT_OPERATIONS: usize = 1_024;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Operation {
     pub slug: String,
+    pub account: Option<String>,
+    pub body: OperationBody,
+    pub summary: SourceSummary,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum OperationBody {
+    Managed(Box<ManagedSource>),
+    Upstream(UpstreamSource),
+}
+
+impl OperationBody {
+    pub fn account_kind(&self) -> Option<AccountKind> {
+        match self {
+            Self::Managed(source) => source.definition.spec.expected_account_kind(),
+            Self::Upstream(_) => Some(AccountKind::HttpAuth),
+        }
+    }
+
+    fn upstream(&self) -> Option<&str> {
+        match self {
+            Self::Managed(_) => None,
+            Self::Upstream(source) => Some(&source.upstream),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ManagedSource {
     pub definition: ToolDefinition,
     pub pinned_node_ids: Option<Vec<NodeId>>,
-    pub account: Option<String>,
     pub example: Map<String, Value>,
     pub example_digest: String,
-    pub summary: SourceSummary,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct UpstreamSource {
+    upstream: String,
+    pub tool_name: String,
+    account_mode: efferian_protocol::UpstreamAccountMode,
+    runtime_ms: u64,
+    description: Option<String>,
+    annotations: Option<efferian_protocol::ToolAnnotations>,
+}
+
+impl UpstreamSource {
+    pub fn candidate(
+        self,
+        upstream_id: UpstreamId,
+        contract_digest: String,
+        account: Option<AccountPin>,
+    ) -> ToolCandidate {
+        ToolCandidate::Upstream {
+            definition: ToolDefinition {
+                input_schema: None,
+                description: self.description,
+                annotations: self.annotations,
+                spec: ToolSpec::UpstreamRef {
+                    upstream_id,
+                    upstream_tool_name: self.tool_name,
+                    account_mode: self.account_mode,
+                    shared_account_id: account.map(|pin| pin.account_id),
+                    runtime_ms: self.runtime_ms,
+                },
+            },
+            contract_digest,
+            account,
+        }
+    }
+
+    fn check_plan_size(&self) -> Result<()> {
+        // IDs and contract digests have fixed widths. Use the shortest possible
+        // credential version offline. The SDK measures the actual pins at plan.
+        let pin = (self.account_mode == efferian_protocol::UpstreamAccountMode::SharedAccount)
+            .then(|| AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::HttpAuth,
+                secret_version: std::num::NonZeroU64::MIN,
+            });
+        let preview = self
+            .clone()
+            .candidate(UpstreamId::new(), "0".repeat(64), pin);
+        sized_plan(preview).map(drop)
+    }
+}
+
+fn sized_plan(candidate: ToolCandidate) -> Result<ToolCandidate> {
+    let request = ToolPlanRequest { candidate };
+    if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
+        return Err(invalid("/candidate", "plan request exceeds 256 KiB"));
+    }
+    Ok(request.candidate)
 }
 
 /// Compact serialized snapshot of one validated operation so `plan` and `stage`
 /// freeze the deployment on disk before any Hub request without retaining all
 /// operations' expanded `serde_json::Value` ASTs in memory simultaneously.
-pub(crate) struct FrozenOperation(Vec<u8>);
+pub(crate) struct FrozenOperation {
+    pub upstream: Option<String>,
+    bytes: Vec<u8>,
+}
 
 impl FrozenOperation {
     pub(crate) fn decode(self) -> Result<Operation> {
-        Ok(serde_json::from_slice(&self.0)?)
+        Ok(serde_json::from_slice(&self.bytes)?)
     }
 }
 
@@ -60,7 +149,10 @@ pub(crate) struct Snapshot {
 pub(crate) fn load_snapshot(path: &Path) -> Result<Snapshot> {
     let mut operations = Vec::new();
     let fingerprint = visit_operations(path, |operation| {
-        operations.push(FrozenOperation(serde_json::to_vec(&operation)?));
+        operations.push(FrozenOperation {
+            upstream: operation.body.upstream().map(str::to_owned),
+            bytes: serde_json::to_vec(&operation)?,
+        });
         Ok(())
     })?;
     Ok(Snapshot {
@@ -83,6 +175,7 @@ pub(crate) fn visit_operations(
     let mut deployment: Deployment = yaml::decode(&document, "deployment")?;
     deployment.validate()?;
     let mut names = BTreeSet::new();
+    let mut account_uses = BTreeMap::new();
     let mut hasher = CanonicalHasher::new();
     hasher.update_raw(br#"{"deployment":"#);
     hasher
@@ -109,6 +202,23 @@ pub(crate) fn visit_operations(
         let operation = inputs
             .operation(&raw, &deployment, directory(&path))
             .map_err(|error| CliError::message(format!("{name}: {error}")))?;
+        // A shared account has one immutable kind and target, including when
+        // two different deployment bindings resolve to the same account slug.
+        if let Some(account) = &operation.account {
+            let usage = (
+                operation.body.account_kind(),
+                operation.body.upstream().map(str::to_owned),
+            );
+            let previous = account_uses
+                .entry(account.clone())
+                .or_insert_with(|| usage.clone());
+            if *previous != usage {
+                return Err(invalid(
+                    "/account",
+                    format!("{name}: incompatible uses of a shared account"),
+                ));
+            }
+        }
         // A single long deployment binding can expand into many definitions.
         // Each summary must fit in the eventual plan and prepared file, even
         // before adding the Hub's pins and the rest of the document.
@@ -126,18 +236,26 @@ pub(crate) fn visit_operations(
             hasher.update_raw(b",");
         }
         hasher.update_raw(br#"{"code":"#);
-        match &operation.definition.spec {
-            ToolSpec::Script { code, .. } => hasher
+        let managed = match &operation.body {
+            OperationBody::Managed(source) => Some(source),
+            OperationBody::Upstream(_) => None,
+        };
+        match managed.map(|source| &source.definition.spec) {
+            Some(ToolSpec::Script { code, .. }) => hasher
                 .update_str(code)
                 .map_err(|_| CliError::message("could not hash deployment inputs"))?,
             _ => hasher.update_raw(b"null"),
         }
         hasher.update_raw(br#","example":"#);
-        hasher
-            .update_object(&operation.example)
-            .map_err(|_| CliError::message("could not hash deployment inputs"))?;
+        if let Some(source) = managed {
+            hasher
+                .update_object(&source.example)
+                .map_err(|_| CliError::message("could not hash deployment inputs"))?;
+        } else {
+            hasher.update_raw(b"null");
+        }
         hasher.update_raw(br#","schema":"#);
-        match &operation.definition.input_schema {
+        match managed.and_then(|source| source.definition.input_schema.as_ref()) {
             Some(schema) => hasher
                 .update_value(schema)
                 .map_err(|_| CliError::message("could not hash deployment inputs"))?,
@@ -267,6 +385,10 @@ impl Inputs {
         deployment: &Deployment,
         directory: &Path,
     ) -> Result<Operation> {
+        if raw.get("upstream_ref").is_some() {
+            let file: yaml::UpstreamFile = yaml::decode(raw, "upstream operation")?;
+            return file.resolve(deployment);
+        }
         let mut file: OperationFile = yaml::decode(raw, "operation")?;
         let (target, pinned_node_ids) = file.target(deployment)?;
         let account = deployment.account(file.account.as_deref())?;
@@ -289,26 +411,31 @@ impl Inputs {
         };
         // Account IDs are resolved only by plan. Check the known portion here
         // and measure the complete request again after the account lookup.
-        let request = ToolPlanRequest {
-            candidate: ToolCandidate {
-                definition,
-                example,
-                pinned_node_ids,
-                account: None,
-            },
+        let candidate = sized_plan(ToolCandidate::Managed {
+            definition,
+            example,
+            pinned_node_ids,
+            account: None,
+        })?;
+        let ToolCandidate::Managed {
+            definition,
+            example,
+            pinned_node_ids,
+            ..
+        } = candidate
+        else {
+            return Err(invalid("/candidate", "expected a managed operation"));
         };
-        if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
-            return Err(invalid("/candidate", "plan request exceeds 256 KiB"));
-        }
-        let candidate = request.candidate;
         Ok(Operation {
             slug,
             account,
-            example_digest,
-            summary: SourceSummary::new(&candidate.definition.spec)?,
-            definition: candidate.definition,
-            example: candidate.example,
-            pinned_node_ids: candidate.pinned_node_ids,
+            summary: SourceSummary::managed(&definition.spec)?,
+            body: OperationBody::Managed(Box::new(ManagedSource {
+                definition,
+                example,
+                pinned_node_ids,
+                example_digest,
+            })),
         })
     }
 }

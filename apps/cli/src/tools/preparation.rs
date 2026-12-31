@@ -1,19 +1,24 @@
-use std::{num::NonZeroU64, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    path::PathBuf,
+};
 
 use clap::Args;
 use efferian_protocol::{
-    DEFAULT_INLINE_WAIT_MS, Outcome, PrincipalId, RequestId, ToolCandidate, ToolExpected, ToolId,
-    ToolPlanRequest, ToolPutRequest, ToolTestRequest,
+    AccountTarget, DEFAULT_INLINE_WAIT_MS, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
+    MAX_RUNTIME_MS, Outcome, PrincipalId, RequestId, ToolCandidate, ToolExpected, ToolId, ToolPins,
+    ToolPlanRequest, ToolPutRequest, ToolSummary, ToolTestRequest, UpstreamDetail, sha256_hex,
 };
 
 use super::{
     accounts::SharedAccounts,
     artifacts::{Destination, Document, Planned, Prepared},
-    check_body, fixed_digest,
+    check_body,
 };
 use crate::{
     CliError, Result, Runtime,
-    source::{self, Operation},
+    source::{self, FrozenOperation, Operation, OperationBody},
 };
 
 #[derive(Args)]
@@ -39,24 +44,9 @@ impl PlanArgs {
         let snapshot = source::load_snapshot(&self.file)?;
         let out = Destination::reserve(&self.out)?;
         runtime.client.verify_identity().await?;
-        let mut entries = Vec::with_capacity(snapshot.operations.len());
-        let mut accounts = SharedAccounts::default();
-        let mut seen_existing_ids = std::collections::BTreeSet::new();
-        for frozen in snapshot.operations {
-            let operation = frozen.decode()?;
-            let slug = operation.slug.clone();
-            let (entry, _) = inspect(runtime, &mut accounts, operation)
-                .await
-                .map_err(|error| format_inspect_error(&slug, error, false))?;
-            if let ToolExpected::Existing { tool_id, .. } = entry.expected
-                && !seen_existing_ids.insert(tool_id)
-            {
-                return Err(CliError::message(format!(
-                    "{slug}: Hub returned duplicate tool_id {tool_id}"
-                )));
-            }
-            entries.push(entry);
-        }
+        let entries =
+            inspect_deployment(runtime, snapshot.operations, false, |_, entry, _| Ok(entry))
+                .await?;
         let plan = Document::new(
             &runtime.context,
             &self.file,
@@ -65,7 +55,7 @@ impl PlanArgs {
             &out,
         )?;
         out.publish(&plan)?;
-        runtime.output.print(&plan)
+        runtime.output.print_catalog(&plan)
     }
 }
 
@@ -110,63 +100,169 @@ fn format_inspect_error(slug: &str, error: CliError, suggest_replan_on_conflict:
     }
 }
 
+// Read each selected upstream once, even when its operations are interleaved.
+// Release the full catalog before fetching the next. Artifacts and writes
+// always follow the original deployment order.
+async fn inspect_deployment<T>(
+    runtime: &Runtime,
+    operations: Vec<FrozenOperation>,
+    staging: bool,
+    mut capture: impl FnMut(usize, Planned, ToolCandidate) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut groups = BTreeMap::new();
+    for (index, mut operation) in operations.into_iter().enumerate() {
+        groups
+            .entry(operation.upstream.take())
+            .or_insert_with(Vec::new)
+            .push((index, operation));
+    }
+    let mut entries = Vec::new();
+    let mut accounts = SharedAccounts::default();
+    let mut tools = BTreeSet::new();
+    let mut upstreams = BTreeSet::new();
+    for (upstream, members) in groups {
+        let catalog = if let Some(slug) = upstream {
+            let detail = runtime.client.get_upstream(&slug).await?;
+            if !detail.upstream.available {
+                return Err(CliError::message(format!("upstream {slug} is unavailable")));
+            }
+            if !upstreams.insert(detail.upstream.upstream_id) {
+                return Err(CliError::message("Hub returned a duplicate upstream_id"));
+            }
+            if !detail.upstream.context_approved {
+                efferian_platform::stderr::write_stderr_bounded(
+                    &format!(
+                        "Publication is blocked until context_approved is true for upstream {slug}.\n"
+                    ),
+                    std::time::Duration::from_millis(100),
+                );
+            }
+            Some(detail)
+        } else {
+            None
+        };
+        for (index, frozen) in members {
+            let operation = frozen.decode()?;
+            let slug = operation.slug.clone();
+            let (entry, candidate) = inspect(runtime, &mut accounts, operation, catalog.as_ref())
+                .await
+                .map_err(|error| format_inspect_error(&slug, error, staging))?;
+            if let ToolExpected::Existing { tool_id, .. } = entry.expected
+                && !tools.insert(tool_id)
+            {
+                return Err(CliError::message(format!(
+                    "{slug}: Hub returned duplicate tool_id {tool_id}"
+                )));
+            }
+            entries.push((index, capture(index, entry, candidate)?));
+        }
+    }
+    entries.sort_unstable_by_key(|(index, _)| *index);
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
 async fn inspect(
     runtime: &Runtime,
     accounts: &mut SharedAccounts,
     operation: Operation,
+    catalog: Option<&UpstreamDetail>,
 ) -> Result<(Planned, ToolCandidate)> {
     let Operation {
         slug,
         account,
-        mut definition,
-        pinned_node_ids,
-        example,
-        example_digest,
+        body,
         summary,
     } = operation;
-    let pin = match &account {
-        Some(name) => Some(
+    let pin = if let Some(name) = &account {
+        let target = match catalog {
+            Some(detail) => AccountTarget::Upstream {
+                upstream_id: detail.upstream.upstream_id,
+            },
+            None => AccountTarget::Managed {},
+        };
+        Some(
             accounts
-                .resolve(runtime, name, definition.spec.expected_account_kind())
+                .resolve(runtime, name, body.account_kind(), target)
                 .await?,
-        ),
-        None => None,
+        )
+    } else {
+        None
     };
-    definition
-        .spec
-        .set_account_id(pin.map(|account| account.account_id))
-        .map_err(|_| CliError::message("invalid account reference"))?;
-    let request = ToolPlanRequest {
-        candidate: ToolCandidate {
-            definition,
-            example,
-            pinned_node_ids,
-            account: pin,
-        },
+    let (candidate, example_digest, contract) = match (body, catalog) {
+        (OperationBody::Managed(mut source), None) => {
+            source
+                .definition
+                .spec
+                .set_account_id(pin.map(|account| account.account_id))
+                .map_err(|_| CliError::message("invalid account reference"))?;
+            (
+                ToolCandidate::Managed {
+                    definition: source.definition,
+                    example: source.example,
+                    pinned_node_ids: source.pinned_node_ids,
+                    account: pin,
+                },
+                Some(source.example_digest),
+                None,
+            )
+        }
+        (OperationBody::Upstream(source), Some(detail)) => {
+            let upstream_id = detail.upstream.upstream_id;
+            let selected = detail
+                .tools
+                .iter()
+                .find(|entry| entry.tool.name == source.tool_name)
+                .ok_or_else(|| {
+                    CliError::message("selected method is absent from the upstream catalog")
+                })?;
+            (
+                source.candidate(upstream_id, selected.contract_digest.clone(), pin),
+                None,
+                Some((upstream_id, &selected.tool)),
+            )
+        }
+        _ => return Err(CliError::message("inconsistent operation source")),
     };
+    let request = ToolPlanRequest { candidate };
     let plan = runtime.client.plan_tool(&slug, &request).await?;
     let candidate = request.candidate;
-    let spec = &candidate.definition.spec;
-    let digest = fixed_digest(
-        &candidate.definition,
-        candidate.pinned_node_ids.as_deref(),
-        &plan.pins,
-    )?;
-    if plan.definition_digest != digest
-        || plan.runtime_ms != spec.runtime_ms()
-        || Some(plan.max_output_bytes) != spec.max_output_bytes()
-        || Some(plan.output_budget) != spec.output_budget()
-        || !valid_change(plan.expected, plan.change, plan.proposed_version)
-    {
-        return Err(CliError::message("inconsistent plan response"));
-    }
+    let inconsistent = || CliError::message("inconsistent plan response");
+    // The SDK validates the complete managed revision. For an upstream
+    // reference, only this caller has the catalog used to select the method.
+    let context_approved = match (contract, &plan.summary) {
+        (None, ToolSummary::Managed { .. }) => None,
+        (
+            Some(contract),
+            ToolSummary::Upstream {
+                context_approved, ..
+            },
+        ) if catalog.is_some_and(|c| c.upstream.context_approved == *context_approved) => {
+            let frozen = candidate
+                .definition()
+                .freeze_revision(
+                    Some(contract),
+                    MAX_RUNTIME_MS,
+                    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+                    &EgressPolicy::default(),
+                )
+                .map_err(|_| inconsistent())?;
+            if sha256_hex(&frozen.canonical_bytes().map_err(|_| inconsistent())?)
+                != plan.definition_digest
+            {
+                return Err(inconsistent());
+            }
+            Some(*context_approved)
+        }
+        _ => return Err(inconsistent()),
+    };
     Ok((
         Planned {
             slug,
             account,
             example_digest,
+            context_approved,
             summary,
-            definition_digest: digest,
+            definition_digest: plan.definition_digest,
             pins: plan.pins,
             expected: plan.expected,
             change: plan.change,
@@ -174,19 +270,6 @@ async fn inspect(
         },
         candidate,
     ))
-}
-
-fn valid_change(expected: ToolExpected, change: Outcome, version: NonZeroU64) -> bool {
-    match (expected, change) {
-        (ToolExpected::Absent {}, Outcome::Created) => version == NonZeroU64::MIN,
-        (ToolExpected::Existing { last_version, .. }, Outcome::Unchanged) => {
-            last_version == version
-        }
-        (ToolExpected::Existing { last_version, .. }, Outcome::Updated) => {
-            last_version.checked_add(1) == Some(version)
-        }
-        _ => false,
-    }
 }
 
 impl Planned {
@@ -207,10 +290,11 @@ impl Planned {
                 _ => false,
             };
         (same_base || reached)
-            && valid_change(self.expected, self.change, self.proposed_version)
+            && self.expected.predicts(self.change, self.proposed_version)
             && self.slug == current.slug
             && self.account == current.account
             && self.example_digest == current.example_digest
+            && self.context_approved == current.context_approved
             && self.summary == current.summary
             && self.definition_digest == current.definition_digest
             && self.pins == current.pins
@@ -270,68 +354,73 @@ impl StageArgs {
         }
         let out = Destination::reserve(&self.input.out)?;
         runtime.client.verify_identity().await?;
-        let mut writes = Vec::with_capacity(plan.entries.len());
-        let mut preview_entries = Vec::with_capacity(plan.entries.len());
-        let mut accounts = SharedAccounts::default();
-        let mut known_existing_ids = std::collections::BTreeMap::new();
+        let mut known_existing_ids = BTreeMap::new();
         // IDs have fixed widths. Use the longest principal prefix and the
-        // planned version to verify wire sizes before any write.
+        // reviewed version to check the full wire costs before any write.
         let caller_principal_id = PrincipalId::new_user();
         let request_id = RequestId::new();
-        for (reviewed, frozen) in plan.entries.into_iter().zip(snapshot.operations) {
-            let operation = frozen.decode()?;
-            let slug = operation.slug.clone();
-            let (observed, candidate) = inspect(runtime, &mut accounts, operation)
-                .await
-                .map_err(|error| format_inspect_error(&slug, error, true))?;
-            if !reviewed.allows(&observed) {
-                return Err(CliError::message(format!(
-                    "{}: the deployment or its dependencies changed. Review a new plan",
-                    observed.slug
-                )));
-            }
-            if let ToolExpected::Existing { tool_id, .. } = observed.expected
-                && known_existing_ids
-                    .insert(tool_id, observed.slug.clone())
-                    .is_some()
-            {
-                return Err(CliError::message(format!(
-                    "{}: Hub returned duplicate tool_id {tool_id}",
-                    observed.slug
-                )));
-            }
-            let request = ToolPutRequest {
-                candidate,
-                expected: reviewed.expected,
-                pins: reviewed.pins,
-            };
-            check_body(&observed.slug, "stage", &request)?;
-            let request_json = serde_json::to_vec(&request)?;
-            let preview = Write::reference(&observed, ToolId::new(), observed.proposed_version);
-            let test = ToolTestRequest {
-                hub_id: runtime.context.hub_id,
-                history_id: runtime.context.history_id,
-                caller_principal_id,
-                request_id,
-                tool_id: preview.tool_id,
-                tool_version: preview.tool_version,
-                definition_digest: preview.definition_digest.clone(),
-                node_id: *observed
-                    .pins
-                    .node_ids
-                    .first()
-                    .ok_or_else(|| CliError::message("missing node"))?,
-                account: observed.pins.account,
-                arguments: request.candidate.example,
-                wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
-            };
-            check_body(&observed.slug, "test", &test)?;
-            preview_entries.push(preview);
-            writes.push(Write {
-                observed,
-                request_json,
-            });
-        }
+        let writes = inspect_deployment(
+            runtime,
+            snapshot.operations,
+            true,
+            |index, observed, candidate| {
+                let reviewed = &plan.entries[index];
+                if !reviewed.allows(&observed) {
+                    return Err(CliError::message(format!(
+                        "{}: the deployment or its dependencies changed. Review a new plan",
+                        observed.slug
+                    )));
+                }
+                if let ToolExpected::Existing { tool_id, .. } = observed.expected {
+                    known_existing_ids.insert(tool_id, observed.slug.clone());
+                }
+                let request = ToolPutRequest {
+                    candidate,
+                    expected: reviewed.expected,
+                    pins: reviewed.pins.clone(),
+                    proposed_version: reviewed.proposed_version,
+                };
+                check_body(&observed.slug, "stage", &request)?;
+                let request_json = serde_json::to_vec(&request)?;
+                if let ToolCandidate::Managed { example, .. } = request.candidate {
+                    let ToolPins::Managed { node_ids, account } = &observed.pins else {
+                        return Err(CliError::message("invalid managed pins"));
+                    };
+                    let test = ToolTestRequest {
+                        hub_id: runtime.context.hub_id,
+                        history_id: runtime.context.history_id,
+                        caller_principal_id,
+                        request_id,
+                        tool_id: ToolId::new(),
+                        tool_version: reviewed.proposed_version,
+                        definition_digest: observed.definition_digest.clone(),
+                        node_id: *node_ids
+                            .first()
+                            .ok_or_else(|| CliError::message("missing node"))?,
+                        account: *account,
+                        arguments: example,
+                        wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
+                    };
+                    check_body(&observed.slug, "test", &test)?;
+                }
+                Ok(Write {
+                    observed,
+                    request_json,
+                })
+            },
+        )
+        .await?;
+        drop(plan);
+        let preview_entries = writes
+            .iter()
+            .map(|write| {
+                Write::reference(
+                    &write.observed,
+                    ToolId::new(),
+                    write.observed.proposed_version,
+                )
+            })
+            .collect();
 
         let mut prepared = Document::new(
             &runtime.context,
@@ -342,7 +431,7 @@ impl StageArgs {
         )?;
         prepared.check_size()?;
         prepared.entries.clear();
-        let mut seen_tool_ids = std::collections::BTreeSet::new();
+        let mut seen_tool_ids = BTreeSet::new();
         for (index, write) in writes.into_iter().enumerate() {
             let slug = write.observed.slug.clone();
             match write.submit(runtime).await {
@@ -379,13 +468,13 @@ impl StageArgs {
             }
         }
 
-        if let Err(error) = out.publish(&prepared) {
+        if let Err(error) = prepared.seal().and_then(|()| out.publish(&prepared)) {
             report_saved(&prepared.entries);
             return Err(CliError::message(format!(
                 "could not publish prepared file. Retry with the original plan and a new --out path. {error}"
             )));
         }
-        runtime.output.print(&prepared)
+        runtime.output.print_catalog(&prepared)
     }
 }
 

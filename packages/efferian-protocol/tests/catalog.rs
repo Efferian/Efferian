@@ -226,34 +226,35 @@ fn upstream_revision_captures_exact_discovery_schema_and_uses_both_deadlines() -
     let schema =
         json!({"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}});
     let mut discovered = DiscoveredUpstreamTool {
-        upstream_id,
-        tool_name: "run".into(),
+        name: "run".into(),
         description: Some("Run remotely".into()),
         input_schema: schema.clone(),
-        annotations: Some(ToolAnnotations {
-            read_only_hint: Some(true),
-            ..ToolAnnotations::default()
-        }),
+        output_schema: Some(json!({"type":"object"})),
+        annotations: Some(json!({"readOnlyHint":true,"extension":{"opaque":"value"}})),
     };
-    assert_eq!(
-        tool.freeze_revision(None, 200, 200, &policy),
-        Err(ValidationError::MissingUpstreamTool)
-    );
     let wrong = DiscoveredUpstreamTool {
-        upstream_id: UpstreamId::new(),
+        name: "other".into(),
         ..discovered.clone()
     };
-    assert_eq!(
-        tool.freeze_revision(Some(&wrong), 200, 200, &policy),
-        Err(ValidationError::MissingUpstreamTool)
-    );
+    for from in [
+        None,
+        Some((UpstreamId::new(), &discovered)),
+        Some((upstream_id, &wrong)),
+    ] {
+        assert_eq!(
+            tool.freeze_revision(from, 200, 200, &policy)
+                .map_err(|issue| issue.error),
+            Err(ValidationError::MissingUpstreamTool)
+        );
+    }
     for schema in [Value::Null, json!(false), json!([])] {
         let invalid = DiscoveredUpstreamTool {
             input_schema: schema,
             ..discovered.clone()
         };
         assert_eq!(
-            tool.freeze_revision(Some(&invalid), 200, 200, &policy),
+            tool.freeze_revision(Some((upstream_id, &invalid)), 200, 200, &policy)
+                .map_err(|issue| issue.error),
             Err(ValidationError::InvalidField("discovered input schema"))
         );
     }
@@ -262,12 +263,13 @@ fn upstream_revision_captures_exact_discovery_schema_and_uses_both_deadlines() -
         ..discovered.clone()
     };
     assert_eq!(
-        tool.freeze_revision(Some(&remote_ref), 200, 200, &policy),
+        tool.freeze_revision(Some((upstream_id, &remote_ref)), 200, 200, &policy)
+            .map_err(|issue| issue.error),
         Err(ValidationError::InvalidField(
             "non-local input schema reference"
         ))
     );
-    let snapshot = tool.freeze_revision(Some(&discovered), 200, 200, &policy)?;
+    let snapshot = tool.freeze_revision(Some((upstream_id, &discovered)), 200, 200, &policy)?;
     assert_eq!(
         snapshot.definition.description.as_deref(),
         Some("Run remotely")
@@ -276,7 +278,18 @@ fn upstream_revision_captures_exact_discovery_schema_and_uses_both_deadlines() -
         serde_json::from_slice::<ToolDefinition>(&serde_json::to_vec(&snapshot.definition)?)?,
         snapshot.definition
     );
-    assert_eq!(snapshot.definition.annotations, discovered.annotations);
+    assert_eq!(
+        snapshot.definition.annotations,
+        Some(ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        })
+    );
+    assert_eq!(snapshot.upstream.as_ref(), Some(&discovered));
+    assert_eq!(
+        ToolRevisionDefinition::decode(&snapshot.canonical_bytes()?, ToolKind::UpstreamRef)?,
+        snapshot
+    );
     assert_eq!(snapshot.definition.input_schema.as_ref(), Some(&schema));
     assert_eq!(
         snapshot.input_schema_sha256,
@@ -284,7 +297,7 @@ fn upstream_revision_captures_exact_discovery_schema_and_uses_both_deadlines() -
     );
     discovered.input_schema = json!({"type":"object","additionalProperties":false});
     tool.description = Some("Override".into());
-    let next = tool.freeze_revision(Some(&discovered), 200, 200, &policy)?;
+    let next = tool.freeze_revision(Some((upstream_id, &discovered)), 200, 200, &policy)?;
     assert_eq!(next.definition.description.as_deref(), Some("Override"));
     assert_ne!(next.input_schema_sha256, snapshot.input_schema_sha256);
     assert_eq!(snapshot.definition.input_schema, Some(schema));
@@ -308,20 +321,17 @@ fn upstream_revision_applies_the_definition_budget_after_inheriting_metadata() -
         annotations: None,
     };
     let mut discovered = DiscoveredUpstreamTool {
-        upstream_id,
-        tool_name: "run".into(),
+        name: "run".into(),
         description: Some(String::new()),
         input_schema: json!({"type":"object"}),
-        annotations: Some(ToolAnnotations::default()),
+        output_schema: None,
+        annotations: Some(json!({})),
     };
-    let minimal = tool.freeze_revision(Some(&discovered), 1, 1, &policy)?;
-    let overhead = serde_json::to_vec(&minimal.definition)?.len();
+    let minimal = tool.freeze_revision(Some((upstream_id, &discovered)), 1, 1, &policy)?;
+    let overhead = minimal.canonical_bytes()?.len();
     discovered.description = Some("x".repeat(MAX_TOOL_DEFINITION_BYTES - overhead));
-    let boundary = tool.freeze_revision(Some(&discovered), 1, 1, &policy)?;
-    assert_eq!(
-        serde_json::to_vec(&boundary.definition)?.len(),
-        MAX_TOOL_DEFINITION_BYTES
-    );
+    let boundary = tool.freeze_revision(Some((upstream_id, &discovered)), 1, 1, &policy)?;
+    assert_eq!(boundary.canonical_bytes()?.len(), MAX_TOOL_DEFINITION_BYTES);
 
     discovered
         .description
@@ -329,19 +339,20 @@ fn upstream_revision_applies_the_definition_budget_after_inheriting_metadata() -
         .ok_or("description fixture")?
         .push('x');
     assert_eq!(
-        tool.freeze_revision(Some(&discovered), 1, 1, &policy),
+        tool.freeze_revision(Some((upstream_id, &discovered)), 1, 1, &policy)
+            .map_err(|issue| issue.error),
         Err(ValidationError::DefinitionLimit)
     );
     let overridden = ToolDefinition {
         description: Some("local".into()),
         ..tool
     };
+    // The provider text still belongs to the reviewed contract under an override.
     assert_eq!(
         overridden
-            .freeze_revision(Some(&discovered), 1, 1, &policy)?
-            .definition
-            .description,
-        overridden.description
+            .freeze_revision(Some((upstream_id, &discovered)), 1, 1, &policy)
+            .map_err(|issue| issue.error),
+        Err(ValidationError::DefinitionLimit)
     );
     Ok(())
 }

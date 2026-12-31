@@ -558,8 +558,19 @@ impl HubClient {
         request: RequestBuilder,
         expected: &[StatusCode],
     ) -> Result<T, ClientError> {
+        self.json_with_status(request, expected)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    pub(crate) async fn json_with_status<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        expected: &[StatusCode],
+    ) -> Result<(StatusCode, T), ClientError> {
         let response = self.send(request, RequestTimeout::Json).await?;
-        decode_json(expect_status(response, expected).await?).await
+        let response = expect_status(response, expected).await?;
+        Ok((response.status(), decode_json(response).await?))
     }
 
     pub(crate) async fn empty(
@@ -763,8 +774,15 @@ pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Resu
 pub(crate) async fn decode_strict_json_object(
     response: Response,
 ) -> Result<serde_json::Value, ClientError> {
+    decode_json_with_depth(response, efferian_protocol::MAX_JSON_DEPTH).await
+}
+
+pub(crate) async fn decode_json_with_depth<T: DeserializeOwned>(
+    response: Response,
+    max_depth: usize,
+) -> Result<T, ClientError> {
     let body = bounded_body(response, JSON_RESPONSE_LIMIT).await?;
-    decode_object_with_depth(&body, efferian_protocol::MAX_JSON_DEPTH)
+    decode_object_with_depth(&body, max_depth)
 }
 
 // Serde's default struct decoder also accepts positional arrays. Every JSON

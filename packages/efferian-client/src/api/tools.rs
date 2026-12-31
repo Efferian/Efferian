@@ -1,20 +1,19 @@
 use std::num::NonZeroU64;
 
-use bytes::Bytes;
 use efferian_protocol::{
-    ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_OUTPUT_BYTES, MAX_RUNTIME_MS,
-    MAX_WAIT_MS, Outcome, ResultAccess, StoredResult, TerminalExecutionState, ValidationError,
-    encode_api_body, validate_slug, validate_terminal_summary,
+    AccountKind, AccountSecretPayload, AccountTarget, ExecutionId, ExecutionState,
+    ExecutionSummary, InvokeKind, MAX_OUTPUT_BYTES, MAX_RUNTIME_MS, MAX_WAIT_MS, Outcome,
+    ResultAccess, StoredResult, TerminalExecutionState, ToolCandidate, ToolPins, ToolSpec,
+    ToolSummary, ValidationError, is_sha256_hex, validate_terminal_summary,
+    validate_upstream_mcp_auth_header_name,
 };
-use reqwest::{Method, RequestBuilder, StatusCode as Status, header::CONTENT_TYPE};
-use serde::Serialize;
+use reqwest::{Method, StatusCode as Status};
 
-use super::{OK, UPSERT};
+use super::{OK, UPSERT, check_slug};
 use crate::{
     AccountExpected, AccountPutRequest, AccountPutResponse, ClientError, ExecutionDetail,
     ExecutionQuery, HubClient, SharedAccount, ToolExpected, ToolPlan, ToolPlanRequest,
-    ToolPutRequest, ToolPutResponse, ToolTestRequest,
-    transport::{Auth, RequestTimeout, decode_json, expect_status},
+    ToolPutRequest, ToolPutResponse, ToolTestRequest, transport::Auth,
 };
 
 const SHARED: &[(&str, &str)] = &[("visibility", "shared")];
@@ -28,7 +27,7 @@ impl HubClient {
             .await?
             .query(SHARED);
         let account: SharedAccount = self.json(request, OK).await?;
-        if account.slug != slug {
+        if account.slug != slug || !compatible_account(account.target, account.kind) {
             return Err(ClientError::ResponseMismatch);
         }
         Ok(account)
@@ -42,11 +41,20 @@ impl HubClient {
         body: &AccountPutRequest,
     ) -> Result<AccountPutResponse, ClientError> {
         check_slug(slug)?;
+        if matches!(body.target, AccountTarget::Upstream { .. }) {
+            let AccountSecretPayload::HttpAuth { auth } = &body.secret else {
+                return Err(ClientError::InvalidRequest(ValidationError::InvalidAccount));
+            };
+            auth.validate().map_err(ClientError::InvalidRequest)?;
+            validate_upstream_mcp_auth_header_name(auth.header_name())
+                .map_err(ClientError::InvalidRequest)?;
+        }
         let request = self
-            .tool_request(Method::PUT, &["accounts", slug], body)
+            .catalog_request(Method::PUT, &["accounts", slug], body)
             .await?
             .query(SHARED);
-        let result: AccountPutResponse = self.json(request, UPSERT).await?;
+        let (status, result): (_, AccountPutResponse) =
+            self.json_with_status(request, UPSERT).await?;
         let expected_matches = match body.expected {
             AccountExpected::Absent {} => {
                 result.outcome == Outcome::Created
@@ -68,6 +76,9 @@ impl HubClient {
         };
         if result.account.slug != slug
             || result.account.kind != body.secret.kind()
+            || result.account.target != body.target
+            || !result.account.available
+            || (status == Status::CREATED) != (result.outcome == Outcome::Created)
             || !expected_matches
         {
             return Err(ClientError::ResponseMismatch);
@@ -83,10 +94,16 @@ impl HubClient {
     ) -> Result<ToolPlan, ClientError> {
         check_slug(slug)?;
         let request = self
-            .tool_request(Method::POST, &["tools", slug, "plan"], body)
+            .catalog_request(Method::POST, &["tools", slug, "plan"], body)
             .await?;
         let plan: ToolPlan = self.json(request, OK).await?;
-        if plan.slug != slug || plan.pins.account != body.candidate.account {
+        let spec = &body.candidate.definition().spec;
+        if plan.slug != slug
+            || !plan.expected.predicts(plan.change, plan.proposed_version)
+            || !revision_matches(&body.candidate, &plan.pins, &plan.definition_digest)
+            || plan.runtime_ms != spec.runtime_ms()
+            || !summary_matches(spec, &plan.summary)
+        {
             return Err(ClientError::ResponseMismatch);
         }
         Ok(plan)
@@ -100,32 +117,22 @@ impl HubClient {
     ) -> Result<ToolPutResponse, ClientError> {
         check_slug(slug)?;
         let request = self
-            .tool_request(Method::PUT, &["tools", slug], body)
+            .catalog_request(Method::PUT, &["tools", slug], body)
             .await?;
-        let result: ToolPutResponse = self.json(request, UPSERT).await?;
-        let transition_ok = match body.expected {
-            ToolExpected::Absent {} => {
-                matches!(result.outcome, Outcome::Created | Outcome::Unchanged)
-                    && result.tool_version == NonZeroU64::MIN
-            }
-            ToolExpected::Existing {
-                tool_id,
-                last_version,
-            } => {
-                result.tool_id == tool_id
-                    && match result.outcome {
-                        Outcome::Unchanged => {
-                            result.tool_version == last_version
-                                || last_version.checked_add(1) == Some(result.tool_version)
-                        }
-                        Outcome::Updated => {
-                            last_version.checked_add(1) == Some(result.tool_version)
-                        }
-                        Outcome::Created => false,
-                    }
-            }
-        };
-        if result.slug != slug || result.pins != body.pins || !transition_ok {
+        let (status, result): (_, ToolPutResponse) = self.json_with_status(request, UPSERT).await?;
+        let predicts = |change| body.expected.predicts(change, body.proposed_version);
+        // A replay of a committed write can return unchanged only at the
+        // version that the original plan predicted.
+        let retry = result.outcome == Outcome::Unchanged
+            && (predicts(Outcome::Created) || predicts(Outcome::Updated));
+        if result.slug != slug
+            || result.pins != body.pins
+            || matches!(body.expected, ToolExpected::Existing {tool_id, ..} if result.tool_id != tool_id)
+            || result.tool_version != body.proposed_version
+            || (status == Status::CREATED) != (result.outcome == Outcome::Created)
+            || !(predicts(result.outcome) || retry)
+            || !revision_matches(&body.candidate, &result.pins, &result.definition_digest)
+        {
             return Err(ClientError::ResponseMismatch);
         }
         Ok(result)
@@ -145,12 +152,12 @@ impl HubClient {
         check_wait(body.wait_ms.unwrap_or_default())?;
         self.check_identity(body.hub_id, body.history_id)?;
         let request = self
-            .tool_request(Method::POST, &["tools", slug, "test"], body)
+            .catalog_request(Method::POST, &["tools", slug, "test"], body)
             .await?;
-        let response = self.send(request, RequestTimeout::Json).await?;
-        let response = expect_status(response, &[Status::OK, Status::ACCEPTED]).await?;
-        let terminal = response.status() == Status::OK;
-        let detail: ExecutionDetail = decode_json(response).await?;
+        let (status, detail): (_, ExecutionDetail) = self
+            .json_with_status(request, &[Status::OK, Status::ACCEPTED])
+            .await?;
+        let terminal = status == Status::OK;
         self.check_execution(&detail, true)?;
         if detail.state.is_terminal() != terminal
             || detail.origin_history_id != body.history_id
@@ -280,26 +287,81 @@ impl HubClient {
         }
         Ok(())
     }
+}
 
-    async fn tool_request(
-        &self,
-        method: Method,
-        path: &[&str],
-        body: &impl Serialize,
-    ) -> Result<RequestBuilder, ClientError> {
-        // Check the final JSON byte count before any network call. Keep the
-        // zeroizing buffer as the owner of the actual bytes sent to the Hub.
-        let bytes = encode_api_body(body).map_err(ClientError::InvalidRequest)?;
-        Ok(self
-            .request(method, path, Auth::PinnedApi)
-            .await?
-            .header(CONTENT_TYPE, "application/json")
-            .body(Bytes::from_owner(bytes)))
+fn compatible_account(target: AccountTarget, kind: AccountKind) -> bool {
+    matches!(target, AccountTarget::Managed {}) || kind == AccountKind::HttpAuth
+}
+
+fn summary_matches(spec: &ToolSpec, summary: &ToolSummary) -> bool {
+    match (spec, summary) {
+        (
+            _,
+            ToolSummary::Managed {
+                max_output_bytes,
+                output_budget,
+            },
+        ) => {
+            spec.max_output_bytes() == Some(*max_output_bytes)
+                && spec.output_budget() == Some(*output_budget)
+        }
+        (
+            ToolSpec::UpstreamRef {
+                upstream_tool_name,
+                account_mode,
+                ..
+            },
+            ToolSummary::Upstream {
+                tool_name,
+                account_mode: mode,
+                ..
+            },
+        ) => upstream_tool_name == tool_name && account_mode == mode,
+        _ => false,
     }
 }
 
-fn check_slug(slug: &str) -> Result<(), ClientError> {
-    validate_slug(slug).map_err(|_| ClientError::InvalidPathSegment)
+fn revision_matches(candidate: &ToolCandidate, pins: &ToolPins, digest: &str) -> bool {
+    let spec = &candidate.definition().spec;
+    if pins.account() != candidate.account()
+        || spec.account_id() != pins.account().map(|pin| pin.account_id)
+    {
+        return false;
+    }
+    match (candidate, pins) {
+        (
+            ToolCandidate::Managed {
+                definition,
+                pinned_node_ids,
+                ..
+            },
+            ToolPins::Managed { .. },
+        ) => pins
+            .fixed_digest(definition, pinned_node_ids.as_deref())
+            .is_ok_and(|computed| computed == digest),
+        (
+            ToolCandidate::Upstream {
+                definition,
+                contract_digest,
+                ..
+            },
+            ToolPins::Upstream {
+                upstream_id,
+                contract_digest: selected,
+                account,
+            },
+        ) => {
+            // The SDK receives the chosen contract digest, without the provider
+            // schemas needed to reconstruct the entire frozen definition.
+            matches!(spec, ToolSpec::UpstreamRef { upstream_id: id, .. } if upstream_id == id)
+                && definition.validate_structure().is_ok()
+                && account.is_none_or(|pin| pin.kind == AccountKind::HttpAuth)
+                && contract_digest == selected
+                && is_sha256_hex(selected)
+                && is_sha256_hex(digest)
+        }
+        _ => false,
+    }
 }
 
 fn check_wait(wait_ms: u32) -> Result<(), ClientError> {

@@ -1,0 +1,224 @@
+use efferian_protocol::*;
+use serde_json::{Value, json};
+
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+fn authored(id: UpstreamId) -> ToolDefinition {
+    ToolDefinition {
+        description: Some("Approved".into()),
+        annotations: Some(ToolAnnotations::default()),
+        input_schema: None,
+        spec: ToolSpec::UpstreamRef {
+            upstream_id: id,
+            upstream_tool_name: "jobs".into(),
+            account_mode: UpstreamAccountMode::None,
+            shared_account_id: None,
+            runtime_ms: 100,
+        },
+    }
+}
+
+fn discovered() -> DiscoveredUpstreamTool {
+    DiscoveredUpstreamTool {
+        name: "jobs".into(),
+        description: Some("Offered".into()),
+        input_schema: json!({"type":"object","properties":{}}),
+        output_schema: Some(json!({"type":"object"})),
+        annotations: Some(json!({"title":"Jobs", "readOnlyHint":true, "x-feature":"A"})),
+    }
+}
+
+#[test]
+fn the_contract_fingerprint_covers_raw_metadata_even_under_overrides() -> Result {
+    let id = UpstreamId::new();
+    let tool = authored(id);
+    let freeze = |method: &DiscoveredUpstreamTool| {
+        tool.freeze_revision(Some((id, method)), 100, 100, &EgressPolicy::default())
+    };
+    let original = discovered();
+    let expected = freeze(&original)?;
+    let bytes = expected.canonical_bytes()?;
+    assert_eq!(
+        ToolRevisionDefinition::decode(&bytes, ToolKind::UpstreamRef)?,
+        expected
+    );
+    assert!(ToolRevisionDefinition::decode(&bytes, ToolKind::Http).is_err());
+    let mut reordered = original.clone();
+    reordered.input_schema = json!({"properties":{}, "type":"object"});
+    assert_eq!(original.contract_digest()?, reordered.contract_digest()?);
+    assert_eq!(bytes, freeze(&reordered)?.canonical_bytes()?);
+    for changed in [
+        DiscoveredUpstreamTool {
+            description: None,
+            ..original.clone()
+        },
+        DiscoveredUpstreamTool {
+            output_schema: None,
+            ..original.clone()
+        },
+        DiscoveredUpstreamTool {
+            output_schema: Some(json!({"type":"object","minProperties":1})),
+            ..original.clone()
+        },
+        DiscoveredUpstreamTool {
+            annotations: None,
+            ..original.clone()
+        },
+        DiscoveredUpstreamTool {
+            annotations: Some(json!({"title":"Jobs", "readOnlyHint":true, "x-feature":"B"})),
+            ..original.clone()
+        },
+    ] {
+        let next = freeze(&changed)?;
+        assert_eq!(expected.definition, next.definition);
+        assert_ne!(original.contract_digest()?, changed.contract_digest()?);
+        assert_ne!(bytes, next.canonical_bytes()?);
+    }
+    let mut corrupt: Value = serde_json::from_slice(&bytes)?;
+    corrupt["upstream"]["description"] = json!("other");
+    assert!(
+        ToolRevisionDefinition::decode(&canonical_json_bytes(&corrupt)?, ToolKind::UpstreamRef)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_metadata_is_strict_without_compiling_unselected_schemas() -> Result {
+    let mut method = discovered();
+    method.output_schema = Some(json!({"type":"object","minProperties":"bad"}));
+    method.validate_shape()?;
+    for key in [
+        "name",
+        "input_schema",
+        "output_schema",
+        "description",
+        "annotations",
+    ] {
+        let mut malformed = json!(method);
+        malformed[key] = Value::Null;
+        assert!(serde_json::from_value::<DiscoveredUpstreamTool>(malformed).is_err());
+    }
+    for name in ["", ".", "..", " two", "bad/name", &"a".repeat(129)] {
+        assert!(validate_upstream_tool_name(name).is_err());
+    }
+    assert!(validate_upstream_tool_name(RESERVED_CONTROL_TOOL_NAMES[0]).is_ok());
+    method.input_schema = json!({"type":"object","x-mcp-header":"bad"});
+    assert!(method.validate_shape().is_err());
+    method.input_schema = json!({"type":"object"});
+    method.annotations = Some(json!({"readOnlyHint": "true"}));
+    assert!(method.validate_shape().is_err());
+    Ok(())
+}
+
+#[test]
+fn each_discovered_schema_has_its_own_json_depth_budget() -> Result {
+    let mut method = discovered();
+    let mut nested = json!({});
+    for _ in 1..MAX_JSON_DEPTH {
+        nested = json!({"x":nested});
+    }
+    method.input_schema = nested.clone();
+    method.output_schema = Some(nested.clone());
+    method.validate_shape()?;
+    let encoded = serde_json::to_vec(&method)?;
+    assert_eq!(
+        serde_json::from_slice::<DiscoveredUpstreamTool>(&encoded)?,
+        method
+    );
+    for field in ["input_schema", "output_schema"] {
+        let mut value = json!(method);
+        value[field] = json!({"x":nested});
+        assert!(
+            serde_json::from_slice::<DiscoveredUpstreamTool>(&serde_json::to_vec(&value)?).is_err()
+        );
+    }
+    method.output_schema = Some(json!({"x":nested}));
+    assert!(method.validate_shape().is_err());
+    Ok(())
+}
+
+#[test]
+fn account_destinations_are_explicit_and_unambiguous_on_requests_and_metadata() -> Result {
+    let id = UpstreamId::new();
+    let mut put = json!({
+        "expected":{"kind":"absent"},
+        "secret":{"kind":"http_auth","auth":{"kind":"bearer","token":"example"}},
+    });
+    let mut metadata = json!({
+        "slug":"reader", "account_id":AccountId::new(), "kind":"http_auth",
+        "secret_version":1, "available":true
+    });
+    assert!(serde_json::from_value::<AccountPutRequest>(put.clone()).is_err());
+    assert!(serde_json::from_value::<SharedAccount>(metadata.clone()).is_err());
+    for (target, valid) in [
+        (json!({"kind":"managed"}), true),
+        (json!({"kind":"upstream","upstream_id":id}), true),
+        (json!({"kind":"managed","upstream_id":id}), false),
+        (json!({"kind":"upstream"}), false),
+        (json!({"upstream_id":id}), false),
+        (Value::Null, false),
+    ] {
+        put["target"] = target.clone();
+        metadata["target"] = target;
+        let request = serde_json::from_value::<AccountPutRequest>(put.clone());
+        let reply = serde_json::from_value::<SharedAccount>(metadata.clone());
+        assert_eq!(request.is_ok(), valid);
+        assert_eq!(reply.is_ok(), valid);
+        if valid {
+            assert_eq!(request?.target, reply?.target);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn candidates_pins_and_writes_have_one_unambiguous_shape() -> Result {
+    let id = UpstreamId::new();
+    let digest = discovered().contract_digest()?;
+    let candidate = json!({"kind":"upstream","definition":authored(id),"contract_digest":digest});
+    let pins = json!({"kind":"upstream","upstream_id":id,"contract_digest":digest});
+    let request = json!({"candidate":candidate,"pins":pins,"expected":{"kind":"absent"},"proposed_version":1});
+    let _: ToolPutRequest = serde_json::from_value(request.clone())?;
+    for path in ["/candidate/kind", "/pins/kind", "/proposed_version"] {
+        let mut value = request.clone();
+        let (parent, field) = path.rsplit_once('/').ok_or("missing field")?;
+        value
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+            .ok_or("missing object")?
+            .remove(field);
+        assert!(serde_json::from_value::<ToolPutRequest>(value).is_err());
+    }
+    for version in [json!(0), json!(0.0), json!(u64::MAX), json!(null)] {
+        let mut value = request.clone();
+        value["proposed_version"] = version;
+        assert!(serde_json::from_value::<ToolPutRequest>(value).is_err());
+    }
+    for (field, value) in [
+        ("example", json!({})),
+        ("account", Value::Null),
+        ("pinned_node_ids", json!([])),
+    ] {
+        let mut body = candidate.clone();
+        body[field] = value;
+        assert!(serde_json::from_value::<ToolCandidate>(body).is_err());
+    }
+    for replacement in [Value::Null, json!({"type":"object"})] {
+        let mut body = candidate.clone();
+        body["definition"]["input_schema"] = replacement;
+        assert!(serde_json::from_value::<ToolCandidate>(body).is_err());
+    }
+    let mut managed = candidate.clone();
+    managed["kind"] = json!("managed");
+    managed
+        .as_object_mut()
+        .ok_or("candidate")?
+        .remove("contract_digest");
+    managed["example"] = json!({});
+    assert!(serde_json::from_value::<ToolCandidate>(managed).is_err());
+    let mut body = candidate;
+    body["definition"]["spec"]["shared_account_id"] = Value::Null;
+    assert!(serde_json::from_value::<ToolCandidate>(body).is_err());
+    Ok(())
+}

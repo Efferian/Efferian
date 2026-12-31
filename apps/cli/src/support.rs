@@ -30,6 +30,11 @@ pub(crate) enum Output {
     Json,
 }
 
+fn terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 impl Output {
     pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
         match self {
@@ -46,6 +51,37 @@ impl Output {
                 writeln!(stdout)?;
             }
         }
+        Ok(())
+    }
+
+    // Catalog descriptions and schema keys can come from an external service.
+    // Escape terminal controls and direction overrides even when the serializer
+    // permits them as literal Unicode. Keep JSON reversible for downstream tools.
+    pub(crate) fn print_catalog(&self, value: &impl Serialize) -> Result<()> {
+        let text = match self {
+            Self::Text => Zeroizing::new(
+                serde_saphyr::to_string_with_options(
+                    value,
+                    serde_saphyr::ser_options! { prefer_block_scalars: false },
+                )
+                .map_err(|_| CliError::message("could not encode command output"))?,
+            ),
+            Self::Json => Zeroizing::new(serde_json::to_string(value)?),
+        };
+        let mut out = io::stdout().lock();
+        let mut start = 0;
+        for (index, ch) in text.char_indices() {
+            if ch != '\n' && terminal_control(ch) {
+                out.write_all(&text.as_bytes()[start..index])?;
+                write!(out, "\\u{:04x}", ch as u32)?;
+                start = index + ch.len_utf8();
+            }
+        }
+        out.write_all(&text.as_bytes()[start..])?;
+        if !text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        out.flush()?;
         Ok(())
     }
 
@@ -295,7 +331,7 @@ const MAX_PROBLEM_TEXT_BYTES: usize = 256;
 pub(crate) fn sanitize_problem_text(raw: &str) -> String {
     let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
     for ch in raw.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        if terminal_control(ch) {
             let escaped_len: usize = ch.escape_default().map(char::len_utf8).sum();
             if clean.len() + escaped_len > MAX_PROBLEM_TEXT_BYTES {
                 return clean;
@@ -364,7 +400,7 @@ mod tests {
     fn format_client_error_surfaces_sanitized_path_and_detail() {
         let mut problem =
             ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
-                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3");
+                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3\u{202e}");
         problem.extensions.insert(
             "path".into(),
             json!("/candidate/definition/spec/runtime_ms"),
@@ -383,6 +419,8 @@ mod tests {
         assert!(!formatted.contains('\x1b'), "{formatted}");
         assert!(!formatted.contains('\u{2028}'), "{formatted}");
         assert!(!formatted.contains('\u{2029}'), "{formatted}");
+        assert!(!formatted.contains('\u{202e}'), "{formatted}");
+        assert!(formatted.contains("\\u{202e}"), "{formatted}");
         assert!(formatted.contains("\\u{2028}"), "{formatted}");
         assert!(formatted.contains("\\u{2029}"), "{formatted}");
 

@@ -16,15 +16,18 @@ macro_rules! fixture_ids {
 fixture_ids! {
     ACCOUNT: "acc",
     AGENT: "agt",
+    EDITION: "ed",
     ENROLLMENT: "enr",
     EVENT: "evt",
     EXECUTION: "exec",
     HUB: "hub",
     HISTORY: "hist",
     NODE: "node",
+    PROFILE: "prof",
     TOKEN: "tok",
     TOOL: "tool",
     TRACE: "req",
+    UPSTREAM: "up",
     USER: "usr",
 }
 
@@ -75,11 +78,12 @@ pub(super) fn account_pin() -> Value {
 }
 
 pub(super) fn tool_pins() -> Value {
-    json!({"node_ids": [NODE], "account": account_pin()})
+    json!({"kind":"managed","node_ids": [NODE], "account": account_pin()})
 }
 
 pub(super) fn candidate() -> Value {
     json!({
+        "kind": "managed",
         "definition": {
             "description": "Count items",
             "input_schema": {
@@ -172,6 +176,7 @@ pub(super) fn response(schema: &str, status: u16) -> TestResult<Value> {
     let value = match schema {
         "SharedAccount" => json!({
             "slug": SLUG, "account_id": ACCOUNT, "kind": "secret_kv",
+            "target": {"kind":"managed"},
             "secret_version": 1, "available": true,
         }),
         "AccountPutResponse" => json!({
@@ -181,8 +186,9 @@ pub(super) fn response(schema: &str, status: u16) -> TestResult<Value> {
         "ToolPlan" => json!({
             "slug": SLUG, "expected": {"kind":"absent"}, "pins": tool_pins(),
             "proposed_version": 1, "change": "created", "definition_digest": DIGEST,
-            "runtime_ms": 10000, "max_output_bytes": 4096,
-            "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+            "runtime_ms": 10000,
+            "summary": {"kind": "managed", "max_output_bytes": 4096,
+                "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024}},
         }),
         "ToolPutResponse" => json!({
             "outcome": if status == 201 { "created" } else { "unchanged" },
@@ -236,7 +242,7 @@ pub(super) fn response(schema: &str, status: u16) -> TestResult<Value> {
         }),
         "MintedToken" => json!({"token_id": TOKEN, "token": API_TOKEN}),
         "ProblemDetails" => problem(status),
-        _ => return Err(format!("missing fixture for response schema {schema}").into()),
+        _ => return super::publication::response_fixture(schema, status),
     };
     Ok(value)
 }

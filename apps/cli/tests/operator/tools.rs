@@ -1,3 +1,8 @@
+#[path = "mixed.rs"]
+mod mixed;
+#[path = "profiles.rs"]
+mod profiles;
+
 use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
 use efferian_protocol::{
@@ -144,6 +149,19 @@ impl Files {
         assert_eq!(document["contract_version"], 2);
         assert_eq!(document["hub_id"], json!(self.hub.hub_id));
         assert_eq!(document["history_id"], json!(self.hub.history_id));
+        if document["kind"] == "prepared" {
+            let mut unsigned = document.clone();
+            unsigned
+                .as_object_mut()
+                .ok_or("prepared object")?
+                .remove("prepared_digest");
+            assert_eq!(
+                document["prepared_digest"],
+                canonical_json_sha256(&unsigned)?
+            );
+        } else {
+            assert!(document.get("prepared_digest").is_none());
+        }
         assert!(!document.to_string().contains("private-"));
         assert!(!stderr(output).contains("private-"));
         Ok(document)
@@ -182,13 +200,14 @@ fn slug(request: &Request) -> TestResult<&str> {
 
 fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> TestResult<Value> {
     let candidate = &request.json()?["candidate"];
+    assert_eq!(candidate["kind"], "managed");
     let mut definition = candidate["definition"].clone();
     definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":nodes});
     let expected = match existing {
         None => json!({"kind":"absent"}),
         Some(id) => json!({"kind":"existing","tool_id":id,"last_version":1}),
     };
-    let mut pins = json!({"node_ids":nodes});
+    let mut pins = json!({"kind":"managed","node_ids":nodes});
     if let Some(account) = candidate.get("account") {
         pins["account"] = account.clone();
     }
@@ -201,8 +220,7 @@ fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> 
         "slug":slug(request)?, "expected":expected, "pins":pins,
         "change": if existing.is_some() {"unchanged"} else {"created"},
         "proposed_version":1, "definition_digest":canonical_json_sha256(&definition)?,
-        "runtime_ms":1000, "max_output_bytes":4096,
-        "output_budget":budget,
+        "runtime_ms":1000, "summary":{"kind":"managed", "max_output_bytes":4096, "output_budget":budget},
     }))
 }
 
@@ -236,8 +254,8 @@ fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot(
     assert_eq!(plan["entries"][0]["proposed_version"], 1);
     assert_eq!(plan["entries"][0]["summary"]["stdout_bytes"], 3072);
     assert_eq!(
-        plan["entries"][0]["summary"]["action"]["code_digest"],
-        canonical_json_sha256(&json!(CODE))?
+        plan["entries"][0]["summary"]["action"]["code_sha256"],
+        efferian_protocol::sha256_hex(CODE.as_bytes())
     );
     let node = f.node;
     let first = ToolId::new();
@@ -300,7 +318,11 @@ fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot(
     assert_eq!(requests.len(), 5);
     for r in &requests[3..] {
         assert_eq!(r.json()?["expected"], json!({"kind":"absent"}));
-        assert_eq!(r.json()?["pins"], json!({"node_ids":[node]}));
+        assert_eq!(
+            r.json()?["pins"],
+            json!({"kind":"managed","node_ids":[node]})
+        );
+        assert_eq!(r.json()?["proposed_version"], 1);
     }
     let (output, requests) = f.stage(|_| Err("unexpected route".into()))?;
     assert!(!output.status.success());
@@ -329,6 +351,8 @@ fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
         ("/entries/0", foreign["entries"][0].clone()),
         ("/entries/0/pins/node_ids", json!([f.node, NodeId::new()])),
         ("/entries/0/tool_version", json!(0)),
+        ("/entries/1/tool_version", json!(2)),
+        ("/entries/1/tool_id", json!(ToolId::new())),
         ("/entries/0/definition_digest", json!("a".repeat(64))),
         ("/entries/1/slug", json!("summary")),
         ("/entries/1/example_digest", json!("b".repeat(64))),
@@ -347,6 +371,15 @@ fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
         assert!(requests.is_empty(), "{pointer}");
         assert!(!stderr(&output).contains(INPUT));
     }
+    let mut missing = document.clone();
+    missing
+        .as_object_mut()
+        .ok_or("prepared object")?
+        .remove("prepared_digest");
+    f.write("staged/ready.json", &missing)?;
+    let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
     for (field, value) in [("account", Value::Null), ("other", json!(1))] {
         let mut bad = document.clone();
         bad["entries"][0][field] = value;
@@ -431,7 +464,7 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
     ] {
         let account = json!({
             "slug":"reader", "account_id":account_id, "kind":"secret_kv", "secret_version":1,
-            "available":true,
+            "target":{"kind":"managed"},"available":true,
         });
         let (output, requests) = f.hub.run(
             &[base.as_slice(), &flags].concat(),
@@ -452,7 +485,7 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
         assert_eq!(requests[1].query()["visibility"], "shared");
         assert_eq!(
             requests[1].json()?,
-            json!({"expected":expected,"secret":secret})
+            json!({"expected":expected,"target":{"kind":"managed"},"secret":secret})
         );
         assert_eq!(output_json(&output)?["account"], account);
         assert!(!stderr(&output).contains("confidential-account-value"));
@@ -529,7 +562,7 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
             "200 OK",
             &json!({
                 "slug":"report-reader", "account_id":account_id, "kind":"secret_kv",
-                "secret_version":version, "available":true,
+                "secret_version":version, "target":{"kind":"managed"},"available":true,
             }),
         )
     };
@@ -624,7 +657,7 @@ fn expanded_tag_size_and_late_validation_errors_block_the_entire_batch() -> Test
     require_success(&output)?;
     let last = requests.last().ok_or("plan")?.json()?;
     assert!(serde_json::to_vec(&last)?.len() <= MAX_API_BODY_BYTES);
-    let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":nodes}});
+    let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"kind":"managed","node_ids":nodes},"proposed_version":1});
     assert!(serde_json::to_vec(&put)?.len() > MAX_API_BODY_BYTES);
     let (output, requests) = f.stage(move |request| plan_reply(request, &nodes, None))?;
     assert!(!output.status.success());
@@ -795,7 +828,7 @@ fn example_test_size_is_checked_before_the_first_write_even_if_every_put_fits() 
             }
         })?;
         let last = requests[2].json()?;
-        let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":[node]}});
+        let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"kind":"managed","node_ids":[node]},"proposed_version":1});
         assert!(serde_json::to_vec(&put)?.len() <= MAX_API_BODY_BYTES);
         if over == 0 {
             require_success(&output)?;
@@ -1425,7 +1458,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                 "account_id": acct_id,
                 "kind": "secret_kv",
                 "secret_version": returned_version,
-                "available": true
+                "target": {"kind":"managed"}, "available": true
             }
         });
         let status = if outcome == "created" {
@@ -1534,7 +1567,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                     "account_id": colliding_account_id,
                     "kind": "secret_kv",
                     "secret_version": 1,
-                    "available": true,
+                    "target": {"kind":"managed"}, "available": true,
                 }),
             ),
             "/v1/accounts/slug-b" => Reply::json(
@@ -1544,7 +1577,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                     "account_id": colliding_account_id,
                     "kind": "secret_kv",
                     "secret_version": 1,
-                    "available": true,
+                    "target": {"kind":"managed"}, "available": true,
                 }),
             ),
             _ => plan_reply(request, &[acct_node], None),
@@ -1654,6 +1687,51 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             "expected {expected_err:?} for {label}, got: {}",
             stderr(&out)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_stage_never_accepts_the_same_definition_at_a_new_version() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let node = f.node;
+    let id = ToolId::new();
+    let (output, _) = f.run(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+        ],
+        move |request| plan_reply(request, &[node], Some(id)),
+    )?;
+    require_success(&output)?;
+    for during_inspection in [true, false] {
+        let (output, requests) = f.stage(move |request| {
+            if request.method == "PUT" {
+                let body = request.json()?;
+                assert_eq!(body["proposed_version"], 1);
+                let mut definition = body["candidate"]["definition"].clone();
+                definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+                return Reply::json("200 OK", &json!({
+                    "slug":"summary", "outcome":"unchanged", "tool_id":id, "tool_version":2,
+                    "definition_digest":canonical_json_sha256(&definition)?, "pins":body["pins"],
+                }));
+            }
+            let mut current = plan_value(request, &[node], Some(id))?;
+            if during_inspection {
+                current["expected"]["last_version"] = json!(2);
+                current["proposed_version"] = json!(2);
+            }
+            Reply::json("200 OK", &current)
+        })?;
+        assert!(!output.status.success());
+        assert_eq!(
+            requests.iter().any(|r| r.method == "PUT"),
+            !during_inspection
+        );
+        assert!(fs::read_dir(f.path("staged"))?.next().is_none());
     }
     Ok(())
 }

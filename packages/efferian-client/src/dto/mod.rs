@@ -4,9 +4,14 @@ mod identity;
 mod system;
 
 pub use efferian_protocol::{
-    AccountExpected, AccountPin, AccountPutRequest, AccountPutResponse, ExecutionDetail, Outcome,
-    SharedAccount, ToolCandidate, ToolExpected, ToolPins, ToolPlan, ToolPlanRequest,
-    ToolPutRequest, ToolPutResponse, ToolTestRequest,
+    AccountExpected, AccountPin, AccountPutRequest, AccountPutResponse, AccountTarget,
+    DisableProfileRequest, DisableProfileResponse, EditionBase, ExecutionDetail, Outcome,
+    ProfileEdition, ProfilePlan, ProfilePlanRequest, ProfileState, ProfileTarget, Publication,
+    PublicationBinding, PublicationDependencies, PublishResponse, RegistrationMode, SharedAccount,
+    StaticAccountDependency, ToolCandidate, ToolExpected, ToolPins, ToolPlan, ToolPlanRequest,
+    ToolPutRequest, ToolPutResponse, ToolSummary, ToolTestRequest, Upstream, UpstreamContract,
+    UpstreamContractDependency, UpstreamDetail, UpstreamDiscoverRequest, UpstreamExpected,
+    UpstreamPutRequest, UpstreamPutResponse,
 };
 pub use identity::*;
 pub use system::*;

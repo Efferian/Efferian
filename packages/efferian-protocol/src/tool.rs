@@ -1,7 +1,9 @@
 mod resolve;
+mod revision;
 mod source;
 
 pub use resolve::CheckedExample;
+pub use revision::{DiscoveredUpstreamTool, ToolRevisionDefinition};
 
 use crate::wire::strict_enum;
 
@@ -14,7 +16,6 @@ use crate::{
     HttpBodyBinding, HttpMethod, IoMode, NodeId, OutputBudget, ToolKind, UpstreamAccountMode,
     UpstreamId, ValidationError,
     action::validate_runtime_structure,
-    compute_input_schema_sha256,
     validate::*,
     wire::{BoundedJsonError, bounded_json_len, strict_struct},
 };
@@ -143,11 +144,11 @@ strict_enum! {
         },
         UpstreamRef {
             upstream_id: UpstreamId,
-            upstream_tool_name: String,
+            upstream_tool_name: String => (min_length = 1, max_length = 128, pattern = "^[a-zA-Z0-9._-]+$"),
             account_mode: UpstreamAccountMode,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            shared_account_id: Option<AccountId>,
-            runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            shared_account_id: Option<AccountId> => (nullable = false),
+            runtime_ms: u64 => (minimum = 1, maximum = 300_000),
         },
     }
 }
@@ -277,22 +278,6 @@ impl ToolSpec {
     }
 }
 
-/// The authoritative discovery metadata for one exact upstream tool.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiscoveredUpstreamTool {
-    pub upstream_id: UpstreamId,
-    pub tool_name: String,
-    pub description: Option<String>,
-    pub input_schema: Value,
-    pub annotations: Option<ToolAnnotations>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolRevisionDefinition {
-    pub definition: ToolDefinition,
-    pub input_schema_sha256: String,
-}
-
 /// An account selected by the launcher after authorization and opened by its vault.
 #[derive(Clone, Copy, Debug)]
 pub struct ManagedAccount<'a> {
@@ -385,86 +370,24 @@ impl ToolDefinition {
                 "authored upstream input schema",
             ));
         }
-        if upstream_tool_name.trim().is_empty()
-            || upstream_tool_name
-                .bytes()
-                .any(|byte| byte.is_ascii_control())
+        validate_upstream_tool_name(upstream_tool_name)?;
+        if *runtime_ms > DEFAULT_UPSTREAM_HARD_TIMEOUT_MS {
+            return Err(ValidationError::RuntimeLimit);
+        }
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|s| !has_description_text(s))
         {
-            return Err(ValidationError::InvalidField("upstream tool name"));
+            return Err(ValidationError::InvalidField("tool description"));
         }
         if (*account_mode == UpstreamAccountMode::SharedAccount) != shared_account_id.is_some() {
             return Err(ValidationError::InvalidAccount);
         }
         Ok(None)
     }
+}
 
-    /// Snapshot the schema used by this revision and hash the exact stored value.
-    pub fn freeze_revision(
-        &self,
-        discovered: Option<&DiscoveredUpstreamTool>,
-        max_runtime_ms: u64,
-        upstream_hard_timeout_ms: u64,
-        policy: &EgressPolicy,
-    ) -> Result<ToolRevisionDefinition, ValidationError> {
-        self.validate(max_runtime_ms, upstream_hard_timeout_ms, policy)?;
-        let mut definition = self.clone();
-        if let ToolSpec::UpstreamRef {
-            upstream_id,
-            upstream_tool_name,
-            ..
-        } = &self.spec
-        {
-            let discovered = discovered
-                .filter(|tool| {
-                    tool.upstream_id == *upstream_id && tool.tool_name == *upstream_tool_name
-                })
-                .ok_or(ValidationError::MissingUpstreamTool)?;
-            if !discovered.input_schema.is_object() {
-                return Err(ValidationError::InvalidField("discovered input schema"));
-            }
-            validate_input_schema_structure(&discovered.input_schema)?;
-            // Measure the authored object plus precisely the fields discovery supplies
-            // before allocating owned copies of any upstream-controlled material.
-            #[derive(serde::Serialize)]
-            struct Snapshot<'a> {
-                #[serde(flatten)]
-                authored: &'a ToolDefinition,
-                input_schema: &'a Value,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                description: Option<&'a str>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                annotations: Option<&'a ToolAnnotations>,
-            }
-            let snapshot = Snapshot {
-                authored: self,
-                input_schema: &discovered.input_schema,
-                description: discovered
-                    .description
-                    .as_deref()
-                    .filter(|_| self.description.is_none()),
-                annotations: discovered
-                    .annotations
-                    .as_ref()
-                    .filter(|_| self.annotations.is_none()),
-            };
-            validate_definition_size(&snapshot)?;
-            definition.input_schema = Some(snapshot.input_schema.clone());
-            if let Some(description) = snapshot.description {
-                definition.description = Some(description.to_owned());
-            }
-            if let Some(annotations) = snapshot.annotations {
-                definition.annotations = Some(annotations.clone());
-            }
-        }
-        let schema = definition
-            .input_schema
-            .as_ref()
-            .ok_or(ValidationError::InvalidField("input schema"))?;
-        let input_schema_sha256 =
-            compute_input_schema_sha256(schema).map_err(|_| ValidationError::InvalidJson)?;
-        Ok(ToolRevisionDefinition {
-            definition,
-            input_schema_sha256,
-        })
-    }
+pub(crate) fn has_description_text(s: &str) -> bool {
+    s.chars().any(|ch| !ch.is_whitespace() && ch != '\u{FEFF}')
 }

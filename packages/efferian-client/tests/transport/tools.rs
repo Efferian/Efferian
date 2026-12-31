@@ -48,10 +48,12 @@ async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> Tes
     let (listener, client) = setup(pins).await?;
     let mut account = json!({
         "slug":"reports", "account_id":AccountId::new(), "secret_version":2,
+        "target":{"kind":"managed"},
         "kind":"secret_kv", "available":true
     });
     let body: AccountPutRequest = serde_json::from_value(json!({
         "expected":{"kind":"existing", "account_id":AccountId::new(), "secret_version":1},
+        "target":{"kind":"managed"},
         "secret":{"kind":"secret_kv", "entries":{"token":"confidential-token"}}
     }))?;
     assert!(!format!("{body:?}").contains("confidential-token"));
@@ -493,7 +495,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
     let v1 = NonZeroU64::new(1).ok_or("v1")?;
     let v2 = NonZeroU64::new(2).ok_or("v2")?;
     let v3 = NonZeroU64::new(3).ok_or("v3")?;
-    let candidate = ToolCandidate {
+    let candidate = ToolCandidate::Managed {
         definition: ToolDefinition {
             description: Some("put transition test".into()),
             input_schema: Some(json!({ "type": "object" })),
@@ -516,17 +518,21 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
         account: None,
         pinned_node_ids: None,
     };
-    let pins = ToolPins {
+    let pins = ToolPins::Managed {
         node_ids: vec![node_id],
         account: None,
     };
-    let pins_json = json!({ "node_ids": [node_id] });
+    let digest =
+        efferian_protocol::canonical_json_sha256(&serde_json::to_value(candidate.definition())?)?;
+    let pins_json = json!({ "kind":"managed", "node_ids": [node_id] });
 
-    // Absent -> Created/Unchanged requires tool_version == 1; Updated or v2 must fail.
+    // Absent -> Created/Unchanged requires version 1 and the matching status.
     for (idx, (outcome, version, status)) in [
         ("updated", 1u64, "200 OK"),
         ("created", 2u64, "201 Created"),
         ("unchanged", 2u64, "200 OK"),
+        ("created", 1u64, "200 OK"),
+        ("unchanged", 1u64, "201 Created"),
     ]
     .into_iter()
     .enumerate()
@@ -534,6 +540,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
         let request = ToolPutRequest {
             candidate: candidate.clone(),
             expected: ToolExpected::Absent {},
+            proposed_version: v1,
             pins: pins.clone(),
         };
         let body = json!({
@@ -541,7 +548,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             "tool_id": tool_id,
             "slug": "demo",
             "tool_version": version,
-            "definition_digest": "a".repeat(64),
+            "definition_digest": digest,
             "pins": pins_json,
         });
         let serve = async {
@@ -560,12 +567,13 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
     }
 
     // Existing(tool_id, v1) -> mismatched tool_id, Created, Unchanged@v3, or
-    // Updated@v1 must all be rejected; Updated@v2 succeeds.
+    // Updated@v1 must all be rejected. A repeat must preserve the proposed version.
     for (resp_id, outcome, version) in [
         (other_tool_id, "updated", 2u64),
         (tool_id, "created", 1u64),
         (tool_id, "unchanged", v3.get()),
         (tool_id, "updated", 1u64),
+        (tool_id, "unchanged", 1u64),
     ] {
         let request = ToolPutRequest {
             candidate: candidate.clone(),
@@ -574,13 +582,14 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
                 last_version: v1,
             },
             pins: pins.clone(),
+            proposed_version: v2,
         };
         let body = json!({
             "outcome": outcome,
             "tool_id": resp_id,
             "slug": "demo",
             "tool_version": version,
-            "definition_digest": "a".repeat(64),
+            "definition_digest": digest,
             "pins": pins_json,
         });
         let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", body);
@@ -600,17 +609,81 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             last_version: v1,
         },
         pins,
+        proposed_version: v2,
     };
     let ok_body = json!({
         "outcome": "updated",
         "tool_id": tool_id,
         "slug": "demo",
         "tool_version": v2,
-        "definition_digest": "a".repeat(64),
+        "definition_digest": digest,
         "pins": pins_json,
     });
-    let ok_serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", ok_body);
+    let ok_serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", ok_body.clone());
     let resp = exchange(ok_serve, client.put_tool("demo", &ok_req)).await??;
     assert_eq!(resp.tool_version, v2);
+    let mut repeated = ok_body;
+    repeated["outcome"] = json!("unchanged");
+    let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", repeated.clone());
+    exchange(serve, client.put_tool("demo", &ok_req)).await??;
+    let stale = ToolPutRequest {
+        proposed_version: v1,
+        ..ok_req
+    };
+    let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", repeated);
+    assert!(matches!(
+        exchange(serve, client.put_tool("demo", &stale)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting() -> TestResult {
+    use efferian_client::ToolPlanRequest;
+    use efferian_protocol::canonical_json_sha256;
+
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let node = NodeId::new();
+    let mut definition = json!({
+        "description":"Inspect status", "input_schema":{"type":"object"},
+        "spec":{"kind":"command","program":"status","cwd":"/srv","args":[],"env":{},
+            "io":"text","runtime_ms":1000,"max_output_bytes":1024,
+            "target_selector":{"kind":"tag","tag":"assigned"}}
+    });
+    let body: ToolPlanRequest = serde_json::from_value(json!({
+        "candidate":{"kind":"managed","definition":definition,"pinned_node_ids":[node],"example":{}}
+    }))?;
+    let path = "POST /v1/tools/demo/plan ";
+    let mut plan = json!({
+        "slug":"demo","expected":{"kind":"absent"},"proposed_version":1,
+        "change":"created","runtime_ms":1000,
+        "pins":{"kind":"managed","node_ids":[node]},
+        "summary":{"kind":"managed","max_output_bytes":1024,
+            "output_budget":body.candidate.definition().spec.output_budget()}
+    });
+    definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+    plan["definition_digest"] = json!(canonical_json_sha256(&definition)?);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "200 OK", path, plan.clone()).await
+    };
+    exchange(serve, client.plan_tool("demo", &body)).await??;
+    plan["definition_digest"] = json!("c".repeat(64));
+    let serve = respond(&listener, "200 OK", path, plan.clone());
+    assert!(matches!(
+        exchange(serve, client.plan_tool("demo", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    let wrong = json!([NodeId::new()]);
+    plan["pins"]["node_ids"] = wrong.clone();
+    definition["spec"]["target_selector"]["node_ids"] = wrong;
+    plan["definition_digest"] = json!(canonical_json_sha256(&definition)?);
+    let serve = respond(&listener, "200 OK", path, plan);
+    assert!(matches!(
+        exchange(serve, client.plan_tool("demo", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
     Ok(())
 }

@@ -56,6 +56,7 @@ mod strict_json;
 pub mod token_limits;
 pub mod tool;
 pub mod tools_api;
+pub mod upstreams;
 pub mod validate;
 mod validation_error;
 mod wire;
@@ -78,11 +79,12 @@ pub use strict_json::{
 };
 pub use tool::*;
 pub use tools_api::*;
+pub use upstreams::*;
 pub use validate::*;
 pub use validation_error::{
     MAX_ERROR_PATH_SEGMENT_BYTES, ToolValidationError, ValidationError, truncate_json_pointer,
 };
 pub use wire::{
-    KindFirstValue, ZeroizingBytes, deserialize_object, deserialize_version, json_fits_byte_limit,
-    zeroize_string,
+    KindFirstValue, ZeroizingBytes, deserialize_object, deserialize_version, json_byte_len,
+    json_fits_byte_limit, zeroize_string,
 };
