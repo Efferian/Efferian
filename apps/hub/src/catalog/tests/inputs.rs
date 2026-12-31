@@ -1204,3 +1204,82 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_bulkhead_callers_wake_immediately_on_hub_shutdown() -> TestResult {
+    use std::time::Duration;
+
+    let (hub, _) = fixture(Config::default()).await?;
+    let mut held_candidates = Vec::new();
+    let mut held_tests = Vec::new();
+    let mut held_admin_decodes = Vec::new();
+    for _ in 0..4 {
+        held_candidates.push(hub.state.schemas.acquire_candidate_compile_slot().await?);
+        held_tests.push(hub.state.schemas.acquire_test_prepare_slot().await?);
+    }
+    for _ in 0..crate::http::MAX_LARGE_JSON_DECODES {
+        held_admin_decodes.push(hub.state.admin_large_json_decodes.acquire_active().await?);
+    }
+
+    {
+        let plan_fut = hub.request_admin(Method::POST, PLAN, Some(json!({})));
+        let test_fut = hub.request_admin(Method::POST, "/v1/tools/example/test", Some(json!({})));
+        let large_tok = format!(
+            r#"{{"principal_id":"{}","label":"wake"}}{}"#,
+            hub.admin_id,
+            " ".repeat(crate::http::JSON_OFFLOAD_BYTES)
+        );
+        let tok_fut = hub.request_bytes(
+            Method::POST,
+            "/v1/tokens",
+            &hub.admin_token,
+            large_tok.into_bytes(),
+        );
+        tokio::pin!(plan_fut, test_fut, tok_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut plan_fut)
+                .await
+                .is_err(),
+            "plan caller must queue behind active candidate_compiles slots"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut test_fut)
+                .await
+                .is_err(),
+            "test caller must queue behind active test_prepares slots"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut tok_fut)
+                .await
+                .is_err(),
+            "large ApiJson caller must queue behind active admin_large_json_decodes slots"
+        );
+
+        hub.state.stop();
+
+        let (plan_status, plan_body) =
+            tokio::time::timeout(Duration::from_millis(200), plan_fut).await??;
+        assert_eq!(plan_status, StatusCode::SERVICE_UNAVAILABLE, "{plan_body}");
+        assert_eq!(plan_body["code"], error_codes::OVERLOADED);
+        assert_eq!(plan_body["retryable"], true);
+
+        let (test_status, test_body) =
+            tokio::time::timeout(Duration::from_millis(200), test_fut).await??;
+        assert_eq!(test_status, StatusCode::SERVICE_UNAVAILABLE, "{test_body}");
+        assert_eq!(test_body["code"], error_codes::ADMISSION_CLOSED);
+        assert_eq!(test_body["retryable"], false);
+
+        let (tok_status, tok_body) =
+            tokio::time::timeout(Duration::from_millis(200), tok_fut).await??;
+        assert_eq!(tok_status, StatusCode::SERVICE_UNAVAILABLE, "{tok_body}");
+        assert_eq!(tok_body["code"], error_codes::OVERLOADED);
+        assert_eq!(tok_body["retryable"], true);
+    }
+
+    drop(held_admin_decodes);
+    drop(held_tests);
+    drop(held_candidates);
+    hub.shutdown().await;
+    Ok(())
+}

@@ -500,7 +500,10 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .dns_resolver(Arc::new(HubDns { loopback_only }))
+        .dns_resolver(Arc::new(HubDns {
+            loopback_only,
+            slots: Arc::clone(hub_dns_lookup_slots()),
+        }))
         .build()
         .map_err(|_| Error::Invalid("could not configure the Hub connection"))
 }
@@ -514,20 +517,20 @@ fn hub_dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
 
 struct HubDns {
     loopback_only: bool,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Resolve for HubDns {
     fn resolve(&self, name: Name) -> Resolving {
         let loopback_only = self.loopback_only;
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let permit = Arc::clone(hub_dns_lookup_slots())
-                .try_acquire_owned()
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "DNS lookup concurrency limit reached",
-                    )
-                })?;
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
@@ -554,5 +557,35 @@ impl Resolve for HubDns {
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hub_dns_rejects_immediately_when_concurrency_slots_are_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = HubDns {
+            loopback_only: true,
+            slots: Arc::clone(&slots),
+        };
+        let held = slots.acquire_owned().await?;
+        let name: Name = "localhost".parse()?;
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("saturated Hub DNS slots must fail fast")?;
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .ok_or("expected io::Error on Hub DNS saturation")?;
+        assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let name: Name = "localhost".parse()?;
+        assert!(resolver.resolve(name).await.is_ok());
+        Ok(())
     }
 }

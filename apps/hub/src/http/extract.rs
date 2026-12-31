@@ -353,7 +353,12 @@ where
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
         decode_api_json(held.bytes)?
     } else {
-        let active = bulkhead.acquire_active().await?;
+        let mut shutdown = state.shutdown_receiver();
+        let active = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
+            permit = bulkhead.acquire_active() => permit?,
+        };
         let HeldDecodeBody { bytes, _pending } = held;
         let held_active = HeldActiveDecode {
             bytes,

@@ -38,10 +38,15 @@ where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
     // Wait for an active candidate-compile slot while holding the pre-body
-    // pending permit alongside compact raw bytes (`<= 256 KiB`), so queued
-    // callers never retain expanded `serde_json::Value` trees and cancellation
-    // scrubs `bytes` strictly before releasing `_pending`.
-    let compile_slot = state.schemas.acquire_candidate_compile_slot().await?;
+    // pending permit alongside compact raw bytes (`<= 256 KiB`), waking
+    // immediately on shutdown so queued callers do not burn HTTP drain time
+    // and cancellation scrubs `bytes` strictly before releasing `_pending`.
+    let mut shutdown = state.shutdown_receiver();
+    let compile_slot = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
+        slot = state.schemas.acquire_candidate_compile_slot() => slot?,
+    };
     let body_bytes = raw.len();
     let (bytes, pending) = raw.into_parts();
     let held_raw = HeldCandidate {

@@ -42,7 +42,7 @@ impl EgressClient {
             return Err(EgressError::MissingTlsProvider);
         }
         let policy = Arc::new(policy);
-        let client = client_builder(Arc::clone(&policy), Arc::new(SystemResolver))
+        let client = client_builder(Arc::clone(&policy), Arc::new(SystemResolver::new()))
             .build()
             .map_err(EgressError::Build)?;
         Ok(Self { client, policy })
@@ -95,19 +95,28 @@ fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
 }
 
-struct SystemResolver;
+struct SystemResolver {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl SystemResolver {
+    fn new() -> Self {
+        Self {
+            slots: Arc::clone(dns_lookup_slots()),
+        }
+    }
+}
 
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let permit = Arc::clone(dns_lookup_slots())
-                .try_acquire_owned()
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "DNS lookup concurrency limit reached",
-                    )
-                })?;
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
             let host = name.as_str().to_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
