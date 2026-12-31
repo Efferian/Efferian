@@ -1,6 +1,5 @@
 use std::{
     convert::Infallible,
-    io::Write as _,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -12,7 +11,7 @@ use efferian_protocol::{
     BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BRIDGE_CLOSE_SUPERSEDED,
     BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver, CancelReqPayload, Event,
     ExecuteAckPayload, ExecuteResPayload, HelloAckPayload, HistoryId, HubMode,
-    MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, decode_bridge_frame,
+    MAX_NODE_CONCURRENT_EXECUTIONS, NodeId, RosterSyncPayload, ZeroizingBytes, decode_bridge_frame,
     encode_bridge_frame,
 };
 use futures_util::{
@@ -121,8 +120,13 @@ async fn run_socket(
     let epoch = match epoch {
         Ok(epoch) => epoch,
         Err(code) => {
-            drop(handshake);
+            let disconnected_epoch = handshake.abort();
+            drop(outbox);
+            drop(permit);
             close_socket(&mut socket, code).await;
+            if let Some(epoch) = disconnected_epoch {
+                disconnect(&shared, node_id, epoch).await;
+            }
             return;
         }
     };
@@ -157,7 +161,10 @@ async fn run_socket(
             };
             session.serve(socket, stop, outbox, roster).await;
         }
-        Err(code) => close_socket(&mut socket, code).await,
+        Err(code) => {
+            drop(outbox);
+            close_socket(&mut socket, code).await;
+        }
     }
 
     let disconnected = {
@@ -198,6 +205,7 @@ async fn register(
     let node_id = credential.id();
     let state = Arc::clone(shared);
     let writer_slot = Arc::clone(&slot);
+    let rt = tokio::runtime::Handle::current();
     let result = shared.storage.execute_work(0, move |tx| {
         {
             let registry = state.registry();
@@ -219,7 +227,19 @@ async fn register(
             params![node_id.to_string(), tx.history_id.to_string(), tx.hub_id.to_string()],
             |row| row.get(0),
         ).optional()?.ok_or(WriteTxError::Domain(CredentialError::HistoryChanged))?;
-        tx.check_hard_storage_pressure()?;
+        let has_active: bool = tx.conn().query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM executions
+                WHERE node_id=?1 AND state IN ('accepted','running') AND origin_history_id=?2
+            )",
+            params![node_id.to_string(), tx.history_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if has_active {
+            tx.check_active_node_reconnect_pressure()?;
+        } else {
+            tx.check_hard_storage_pressure()?;
+        }
         let epoch = epoch.checked_add(1).filter(|&epoch| epoch > 0)
             .ok_or(WriteTxError::InvalidDatabase("node session epoch overflow"))?;
         tx.conn().execute(
@@ -231,11 +251,16 @@ async fn register(
         tx.on_commit(move || {
             let mut registry = state.registry();
             registry.close_through(node_id, epoch - 1, BRIDGE_CLOSE_SUPERSEDED);
-            if !registry.shutting_down && !writer_slot.aborted.load(Ordering::Relaxed)
-                && !registry.nodes.contains_key(&node_id)
-            {
-                registry.nodes.insert(node_id, Session { epoch, socket: io, ready: None });
-                writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
+            if !registry.shutting_down && !registry.nodes.contains_key(&node_id) {
+                if !writer_slot.aborted.load(Ordering::Relaxed) {
+                    registry.nodes.insert(node_id, Session { epoch, socket: io, ready: None });
+                    writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
+                } else {
+                    let shared = Arc::clone(&state);
+                    rt.spawn(async move {
+                        disconnect(&shared, node_id, epoch).await;
+                    });
+                }
             }
         });
         Ok::<_, WriteTxError<CredentialError>>(Some(epoch))
@@ -282,8 +307,10 @@ async fn disconnect(shared: &Arc<Shared>, node_id: NodeId, epoch: u64) {
     }
 }
 
+const OFFLOAD_DECODE_BYTES: usize = 64 * 1024;
+
 async fn first_roster(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     node_id: NodeId,
     epoch: u64,
     socket: &mut WebSocket,
@@ -300,15 +327,17 @@ async fn first_roster(
     })
     .map_err(|_| CLOSE_INTERNAL)?;
     socket
-        .send(text_frame(&frame)?)
+        .send(text_frame(frame)?)
         .await
         .map_err(|_| CLOSE_AWAY)?;
     loop {
         match socket.next().await {
-            Some(Ok(Message::Text(text))) => {
-                return parse_roster(text.as_bytes(), epoch, history_id);
+            Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                return match decode_message(shared, message, epoch, history_id).await? {
+                    BridgeMessage::RosterSync(roster) => Ok(roster),
+                    _ => Err(CLOSE_PROTOCOL),
+                };
             }
-            Some(Ok(Message::Binary(data))) => return parse_roster(&data, epoch, history_id),
             Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| CLOSE_AWAY)?,
             Some(Ok(Message::Pong(_))) => {}
             _ => return Err(CLOSE_AWAY),
@@ -316,10 +345,29 @@ async fn first_roster(
     }
 }
 
-fn parse_roster(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<RosterSyncPayload, u16> {
-    match decode(data, epoch, history_id)? {
-        BridgeMessage::RosterSync(roster) => Ok(roster),
-        _ => Err(CLOSE_PROTOCOL),
+async fn decode_message(
+    shared: &Arc<Shared>,
+    message: Message,
+    epoch: u64,
+    history_id: HistoryId,
+) -> Result<BridgeMessage, u16> {
+    let payload: Bytes = match message {
+        Message::Text(text) => text.into(),
+        Message::Binary(data) => data,
+        _ => return Err(CLOSE_PROTOCOL),
+    };
+    if payload.len() >= OFFLOAD_DECODE_BYTES {
+        let Ok(cpu) = Arc::clone(&shared.cpu_offload).acquire_owned().await else {
+            return Err(CLOSE_INTERNAL);
+        };
+        tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            decode(&payload, epoch, history_id)
+        })
+        .await
+        .unwrap_or(Err(CLOSE_INTERNAL))
+    } else {
+        decode(&payload, epoch, history_id)
     }
 }
 
@@ -340,8 +388,8 @@ fn decode(data: &[u8], epoch: u64, history_id: HistoryId) -> Result<BridgeMessag
     Ok(frame.message)
 }
 
-fn text_frame(raw: &[u8]) -> Result<Message, u16> {
-    Utf8Bytes::try_from(Bytes::copy_from_slice(raw))
+fn text_frame(raw: ZeroizingBytes) -> Result<Message, u16> {
+    Utf8Bytes::try_from(Bytes::from_owner(raw))
         .map(Message::Text)
         .map_err(|_| CLOSE_INTERNAL)
 }
@@ -420,8 +468,9 @@ impl ActiveSession<'_> {
         let mut sync_complete = false;
         while let Some(Ok(message)) = stream.next().await {
             let decoded = match message {
-                Message::Text(text) => decode(text.as_bytes(), self.epoch, history_id),
-                Message::Binary(data) => decode(&data, self.epoch, history_id),
+                Message::Text(_) | Message::Binary(_) => {
+                    decode_message(self.shared, message, self.epoch, history_id).await
+                }
                 Message::Ping(_) => {
                     let _ = flush.try_send(());
                     seen.send_replace(Instant::now());
@@ -446,6 +495,7 @@ impl ActiveSession<'_> {
                     Inbound::Ack(ack, slot)
                 }
                 BridgeMessage::ExecuteRes(receipt) => {
+                    let receipt = Box::new(receipt);
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
                         return CLOSE_OVERLOAD;
                     };
@@ -454,7 +504,7 @@ impl ActiveSession<'_> {
                         continue;
                     }
                     let pending = ReceiptInFlight::new(self.shared);
-                    Inbound::Receipt(Box::new(receipt), slot, pending)
+                    Inbound::Receipt(receipt, slot, pending)
                 }
                 BridgeMessage::SyncComplete(_) if !sync_complete => {
                     let Ok(slot) = Arc::clone(&heavy).try_acquire_owned() else {
@@ -488,13 +538,15 @@ impl ActiveSession<'_> {
                     }
                 }
                 Inbound::Receipt(receipt, slot, pending) => {
-                    let id = receipt.execution_id;
+                    let payload = *receipt;
+                    let id = payload.execution_id;
                     let result = apply_node_result(
                         &self.shared.storage,
                         &self.shared.vault,
+                        &self.shared.cpu_offload,
                         self.node_id,
                         self.epoch,
-                        *receipt,
+                        payload,
                     )
                     .await;
                     drop(slot);
@@ -510,9 +562,10 @@ impl ActiveSession<'_> {
                             }
                         }
                         Err(NodeReceiptError::NotOwnedOrNotFound) => {
-                            let _ = writeln!(
-                                std::io::stderr().lock(),
-                                "Node receipt for unowned or missing execution {id}"
+                            tracing::warn!(
+                                node_id = %self.node_id,
+                                execution_id = %id,
+                                "Node receipt for unowned or missing execution"
                             );
                         }
                         Err(NodeReceiptError::HistoryChanged) => {
@@ -619,8 +672,8 @@ async fn write(
                 (Message::Ping(Bytes::new()), None)
             }
             outgoing = outbox.recv() => {
-                let Some(outgoing) = outgoing else { break CLOSE_AWAY; };
-                let Ok(frame) = text_frame(&outgoing.frame) else { break CLOSE_INTERNAL };
+                let Some(mut outgoing) = outgoing else { break CLOSE_AWAY; };
+                let Ok(frame) = text_frame(std::mem::take(&mut outgoing.frame)) else { break CLOSE_INTERNAL };
                 (frame, Some(outgoing))
             }
         };

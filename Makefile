@@ -32,7 +32,7 @@ setup_ssh_e2e:
 doctor_ssh_e2e:
 	@docker image inspect $(SSH_TEST_IMAGE) >/dev/null 2>&1 || { echo '$(SSH_TEST_SETUP_HINT)' >&2; exit 1; }
 
-test_ssh_e2e: test-node build-hub build-node doctor_ssh_e2e
+test_ssh_e2e: test-node build-cli build-hub build-node doctor_ssh_e2e
 	@bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)
 
 test-recovery: ci-plan test-hub doctor_ssh_e2e
@@ -48,7 +48,8 @@ test/packages/efferian-platform: private export EFFERIAN_REQUIRED_TESTS := \
 	all_members_enforce_the_production_lints platform_has_at_most_ten_unsafe_blocks_across_all_sources \
 	clippy_checks_the_opt_in_library_features production_platform_builds_with_and_without_process_support \
 	default_test_target_runs_the_process_group_suite
-test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := openapi_contracts_pass_with_the_feature_enabled
+test/packages/efferian-protocol: private export EFFERIAN_REQUIRED_TESTS := \
+	openapi_contracts_pass_with_the_feature_enabled schema_regex_passes_with_the_feature_enabled
 
 test_run := $(shell cat /proc/sys/kernel/random/uuid)
 test-node test-hub test_ssh_e2e test-recovery: private export EFFERIAN_TEST_RUN := $(test_run)

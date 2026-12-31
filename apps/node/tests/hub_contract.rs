@@ -503,3 +503,155 @@ async fn transient_rejections_repeat_anonymous_preflight() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn enroll_exits_bounded_and_releases_lock_on_blocked_stderr() -> TestResult {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let peer = Peer::new().await?;
+    let (reader_end, mut writer_end) = UnixStream::pair()?;
+    writer_end.set_nonblocking(true)?;
+    let chunk = [b'x'; 4096];
+    let mut filled = 0usize;
+    loop {
+        match writer_end.write(&chunk) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert!(filled > 0);
+    writer_end.set_nonblocking(false)?;
+
+    let steps = vec![(Info, response(200, peer.info())), (New, stalled(503))];
+    let mut command = peer.enroll();
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer_end)));
+
+    let started = Instant::now();
+    let mut child = std::pin::pin!(command.status());
+    let mut sockets = vec![];
+    let status = timeout(Duration::from_secs(5), async {
+        for (step, reply) in steps {
+            let mut stream = tokio::select! {
+                conn = peer.listener.accept() => conn?.0,
+                result = &mut child => return Err(format!("exited before {step:?}: {:?}", result?).into()),
+            };
+            peer.check_request(&mut stream, step).await?;
+            stream.write_all(reply.as_bytes()).await?;
+            sockets.push(stream);
+        }
+        let status = child.await?;
+        Ok::<_, Box<dyn std::error::Error>>(status)
+    })
+    .await??;
+    drop(reader_end);
+
+    assert_eq!(status.code(), Some(1), "enroll on HTTP 503 must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "enroll must stay bounded on blocked stderr, elapsed={:?}",
+        started.elapsed()
+    );
+    // Exclusive `node.lock` must be released immediately on exit.
+    let _lock = efferian_platform::FileLock::acquire_exclusive(&peer.state().join("node.lock"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_client_enforces_strict_json_on_info_and_problem_details() -> TestResult {
+    let peer = Peer::new().await?;
+    let raw_response = |status: u16, mime: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let dup_info = format!(
+        r#"{{"hub_id":"{}","history_id":"{}","contract_version":2,"version":"0.1.0","extra":1,"extra":2}}"#,
+        peer.identity.hub_id, peer.identity.history_id
+    );
+    // Reject non-strict `/v1/info` BEFORE exchanging the enrollment token.
+    peer.reject(
+        &mut peer.enroll(),
+        vec![(Info, raw_response(200, "application/json", &dup_info))],
+    )
+    .await?;
+    assert!(!peer.state().join("node.token").exists());
+
+    // Valid strict 403 `managed_by_disabled` on `/v1/info` triggers `Error::Revoked`.
+    let valid_problem = format!(
+        r#"{{"type":"urn:efferian:problem:managed_by_disabled","title":"Forbidden","status":403,"code":"managed_by_disabled","retryable":false,"trace_id":"{}","extensions":{{"a":1}}}}"#,
+        TraceId::new()
+    );
+    let revoked = peer
+        .run(
+            &mut peer.enroll(),
+            vec![(
+                Info,
+                raw_response(403, "application/problem+json", &valid_problem),
+            )],
+        )
+        .await?;
+    assert_eq!(revoked.status.code(), Some(1));
+    let revoked_stderr = String::from_utf8_lossy(&revoked.stderr);
+    assert!(
+        revoked_stderr.contains("revoked or rotated"),
+        "strict ProblemDetails control must trigger Revoked: {revoked_stderr}"
+    );
+
+    // Non-strict 403 `application/problem+json` (`managed_by_disabled` with
+    // duplicate extension keys) on `/v1/info` must NOT be trusted as
+    // `Error::Revoked`; `enroll` must surface the transient HTTP status instead.
+    let dup_problem = format!(
+        r#"{{"type":"urn:efferian:problem:managed_by_disabled","title":"Forbidden","status":403,"code":"managed_by_disabled","retryable":false,"trace_id":"{}","extensions":{{"a":1,"a":2}}}}"#,
+        TraceId::new()
+    );
+    let out = peer
+        .run(
+            &mut peer.enroll(),
+            vec![(
+                Info,
+                raw_response(403, "application/problem+json", &dup_problem),
+            )],
+        )
+        .await?;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("403"),
+        "expected transient HTTP 403 fallback, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("revoked or rotated"),
+        "non-strict ProblemDetails must not trigger Revoked: {stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_rejects_readonly_database_before_contacting_hub() -> TestResult {
+    let peer = Peer::new().await?;
+    let enrolled = peer
+        .run(
+            &mut peer.enroll(),
+            vec![
+                (Info, response(200, peer.info())),
+                (New, response(200, peer.exchanged())),
+            ],
+        )
+        .await?;
+    assert!(enrolled.status.success());
+    let db = peer.state().join("node.sqlite3");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o400))?;
+    let out = peer.run(&mut peer.command("serve"), vec![]).await?;
+    let _ = fs::set_permissions(&db, fs::Permissions::from_mode(0o600));
+    assert_eq!(out.status.code(), Some(1));
+    Ok(())
+}

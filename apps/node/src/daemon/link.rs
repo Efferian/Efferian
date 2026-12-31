@@ -4,7 +4,7 @@ use bytes::Bytes;
 use efferian_protocol::{
     BRIDGE_CLOSE_EPOCH_MISMATCH, BRIDGE_CLOSE_HISTORY_CHANGED, BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL,
     BRIDGE_CLOSE_NODE_REVOKED, BridgeCodecError, BridgeEnvelope, BridgeMessage, BridgeReceiver,
-    decode_bridge_frame, encode_bridge_frame,
+    ZeroizingBytes, decode_bridge_frame, encode_bridge_frame,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -20,17 +20,19 @@ use tokio_tungstenite::tungstenite::{
     error::ProtocolError,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     Error,
-    executor::Stop,
+    executor::{Completed, Stop},
     hub::{Hub, Socket},
     storage::Identity,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+// Covers both the writer's `CLOSE_TIMEOUT` frame-send window and the reader's
+// `CLOSE_TIMEOUT` fatal-close drain window plus scheduling headroom.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(550);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -73,6 +75,8 @@ pub(super) fn capacity(concurrency: usize) -> usize {
 pub(super) struct Connector<'a> {
     hub: &'a Hub,
     capacity: usize,
+    // A closing writer can still own its frame while a reconnect begins.
+    receipt_slot: Arc<Semaphore>,
     backoff: Duration,
 }
 
@@ -81,6 +85,7 @@ impl<'a> Connector<'a> {
         Self {
             hub,
             capacity: capacity(concurrency),
+            receipt_slot: Arc::new(Semaphore::new(1)),
             backoff: Duration::ZERO,
         }
     }
@@ -127,6 +132,7 @@ impl<'a> Connector<'a> {
             let mut link = Link::start(
                 socket,
                 self.capacity,
+                Arc::clone(&self.receipt_slot),
                 self.hub.identity().clone(),
                 control.clone(),
             );
@@ -167,17 +173,26 @@ pub(super) struct Received {
 }
 
 pub(super) struct Link {
-    outbound: mpsc::Sender<Zeroizing<Vec<u8>>>,
+    outbound: mpsc::Sender<Outgoing>,
+    pub receipt_slot: Arc<Semaphore>,
     pub inbound: mpsc::Receiver<Received>,
     end: watch::Receiver<Option<End>>,
     close: watch::Sender<Option<CloseRequest>>,
     task: JoinHandle<()>,
 }
 
+struct Outgoing {
+    frame: ZeroizingBytes,
+    // Keep at most one encoded output buffer in the queue or writer. Once
+    // flushed, ACK credit remains occupied but the next result can be encoded.
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
 impl Link {
     fn start(
         socket: Socket,
         capacity: usize,
+        receipt_slot: Arc<Semaphore>,
         identity: Identity,
         stop: watch::Sender<Stop>,
     ) -> Self {
@@ -215,6 +230,7 @@ impl Link {
         });
         Self {
             outbound,
+            receipt_slot,
             inbound,
             end,
             close,
@@ -223,17 +239,30 @@ impl Link {
     }
 
     pub fn send(&self, epoch: u64, message: BridgeMessage) -> Result<(), Error> {
-        let mut envelope = BridgeEnvelope { epoch, message };
-        let frame = encode_bridge_frame(&envelope);
-        if let BridgeMessage::ExecuteRes(payload) = &mut envelope.message {
-            payload.stdout_b64.zeroize();
-            payload.stderr_b64.zeroize();
-        }
+        let frame = encode_bridge_frame(&BridgeEnvelope { epoch, message })
+            .map_err(|_| Error::Invalid("invalid outgoing bridge frame"))?;
+        self.enqueue(Outgoing { frame, _slot: None })
+    }
+
+    pub fn send_receipt(&self, epoch: u64, receipt: &Completed) -> Result<(), Error> {
+        let slot = Arc::clone(&self.receipt_slot)
+            .try_acquire_owned()
+            .map_err(|_| Error::Invalid("Node receipt encoder busy"))?;
+        let frame = receipt
+            .encode_frame(epoch)
+            .map_err(|_| Error::Invalid("invalid outgoing receipt frame"))?;
+        self.enqueue(Outgoing {
+            frame,
+            _slot: Some(slot),
+        })
+    }
+
+    fn enqueue(&self, outgoing: Outgoing) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::HubConnection);
         }
         self.outbound
-            .try_send(frame.map_err(|_| Error::Invalid("invalid outgoing bridge frame"))?)
+            .try_send(outgoing)
             .map_err(|_| Error::HubConnection)
     }
 
@@ -256,7 +285,7 @@ impl Link {
     pub async fn finish_if_closed(&mut self) -> Option<Error> {
         self.outcome()?;
         if !self.task.is_finished() {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut self.task).await;
+            let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, &mut self.task).await;
         }
         self.outcome()?.error()
     }
@@ -267,7 +296,7 @@ impl Link {
             return;
         }
         self.close.send_replace(Some(CloseRequest::Initiate(code)));
-        if tokio::time::timeout(Duration::from_millis(300), &mut self.task)
+        if tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, &mut self.task)
             .await
             .is_err()
         {
@@ -409,7 +438,7 @@ async fn read(
 
 async fn write(
     mut sink: SplitSink<Socket, Message>,
-    mut outgoing: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    mut outgoing: mpsc::Receiver<Outgoing>,
     mut control: mpsc::Receiver<()>,
     mut closing: watch::Receiver<Option<CloseRequest>>,
 ) {
@@ -429,9 +458,9 @@ async fn write(
                 return;
             }
             Some(()) = control.recv() => tokio::time::timeout(TIMEOUT, sink.flush()).await,
-            frame = outgoing.recv() => {
-                let Some(frame) = frame else { return };
-                let Ok(text) = Utf8Bytes::try_from(Bytes::copy_from_slice(&frame)) else { return };
+            outbound = outgoing.recv() => {
+                let Some(Outgoing { frame, _slot }) = outbound else { return };
+                let Ok(text) = Utf8Bytes::try_from(Bytes::from_owner(frame)) else { return };
                 tokio::time::timeout(TIMEOUT, sink.send(Message::Text(text))).await
             }
         };

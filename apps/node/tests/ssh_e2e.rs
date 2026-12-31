@@ -8,6 +8,10 @@ mod support;
 
 #[path = "ssh_e2e/actions.rs"]
 mod actions;
+#[path = "ssh_e2e/pipes.rs"]
+mod pipes;
+#[path = "ssh_e2e/portable.rs"]
+mod portable;
 #[path = "ssh_e2e/pressure.rs"]
 mod pressure;
 #[path = "ssh_e2e/recovery.rs"]
@@ -20,6 +24,14 @@ use reqwest::{Method, StatusCode};
 use tokio::time::timeout;
 
 use support::{Fixture, Hub, Mode, Pins, TlsProxy, enroll, enrolled, start_node, stop, wait_for};
+
+pub(crate) fn pid_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\"", "sh", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 #[tokio::test]
 #[ignore = "requires both production binaries in the offline test container"]

@@ -6,7 +6,8 @@ use efferian_protocol::{
 use super::super::tests::{Fixture, TestResult, seed_token};
 use super::*;
 use crate::storage::{
-    OpenMode, PrincipalLiveness, ShutdownReport, StorageConfig, principal_liveness,
+    CatalogWrite, DAY_MS, OpenMode, PrincipalLiveness, ShutdownReport, StorageConfig, WriteError,
+    principal_liveness,
 };
 
 fn seed_execution(
@@ -19,6 +20,10 @@ fn seed_execution(
     bytes: usize,
 ) -> rusqlite::Result<ExecutionId> {
     let execution_id = ExecutionId::new();
+    let summary = ExecutionSummary {
+        effect_may_have_occurred: (!matches!(state, "accepted" | "running")).then_some(true),
+        ..ExecutionSummary::default()
+    };
     conn.execute(
         "INSERT INTO executions(execution_id, invoke_kind, origin_history_id, request_id, request_digest,
             caller_principal_id, caller_token_id, tool_id, tool_version, public_name, executor_kind, node_id,
@@ -27,11 +32,11 @@ fn seed_execution(
          VALUES (?1, 'tool_test', ?2, ?3, 'digest', ?4, ?5, ?6, 1, 'tool', 'node', ?7, 1, ?8,
             0, 0, CASE WHEN ?8 NOT IN ('accepted','running') THEN 0 END, ?9, ?10,
             CASE WHEN ?11 > 0 THEN zeroblob(?11) END, ?11,
-            CASE WHEN ?11 = 0 THEN 'none' ELSE 'available' END,
-            CASE WHEN ?8 IN ('accepted','running') THEN '{}' ELSE '{\"effect_may_have_occurred\":true}' END)",
+            CASE WHEN ?11 = 0 THEN 'none' ELSE 'available' END, ?12)",
         params![execution_id.to_string(), fixture.history_id.to_string(), RequestId::new().to_string(),
             caller.to_string(), fixture.token.to_string(), fixture.tool.to_string(),
-            fixture.node.to_string(), state, result_expiry, metadata_expiry, bytes],
+            fixture.node.to_string(), state, result_expiry, metadata_expiry, bytes,
+            serde_json::to_string(&summary).map_err(super::super::events::json_write_error)?],
     )?;
     Ok(execution_id)
 }
@@ -46,6 +51,157 @@ fn fill_pages(conn: &Connection, fixture: &Fixture, target: u32) -> rusqlite::Re
          VALUES (?1, 'pressure', ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
         params![AccountId::new().to_string(), fixture.principal.to_string(), bytes],
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let db = f.open(OpenMode::Serve)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 190)?;
+    let expired = seed_execution(conn, &f, f.principal, "failed", 0, 100, 8)?;
+    let fresh = seed_execution(conn, &f, f.principal, "failed", 100, 200, 8)?;
+    let p = Pages::read(conn)?;
+    let used = p.count - p.free;
+    // Account data fits below 75%, its table and four indexes reach 75%.
+    let bytes = ((225 - used - 5) * (PAGE_SIZE - 4)) as usize;
+    let (handle, runtime) = db.start_runtime()?;
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let projected = handle
+        .execute_work(bytes, move |tx| {
+            tx.write_catalog(
+                CatalogWrite::Account {
+                    sealed_bytes: bytes,
+                    previous_bytes: None,
+                },
+                |_| {
+                    let _ = entered.send(());
+                    Ok(())
+                },
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        projected,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    assert!(observed.await.is_err());
+    handle.work_barrier().await?;
+    handle
+        .read_snapshot(move |conn| {
+            for (id, status) in [(expired, "expired"), (fresh, "available")] {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT result_status FROM executions WHERE execution_id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                    status
+                );
+            }
+            Ok::<_, StorageError>(())
+        })
+        .await?;
+
+    // Inject unforecast page allocations in the same savepoint.
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let denied = handle
+        .execute_work(bytes, move |tx| {
+            tx.write_catalog(
+                CatalogWrite::Revision {
+                    definition_bytes: 2,
+                    new_tool: true,
+                },
+                |conn| {
+                    conn.execute(
+                    "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                          sealed_secret_blob, created_at_ms, updated_at_ms)
+                     SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                            zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                    [45 * PAGE_SIZE],
+                )?;
+                    let _ = entered.send(());
+                    Ok(())
+                },
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        denied,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    observed.await?;
+    let status = handle.status_snapshot().await?;
+    assert_eq!(status.page_count - status.freelist_count, used);
+    assert_eq!(status.storage_pressure, StoragePressure::Normal);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_outlives_the_result_and_the_full_node_receipt_window() -> TestResult {
+    let config = StorageConfig {
+        result_ttl_ms: 1,
+        execution_ttl_ms: 2,
+        ..StorageConfig::default()
+    };
+    let key = RequestId::new();
+    let now = key.timestamp_ms();
+    let deadline = now + DAY_MS + 30_000;
+    let expires = deadline + DAY_MS + DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS;
+    let earliest = now - DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS;
+    assert_eq!(
+        config.execution_expiry(earliest, earliest, key),
+        now + DEFAULT_REQUEST_ID_MAX_AGE_MS + 1
+    );
+    assert_eq!(config.execution_expiry(now, i64::MAX, key), i64::MAX);
+    assert_eq!(
+        StorageConfig::default().execution_expiry(now, deadline, key),
+        now + 30 * DAY_MS
+    );
+
+    let f = Fixture::create(config)?;
+    f.set_wall_ms(now);
+    let (handle, runtime) = f.start()?;
+    let mut request = f.request(key);
+    request.deadline_at_ms = deadline;
+    let id = handle.invoke(request).await?.execution_id;
+    handle
+        .apply_receipt(f.receipt(id, key, efferian_protocol::TerminalExecutionState::Failed))
+        .await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    assert_eq!(gc_transaction(conn, |tx| expire_results(tx, now))?, 0);
+    assert_eq!(gc_transaction(conn, |tx| expire_results(tx, now + 1))?, 1);
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires - 1))?,
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT expires_at_ms FROM executions WHERE execution_id = ?1
+             AND request_id = ?2 AND result_status = 'expired' AND sealed_result_blob IS NULL",
+            params![id.to_string(), key.to_string()],
+            |row| row.get::<_, i64>(0),
+        )?,
+        expires
+    );
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires))?,
+        1
+    );
+    assert_eq!(
+        gc_transaction(conn, |tx| expire_executions(tx, expires + 1))?,
+        0
+    );
     Ok(())
 }
 
@@ -125,7 +281,11 @@ fn pressure_classifies_each_result_against_real_time_and_preserves_outcomes() ->
             "UPDATE executions SET summary_json = json_set(summary_json, '$.exit_code', 42, '$.error_code', 'test_failure')",
             [],
         )?;
-        let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+        let mut maintenance = Maintenance::new(
+            &db,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )?;
         assert_eq!(maintenance.level(), level);
         let before = conn.total_changes();
         maintenance.run_lane(&db, GcLane::Soft)?;
@@ -146,6 +306,8 @@ fn pressure_classifies_each_result_against_real_time_and_preserves_outcomes() ->
             assert_eq!(summary.exit_code, Some(42));
             assert_eq!(summary.error_code.as_deref(), Some("test_failure"));
             assert_eq!(summary.loss_reason, reason);
+            assert_eq!(summary.truncated, status == "lost");
+            assert!(!summary.stdout_truncated && !summary.stderr_truncated);
         }
         assert_eq!(gc_transaction(conn, |tx| expire_results(tx, 200))?, 0);
     }
@@ -256,7 +418,11 @@ fn soft_pressure_uses_result_order_hysteresis_and_preserves_events() -> TestResu
          VALUES ('one', 'auth.revoked', 'principal', 'a', 'a', 0, 0, ?1)",
         [f.history_id.to_string()],
     )?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(matches!(maintenance.soft, SoftState::Active { .. }));
     assert!(
         (75..85).contains(&maintenance.used_percent),
@@ -591,7 +757,11 @@ fn later_ttl_passes_vacuum_an_existing_freelist_without_new_deletions() -> TestR
     drop(db);
 
     let db = f.open(OpenMode::Offline)?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     for turn in 1..=2 {
         let now = turn * db.config.gc_interval;
         maintenance.tick(&db, now, false)?;
@@ -624,7 +794,11 @@ fn periodic_token_gc_makes_progress_while_soft_pressure_remains_active() -> Test
         "UPDATE auth_tokens SET revoked_at_ms = ?1",
         [-db.config.token_gc_grace_ms],
     )?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(matches!(maintenance.soft, SoftState::Active { .. }));
     for _ in 0..20 {
         seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 1024)?;
@@ -674,7 +848,8 @@ fn failing_purge_lane_does_not_starve_other_gc_lanes() -> TestResult {
     )?;
 
     let gc_errors = Arc::new(AtomicU64::new(0));
-    let mut maintenance = Maintenance::new(&db, Arc::clone(&gc_errors))?;
+    let mut maintenance =
+        Maintenance::new(&db, Arc::new(AtomicUsize::new(0)), Arc::clone(&gc_errors))?;
     let now = db.config.gc_interval;
     for _ in 0..16 {
         maintenance.tick(&db, now, false)?;
@@ -706,7 +881,11 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
     let conn = &db.conn;
     fill_pages(conn, &f, 210)?;
     let old = seed_execution(conn, &f, f.principal, "succeeded", 100, 200, 140_000)?;
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(
         maintenance.used_percent >= 75,
         "{}",
@@ -786,7 +965,11 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
             |row| row.get::<_, bool>(0),
         )
     };
-    let mut m2 = Maintenance::new(&db2, Arc::new(AtomicU64::new(0)))?;
+    let mut m2 = Maintenance::new(
+        &db2,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m2.used_percent), "{}", m2.used_percent);
     m2.run_lane(&db2, GcLane::Soft)?;
     assert!(
@@ -835,7 +1018,8 @@ fn soft_pressure_clears_latch_in_normal_band_and_respects_recency_grace_until_ha
     assert!(matches!(
         m2.soft,
         SoftState::Active {
-            defer_next_work: true
+            defer_next_work: true,
+            ..
         }
     ));
     m2.run_lane(&db2, GcLane::Soft)?;
@@ -863,7 +1047,11 @@ fn reactive_vacuum_batches_small_freelists_and_wal_truncate_clears_cooldown() ->
         "{free_small}"
     );
 
-    let mut maintenance = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     maintenance.reactive_vacuum_pending = true;
     maintenance.run_lane(&db, GcLane::Vacuum)?;
     assert_eq!(
@@ -982,19 +1170,25 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
         "UPDATE executions SET finished_at_ms = 90000 WHERE execution_id = ?1",
         [fresh.to_string()],
     )?;
-    let mut m = Maintenance::new(&db, Arc::new(AtomicU64::new(0)))?;
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!(m.used_percent >= 85, "{}", m.used_percent);
     // Simulate a cached 84% reading before an unsampled write pushed into >= 85%.
     m.used_percent = 84;
     m.soft = SoftState::Active {
         defer_next_work: false,
+        force_hard: false,
     };
     m.run_lane(&db, GcLane::Soft)?;
     assert!(m.used_percent >= 85, "{}", m.used_percent);
     assert_eq!(
         m.soft,
         SoftState::Active {
-            defer_next_work: true
+            defer_next_work: true,
+            force_hard: false,
         },
         "crossing >= 85% during graced soft pass must stay Active for immediate hard retry"
     );
@@ -1021,7 +1215,11 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
          VALUES ('temp', 'temp', ?1, 'private', 'secret_kv', zeroblob(140000), 0, 0)",
         [f2.principal.to_string()],
     )?;
-    let mut m2 = Maintenance::new(&db2, Arc::new(AtomicU64::new(0)))?;
+    let mut m2 = Maintenance::new(
+        &db2,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
     assert!((75..85).contains(&m2.used_percent), "{}", m2.used_percent);
     m2.run_lane(&db2, GcLane::Soft)?;
     assert_eq!(m2.soft, SoftState::Exhausted { at_hard: false });
@@ -1064,5 +1262,579 @@ fn soft_state_handles_stale_hard_crossing_external_drop_and_held_scheduled_vacuu
     assert!(matches!(ready, Some((_, GcLane::Vacuum))), "{ready:?}");
     m2.run_lane(&db2, GcLane::Vacuum)?;
     assert_eq!(Pages::read(conn2)?.free, 0);
+    Ok(())
+}
+
+#[test]
+fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft_lane() -> TestResult
+{
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f.set_wall_ms(30_000);
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 200)?;
+    // Seed a terminal execution (`finished_at_ms = 0`) with a large sealed
+    // result so usage sits inside the real 75..85% soft band while the result
+    // is still protected by grace (`30_000 - 60_000 < 0`).
+    let protected = seed_execution(
+        conn,
+        &f,
+        f.principal,
+        "succeeded",
+        500_000,
+        900_000,
+        140_000,
+    )?;
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    let has_blob = |conn: &Connection| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT sealed_result_blob IS NOT NULL FROM executions WHERE execution_id = ?1",
+            [protected.to_string()],
+            |row| row.get(0),
+        )
+    };
+    assert!(has_blob(conn)?);
+
+    // Advance wall time past `soft_pressure_grace_ms` (`100_000 - 60_000 > 0`)
+    // so the blob is now eligible once soft GC wakes, while staying before
+    // `m.next_gc`. Repeated catalog rejections (`request_reclamation`) must
+    // enqueue only indexed `GcStep::SCHEDULED` steps and leave
+    // `SoftState::Exhausted` asleep (preserving the blob) instead of running
+    // full-index soft scans on every writer turn.
+    f.set_wall_ms(100_000);
+    m.scheduled_steps.clear();
+    m.request_reclamation();
+    for step in GcStep::SCHEDULED {
+        assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
+    }
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    m.request_reclamation();
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    assert!(has_blob(conn)?);
+
+    // Once periodic GC fires (`due = m.next_gc`), `tick` must genuinely wake
+    // `SoftState::Exhausted` (on-disk usage is still in `75..85%` and the blob
+    // is still intact) and reclaim the now-eligible blob.
+    assert!(
+        (75..85).contains(&Pages::read(conn)?.percent(300)),
+        "expected real soft band on disk before periodic tick"
+    );
+    let due = m.next_gc;
+    m.tick(&db, due, false)?;
+    assert!(
+        !has_blob(conn)?,
+        "periodic GC tick must wake SoftState::Exhausted and reclaim eligible blob"
+    );
+    assert!(
+        !matches!(m.soft, SoftState::Exhausted { .. }),
+        "periodic GC tick must leave SoftState woken or idle, got {:?}",
+        m.soft
+    );
+    Ok(())
+}
+
+#[test]
+fn projected_hard_pressure_wakes_grace_bypassing_gc_and_latches_without_spinning() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f.set_wall_ms(30_000);
+    let db = f.open(OpenMode::Offline)?;
+    let conn = &db.conn;
+    fill_pages(conn, &f, 200)?;
+    // Recent blob (`finished_at_ms = 0`, wall `30_000` < 60s grace) in the
+    // 75..85% soft band: normal soft GC respects grace and latches Exhausted.
+    let recent = seed_execution(
+        conn,
+        &f,
+        f.principal,
+        "succeeded",
+        500_000,
+        900_000,
+        140_000,
+    )?;
+    let has_blob = |conn: &Connection| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT sealed_result_blob IS NOT NULL FROM executions WHERE execution_id = ?1",
+            [recent.to_string()],
+            |row| row.get(0),
+        )
+    };
+    let mut m = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!((75..85).contains(&m.used_percent), "{}", m.used_percent);
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    assert!(has_blob(conn)?);
+
+    // Projected hard rejection (`actual < 85%`, `projected >= 85%`) must wake
+    // Soft with grace bypassed (`force_hard: true`) and reclaim the fresh blob
+    // immediately without waiting 60s.
+    m.request_hard_reclamation();
+    assert_eq!(
+        m.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+    m.run_lane(&db, GcLane::Soft)?;
+    assert!(!has_blob(conn)?);
+
+    // With zero reclaimable blobs left while projected usage remains >= 85%,
+    // another projected-hard sweep must latch `Exhausted { at_hard: true }` so
+    // repeated 503 rejections do not re-wake Soft or re-enqueue scheduled
+    // sweeps on every turn.
+    let active_waiters = Arc::new(AtomicUsize::new(60));
+    m.active_waiters = Arc::clone(&active_waiters);
+    m.request_hard_reclamation();
+    m.scheduled_steps.clear();
+    m.run_lane(&db, GcLane::Soft)?;
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
+    m.request_hard_reclamation();
+    assert_eq!(m.soft, SoftState::Exhausted { at_hard: true });
+    assert!(
+        m.scheduled_steps.is_empty(),
+        "Exhausted(at_hard=true) must not re-enqueue scheduled steps on 503 storms"
+    );
+    Ok(())
+}
+
+#[test]
+fn projected_hard_sample_and_multibatch_state_transitions_are_exact() -> TestResult {
+    // 1. `sample()` below 65% must NOT cancel an armed `Active { force_hard: true }`
+    //    before `GcLane::Soft` runs, and an interleaved `wrote_result_blob`
+    //    must preserve `force_hard: true`.
+    let f_low = Fixture::create(StorageConfig {
+        max_page_count: 400,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_low.set_wall_ms(100_000);
+    let db_low = f_low.open(OpenMode::Offline)?;
+    let active_low = Arc::new(AtomicUsize::new(220));
+    let mut m_low = Maintenance::new(
+        &db_low,
+        Arc::clone(&active_low),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(m_low.used_percent < 65, "{}", m_low.used_percent);
+    m_low.request_hard_reclamation();
+    m_low.sample(&db_low)?;
+    assert_eq!(
+        m_low.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+    m_low.after_write(&db_low, true, 4_096, true, 0, false)?;
+    assert_eq!(
+        m_low.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: true,
+        }
+    );
+
+    // 2. Multi-batch `force_hard` continuation:
+    //    - stops at `Idle` in 65..74% once projected hard pressure clears (does
+    //      not evict remaining Normal-band blobs);
+    //    - keeps `force_hard: true` below 75% while projected hard persists.
+    let f_mid = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_mid.set_wall_ms(200_000);
+    let db_mid = f_mid.open(OpenMode::Offline)?;
+    fill_pages(&db_mid.conn, &f_mid, 385)?;
+    for _ in 0..35 {
+        seed_execution(
+            &db_mid.conn,
+            &f_mid,
+            f_mid.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    let active_mid = Arc::new(AtomicUsize::new(10));
+    let mut m_mid = Maintenance::new(
+        &db_mid,
+        Arc::clone(&active_mid),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (68..75).contains(&m_mid.used_percent),
+        "expected 68..75% before batch 1, got {}%",
+        m_mid.used_percent
+    );
+    active_mid.store(10, Ordering::Release);
+    m_mid.request_hard_reclamation();
+    m_mid.run_lane(&db_mid, GcLane::Soft)?;
+    assert!(
+        (65..75).contains(&m_mid.used_percent),
+        "expected 65..74% after batch 1, got {}%",
+        m_mid.used_percent
+    );
+    assert_eq!(
+        m_mid.soft,
+        SoftState::Idle,
+        "after projected hard clears in 65..74%, Soft must transition to Idle (used={}%)",
+        m_mid.used_percent
+    );
+    let remaining: i64 = db_mid.conn.query_row(
+        "SELECT COUNT(*) FROM executions WHERE sealed_result_blob IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        remaining, 3,
+        "remaining Normal-band blobs must be preserved"
+    );
+
+    // When `active_waiters` still projects >= 85% below 75% after batch 1,
+    // `force_hard` must remain `true` for batch 2.
+    for _ in 0..33 {
+        seed_execution(
+            &db_mid.conn,
+            &f_mid,
+            f_mid.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            100,
+        )?;
+    }
+    m_mid.sample(&db_mid)?;
+    assert!(m_mid.used_percent < 75, "{}", m_mid.used_percent);
+    active_mid.store(500, Ordering::Release);
+    m_mid.request_hard_reclamation();
+    m_mid.run_lane(&db_mid, GcLane::Soft)?;
+    assert_eq!(
+        m_mid.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "multi-batch projected-hard must keep force_hard=true below 75% while still projected hard"
+    );
+
+    // 3. In Soft band (75..84%) once projected hard clears after batch 1,
+    //    `force_hard` must drop to `false` so remaining fresh blobs keep 60s grace.
+    let f_soft = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_soft.set_wall_ms(200_000);
+    let db_soft = f_soft.open(OpenMode::Offline)?;
+    fill_pages(&db_soft.conn, &f_soft, 455)?;
+    for _ in 0..35 {
+        seed_execution(
+            &db_soft.conn,
+            &f_soft,
+            f_soft.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    let active_soft = Arc::new(AtomicUsize::new(10));
+    let mut m_soft = Maintenance::new(
+        &db_soft,
+        Arc::clone(&active_soft),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (80..85).contains(&m_soft.used_percent),
+        "expected 80..85% before batch 1, got {}%",
+        m_soft.used_percent
+    );
+    active_soft.store(10, Ordering::Release);
+    m_soft.request_hard_reclamation();
+    m_soft.run_lane(&db_soft, GcLane::Soft)?;
+    assert!(
+        (75..85).contains(&m_soft.used_percent),
+        "expected 75..84% after batch 1, got {}%",
+        m_soft.used_percent
+    );
+    assert_eq!(
+        m_soft.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: false,
+        },
+        "projected-hard cleared in Soft band must restore recency grace"
+    );
+    // 4. When a post-write savepoint B-tree split rolls back below 75% (leaving
+    //    committed usage + active_waiters < 85%) with zero reclaimable blobs,
+    //    `GcLane::Soft` must still latch `Exhausted { at_hard: true }` so
+    //    repeated 503s do not spin GC, and a later `wrote_result_blob` below
+    //    75% must clear that latch back to `Idle`.
+    let f_split = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_split.set_wall_ms(200_000);
+    let db_split = f_split.open(OpenMode::Offline)?;
+    fill_pages(&db_split.conn, &f_split, 210)?;
+    let active_split = Arc::new(AtomicUsize::new(30));
+    let mut m_split = Maintenance::new(
+        &db_split,
+        Arc::clone(&active_split),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(
+        (65..75).contains(&m_split.used_percent),
+        "{}",
+        m_split.used_percent
+    );
+    m_split.request_hard_reclamation();
+    m_split.scheduled_steps.clear();
+    m_split.run_lane(&db_split, GcLane::Soft)?;
+    assert_eq!(m_split.soft, SoftState::Exhausted { at_hard: true });
+    m_split.request_hard_reclamation();
+    assert_eq!(m_split.soft, SoftState::Exhausted { at_hard: true });
+    assert!(m_split.scheduled_steps.is_empty());
+    m_split.after_write(&db_split, true, 4_096, true, 0, false)?;
+    assert_eq!(m_split.soft, SoftState::Idle);
+
+    // 5. During an active 75% -> 65% soft hysteresis sweep (`65..74%`,
+    //    `force_hard: false`), an interleaved `wrote_result_blob` must preserve
+    //    `Active { defer_next_work: true, force_hard: false }` rather than
+    //    resetting prematurely to `Idle`.
+    m_split.soft = SoftState::Active {
+        defer_next_work: false,
+        force_hard: false,
+    };
+    m_split.after_write(&db_split, true, 4_096, true, 0, false)?;
+    assert_eq!(
+        m_split.soft,
+        SoftState::Active {
+            defer_next_work: true,
+            force_hard: false,
+        }
+    );
+
+    // 6. Multi-batch `force_hard` starting above 85% with active waiters still
+    //    projecting >= 85% after batch 1 (`>= 85%`) and batch 2 (`< 85%`) must
+    //    keep `force_hard: true` across batch 1 so batch 3 continues ungraced
+    //    eviction until projected hard clears.
+    let f_multi = Fixture::create(StorageConfig {
+        max_page_count: 600,
+        soft_pressure_grace_ms: 60_000,
+        ..StorageConfig::default()
+    })?;
+    f_multi.set_wall_ms(200_000);
+    let db_multi = f_multi.open(OpenMode::Offline)?;
+    fill_pages(&db_multi.conn, &f_multi, 480)?;
+    for _ in 0..70 {
+        seed_execution(
+            &db_multi.conn,
+            &f_multi,
+            f_multi.principal,
+            "succeeded",
+            500_000,
+            900_000,
+            4_500,
+        )?;
+    }
+    // Keep all 70 executions inside the 60 s recency grace window (age = 1 s)
+    // so ordinary soft GC cannot reclaim them and batch 3 strictly proves
+    // `force_hard` stayed enabled across batches 1 and 2.
+    db_multi
+        .conn
+        .execute("UPDATE executions SET finished_at_ms = 199_000", [])?;
+    let active_multi = Arc::new(AtomicUsize::new(26));
+    let mut m_multi = Maintenance::new(
+        &db_multi,
+        Arc::clone(&active_multi),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    assert!(m_multi.used_percent >= 85, "{}", m_multi.used_percent);
+    m_multi.request_hard_reclamation();
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    assert!(
+        m_multi.used_percent >= 85,
+        "expected >= 85% after batch 1, got {}%",
+        m_multi.used_percent
+    );
+    assert_eq!(
+        m_multi.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "batch 1 staying >= 85% must preserve force_hard=true for subsequent batches"
+    );
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    assert!(
+        m_multi.used_percent < 85,
+        "expected < 85% after batch 2, got {}%",
+        m_multi.used_percent
+    );
+    assert_eq!(
+        m_multi.soft,
+        SoftState::Active {
+            defer_next_work: false,
+            force_hard: true,
+        },
+        "batch 2 crossing < 85% while still projected hard must keep force_hard=true"
+    );
+    m_multi.run_lane(&db_multi, GcLane::Soft)?;
+    let remaining_multi: i64 = db_multi.conn.query_row(
+        "SELECT COUNT(*) FROM executions WHERE sealed_result_blob IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        remaining_multi, 0,
+        "batch 3 must reclaim remaining ungraced blobs without latching Exhausted"
+    );
+    assert!(
+        !matches!(m_multi.soft, SoftState::Exhausted { .. }),
+        "unexpected Exhausted state after reclaiming ungraced blobs: {:?}",
+        m_multi.soft
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_execution_reserve_keeps_node_revocation_within_page_budget() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let (handle, runtime) = f.start()?;
+    let mut admitted = 0usize;
+    let mut stopped_on_pressure = false;
+    for _ in 0..512 {
+        match handle.invoke(f.request(RequestId::new())).await {
+            Ok(_) => admitted += 1,
+            Err(WriteError::Storage(StorageError::StoragePressure)) => {
+                stopped_on_pressure = true;
+                break;
+            }
+            Err(other) => return Err(format!("unexpected invoke error: {other}").into()),
+        }
+    }
+    assert!(admitted > 0, "expected at least one admitted execution");
+    assert!(
+        stopped_on_pressure,
+        "admission must stop with StoragePressure before active settlements can exhaust max_page_count"
+    );
+
+    let revoked = handle
+        .revoke_node(efferian_protocol::ActorId::Principal(f.principal), f.node)
+        .await?;
+    assert!(
+        revoked.is_some(),
+        "revoke_node must succeed using reserved headroom"
+    );
+
+    let active: i64 = handle
+        .read_snapshot(|conn| {
+            Ok::<_, StorageError>(conn.query_row(
+                "SELECT COUNT(*) FROM executions WHERE state IN ('accepted', 'running')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(active, 0, "no active executions may remain stranded");
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged() -> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_page_count: 300,
+        ..StorageConfig::default()
+    })?;
+    let db = f.open(OpenMode::Serve)?;
+    fill_pages(&db.conn, &f, 190)?;
+    let (handle, runtime) = db.start_runtime()?;
+    let ro = Connection::open_with_flags(
+        f.dir.join("hub.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let wal_path = f.dir.join("hub.sqlite3-wal");
+    let wal_len = || -> u64 { std::fs::metadata(&wal_path).map_or(0, |m| m.len()) };
+    let data_version = || -> Result<i64, rusqlite::Error> {
+        ro.query_row("PRAGMA data_version", [], |row| row.get(0))
+    };
+
+    let wal_before = wal_len();
+    let ver_before = data_version()?;
+    // Each call enters the savepoint, dirties ~45 SQLite pages via INSERT, and
+    // then fails the post-write page-budget check with StoragePressure. Rolling
+    // back the outer transaction must leave both the WAL and PRAGMA data_version
+    // untouched.
+    for _ in 0..8 {
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let denied = handle
+            .execute_work(45 * PAGE_SIZE as usize, move |tx| {
+                tx.write_catalog(
+                    CatalogWrite::Revision {
+                        definition_bytes: 2,
+                        new_tool: true,
+                    },
+                    |conn| {
+                        conn.execute(
+                            "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                                  sealed_secret_blob, created_at_ms, updated_at_ms)
+                             SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                                    zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                            [45 * PAGE_SIZE],
+                        )?;
+                        let _ = entered.send(());
+                        Ok(())
+                    },
+                )?;
+                Ok::<_, WriteTxError<std::convert::Infallible>>(())
+            })
+            .await;
+        assert!(matches!(
+            denied,
+            Err(WriteError::Storage(StorageError::StoragePressure))
+        ));
+        observed
+            .await
+            .map_err(|_| "expected savepoint write before StoragePressure rollback")?;
+    }
+    assert_eq!(
+        wal_len(),
+        wal_before,
+        "post-write savepoint rollbacks under StoragePressure must not append pages to WAL"
+    );
+    assert_eq!(
+        data_version()?,
+        ver_before,
+        "post-write savepoint rollbacks under StoragePressure must not bump PRAGMA data_version"
+    );
+    drop(ro);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

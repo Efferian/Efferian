@@ -14,7 +14,12 @@ use crate::http::{self, AppState};
 use crate::http_transport;
 use crate::node_bridge::LiveNodeBridge;
 use crate::operations;
-use crate::storage::{OpenMode, ShutdownReport, StorageClock, StorageRuntime, SystemStorageClock};
+use crate::storage::{
+    OpenMode, ShutdownReport, StorageClock, StorageError, StorageRuntime, SystemStorageClock,
+    WriteError, WriteTxError,
+};
+
+pub(crate) const HUB_MAX_BLOCKING_THREADS: usize = 64;
 
 #[derive(Parser)]
 #[command(version, about = "Run and administer an Efferian Hub")]
@@ -119,6 +124,7 @@ enum Admin {
 type CommandResult = Result<(), Box<dyn std::error::Error>>;
 
 pub fn run_cli() -> ExitCode {
+    crate::diagnostics::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error)
@@ -133,9 +139,10 @@ pub fn run_cli() -> ExitCode {
                 ExitCode::FAILURE
             };
         }
-        Err(_) => {
-            eprintln!(
-                "error: invalid command line. See efferian-hub --help or the subcommand's --help."
+        Err(error) => {
+            efferian_platform::stderr::write_stderr_bounded(
+                &error.to_string(),
+                Duration::from_millis(100),
             );
             return ExitCode::from(2);
         }
@@ -144,13 +151,19 @@ pub fn run_cli() -> ExitCode {
         .install_default()
         .is_err()
     {
-        eprintln!("error: a TLS provider was already installed at startup");
+        crate::diagnostics::emit_raw_flushed(
+            "error: a TLS provider was already installed at startup",
+            Duration::from_millis(100),
+        );
         return ExitCode::FAILURE;
     }
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            crate::diagnostics::emit_raw_flushed(
+                &format!("error: {error}"),
+                Duration::from_millis(100),
+            );
             ExitCode::FAILURE
         }
     }
@@ -183,6 +196,7 @@ fn run(command: Command) -> CommandResult {
             allowed_hosts,
             allowed_origins,
         } => {
+            crate::diagnostics::install();
             let config = Config::load(
                 settings.config.as_deref(),
                 Overrides {
@@ -194,10 +208,13 @@ fn run(command: Command) -> CommandResult {
                 },
             )?;
             config.validate_listen()?;
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(serve(config))?;
+            let runtime = efferian_platform::stderr::exit_on_panic_during(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .max_blocking_threads(HUB_MAX_BLOCKING_THREADS)
+                    .enable_all()
+                    .build()
+            })?;
+            runtime.block_on(serve(config))?;
         }
         Command::Admin {
             command:
@@ -252,14 +269,12 @@ async fn serve(config: Config) -> CommandResult {
     let storage_config = config.storage_config();
     let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new()?);
     let startup_clock = Arc::clone(&clock);
-    let (opened, vault) = tokio::task::spawn_blocking(move || {
-        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)
-    })
-    .await??;
+    let (opened, vault) =
+        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)?;
     if opened.hub_mode() == HubMode::Recovery && !config.listen.ip().is_loopback() {
         return Err("recovery requires a loopback listen address".into());
     }
-    let (storage, runtime) = tokio::task::spawn_blocking(move || opened.start_runtime()).await??;
+    let (storage, runtime) = opened.start_runtime()?;
     let bridge = Arc::new(LiveNodeBridge::new(
         storage.clone(),
         Arc::clone(&vault),
@@ -274,8 +289,11 @@ async fn serve(config: Config) -> CommandResult {
             log,
             checkpointed,
         } => {
-            eprintln!(
-                "warning: Hub stopped with an incomplete WAL checkpoint (busy={busy}, log={log}, checkpointed={checkpointed})"
+            crate::diagnostics::emit_raw_flushed(
+                &format!(
+                    "warning: Hub stopped with an incomplete WAL checkpoint (busy={busy}, log={log}, checkpointed={checkpointed})"
+                ),
+                Duration::from_millis(100),
             );
         }
         ShutdownReport::Failed(error) => return Err(error.into()),
@@ -297,7 +315,7 @@ async fn serve_running(
         let _ = http_stop.await;
     });
     tokio::pin!(server);
-    eprintln!("Hub listening on {bound}");
+    crate::diagnostics::emit_raw(&format!("Hub listening on {bound}"));
 
     let (writer_healthy, already_stopped) = tokio::select! {
         biased;
@@ -305,6 +323,7 @@ async fn serve_running(
         _ = interrupt.recv() => (true, None),
         _ = terminate.recv() => (true, None),
         result = &mut server => (true, Some(result)),
+        () = sweep_deadlines(&app), if app.storage.hub_mode() == HubMode::Live => (false, None),
     };
     app.stop();
     app.bridge.begin_shutdown();
@@ -325,6 +344,46 @@ async fn serve_running(
     server_result?;
     cleanup_result?;
     Ok(())
+}
+
+// The first tick handles missed deadlines after a restart. Each chunk returns
+// the writer to its normal scheduling loop, even with a large overdue backlog.
+async fn sweep_deadlines(app: &AppState) {
+    const BATCH: usize = 32;
+    let mut timer = tokio::time::interval(Duration::from_secs(10));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        while app.storage.has_active_executions() {
+            let stopping = app.shutdown_receiver();
+            let result = app
+                .storage
+                .execute_work(0, move |tx| {
+                    if *stopping.borrow() {
+                        return Ok(0);
+                    }
+                    tx.expire_deadlines(BATCH)
+                        .map_err(WriteTxError::<std::convert::Infallible>::from)
+                })
+                .await;
+            match result {
+                Ok(BATCH) => {}
+                Ok(_) => break,
+                Err(WriteError::Storage(
+                    StorageError::ActorStopped | StorageError::ShuttingDown,
+                )) => return,
+                // A short burst filling the work lane should not cost another
+                // entire ten-second interval. Keep the priority lane free.
+                Err(WriteError::Storage(StorageError::Overloaded)) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not settle expired executions");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn drain_bridge(app: &AppState, writer_healthy: bool) -> CommandResult {

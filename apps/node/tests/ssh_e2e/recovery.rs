@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path, time::Duration};
+use std::{fs, io, time::Duration};
 
 use efferian_protocol::{
     BRIDGE_CLOSE_INCOMPATIBLE_PROTOCOL, BRIDGE_CLOSE_NODE_REVOKED, BridgeMessage, CancelReqPayload,
@@ -203,7 +203,7 @@ async fn process(peer: &Peer) -> String {
 }
 
 fn exists(pid: &str) -> bool {
-    Path::new("/proc").join(pid).is_dir()
+    crate::pid_alive(pid)
 }
 
 #[tokio::test]

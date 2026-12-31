@@ -10,7 +10,7 @@ From the repository root, run `make setup` online and `make doctor`. Run the fol
 | `make test app=hub` | Run the Hub unit, integration and documentation tests. |
 | `make test package=efferian-platform` | Test Platform with its default features and the nested process suite. |
 | `make e2e_cli_hub` | Build CLI, Hub and Node and check installation history in the offline Rust environment. |
-| `make test_ssh_e2e` | Build Hub and Node and run all assigned Node integration cases in the offline OpenSSH image. |
+| `make test_ssh_e2e` | Build CLI, Hub and Node and run all assigned Node cases, including the two-Node walkthrough, in the offline OpenSSH and Python image. |
 | `make test-recovery` | Check the plan, prepare the Hub tests and run the disk-intensive recovery case separately. |
 
 Every pull request and push to `main` launches two independent jobs with their own checkout, setup, doctor and Cargo target. Only `verify` is required. It waits for both jobs and accepts only two successful results. After a failure you can rerun just the failed jobs on the same revision. A new automatic PR run supersedes other automatic first attempts for that PR. Pushes and manual reruns have distinct concurrency groups. Queue order does not guarantee commit order.
@@ -34,7 +34,7 @@ Add ordinary tests to the component that owns the behavior. DevKit discovers the
 
 - Checks cover formatting and Clippy, dependency direction and actual per-application features, forbidden crates, unsafe code, tracked file hygiene, SQLite and OpenAPI. The line-count report is informational.
 - Authz and Platform already run as prerequisites of `check`. Make visits each library test target once per invocation. Authz also runs the SQLite and OpenAPI integration targets as standalone gates. Those targets run again in their owning applications' complete suites.
-- Protocol and Platform run their unit, integration and documentation tests with `openapi` and `process` respectively. New feature-specific tests belong alongside ordinary tests in the same component. Platform's default suite runs the workspace policy checks once, including Clippy for both optional features.
+- Protocol and Platform run their opt-in suites with `openapi`, `schema-regex`, and `process` respectively. New feature-specific tests belong alongside ordinary tests in the same component. Platform's default suite runs the workspace policy checks once, including Clippy for all optional library features.
 - The root Makefile names the tests that drive mandatory gates and optional suites in `EFFERIAN_REQUIRED_TESTS`. Update the corresponding entry when renaming one of these tests. Ordinary tests need no registration.
 - The applications group and the full graph use the same end-to-end targets. DevKit checks the workspace snapshot after `check`, after the remaining library tests and at the end of `build` in the applications group. Recheck that contract and Cargo output when changing the pinned environment.
 - Keep [the CI include](../scripts/ci/plan.mk) first in the Makefile. Project exports can otherwise change the environment seen by the plan check. Express required work as Make prerequisites that run independently of shell state. The plan checks ownership, component bindings, complete recipes and error propagation. Use `make ci-plan` to validate the graph without running it. When changing a command, update [the plan checks](../scripts/ci/plan.awk) and [their negative cases](../scripts/ci/plan.sh).

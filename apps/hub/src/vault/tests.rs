@@ -208,31 +208,24 @@ fn enforce_envelope_size_in_both_directions() {
     ));
 }
 
-#[tokio::test]
-async fn owned_execution_helpers_round_trip_across_offload_threshold() {
-    let vault = Arc::new(fixed_vault());
+#[test]
+fn execution_envelopes_round_trip_across_offload_threshold_and_enforce_limit() {
+    let vault = fixed_vault();
     for size in [2, CRYPTO_OFFLOAD_BYTES - OVERHEAD, CRYPTO_OFFLOAD_BYTES] {
         let aad = execution_aad();
-        let envelope = vault
-            .seal_execution_async(aad, Zeroizing::new(vec![7; size]))
-            .await
-            .unwrap();
+        let envelope = vault.seal_execution(&aad, &vec![7; size]).unwrap();
         assert_eq!(
-            &*vault.open_execution_async(aad, envelope).await.unwrap(),
+            &*vault.open_execution(&aad, &envelope).unwrap(),
             &[7].repeat(size)
         );
     }
     let aad = execution_aad();
     assert!(matches!(
-        vault
-            .seal_execution_async(aad, Zeroizing::new(vec![1; MAX_WORK_BYTES - OVERHEAD + 1]))
-            .await,
+        vault.seal_execution(&aad, &vec![1; MAX_WORK_BYTES - OVERHEAD + 1]),
         Err(VaultError::PayloadTooLarge)
     ));
     assert!(matches!(
-        vault
-            .open_execution_async(aad, vec![0; MAX_WORK_BYTES + 1])
-            .await,
+        vault.open_execution(&aad, &vec![0; MAX_WORK_BYTES + 1]),
         Err(VaultError::PayloadTooLarge)
     ));
 }

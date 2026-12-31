@@ -6,9 +6,10 @@ mod restore;
 pub(crate) use restore::{Restore, restore};
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use efferian_authz::{AuthContext, TokenScope, authorize_admin};
 use efferian_platform::{PlatformError, PrivateFs};
@@ -184,6 +185,10 @@ pub fn init(
         },
         || publish_private_file(&path, MASTER_KEY, master_key.as_ref()),
     )?;
+    // Release the exclusive state lock before writing the bootstrap credential
+    // to stdout so a stalled stdout pipe cannot keep `hub.lock` held after
+    // durable publication.
+    drop(lock);
 
     output
         .write(&credential.secret)
@@ -288,10 +293,12 @@ pub fn create_token(
 
     let published = output.write(&credential.secret);
     if !matches!(outcome.checkpoint, WalCheckpointOutcome::Truncated) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Warning: token committed, but WAL checkpoint did not complete: {:?}",
-            outcome.checkpoint,
+        crate::diagnostics::emit_raw_flushed(
+            &format!(
+                "Warning: token committed, but WAL checkpoint did not complete: {:?}",
+                outcome.checkpoint,
+            ),
+            Duration::from_millis(100),
         );
     }
     published.map_err(|error| OperationError::MintOutput(Box::new(error)))
@@ -423,7 +430,11 @@ fn insert_admin_token(
 }
 
 pub(crate) fn normalize_token_label(label: &str) -> Option<&str> {
-    if label.bytes().any(|byte| byte.is_ascii_control()) {
+    if label.len() > 512
+        || label
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
         return None;
     }
     let trimmed = label.trim();

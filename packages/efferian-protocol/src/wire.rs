@@ -1,9 +1,214 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt, io,
+    ops::{Deref, DerefMut},
+};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+        value::MapAccessDeserializer,
+    },
 };
+use serde_json::{Map, Value};
+use zeroize::Zeroize;
+
+/// Owned byte buffer whose entire allocation (both initialized bytes and spare
+/// capacity) is scrubbed on drop via `<[u8] as Zeroize>` (`memset` + compiler
+/// barrier) rather than `zeroize`'s generic byte-by-byte volatile `Vec<u8>`
+/// iterator loop.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub fn zeroed(len: usize) -> Self {
+        Self(vec![0; len])
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn reserve_scrubbed(&mut self, additional: usize) {
+        let needed = self.0.len().saturating_add(additional);
+        if needed <= self.0.capacity() {
+            return;
+        }
+        let next_cap = self.0.capacity().saturating_mul(2).max(needed);
+        let mut next = Self::with_capacity(next_cap);
+        next.0.extend_from_slice(&self.0);
+        // Dropping the replaced buffer bulk-zeroizes the old allocation.
+        *self = next;
+    }
+
+    /// Append incoming bytes without relying on `Vec`'s unzeroized `realloc` or
+    /// amortized overshoot past `limit`. Returns `false` without mutating the
+    /// buffer if the combined length would exceed `limit`. Whenever growth is
+    /// needed, a fresh buffer capped at `cap_ceiling.max(needed).min(limit)`
+    /// receives the existing prefix and the superseded buffer is bulk-scrubbed
+    /// on drop.
+    pub fn append_capped(&mut self, data: &[u8], cap_ceiling: usize, limit: usize) -> bool {
+        let needed = self.0.len().saturating_add(data.len());
+        if needed > limit {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        if needed > self.0.capacity() {
+            let ceiling = cap_ceiling.max(needed).min(limit);
+            let next_cap = self.0.capacity().saturating_mul(2).max(needed).min(ceiling);
+            let mut next = Self::with_capacity(next_cap);
+            next.0.extend_from_slice(&self.0);
+            *self = next;
+        }
+        self.0.extend_from_slice(data);
+        true
+    }
+
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.reserve_scrubbed(data.len());
+        self.0.extend_from_slice(data);
+    }
+
+    pub fn push(&mut self, byte: u8) {
+        self.reserve_scrubbed(1);
+        self.0.push(byte);
+    }
+
+    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::string::FromUtf8Error> {
+        String::from_utf8(std::mem::take(&mut self.0))
+    }
+}
+
+impl Zeroize for ZeroizingBytes {
+    fn zeroize(&mut self) {
+        self.0.as_mut_slice().zeroize();
+        self.0.spare_capacity_mut().zeroize();
+        self.0.clear();
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for ZeroizingBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ZeroizingBytes([redacted; {}])", self.0.len())
+    }
+}
+
+impl Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for ZeroizingBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl PartialEq<[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for ZeroizingBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for ZeroizingBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &self.0 == other
+    }
+}
+
+impl io::Write for ZeroizingBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ZEROIZED_NON_EMPTY_STRINGS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Scrub a `String`'s entire heap allocation using bulk `<[u8] as Zeroize>`
+/// (`memset` + barrier) instead of `zeroize`'s byte-by-byte volatile loop.
+pub fn zeroize_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    #[cfg(test)]
+    let had_bytes = !bytes.is_empty();
+    bytes.as_mut_slice().zeroize();
+    bytes.spare_capacity_mut().zeroize();
+    #[cfg(test)]
+    if had_bytes && bytes.iter().all(|&b| b == 0) {
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(count.get() + 1));
+    }
+    bytes.clear();
+}
+
+/// Decode an explicit optional field while rejecting JSON `null`.
+pub(crate) fn deserialize_present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
 
 /// Parse an already decoded wire tag with the enum's regular string decoder.
 pub(crate) fn parse_tag<'de, T: Deserialize<'de>>(
@@ -18,30 +223,10 @@ where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_map(ObjectVisitor {
-        tag: None,
-        target: std::marker::PhantomData,
-    })
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
 
-pub(crate) fn deserialize_tagged_object<'de, T, D>(
-    deserializer: D,
-    tag: &'static str,
-) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    deserializer.deserialize_map(ObjectVisitor {
-        tag: Some(tag),
-        target: std::marker::PhantomData,
-    })
-}
-
-struct ObjectVisitor<T> {
-    tag: Option<&'static str>,
-    target: std::marker::PhantomData<T>,
-}
+struct ObjectVisitor<T>(std::marker::PhantomData<T>);
 
 impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
     type Value = T;
@@ -51,14 +236,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-        match self.tag {
-            Some(tag) => T::deserialize(MapAccessDeserializer::new(TaggedMap {
-                map,
-                tag,
-                reading_tag: false,
-            })),
-            None => T::deserialize(MapAccessDeserializer::new(map)),
-        }
+        T::deserialize(MapAccessDeserializer::new(map))
     }
 }
 
@@ -98,23 +276,71 @@ impl<'de> Deserialize<'de> for WireString<'de> {
 // Internally tagged enums may be nested inside Serde's buffered content, where
 // numeric identifiers can mean variant indexes. Enforce text at the tag field
 // before handing it to the derive, preserving duplicate fields and key order.
-struct TaggedMap<A> {
+pub(crate) struct TaggedMap<'a, A> {
+    first: Option<Cow<'a, str>>,
     map: A,
     tag: &'static str,
+    known_fields: &'static [&'static str],
     reading_tag: bool,
+    unknown_field: Option<Cow<'a, str>>,
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<A> {
+impl<'a, A> TaggedMap<'a, A> {
+    pub(crate) fn with_first(
+        first: Cow<'a, str>,
+        map: A,
+        tag: &'static str,
+        known_fields: &'static [&'static str],
+    ) -> Self {
+        Self {
+            first: Some(first),
+            map,
+            tag,
+            known_fields,
+            reading_tag: false,
+            unknown_field: None,
+        }
+    }
+}
+
+struct RejectUnknownField<'a> {
+    field: &'a str,
+    expected: &'static [&'static str],
+}
+
+impl<'de> DeserializeSeed<'de> for RejectUnknownField<'_> {
+    type Value = serde::de::IgnoredAny;
+
+    fn deserialize<D: Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+        Err(serde::de::Error::unknown_field(self.field, self.expected))
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<'de, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
-        let Some(WireString(key)) = self.map.next_key()? else {
-            return Ok(None);
+        let key = if let Some(first) = self.first.take() {
+            first
+        } else {
+            let Some(WireString(key)) = self.map.next_key()? else {
+                return Ok(None);
+            };
+            key
         };
-        self.reading_tag = key == self.tag;
+        if key == self.tag {
+            self.reading_tag = true;
+            self.unknown_field = None;
+        } else if !self.known_fields.contains(&key.as_ref()) {
+            self.reading_tag = false;
+            self.unknown_field = Some(key.clone());
+        } else {
+            self.reading_tag = false;
+            self.unknown_field = None;
+        }
         seed.deserialize(key.into_deserializer()).map(Some)
     }
 
@@ -122,6 +348,20 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<A> {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
+        if let Some(field) = self.unknown_field.take() {
+            // Pass a zero-allocation rejecting seed into `self.map` so
+            // `serde_path_to_error` still records this member's exact path
+            // without reading or buffering the unknown field's value into
+            // Serde's `Content` buffer.
+            let _ = self.map.next_value_seed(RejectUnknownField {
+                field: field.as_ref(),
+                expected: self.known_fields,
+            })?;
+            return Err(serde::de::Error::unknown_field(
+                field.as_ref(),
+                self.known_fields,
+            ));
+        }
         if self.reading_tag {
             let WireString(tag) = self.map.next_value()?;
             seed.deserialize(tag.into_deserializer())
@@ -129,6 +369,265 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for TaggedMap<A> {
             self.map.next_value_seed(seed)
         }
     }
+}
+
+pub(crate) fn matches_variant_tag(wire: &str, pascal: &str) -> bool {
+    let mut w = wire.bytes();
+    for (idx, b) in pascal.bytes().enumerate() {
+        if b.is_ascii_uppercase() {
+            if idx != 0 && w.next() != Some(b'_') {
+                return false;
+            }
+            if w.next() != Some(b.to_ascii_lowercase()) {
+                return false;
+            }
+        } else if w.next() != Some(b) {
+            return false;
+        }
+    }
+    w.next().is_none()
+}
+
+/// Deserializer wrapper over `&serde_json::Value` that yields `"kind"` first
+/// in every JSON object so `strict_enum!` streams fields directly without
+/// losing `serde_path_to_error` paths.
+#[derive(Clone, Copy)]
+pub struct KindFirstValue<'a>(pub &'a Value);
+
+impl<'de> Deserializer<'de> for KindFirstValue<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Null => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(*b),
+            Value::Number(n) => n.deserialize_any(visitor),
+            Value::String(s) => visitor.visit_borrowed_str(s),
+            Value::Array(items) => visitor.visit_seq(KindFirstSeq { iter: items.iter() }),
+            Value::Object(map) => visitor.visit_map(KindFirstMap::new(map)),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Value::Object(map) => visitor.visit_map(KindFirstMap::new(map)),
+            other => other.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        identifier ignored_any
+    }
+}
+
+struct KindFirstSeq<'a> {
+    iter: std::slice::Iter<'a, Value>,
+}
+
+impl<'de> SeqAccess<'de> for KindFirstSeq<'de> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        match self.iter.next() {
+            Some(value) => seed.deserialize(KindFirstValue(value)).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+struct KindFirstMap<'a> {
+    kind: Option<(&'a String, &'a Value)>,
+    iter: serde_json::map::Iter<'a>,
+    value: Option<&'a Value>,
+}
+
+impl<'a> KindFirstMap<'a> {
+    fn new(map: &'a Map<String, Value>) -> Self {
+        let kind = map.get_key_value("kind");
+        Self {
+            kind,
+            iter: map.iter(),
+            value: None,
+        }
+    }
+}
+
+impl<'de> MapAccess<'de> for KindFirstMap<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if let Some((k, v)) = self.kind.take() {
+            self.value = Some(v);
+            return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+        }
+        for (k, v) in self.iter.by_ref() {
+            if k == "kind" {
+                continue;
+            }
+            self.value = Some(v);
+            return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self
+            .value
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("missing map value"))?;
+        seed.deserialize(KindFirstValue(value))
+    }
+}
+
+/// Reject a specific tag value while keeping `serde_path_to_error` positioned
+/// on the tag field itself (e.g. `.../spec/kind`).
+pub(crate) fn deserialize_object_forbidding_tag<'de, T, D>(
+    deserializer: D,
+    tag: &'static str,
+    forbidden: &'static str,
+    message: &'static str,
+) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct RejectTagVisitor<T> {
+        tag: &'static str,
+        forbidden: &'static str,
+        message: &'static str,
+        target: std::marker::PhantomData<T>,
+    }
+
+    struct RejectTagMap<A> {
+        map: A,
+        tag: &'static str,
+        forbidden: &'static str,
+        message: &'static str,
+        reading_tag: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for RejectTagMap<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            self.reading_tag = false;
+            struct KeySeed<'a, K> {
+                tag: &'static str,
+                reading_tag: &'a mut bool,
+                inner: K,
+            }
+            impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySeed<'_, K> {
+                type Value = K::Value;
+
+                fn deserialize<D: Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<Self::Value, D::Error> {
+                    let WireString(key) = WireString::deserialize(deserializer)?;
+                    *self.reading_tag = key == self.tag;
+                    self.inner.deserialize(key.into_deserializer())
+                }
+            }
+            self.map.next_key_seed(KeySeed {
+                tag: self.tag,
+                reading_tag: &mut self.reading_tag,
+                inner: seed,
+            })
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            if self.reading_tag {
+                struct ForbidTagSeed<V> {
+                    forbidden: &'static str,
+                    message: &'static str,
+                    inner: V,
+                }
+                impl<'de, V: DeserializeSeed<'de>> DeserializeSeed<'de> for ForbidTagSeed<V> {
+                    type Value = V::Value;
+
+                    fn deserialize<D: Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        let WireString(value) = WireString::deserialize(deserializer)?;
+                        if value == self.forbidden {
+                            return Err(serde::de::Error::custom(self.message));
+                        }
+                        self.inner.deserialize(value.into_deserializer())
+                    }
+                }
+                self.map.next_value_seed(ForbidTagSeed {
+                    forbidden: self.forbidden,
+                    message: self.message,
+                    inner: seed,
+                })
+            } else {
+                self.map.next_value_seed(seed)
+            }
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for RejectTagVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(RejectTagMap {
+                map,
+                tag: self.tag,
+                forbidden: self.forbidden,
+                message: self.message,
+                reading_tag: false,
+            }))
+        }
+    }
+
+    deserializer.deserialize_map(RejectTagVisitor {
+        tag,
+        forbidden,
+        message,
+        target: std::marker::PhantomData,
+    })
 }
 
 /// Unit variants have a single JSON representation: their declared string.
@@ -157,6 +656,30 @@ macro_rules! string_enum {
 }
 
 pub(crate) use string_enum;
+
+pub fn deserialize_version<'de, D>(deserializer: D) -> Result<std::num::NonZeroU64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = std::num::NonZeroU64::deserialize(deserializer)?;
+    if value.get() > i64::MAX as u64 {
+        return Err(serde::de::Error::custom("version exceeds maximum int64"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn deserialize_optional_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::num::NonZeroU64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<std::num::NonZeroU64>::deserialize(deserializer)?;
+    if value.is_some_and(|version| version.get() > i64::MAX as u64) {
+        return Err(serde::de::Error::custom("version exceeds maximum int64"));
+    }
+    Ok(value)
+}
 
 pub(crate) fn deserialize_unique_map<'de, V, D>(
     deserializer: D,
@@ -252,15 +775,11 @@ macro_rules! strict_enum {
         }
 
         const _: () = {
-            #[derive(serde::Deserialize)]
-            #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-            #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
-            #[allow(dead_code, clippy::large_enum_variant)]
-            enum Wire {
+            $crate::wire::strict_enum!(@wire $decode $tag {
                 $($variant { $($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),* }),+
-            }
+            });
 
-            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($field),* }),+ });
+            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($(#[$field_attr])* $field: $type),* }),+ });
 
             #[cfg(feature = "openapi")]
             impl utoipa::PartialSchema for $name {
@@ -278,15 +797,108 @@ macro_rules! strict_enum {
         };
     };
 
+    (@wire custom $tag:tt { $($body:tt)* }) => {
+        #[cfg(feature = "openapi")]
+        #[derive(serde::Serialize, utoipa::ToSchema)]
+        #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
+        #[allow(dead_code, clippy::large_enum_variant)]
+        enum Wire {
+            $($body)*
+        }
+    };
+
+    (@wire object $tag:tt { $($body:tt)* }) => {
+        #[derive(serde::Deserialize)]
+        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+        #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
+        #[allow(dead_code, clippy::large_enum_variant)]
+        enum Wire {
+            $($body)*
+        }
+    };
+
     (@decode custom $tag:tt $name:ident { $($fields:tt)* }) => {};
 
-    (@decode object $tag:tt $name:ident { $($variant:ident { $($field:ident),* }),+ }) => {
+    (@decode object $tag:tt $name:ident { $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty),* }),+ }) => {
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let wire: Wire = $crate::wire::deserialize_tagged_object(deserializer, $tag)?;
-                Ok(match wire {
-                    $(Wire::$variant { $($field),* } => Self::$variant { $($field),* }),+
-                })
+                struct StreamingVisitor;
+
+                #[derive(Clone, Copy)]
+                enum Tag {
+                    $($variant),+
+                }
+
+                struct TagSeed;
+
+                impl<'de> serde::de::DeserializeSeed<'de> for TagSeed {
+                    type Value = Tag;
+
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        let $crate::wire::WireString(raw) =
+                            serde::Deserialize::deserialize(deserializer)?;
+                        $(
+                            if $crate::wire::matches_variant_tag(raw.as_ref(), stringify!($variant)) {
+                                return Ok(Tag::$variant);
+                            }
+                        )+
+                        Err(serde::de::Error::custom("unknown variant"))
+                    }
+                }
+
+                impl<'de> serde::de::Visitor<'de> for StreamingVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("an object")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<$name, A::Error> {
+                        let Some($crate::wire::WireString(first_key)) = map.next_key()? else {
+                            return Err(serde::de::Error::missing_field($tag));
+                        };
+                        if first_key == $tag {
+                            let tag = map.next_value_seed(TagSeed)?;
+                            let rest = serde::de::value::MapAccessDeserializer::new(map);
+                            return match tag {
+                                $(
+                                    Tag::$variant => {
+                                        #[derive(serde::Deserialize)]
+                                        #[serde(deny_unknown_fields)]
+                                        struct Fields {
+                                            $($(#[$field_attr])* $field: $type),*
+                                        }
+                                        let Fields { $($field),* } =
+                                            serde::Deserialize::deserialize(rest)?;
+                                        Ok($name::$variant { $($field),* })
+                                    }
+                                )+
+                            };
+                        }
+                        const KNOWN_FIELDS: &[&str] = &[$($(stringify!($field),)*)+];
+                        let wire: Wire = serde::Deserialize::deserialize(
+                            serde::de::value::MapAccessDeserializer::new(
+                                $crate::wire::TaggedMap::with_first(
+                                    first_key,
+                                    map,
+                                    $tag,
+                                    KNOWN_FIELDS,
+                                ),
+                            ),
+                        )?;
+                        Ok(match wire {
+                            $(Wire::$variant { $($field),* } => $name::$variant { $($field),* }),+
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(StreamingVisitor)
             }
         }
     };
@@ -335,6 +947,22 @@ pub fn json_fits_byte_limit(value: &impl serde::Serialize, limit: usize) -> bool
     bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).is_ok()
 }
 
+/// Count the serialized bytes before allocating the final, non-growing buffer.
+/// A stateful serializer changing length between passes must fail closed.
+pub(crate) fn encode_json(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<ZeroizingBytes, BoundedJsonError> {
+    let len = bounded_json_len(limit, |writer| serde_json::to_writer(writer, value))?;
+    let mut bytes = ZeroizingBytes::zeroed(len);
+    let mut remaining = bytes.as_mut_slice();
+    serde_json::to_writer(&mut remaining, value).map_err(|_| BoundedJsonError::Serialization)?;
+    if !remaining.is_empty() {
+        return Err(BoundedJsonError::Serialization);
+    }
+    Ok(bytes)
+}
+
 /// Count the serialized bytes without retaining their contents.
 pub(crate) fn bounded_json_len(
     limit: usize,
@@ -367,33 +995,6 @@ impl std::io::Write for ByteCounter {
         };
         self.remaining = remaining;
         Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Refuse a write before it could grow the preallocated buffer.
-pub(crate) struct BoundedBuffer<'a> {
-    bytes: &'a mut Vec<u8>,
-    limit: usize,
-}
-
-impl<'a> BoundedBuffer<'a> {
-    pub(crate) fn new(bytes: &'a mut Vec<u8>, limit: usize) -> Self {
-        let limit = limit.min(bytes.capacity());
-        Self { bytes, limit }
-    }
-}
-
-impl std::io::Write for BoundedBuffer<'_> {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        if input.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.extend_from_slice(input);
-        Ok(input.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

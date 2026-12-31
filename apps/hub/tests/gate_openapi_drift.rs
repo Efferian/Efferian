@@ -22,7 +22,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
     let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
     assert_eq!(doc["openapi"], "3.1.0");
     let paths = doc["paths"].as_object().ok_or("OpenAPI paths missing")?;
-    assert_eq!(paths.len(), 20);
+    assert_eq!(paths.len(), 25);
     let mut operations = BTreeSet::new();
     let mut operation_ids = BTreeSet::new();
     for (path, item) in paths {
@@ -57,7 +57,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
                     operation.pointer("/requestBody/content/application~1json/schema")
                 {
                     assert!(
-                        closed_input(schema, &doc, &mut BTreeSet::new()),
+                        closed_input(schema, &doc, &mut BTreeSet::new(), None, None),
                         "open input schema for {method} {path}"
                     );
                 }
@@ -65,7 +65,7 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
         }
     }
     let expected: BTreeSet<_> = OPERATIONS.lines().map(str::to_owned).collect();
-    assert_eq!(operations.len(), 24);
+    assert_eq!(operations.len(), 30);
     assert_eq!(operations, expected);
     assert_schema_references(&doc, &doc);
 
@@ -79,6 +79,38 @@ fn openapi_covers_only_the_enabled_contract() -> TestResult {
             "/v1/enrollment/exchange",
             "post",
             &["200", "400", "409", "503"],
+        ),
+        (
+            "/v1/accounts/{slug}",
+            "get",
+            &["200", "401", "403", "404", "408", "409", "503"],
+        ),
+        (
+            "/v1/accounts/{slug}",
+            "put",
+            &["200", "201", "401", "408", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}/plan",
+            "post",
+            &["200", "400", "401", "403", "408", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}",
+            "put",
+            &["200", "201", "400", "401", "408", "409", "413", "503"],
+        ),
+        (
+            "/v1/tools/{slug}/test",
+            "post",
+            &[
+                "200", "202", "400", "401", "404", "408", "409", "413", "429", "503",
+            ],
+        ),
+        (
+            "/v1/executions/{id}",
+            "get",
+            &["200", "401", "403", "404", "408", "409", "503"],
         ),
         ("/v1/principals", "get", &["200", "410"]),
         ("/v1/tokens", "get", &["200", "410"]),
@@ -189,6 +221,58 @@ fn openapi_preserves_typed_pages_and_cursor_positions() -> TestResult {
         assert!(properties.get("allowed_nodes").is_none(), "{name}");
     }
 
+    assert!(schemas.get("IoMode").is_none());
+    let desc_schema = &schemas["ToolDefinition"]["properties"]["description"];
+    assert_eq!(desc_schema["pattern"], "[^\\s\\u0085]");
+    let desc_validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .offline()
+        .build(desc_schema)?;
+    for (sample, expected) in [
+        ("", false),
+        ("   \t\n", false),
+        ("\u{0085}", false),
+        ("\u{FEFF}", false),
+        ("\u{0085}\u{FEFF} ", false),
+        ("ok", true),
+        ("\u{FEFF}ok", true),
+    ] {
+        assert_eq!(
+            desc_validator.is_valid(&json!(sample)),
+            expected,
+            "ToolDefinition.description schema parity for {sample:?}"
+        );
+    }
+    let spec_variants = schemas["ToolSpec"]["oneOf"]
+        .as_array()
+        .ok_or("ToolSpec.oneOf missing")?;
+    assert_eq!(spec_variants.len(), 7);
+    for kind in ["command", "script"] {
+        for (io, expected_max_items, expected_min_output) in
+            [("text", None, 0i64), ("json", Some(0i64), 1i64)]
+        {
+            let variant = spec_variants
+                .iter()
+                .find(|v| {
+                    v["properties"]["kind"]["enum"] == json!([kind])
+                        && v["properties"]["io"]["enum"] == json!([io])
+                })
+                .ok_or_else(|| format!("missing ToolSpec variant {kind}/{io}"))?;
+            assert_eq!(
+                variant["properties"]["args"]
+                    .get("maxItems")
+                    .and_then(Value::as_i64),
+                expected_max_items,
+                "{kind}/{io} args.maxItems"
+            );
+            assert_eq!(
+                variant["properties"]["max_output_bytes"]["minimum"].as_i64(),
+                Some(expected_min_output),
+                "{kind}/{io} max_output_bytes.minimum"
+            );
+        }
+    }
+
     let required = |schema: &Value, field: &str| {
         schema["required"]
             .as_array()
@@ -241,17 +325,64 @@ fn is_object_schema(schema: &Value) -> bool {
         || schema["type"]
             .as_array()
             .is_some_and(|types| types.iter().any(|t| t == "object"))
+        || schema.get("properties").is_some()
+        || schema.get("additionalProperties").is_some()
 }
 
-fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> bool {
+fn is_array_schema(schema: &Value) -> bool {
+    schema["type"] == "array"
+        || schema["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|t| t == "array"))
+}
+
+fn is_unconstrained_schema(schema: &Value) -> bool {
+    if *schema == Value::Bool(true) {
+        return true;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    !["type", "$ref", "oneOf", "anyOf", "allOf", "enum", "const"]
+        .iter()
+        .any(|key| map.contains_key(*key))
+}
+
+fn is_arbitrary_json_object_field(component: Option<&str>, field: Option<&str>) -> bool {
+    matches!(
+        (component, field),
+        (Some("ToolDefinition"), Some("input_schema"))
+            | (Some("ToolCandidate"), Some("example"))
+            | (Some("ToolTestRequest"), Some("arguments"))
+    )
+}
+
+fn is_arbitrary_json_value_field(component: Option<&str>, field: Option<&str>) -> bool {
+    matches!((component, field), (Some("HttpBodyBinding"), Some("value")))
+}
+
+fn closed_input(
+    schema: &Value,
+    doc: &Value,
+    visited: &mut BTreeSet<String>,
+    component: Option<&str>,
+    field: Option<&str>,
+) -> bool {
+    if is_unconstrained_schema(schema) {
+        if is_object_schema(schema) || schema.get("items").is_some() {
+            return false;
+        }
+        return is_arbitrary_json_value_field(component, field);
+    }
     if let Some(reference) = schema["$ref"].as_str() {
         if !visited.insert(reference.to_owned()) {
             return true;
         }
+        let target_component = reference.strip_prefix("#/components/schemas/");
         let ok = reference
             .strip_prefix('#')
             .and_then(|path| doc.pointer(path))
-            .is_some_and(|resolved| closed_input(resolved, doc, visited));
+            .is_some_and(|resolved| closed_input(resolved, doc, visited, target_component, None));
         visited.remove(reference);
         return ok;
     }
@@ -260,28 +391,38 @@ fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> 
             && (variants.is_empty()
                 || !variants
                     .iter()
-                    .all(|variant| closed_input(variant, doc, visited)))
+                    .all(|variant| closed_input(variant, doc, visited, component, field)))
         {
             return false;
         }
     }
-    if let Some(items) = schema.get("items")
-        && !closed_input(items, doc, visited)
+    if is_array_schema(schema) {
+        let Some(items) = schema.get("items") else {
+            return false;
+        };
+        if !closed_input(items, doc, visited, component, None) {
+            return false;
+        }
+    } else if let Some(items) = schema.get("items")
+        && !closed_input(items, doc, visited, component, None)
     {
         return false;
     }
     if is_object_schema(schema) {
-        let is_closed = schema["additionalProperties"] == false;
-        let is_typed_map = schema["additionalProperties"].is_object();
-        if !is_closed && !is_typed_map {
+        let additional = &schema["additionalProperties"];
+        let is_closed = *additional == false;
+        let is_allowed_arbitrary_object =
+            is_unconstrained_schema(additional) && is_arbitrary_json_object_field(component, field);
+        let is_typed_map = additional.is_object() && !is_unconstrained_schema(additional);
+        if !is_closed && !is_allowed_arbitrary_object && !is_typed_map {
             return false;
         }
-        if is_typed_map && !closed_input(&schema["additionalProperties"], doc, visited) {
+        if is_typed_map && !closed_input(additional, doc, visited, component, None) {
             return false;
         }
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-            for prop in properties.values() {
-                if !closed_input(prop, doc, visited) {
+            for (name, prop) in properties {
+                if !closed_input(prop, doc, visited, component, Some(name.as_str())) {
                     return false;
                 }
             }
@@ -291,27 +432,52 @@ fn closed_input(schema: &Value, doc: &Value, visited: &mut BTreeSet<String>) -> 
 }
 
 fn assert_schema_references(value: &Value, doc: &Value) {
-    match value {
-        Value::Object(map) => {
-            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                assert!(
-                    reference
+    fn collect_refs(value: &Value, doc: &Value, seen: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                    let target = reference
                         .strip_prefix('#')
-                        .and_then(|path| doc.pointer(path))
-                        .is_some(),
-                    "unresolved OpenAPI reference {reference}"
-                );
+                        .and_then(|path| doc.pointer(path));
+                    assert!(target.is_some(), "unresolved OpenAPI reference {reference}");
+                    if let (Some(target), Some(name)) =
+                        (target, reference.strip_prefix("#/components/schemas/"))
+                        && seen.insert(name.to_owned())
+                    {
+                        collect_refs(target, doc, seen);
+                    }
+                }
+                for child in map.values() {
+                    collect_refs(child, doc, seen);
+                }
             }
-            for child in map.values() {
-                assert_schema_references(child, doc);
+            Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, doc, seen);
+                }
             }
+            _ => {}
         }
-        Value::Array(items) => {
-            for item in items {
-                assert_schema_references(item, doc);
-            }
-        }
-        _ => {}
+    }
+
+    let mut reachable = BTreeSet::new();
+    collect_refs(&doc["paths"], doc, &mut reachable);
+    // Also verify every reference inside components itself resolves.
+    let mut all_refs = reachable.clone();
+    collect_refs(value, doc, &mut all_refs);
+    if let Some(schemas) = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+    {
+        let unused: Vec<_> = schemas
+            .keys()
+            .filter(|name| !reachable.contains(*name))
+            .cloned()
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "unreachable OpenAPI component schemas: {unused:?}"
+        );
     }
 }
 
@@ -342,7 +508,13 @@ post /v1/nodes/{id}/revoke
 delete /v1/nodes/{id}
 get /v1/bridge/connect
 get /v1/events
-get /v1/events/stream";
+get /v1/events/stream
+get /v1/accounts/{slug}
+put /v1/accounts/{slug}
+post /v1/tools/{slug}/plan
+put /v1/tools/{slug}
+post /v1/tools/{slug}/test
+get /v1/executions/{id}";
 
 fn check_cursor(schema: &Value) {
     assert_eq!(schema["maxLength"], 512);
@@ -352,7 +524,8 @@ fn check_cursor(schema: &Value) {
 fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
     let bridge = path == "/v1/bridge/connect";
     let public = matches!(path, "/v1/health" | "/v1/info" | "/v1/openapi.json");
-    let pins = method != "get" || bridge;
+    let pins =
+        method != "get" || bridge || matches!(path, "/v1/accounts/{slug}" | "/v1/executions/{id}");
     let params = operation["parameters"]
         .as_array()
         .ok_or("parameters missing")?;
@@ -405,9 +578,15 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
         );
     }
     let upgrade = &responses["426"];
+    assert_eq!(upgrade["headers"]["Connection"]["schema"]["type"], "string");
     assert_eq!(
-        upgrade["headers"]["Connection"]["schema"]["enum"],
-        json!(["Upgrade"])
+        upgrade["headers"]["Connection"]["schema"]["pattern"],
+        "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$"
+    );
+    assert!(
+        upgrade["headers"]["Connection"]["schema"]
+            .get("enum")
+            .is_none()
     );
     let allowed = &upgrade["headers"]["Upgrade"]["schema"]["enum"];
     if bridge {
@@ -421,6 +600,31 @@ fn check_admission(method: &str, path: &str, operation: &Value) -> TestResult {
     } else {
         assert_eq!(allowed, &json!(["efferian-v2"]));
         assert!(upgrade["headers"].get("Sec-WebSocket-Version").is_none());
+    }
+    assert_eq!(
+        responses.get("401").is_some(),
+        !public,
+        "{method} {path}: 401 response presence"
+    );
+    if !public {
+        assert_eq!(
+            responses["401"]["headers"]["WWW-Authenticate"]["schema"]["enum"],
+            json!(["Bearer"]),
+            "{method} {path}: 401 WWW-Authenticate header"
+        );
+    }
+    let expects_timeout = pins && !bridge;
+    assert_eq!(
+        responses.get("408").is_some(),
+        expects_timeout,
+        "{method} {path}: 408 response presence"
+    );
+    if expects_timeout {
+        assert_eq!(
+            responses["408"]["headers"]["Connection"]["schema"]["enum"],
+            json!(["close"]),
+            "{method} {path}: 408 Connection header"
+        );
     }
     let live_only = pins && !matches!(path, "/v1/tokens" | "/v1/tokens/{id}/revoke");
     assert_eq!(
@@ -493,5 +697,258 @@ fn exchange_requires_the_exact_enrollment_intent() -> TestResult {
             "unexpected valid exchange: {invalid}"
         );
     }
+    Ok(())
+}
+
+fn component(doc: &Value, name: &str) -> Result<jsonschema::Validator, String> {
+    jsonschema::validator_for(&json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("#/components/schemas/{name}"),
+        "components":doc["components"],
+    }))
+    .map_err(|error| error.to_string())
+}
+
+#[test]
+fn managed_candidates_exclude_upstream_and_require_explicit_process_io() -> TestResult {
+    let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
+    let schemas = &doc["components"]["schemas"];
+    for method in ["get", "put"] {
+        let parameters = doc["paths"]["/v1/accounts/{slug}"][method]["parameters"]
+            .as_array()
+            .ok_or("parameters missing")?;
+        let visibility = parameters
+            .iter()
+            .find(|p| p["name"] == "visibility")
+            .ok_or("missing visibility")?;
+        assert_eq!(visibility["required"], true);
+        assert_eq!(visibility["schema"]["enum"], json!(["shared"]));
+    }
+    assert_eq!(schemas["SecretString"]["writeOnly"], true);
+    let variants = schemas["ToolSpec"]["oneOf"]
+        .as_array()
+        .ok_or("missing tool kinds")?;
+    let kinds: BTreeSet<_> = variants
+        .iter()
+        .filter_map(|s| s["properties"]["kind"]["enum"][0].as_str())
+        .collect();
+    assert_eq!(kinds, BTreeSet::from(["command", "script", "http", "ssh"]));
+
+    let node = efferian_protocol::NodeId::new();
+    let candidate = json!({
+        "definition": {
+            "description":"Inspect a sample", "input_schema":{"type":"object","properties":{"a":{}}},
+            "spec":{"kind":"command","io":"json","program":"sample","args":[],"env":{},
+                "cwd":"/work","target_selector":{"kind":"fixed","node_ids":[node]},
+                "runtime_ms":100,"max_output_bytes":8}
+        },
+        "example":{"a":{"list":[null, 0, true]}}
+    });
+    let planned = component(&doc, "ToolCandidate")?;
+    assert!(planned.is_valid(&candidate));
+    for (key, value) in [
+        ("/definition/input_schema", json!({"type":"string"})),
+        ("/definition/description", json!("")),
+        ("/definition/spec/io", json!("auto")),
+        ("/definition/spec/target_selector/node_ids", json!([])),
+        ("/example", json!([])),
+    ] {
+        let mut bad = candidate.clone();
+        *bad.pointer_mut(key).ok_or("missing candidate field")? = value;
+        assert!(!planned.is_valid(&bad), "{key}");
+    }
+    for (object, key) in [
+        ("/definition", "input_schema"),
+        ("/definition", "description"),
+        ("/definition/spec", "io"),
+    ] {
+        let mut bad = candidate.clone();
+        bad.pointer_mut(object)
+            .and_then(Value::as_object_mut)
+            .ok_or("missing object")?
+            .remove(key);
+        assert!(!planned.is_valid(&bad), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_requests_and_results_keep_json_values_distinct_from_their_envelopes() -> TestResult {
+    use efferian_protocol::{HistoryId, HubId, NodeId, PrincipalId, RequestId, ToolId};
+
+    let doc: Value = serde_json::from_slice(&efferian_hub::openapi_bytes()?)?;
+    let fields = &doc["components"]["schemas"]["ExecutionDetail"]["properties"];
+    assert_eq!(fields["invoke_kind"]["enum"], json!(["tool_test"]));
+    assert_eq!(fields["preview_truncated"]["enum"], json!([false]));
+    let test = component(&doc, "ToolTestRequest")?;
+    let request = json!({
+        "hub_id":HubId::new(), "history_id":HistoryId::new(),
+        "caller_principal_id":PrincipalId::new_user(), "request_id":RequestId::new(),
+        "tool_id":ToolId::new(),"tool_version":1,"definition_digest":"f".repeat(64),
+        "node_id":NodeId::new(),"arguments":{"nested":[{},false,null]},"wait_ms":25000
+    });
+    assert!(test.is_valid(&request));
+    for (key, value) in [
+        ("arguments", json!(false)),
+        ("wait_ms", json!(25001)),
+        ("tool_version", json!(0)),
+        ("definition_digest", json!("latest")),
+        ("account", Value::Null),
+        ("profile_id", json!("extra")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[key] = value;
+        assert!(!test.is_valid(&invalid), "{key}");
+    }
+
+    let literal = component(&doc, "HttpBodyBinding")?;
+    let output = component(&doc, "StoredResult")?;
+    for value in [
+        Value::Null,
+        json!(false),
+        json!(4),
+        json!("data"),
+        json!([]),
+        json!({"a":1}),
+    ] {
+        assert!(literal.is_valid(&json!({"kind":"literal_json","value":value})));
+        assert_eq!(
+            literal.is_valid(&json!({"kind":"literal_text","value":value})),
+            value.is_string(),
+            "literal_text value must require a string: {value}"
+        );
+        assert!(
+            output.is_valid(&json!({"kind":"json_value_and_stderr","value":value,"stderr":""}))
+        );
+    }
+    assert!(output.is_valid(&json!({"kind":"json_value_and_stderr","stderr":"diagnostics"})));
+    assert!(!output.is_valid(&json!({"kind":"managed","stdout":"data","stderr":""})));
+    assert!(!output.is_valid(&json!({"kind":"http","body":"","extra":0})));
+
+    // OpenAPI enforces static SSH port bounds, non-empty secret_kv entries, and
+    // rejects unlisted open objects or empty schemas in closed_input.
+    let secret = component(&doc, "AccountSecretPayload")?;
+    assert!(!secret.is_valid(&json!({"kind":"secret_kv","entries":{}})));
+    assert!(secret.is_valid(&json!({"kind":"secret_kv","entries":{"k":"v"}})));
+    let ssh_tool = component(&doc, "ToolDefinition")?;
+    let make_ssh = |port: u64| {
+        json!({
+            "description": "ssh",
+            "input_schema": {"type": "object"},
+            "spec": {
+                "kind": "ssh", "host": "example.com", "port": port, "user": "u",
+                "command": "echo", "args": [], "known_hosts_file": "/etc/hosts",
+                "identity_file": "/keys/id",
+                "target_selector": {"kind": "fixed", "node_ids": [NodeId::new()]},
+                "runtime_ms": 1000, "max_output_bytes": 1024
+            }
+        })
+    };
+    assert!(!ssh_tool.is_valid(&make_ssh(0)));
+    assert!(ssh_tool.is_valid(&make_ssh(22)));
+    assert!(ssh_tool.is_valid(&make_ssh(65_535)));
+    assert!(!ssh_tool.is_valid(&make_ssh(65_536)));
+    let mut ssh_neither = make_ssh(22);
+    ssh_neither["spec"]
+        .as_object_mut()
+        .ok_or("spec")?
+        .remove("identity_file");
+    assert!(
+        !ssh_tool.is_valid(&ssh_neither),
+        "SSH spec with neither identity_file nor account_id must be rejected"
+    );
+    let mut ssh_account_only = ssh_neither.clone();
+    ssh_account_only["spec"]
+        .as_object_mut()
+        .ok_or("spec")?
+        .insert(
+            "account_id".into(),
+            json!(efferian_protocol::AccountId::new()),
+        );
+    assert!(
+        ssh_tool.is_valid(&ssh_account_only),
+        "SSH spec with account_id only must be accepted"
+    );
+    let mut ssh_both = make_ssh(22);
+    ssh_both["spec"].as_object_mut().ok_or("spec")?.insert(
+        "account_id".into(),
+        json!(efferian_protocol::AccountId::new()),
+    );
+    assert!(
+        !ssh_tool.is_valid(&ssh_both),
+        "SSH spec with both identity_file and account_id must be rejected"
+    );
+    assert!(doc["components"]["schemas"].get("InvokeKind").is_none());
+
+    let fake_open_obj = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "leak": { "type": "object", "additionalProperties": {} }
+        }
+    });
+    assert!(!closed_input(
+        &fake_open_obj,
+        &doc,
+        &mut BTreeSet::new(),
+        Some("MintToken"),
+        None
+    ));
+    let fake_empty_field = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "any_value": {}
+        }
+    });
+    assert!(!closed_input(
+        &fake_empty_field,
+        &doc,
+        &mut BTreeSet::new(),
+        Some("PutPrincipal"),
+        None
+    ));
+    for bad in [
+        // Documented serde_json::Value generates {"description": "..."} under utoipa 5.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "any_value": { "description": "Any JSON value" } }
+        }),
+        // Annotated unconstrained additionalProperties must not pass as a typed map.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "leak": {
+                    "type": "object",
+                    "additionalProperties": { "description": "Any map value" }
+                }
+            }
+        }),
+        // Array without items or object without type must be rejected.
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "list": { "type": "array" } }
+        }),
+        json!({
+            "properties": { "x": { "type": "string" } },
+            "additionalProperties": false
+        }),
+    ] {
+        assert!(
+            !closed_input(&bad, &doc, &mut BTreeSet::new(), Some("PutPrincipal"), None),
+            "expected rejection for {bad}"
+        );
+    }
+    // Allowlisted documented arbitrary value field remains accepted.
+    assert!(closed_input(
+        &json!({ "description": "Any JSON value" }),
+        &doc,
+        &mut BTreeSet::new(),
+        Some("HttpBodyBinding"),
+        Some("value")
+    ));
     Ok(())
 }

@@ -38,8 +38,12 @@ options=(--pull never --init --network none
 case "$suite" in
     ssh_e2e)
         [[ -f target/debug/efferian-node && -x target/debug/efferian-node ]] || fail "missing Node"
+        [[ -f target/debug/efferian && -x target/debug/efferian ]] || fail "missing CLI"
         echo 'Node SSH tests (default features). Rerun with make test_ssh_e2e'
-        options+=(-e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub
+        options+=(--mount "type=bind,\"source=$root/tests/portable.py\",target=/workspace/tests/portable.py,readonly"
+            --mount "type=bind,\"source=$root/docs/examples/portable\",target=/workspace/docs/examples/portable,readonly"
+            -e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian
+            -e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub
             -e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node)
         ;;
     hub_cli)

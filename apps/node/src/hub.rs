@@ -1,18 +1,17 @@
 use std::{
-    fs::File,
     io::{self, Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
-use efferian_platform::PrivateFs;
+use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
     API_CONTRACT_VERSION, EnrollmentId, ExchangeEnrollment, HEADER_CONTRACT_VERSION,
     HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId,
-    PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip, deserialize_object,
-    error_codes, parse_hub_base_url,
+    PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, ZeroizingBytes, canonicalize_ip,
+    deserialize_object, error_codes, parse_hub_base_url,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -30,7 +29,6 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
-use zeroize::Zeroizing;
 
 use crate::{
     Error,
@@ -215,6 +213,9 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
         );
         return Err(error);
     }
+    // Release the exclusive state lock before writing to stdout so a stalled
+    // stdout pipe cannot keep `node.lock` held after durable publication.
+    drop(state);
     if let Err(error) = writeln!(
         io::stdout().lock(),
         "node_id={}\nhub_id={}\nhistory_id={}",
@@ -343,6 +344,8 @@ async fn checked_request(
 }
 
 fn decode_object<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> serde_json::Result<T> {
+    efferian_protocol::validate_strict_json(bytes)
+        .map_err(|_| serde::de::Error::custom("invalid strict JSON"))?;
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let dto = deserialize_object(&mut json)?;
     json.end()?;
@@ -376,6 +379,7 @@ async fn rejection(response: reqwest::Response) -> Error {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROBLEM_JSON_MEDIA_TYPE));
     if problem_json
         && let Ok(body) = read_response(response).await
+        && efferian_protocol::validate_strict_json(&body).is_ok()
         && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
         && problem.status == status.as_u16()
         && problem.problem_type.strip_prefix("urn:efferian:problem:") == Some(problem.code.as_str())
@@ -420,25 +424,24 @@ fn endpoint(base: &Url, suffix: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > RESPONSE_LIMIT as u64)
-    {
+async fn read_response(mut response: reqwest::Response) -> Result<ZeroizingBytes, Error> {
+    let declared = response.content_length();
+    if declared.is_some_and(|size| size > RESPONSE_LIMIT as u64) {
         return Err(Error::Fatal("Hub response exceeds the byte limit"));
     }
-    let mut body = Zeroizing::new(Vec::new());
+    let cap_ceiling = declared.map_or(RESPONSE_LIMIT, |size| (size as usize).min(RESPONSE_LIMIT));
+    let mut body = ZeroizingBytes::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::HubConnection)? {
-        if chunk.len() > RESPONSE_LIMIT - body.len() {
+        if !body.append_capped(&chunk, cap_ceiling, RESPONSE_LIMIT) {
             return Err(Error::Fatal("Hub response exceeds the byte limit"));
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
 fn bearer(token: &[u8]) -> Result<HeaderValue, Error> {
-    let mut buffer = Zeroizing::new(b"Bearer ".to_vec());
+    let mut buffer = ZeroizingBytes::with_capacity(7 + token.len());
+    buffer.extend_from_slice(b"Bearer ");
     buffer.extend_from_slice(token);
     let mut value =
         HeaderValue::from_bytes(&buffer).map_err(|_| Error::Invalid("invalid bearer token"))?;
@@ -450,13 +453,12 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca {
         const LIMIT: u64 = 1024 * 1024;
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(Error::Invalid("CA certificate path must be a regular file"));
-        }
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Invalid("CA certificate path must be a regular file"));
-        }
+        let file = PrivateFs::open_regular_file_nonblocking(path).map_err(|error| match error {
+            PlatformError::UnexpectedFileType { .. } => {
+                Error::Invalid("CA certificate path must be a regular file")
+            }
+            other => Error::from(other),
+        })?;
         let mut bytes = Vec::new();
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > LIMIT {
@@ -489,32 +491,64 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
             .with_root_certificates(roots)
             .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut builder = reqwest::Client::builder()
+    let loopback_only =
+        !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost");
+    reqwest::Client::builder()
         .http1_only()
         .use_preconfigured_tls(tls)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10));
-    if !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost") {
-        builder = builder.dns_resolver(Arc::new(LoopbackDns));
-    }
-    builder
+        .connect_timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(HubDns {
+            loopback_only,
+            slots: Arc::clone(hub_dns_lookup_slots()),
+        }))
         .build()
         .map_err(|_| Error::Invalid("could not configure the Hub connection"))
 }
 
-struct LoopbackDns;
+const MAX_CONCURRENT_HUB_DNS_LOOKUPS: usize = 8;
 
-impl Resolve for LoopbackDns {
+fn hub_dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HUB_DNS_LOOKUPS)))
+}
+
+struct HubDns {
+    loopback_only: bool,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Resolve for HubDns {
     fn resolve(&self, name: Name) -> Resolving {
+        let loopback_only = self.loopback_only;
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let addresses: Vec<SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addresses.is_empty()
-                || addresses
-                    .iter()
-                    .any(|address| !canonicalize_ip(address.ip()).is_loopback())
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
+            let host = name.as_str().to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("eff-dns".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                        .map(|addrs| addrs.collect::<Vec<SocketAddr>>());
+                    let _ = tx.send(result);
+                })?;
+            let addresses: Vec<SocketAddr> = rx
+                .await
+                .map_err(|_| std::io::Error::other("DNS resolution worker stopped"))??;
+            if loopback_only
+                && (addresses.is_empty()
+                    || addresses
+                        .iter()
+                        .any(|address| !canonicalize_ip(address.ip()).is_loopback()))
             {
                 return Err(std::io::Error::other(
                     "localhost did not resolve exclusively to loopback",
@@ -523,5 +557,35 @@ impl Resolve for LoopbackDns {
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hub_dns_rejects_immediately_when_concurrency_slots_are_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = HubDns {
+            loopback_only: true,
+            slots: Arc::clone(&slots),
+        };
+        let held = slots.acquire_owned().await?;
+        let name: Name = "localhost".parse()?;
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("saturated Hub DNS slots must fail fast")?;
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .ok_or("expected io::Error on Hub DNS saturation")?;
+        assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let name: Name = "localhost".parse()?;
+        assert!(resolver.resolve(name).await.is_ok());
+        Ok(())
     }
 }

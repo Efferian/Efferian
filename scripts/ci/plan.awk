@@ -106,7 +106,7 @@ END {
     expect("ci-applications", "ci-plan build" app_tests e2e)
     expect("e2e_cli_hub", "build-hub build-cli build-node",
            "exec sh .devkit/runtime/devkit.sh exec --toolchain rust --network none -- sh scripts/e2e_cli_hub.sh")
-    expect("test_ssh_e2e", "test-node build-hub build-node doctor_ssh_e2e",
+    expect("test_ssh_e2e", "test-node build-cli build-hub build-node doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh ssh_e2e $(SSH_TEST_IMAGE)")
     expect("test-recovery", "ci-plan test-hub doctor_ssh_e2e",
            "bash scripts/ci/isolated.sh hub_cli $(SSH_TEST_IMAGE)")

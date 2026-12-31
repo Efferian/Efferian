@@ -45,6 +45,23 @@ efferian node list -o json
 
 A ticket alone does not register a Node. The command on stderr includes `--hub-id`, `--history-id` and `--token-stdin`. Verify both IDs and supply the ticket on the target host. `node reenroll NAME_OR_ID` produces a replacement ticket for `efferian-node enroll --replace`. Use `node get ID` to check readiness, `node revoke ID` to revoke a credential and `node rm ID` to remove a revoked Node. See [Node enrollment](hub-operations.md#enroll-and-run-a-node) for the full exchange and rotation procedure.
 
+## Prepare a tool and run an example
+
+Start with `efferian check -f deployment.yaml`. This offline command checks all operations, their input schemas, their examples and the bindings before CLI context lookup. For a live installation use the [portable tool walkthrough](portable-tools.md) to set up a shared account and prepare a revision. The remaining steps use an unrestricted human administrator token.
+
+| Command | Effect |
+| --- | --- |
+| `account get SLUG --shared` | Read the ID, kind, secret version and availability. |
+| `account put SLUG --shared --secret-from file:PATH` | Create from a JSON secret. Supply both `--account-id ID` and `--secret-version N` to rotate. |
+| `plan -f deployment.yaml --out plan.json` | Resolve targets, validate and predict changes without writing Hub state. |
+| `stage -f deployment.yaml --plan plan.json --out prepared.json` | Recheck every entry, then conditionally store each revision in order. |
+| `test -f prepared.json --tool SLUG --node NODE_ID` | Run that revision's example once. This can have external effects. |
+| `execution get ID` | Read metadata. Add `--sensitive` to request captured output. |
+
+Use `-o json` for machine-readable output. Keep the sources beside their deployment as the CLI rereads them during stage and test. Protect the plan and prepared files, which contain local paths and identifiers. Choose new output names. A failed stage may have saved earlier entries. Retry the original plan with unchanged inputs and a fresh output name.
+
+A test waits once for up to 15 seconds. It prints the execution ID if known and exits nonzero for pending, failed or unknown work and missing required results. Reading an execution exits successfully when the read succeeds. Always inspect its state and output availability. Do not retry a test automatically. A new CLI test requests another execution.
+
 ## Resume events
 
 Fetch one JSON page and resume at the last scanned position.
@@ -74,7 +91,7 @@ Expect `mode` to be `recovery`. Accepting the change updates this context only. 
 
 ## Use the Rust SDK
 
-`efferian-client` provides typed access to all 24 operations in the [OpenAPI document](../contracts/openapi-hub.json). Use the public `info()` call to inspect an endpoint. Verify the pair through a trusted channel, then use those IDs for the lifetime of a client. The following functions run inside a Tokio runtime.
+`efferian-client` provides typed access to all 30 operations in the [OpenAPI document](../contracts/openapi-hub.json). Use the public `info()` call to inspect an endpoint. Verify the pair through a trusted channel, then use those IDs for the lifetime of a client. The following functions run inside a Tokio runtime.
 
 ```rust
 use efferian_client::{
@@ -89,7 +106,7 @@ pub async fn connect(
     token: ApiToken,
 ) -> Result<HubClient, ClientError> {
     let client = HubClient::builder(url).hub_id(hub).history_id(history).build()?;
-    client.info().await?;
+    client.verify_identity().await?;
     let client = client.with_api_token(token);
     client.me().await?;
     Ok(client)
@@ -103,6 +120,21 @@ pub async fn register(
 }
 ```
 
-Clones share a connection pool, TLS settings and immutable pins. The SDK checks both pins against anonymous info before the first mutation and again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
+Clones share a connection pool, TLS settings and immutable pins. The SDK shares a successful anonymous pin check across `verify_identity()`, mutations and the six managed operations. It checks again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
+
+Use `get_shared_account`, `put_shared_account`, `plan_tool`, `put_tool`, `test_tool` and `get_execution` with that pinned client. Build the PUT from the candidate you reviewed and the plan's `expected` and `pins`. Use the returned tool ID, version, digest and target when forming a test. Keep its request ID and original arguments if the outcome is uncertain. [Retry rules](portable-tools.md#api-and-retries) apply even after a timeout.
+
+```rust
+use efferian_client::{ClientError, ExecutionDetail, ExecutionQuery, HubClient};
+use efferian_client::protocol::ExecutionId;
+
+pub async fn read_test(
+    hub: &HubClient,
+    id: ExecutionId,
+) -> Result<ExecutionDetail, ClientError> {
+    let query = ExecutionQuery { wait_ms: 5000, sensitive: false };
+    hub.get_execution(id, &query).await
+}
+```
 
 Use `events(Some(&cursor), None, &[])` for a page and `stream_events(Some(&cursor), &[])` followed by `next_frame()` for a stream. Event requests omit the history header to allow a precise `410` response. `ClientError::status()` and `problem()` expose server errors. Missing pins, local identity mismatches and incompatible info responses have distinct errors. A `409`, `410` or `426` never changes the pins. After verification of a new history, construct a new client and discard old cursors.

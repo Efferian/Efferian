@@ -1,5 +1,7 @@
+mod catalog;
 mod cli;
 mod config;
+mod diagnostics;
 mod egress;
 mod event_bus;
 mod execution;

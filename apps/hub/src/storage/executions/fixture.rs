@@ -75,6 +75,7 @@ impl super::super::StorageHandle {
             tx.insert_execution(
                 request.key.caller_principal_id,
                 NewExecutionWrite {
+                    execution_id: ExecutionId::new(),
                     invocation,
                     token: request.token,
                     arguments: &arguments,

@@ -356,3 +356,26 @@ async fn redirect_and_encoded_body_are_returned_unchanged() -> TestResult {
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn system_resolver_rejects_immediately_when_concurrency_slots_are_exhausted() -> TestResult {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let resolver = SystemResolver {
+        slots: Arc::clone(&slots),
+    };
+    let held = slots.acquire_owned().await?;
+    let name: Name = "localhost".parse()?;
+    let err = resolver
+        .resolve(name)
+        .await
+        .err()
+        .ok_or("saturated Hub egress DNS slots must fail fast")?;
+    let io_err = err
+        .downcast_ref::<io::Error>()
+        .ok_or("expected io::Error on Hub egress DNS saturation")?;
+    assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock);
+    drop(held);
+    let name: Name = "localhost".parse()?;
+    assert!(resolver.resolve(name).await.is_ok());
+    Ok(())
+}

@@ -17,11 +17,14 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::vault::auth::{
-    ParsedBearer, authenticate_api, authenticate_enrollment, authenticate_node,
+    AuthenticatedApi, ParsedBearer, authenticate_api, authenticate_enrollment, authenticate_node,
 };
 
 use super::headers::requires_pins;
-use super::{ApiCaller, ApiError, ApiResult, AppState, EnrollmentCaller, NodeCaller};
+use super::{
+    ApiCaller, ApiError, ApiResult, AppState, EnrollmentCaller, NodeCaller, OperatorScope,
+    require_authenticated_operator,
+};
 
 const MAX_CONCURRENT_EXCHANGES_PER_ENROLLMENT: usize = 4;
 
@@ -74,6 +77,92 @@ pub(super) enum ApiLane {
     EventStream,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RouteAuth {
+    Any,
+    Admin,
+    NodeList,
+    NodeRead,
+    Operator(OperatorScope),
+}
+
+impl RouteAuth {
+    fn check(self, caller: &AuthenticatedApi) -> ApiResult<()> {
+        match self {
+            Self::Any => Ok(()),
+            Self::Admin => caller.admin_authz.clone().map_err(ApiError::from),
+            Self::NodeList => caller
+                .node_list_scope
+                .clone()
+                .map(|_| ())
+                .map_err(ApiError::from),
+            Self::NodeRead => match &caller.node_list_scope {
+                Ok(
+                    efferian_authz::NodeReadScope::All
+                    | efferian_authz::NodeReadScope::ManagedBy(_),
+                ) => Ok(()),
+                Ok(efferian_authz::NodeReadScope::None) => {
+                    Err(efferian_authz::AuthzError::ScopeNarrowedOut.into())
+                }
+                Err(error) => Err(error.clone().into()),
+            },
+            Self::Operator(scope) => require_authenticated_operator(caller, scope),
+        }
+    }
+}
+
+pub(super) fn explicit_route_auth(method: &Method, path: &str) -> Option<RouteAuth> {
+    let tail = path.strip_prefix("/v1/")?;
+    let mut parts = tail.split('/');
+    let s0 = parts.next().filter(|s| !s.is_empty())?;
+    let s1 = parts.next();
+    let s2 = parts.next();
+    if parts.next().is_some() || s1.is_some_and(str::is_empty) || s2.is_some_and(str::is_empty) {
+        return None;
+    }
+    let is_get = matches!(*method, Method::GET | Method::HEAD);
+    match (s0, s1, s2) {
+        ("admin", Some("status"), None) if is_get => Some(RouteAuth::Admin),
+        ("accounts", Some(_), None) if is_get || *method == Method::PUT => Some(RouteAuth::Admin),
+        ("tools", Some(_), Some("plan" | "test")) if *method == Method::POST => {
+            Some(RouteAuth::Admin)
+        }
+        ("tools", Some(_), None) if *method == Method::PUT => Some(RouteAuth::Admin),
+        ("executions", Some(_), None) if is_get => Some(RouteAuth::Admin),
+        ("nodes", Some(_), Some("reenroll-tokens")) if *method == Method::POST => {
+            Some(RouteAuth::Admin)
+        }
+        ("me" | "principals" | "events", None, None) if is_get => Some(RouteAuth::Any),
+        ("nodes", None, None) if is_get => Some(RouteAuth::NodeList),
+        ("events", Some("stream"), None) if is_get => Some(RouteAuth::Any),
+        ("tokens", None, None) if is_get => Some(RouteAuth::Any),
+        ("tokens", None, None) if *method == Method::POST => {
+            Some(RouteAuth::Operator(OperatorScope::TokenMint))
+        }
+        ("tokens", Some(_), Some("revoke")) if *method == Method::POST => {
+            Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+        }
+        ("principals", Some(_), None) if is_get => Some(RouteAuth::Any),
+        ("principals", Some(_), None) if matches!(*method, Method::PUT | Method::DELETE) => {
+            Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+        }
+        ("principals", Some(_), Some("disable" | "enable")) if *method == Method::POST => {
+            Some(RouteAuth::Operator(OperatorScope::SubjectOperator))
+        }
+        ("nodes", Some(_), None) if is_get => Some(RouteAuth::NodeRead),
+        ("nodes", Some(_), None) if *method == Method::DELETE => {
+            Some(RouteAuth::Operator(OperatorScope::NodeOperator))
+        }
+        ("nodes", Some(_), Some("revoke")) if *method == Method::POST => {
+            Some(RouteAuth::Operator(OperatorScope::NodeOperator))
+        }
+        ("enrollment", Some("tokens"), None) if *method == Method::POST => {
+            Some(RouteAuth::Operator(OperatorScope::NodeOperator))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn requires_live(method: &Method, path: &str) -> bool {
     if *method == Method::POST {
         let revoke_token = path
@@ -123,8 +212,19 @@ pub(super) async fn api(
     {
         return Err(ApiError::admission_closed());
     }
+    // Enforce already-computed route authorization before reserving lane or
+    // per-principal slots so unauthorized or narrowed callers consistently get
+    // `403` instead of retryable `503 overloaded` under load.
+    if let Some(policy) = explicit_route_auth(request.method(), request.uri().path()) {
+        policy.check(&authenticated)?;
+    }
     let principal_id = authenticated.principal_id;
-    let is_global_admin = authenticated.is_global_admin;
+    let is_global_admin = authenticated.is_global_admin();
+    if is_global_admin {
+        request
+            .extensions_mut()
+            .insert(super::extract::AdminDecodeTier);
+    }
     request.extensions_mut().insert(ApiCaller(authenticated));
 
     if matches!(lane, ApiLane::Control) {
@@ -257,20 +357,20 @@ impl<P: Send + Unpin + 'static> HttpBody for PermitBody<P> {
     }
 }
 
-struct SlotMap<K> {
+pub(crate) struct SlotMap<K> {
     limit: usize,
     slots: Mutex<HashMap<K, usize>>,
 }
 
 impl<K: Copy + Eq + Hash> SlotMap<K> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             slots: Mutex::default(),
         }
     }
 
-    fn reserve(self: &Arc<Self>, key: K) -> ApiResult<SlotPermit<K>> {
+    pub(crate) fn reserve(self: &Arc<Self>, key: K) -> ApiResult<SlotPermit<K>> {
         let mut slots = self.counts();
         let count = slots.entry(key).or_default();
         if *count == self.limit {
@@ -288,7 +388,7 @@ impl<K: Copy + Eq + Hash> SlotMap<K> {
     }
 }
 
-struct SlotPermit<K: Copy + Eq + Hash> {
+pub(crate) struct SlotPermit<K: Copy + Eq + Hash> {
     slots: Arc<SlotMap<K>>,
     key: K,
 }

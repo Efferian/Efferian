@@ -81,7 +81,7 @@ struct EventsPage {
     params(
         ("after" = Option<String>, Query, description = "Opaque event cursor for this Hub, history, principal and filter. Omit to start at the retained prefix."),
         ("limit" = Option<u32>, Query, minimum = 1, maximum = 500, description = "Maximum outbox rows to scan (default 50)"),
-        ("kinds" = Option<Vec<EventKind>>, Query, style = Form, explode = false, description = "Comma-separated event kinds"),
+        ("kinds" = Option<Vec<EventKind>>, Query, style = Form, explode = false, min_items = 1, description = "Comma-separated event kinds"),
     ),
     responses(
         (status = 200, body = EventsPage, description = "Authorized outbox page"),
@@ -122,7 +122,7 @@ async fn list(
     security(("api_bearer" = [])),
     params(
         ("after" = Option<String>, Query, description = "Opaque event cursor for this Hub, history, principal and filter. Omit to start at the retained prefix."),
-        ("kinds" = Option<Vec<EventKind>>, Query, style = Form, explode = false, description = "Comma-separated event kinds")
+        ("kinds" = Option<Vec<EventKind>>, Query, style = Form, explode = false, min_items = 1, description = "Comma-separated event kinds")
     ),
     responses(
         (status = 200, body = EventStreamFrame, content_type = "application/x-ndjson",

@@ -232,7 +232,11 @@ impl Server {
         format!("http://{}/v1/{resource}", self.addr)
     }
 
-    fn stop(mut self, signal: &str) {
+    fn stop(self, signal: &str) {
+        let _ = self.stop_with_diagnostics(signal);
+    }
+
+    fn stop_with_diagnostics(mut self, signal: &str) -> Vec<String> {
         assert!(
             Command::new("sh")
                 .args([
@@ -252,6 +256,7 @@ impl Server {
         }
         let diagnostics = self.diagnostics.try_iter().collect::<Vec<_>>();
         assert!(status.success(), "{status}: {diagnostics:?}");
+        diagnostics
     }
 }
 
@@ -1009,6 +1014,218 @@ async fn serve_accepts_allowed_hosts_and_allowed_origins_flags() {
     )
     .await;
     server.stop("TERM");
+}
+
+#[tokio::test]
+async fn incomplete_wal_checkpoint_warning_flushes_before_hub_exits() {
+    use rusqlite::Connection;
+
+    let dir = RunDir::new();
+    let state = dir.path("state");
+    let bootstrap = dir.path("bootstrap");
+    success(
+        hub()
+            .args(["init", "--state-dir"])
+            .arg(&state)
+            .arg("--admin-token-out")
+            .arg(&bootstrap)
+            .output()
+            .unwrap(),
+    );
+    let bearer = token(fs::read(bootstrap).unwrap());
+
+    let mut command = Server::command(&state, "127.0.0.1:0");
+    command
+        .args(["--max-active-tokens-per-principal", "4"])
+        .env("RUST_LOG", "off");
+    let server = Server::spawn(command);
+    let info = server.info().await;
+    let sdk = server.sdk(&info, &bearer);
+
+    let reader = Connection::open(state.join("hub.sqlite3")).unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM hub_meta;")
+        .unwrap();
+
+    // Advance the WAL while an external reader pins an older snapshot so the
+    // shutdown truncate checkpoint returns `busy != 0`.
+    let _ = advance(&sdk, 1).await;
+
+    let diagnostics = server.stop_with_diagnostics("TERM");
+    drop(reader);
+
+    assert!(
+        diagnostics.iter().any(|line| {
+            line.contains("warning: Hub stopped with an incomplete WAL checkpoint")
+        }),
+        "expected incomplete WAL checkpoint warning on stderr before exit, got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn serve_error_exits_bounded_on_blocked_and_closed_stderr() {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = RunDir::new();
+    let missing = dir.path("missing-state");
+
+    // 1. Full blocked stderr buffer: both `serve` errors and pre-`serve` CLI
+    //    errors must remain bounded by diagnostics' flush timeout rather than
+    //    hanging indefinitely in write(2).
+    let snapshot_out = dir.path("blocked.sqlite3");
+    for (args, expected_code) in [
+        (
+            vec![
+                "serve".to_owned(),
+                "--state-dir".to_owned(),
+                missing.to_string_lossy().into_owned(),
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+            ],
+            1,
+        ),
+        (
+            vec![
+                "serve".to_owned(),
+                "--listen".to_owned(),
+                "not-an-addr".to_owned(),
+            ],
+            2,
+        ),
+        (
+            vec![
+                "sqlite-snapshot".to_owned(),
+                "--state-dir".to_owned(),
+                missing.to_string_lossy().into_owned(),
+                "--out".to_owned(),
+                snapshot_out.to_string_lossy().into_owned(),
+            ],
+            1,
+        ),
+    ] {
+        let (reader_end, mut writer_end) = UnixStream::pair().unwrap();
+        writer_end.set_nonblocking(true).unwrap();
+        let chunk = [b'x'; 4096];
+        let mut filled = 0usize;
+        loop {
+            match writer_end.write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("failed to fill stderr buffer: {err}"),
+            }
+        }
+        assert!(filled > 0);
+        writer_end.set_nonblocking(false).unwrap();
+        let started = Instant::now();
+        let mut child = hub()
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(OwnedFd::from(writer_end)))
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(3));
+        drop(reader_end);
+        assert_eq!(
+            status.code(),
+            Some(expected_code),
+            "blocked stderr exit status for {args:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocked stderr error exit must stay bounded for {args:?}, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    // 2. Closed stderr pipe (`EPIPE`): error exits must return exit code 1 or 2,
+    //    never Rust panic exit code 101.
+    for (args, expected_code) in [
+        (
+            vec![
+                "serve".to_owned(),
+                "--state-dir".to_owned(),
+                missing.to_string_lossy().into_owned(),
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+            ],
+            1,
+        ),
+        (vec!["--not-a-valid-flag".to_owned()], 2),
+    ] {
+        let (closed_rx, closed_tx) = UnixStream::pair().unwrap();
+        drop(closed_rx);
+        let mut child = hub()
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(OwnedFd::from(closed_tx)))
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            status.code(),
+            Some(expected_code),
+            "closed stderr exit for {args:?}"
+        );
+    }
+
+    // 3. Offline `admin create-token` with a held SQLite reader (incomplete
+    //    WAL checkpoint) and a full blocked stderr pipe must emit its warning
+    //    through bounded diagnostics instead of hanging in write(2).
+    let state = dir.path("create-token-blocked");
+    let bootstrap = dir.path("create-token-bootstrap");
+    assert!(
+        success(
+            hub()
+                .args(["init", "--state-dir"])
+                .arg(&state)
+                .arg("--admin-token-out")
+                .arg(&bootstrap)
+                .output()
+                .unwrap()
+        )
+        .is_empty()
+    );
+    let reader = rusqlite::Connection::open_with_flags(
+        state.join("hub.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM auth_tokens;")
+        .unwrap();
+    let (reader_end, mut writer_end) = UnixStream::pair().unwrap();
+    writer_end.set_nonblocking(true).unwrap();
+    let chunk = [b'x'; 4096];
+    loop {
+        match writer_end.write(&chunk) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("failed to fill stderr buffer: {err}"),
+        }
+    }
+    writer_end.set_nonblocking(false).unwrap();
+    let minted_out = dir.path("minted-blocked-token");
+    let mut child = hub()
+        .args(["admin", "create-token", "--state-dir"])
+        .arg(&state)
+        .args(["--principal", "admin", "--out"])
+        .arg(&minted_out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer_end)))
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(12));
+    drop(reader_end);
+    drop(reader);
+    assert!(
+        status.success(),
+        "admin create-token must not hang on blocked stderr during incomplete WAL checkpoint: {status:?}"
+    );
+    assert!(fs::read_to_string(&minted_out).unwrap().starts_with("eff_"));
 }
 
 #[tokio::test]

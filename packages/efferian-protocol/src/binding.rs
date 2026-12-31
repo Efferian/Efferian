@@ -5,8 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     ValidationError,
+    digest::SortedJson,
     validate::spend_action_bytes,
-    wire::{BoundedBuffer, BoundedJsonError, bounded_json_len},
+    wire::{BoundedJsonError, deserialize_object_forbidding_tag, encode_json},
 };
 
 strict_enum! {
@@ -44,9 +45,14 @@ impl TryFrom<ValueBinding> for ArgBinding {
 
 impl<'de> Deserialize<'de> for ArgBinding {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ValueBinding::deserialize(d)?
-            .try_into()
-            .map_err(de::Error::custom)
+        deserialize_object_forbidding_tag::<ValueBinding, _>(
+            d,
+            "kind",
+            "secret",
+            "ValueBinding::Secret is forbidden in argv and HTTP fields",
+        )?
+        .try_into()
+        .map_err(de::Error::custom)
     }
 }
 
@@ -60,16 +66,6 @@ impl ArgBinding {
             Self::Literal { value } => copy_text(value, remaining),
             Self::Arg { name } => resolve_text(argument(args, name)?, remaining),
         }
-    }
-
-    pub(crate) fn validate_literal(
-        &self,
-        validate: impl FnOnce(&str) -> Result<(), ValidationError>,
-    ) -> Result<(), ValidationError> {
-        if let Self::Literal { value } = self {
-            validate(value)?;
-        }
-        Ok(())
     }
 }
 
@@ -97,9 +93,14 @@ impl TryFrom<ValueBinding> for EnvBinding {
 
 impl<'de> Deserialize<'de> for EnvBinding {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ValueBinding::deserialize(d)?
-            .try_into()
-            .map_err(de::Error::custom)
+        deserialize_object_forbidding_tag::<ValueBinding, _>(
+            d,
+            "kind",
+            "arg",
+            "ValueBinding::Arg is forbidden in env",
+        )?
+        .try_into()
+        .map_err(de::Error::custom)
     }
 }
 
@@ -109,7 +110,10 @@ strict_enum! {
     #[derive(Clone, Debug, PartialEq)]
     pub enum HttpBodyBinding {
         LiteralText { value: String },
-        LiteralJson { value: Value },
+        LiteralJson {
+            #[serde(deserialize_with = "crate::strict_json::deserialize_value")]
+            value: Value,
+        },
         ArgText { name: String },
         ArgJson { name: String },
     }
@@ -124,8 +128,8 @@ impl HttpBodyBinding {
         match self {
             Self::LiteralText { value } => copy_text(value, remaining),
             Self::ArgText { name } => resolve_text(argument(args, name)?, remaining),
-            Self::LiteralJson { value } => resolve_json(value, remaining),
-            Self::ArgJson { name } => resolve_json(argument(args, name)?, remaining),
+            Self::LiteralJson { value } => resolve_json(&SortedJson(value), remaining),
+            Self::ArgJson { name } => resolve_json(&SortedJson(argument(args, name)?), remaining),
         }
     }
 }
@@ -145,6 +149,9 @@ fn resolve_text(value: &Value, remaining: &mut usize) -> Result<String, Validati
         Value::Bool(true) => copy_text("true", remaining),
         Value::Bool(false) => copy_text("false", remaining),
         Value::Number(number) => {
+            if number.as_f64().is_some_and(|value| value == 0.0) {
+                return copy_text("0", remaining);
+            }
             let text = number.to_string();
             spend_action_bytes(remaining, text.len())?;
             Ok(text)
@@ -153,15 +160,16 @@ fn resolve_text(value: &Value, remaining: &mut usize) -> Result<String, Validati
     }
 }
 
-fn resolve_json(value: &Value, remaining: &mut usize) -> Result<String, ValidationError> {
-    let bytes = bounded_json_len(*remaining, |writer| serde_json::to_writer(writer, value))
-        .map_err(|error| match error {
-            BoundedJsonError::TooLarge => ValidationError::ActionLimit,
-            BoundedJsonError::Serialization => ValidationError::InvalidJson,
-        })?;
-    let mut buffer = Vec::with_capacity(bytes);
-    serde_json::to_writer(BoundedBuffer::new(&mut buffer, bytes), value)
-        .map_err(|_| ValidationError::InvalidJson)?;
-    spend_action_bytes(remaining, buffer.len())?;
-    String::from_utf8(buffer).map_err(|_| ValidationError::InvalidJson)
+pub(crate) fn resolve_json(
+    value: &impl serde::Serialize,
+    remaining: &mut usize,
+) -> Result<String, ValidationError> {
+    let bytes = encode_json(value, *remaining).map_err(|error| match error {
+        BoundedJsonError::TooLarge => ValidationError::ActionLimit,
+        BoundedJsonError::Serialization => ValidationError::InvalidJson,
+    })?;
+    spend_action_bytes(remaining, bytes.len())?;
+    bytes
+        .into_utf8_string()
+        .map_err(|_| ValidationError::InvalidJson)
 }

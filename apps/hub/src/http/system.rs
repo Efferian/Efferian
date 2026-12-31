@@ -33,7 +33,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::storage::StorageStatus;
 use crate::vault::auth::refresh_api;
 
-use super::{ApiCaller, ApiResult, AppState, RouteGroups, admission, cursor_schema, headers};
+use super::{Admin, ApiResult, AppState, RouteGroups, admission, cursor_schema, headers};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -72,6 +72,7 @@ pub(super) fn admin_routes() -> RouteGroups {
 }
 
 pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
+    super::tools::document_managed_schemas(doc);
     for (template, path) in &mut doc.paths.paths {
         for (method, operation) in [
             (Method::GET, &mut path.get),
@@ -214,7 +215,9 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
     {
         problems.push((Status::GONE, "resync_required for a different Hub, history, subject, route or filter. Restart the list without a cursor."));
     }
-    if headers::is_mutation(method) || operation.request_body.is_some() {
+    if headers::requires_pins(method, path) && path != headers::BRIDGE_PATH
+        || operation.request_body.is_some()
+    {
         problems.extend([
             (
                 Status::REQUEST_TIMEOUT,
@@ -272,7 +275,12 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
                     Header::new(
                         ObjectBuilder::new()
                             .schema_type(Type::String)
-                            .enum_values(Some(["Upgrade"])),
+                            .description(Some(
+                                "HTTP Connection token list containing Upgrade (may also include close).",
+                            ))
+                            .pattern(Some(
+                                "^(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+,\\s*)*Upgrade(?:\\s*,\\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+)*$",
+                            )),
                     ),
                 );
                 response.headers.insert(
@@ -281,6 +289,24 @@ fn document_operation_errors(operation: &mut Operation, method: &Method, path: &
                         ObjectBuilder::new()
                             .schema_type(Type::String)
                             .enum_values(Some(protocols)),
+                    ),
+                );
+            } else if status == Status::UNAUTHORIZED {
+                response.headers.insert(
+                    "WWW-Authenticate".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["Bearer"])),
+                    ),
+                );
+            } else if status == Status::REQUEST_TIMEOUT {
+                response.headers.insert(
+                    "Connection".to_owned(),
+                    Header::new(
+                        ObjectBuilder::new()
+                            .schema_type(Type::String)
+                            .enum_values(Some(["close"])),
                     ),
                 );
             }
@@ -348,13 +374,13 @@ struct AdminStatus {
 )]
 async fn admin_status(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    Admin(credential): Admin,
 ) -> ApiResult<Json<AdminStatus>> {
     let clock = state.clock;
     let (storage, active_upstream_executions) = state
         .storage
         .status_snapshot_with(move |conn| -> ApiResult<usize> {
-            let ctx = refresh_api(conn, &caller.credential, clock.wall_now_ms())?;
+            let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
             authorize_admin(&ctx)?;
             Ok(conn.query_row(
                 "SELECT count(*) FROM executions

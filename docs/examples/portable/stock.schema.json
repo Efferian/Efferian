@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "properties": {
+    "sku": {"type": "string", "pattern": "^[A-Z][0-9]$"}
+  },
+  "required": ["sku"],
+  "additionalProperties": false
+}

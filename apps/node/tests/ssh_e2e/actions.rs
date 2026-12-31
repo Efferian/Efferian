@@ -2,7 +2,8 @@ use std::{fs, path::Path, process::Stdio, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use efferian_protocol::{
-    ResolvedAction, SecretString, TerminalExecutionState as State, error_codes,
+    BodyTruncationReason, BridgeMessage, CancelReqPayload, ResolvedAction, SecretString,
+    TerminalExecutionState as State, error_codes,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -34,16 +35,15 @@ async fn resolved_actions_respect_output_limits_and_leave_only_metadata() {
         .unwrap();
     assert_eq!(output.stderr.as_slice(), b"command-stderr");
 
-    // Both pipes consume the same budget, regardless of drain order.
+    // Neither pipe can consume the other's reservation.
     let mut bounded = peer.shell("printf abcd; printf efgh >&2");
     bounded.max_output_bytes = 6;
     let result = session.run(&bounded).await;
     assert_eq!(result.state, State::Succeeded);
-    assert!(result.truncated);
+    assert!(result.truncated && result.stdout_truncated && result.stderr_truncated);
     let output = result.decode_and_validate_output(6).unwrap();
-    assert_eq!(output.stdout.len() + output.stderr.len(), 6);
-    assert!(b"abcd".starts_with(&output.stdout));
-    assert!(b"efgh".starts_with(&output.stderr));
+    assert_eq!(output.stdout.as_slice(), b"abc");
+    assert_eq!(output.stderr.as_slice(), b"efg");
 
     let script = peer.script(
         r#"test "$(stat -c %a "$0")" = 600 && test "$PYTHONSAFEPATH" = 1 && printf '%s' "$1""#,
@@ -175,6 +175,12 @@ async fn http_actions(peer: &Peer, session: &mut Session) {
         assert!(result.effect_may_have_occurred);
         assert_eq!(result.http_status, Some(status));
         assert_eq!(result.truncated, limit < 4);
+        assert_eq!(result.stdout_truncated, limit < 4);
+        assert!(!result.stderr_truncated);
+        assert_eq!(
+            result.body_truncation_reason,
+            (limit < 4).then_some(BodyTruncationReason::BodyLimit)
+        );
         let output = result.decode_and_validate_output(limit).unwrap();
         assert_eq!(output.stdout.as_slice(), expected.as_bytes());
         session.ack(&req).await;
@@ -200,11 +206,140 @@ async fn http_actions(peer: &Peer, session: &mut Session) {
         .unwrap();
     read_headers(&mut stalled).await.unwrap();
     let result = session.receipt(&slow).await;
-    assert_eq!(result.state, State::TimedOut);
+    assert_eq!(result.state, State::Unknown);
     assert_eq!(
         result.error_code.as_deref(),
         Some(error_codes::DEADLINE_EXCEEDED)
     );
     assert!(result.effect_may_have_occurred);
     session.ack(&slow).await;
+}
+
+#[tokio::test]
+#[ignore = "requires both production binaries in the offline test container"]
+async fn http_interruptions_preserve_observed_status_without_retrying() {
+    let mut peer = Peer::new().await;
+    let mut node = peer.command().spawn().unwrap();
+    let mut session = peer.connect(&[], 0).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/counter", listener.local_addr().unwrap());
+    for (status, stall) in [(200, false), (500, false), (200, true)] {
+        let mut req = peer.http(&url, 1024);
+        req.runtime_ms = 1000;
+        session.start(&req).await;
+        let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            read_headers(&mut stream)
+                .await
+                .unwrap()
+                .starts_with("GET /counter ")
+        );
+        stream.write_all(format!(
+            "HTTP/1.1 {status} Fixture\r\nContent-Length: 12\r\nConnection: close\r\n\r\nprefix"
+        ).as_bytes()).await.unwrap();
+        if !stall {
+            stream.shutdown().await.unwrap();
+        }
+        let receipt = session.receipt(&req).await;
+        assert_eq!(receipt.http_status, Some(status));
+        if status == 200 {
+            assert_eq!(receipt.state, State::Succeeded);
+            assert!(receipt.error_code.is_none());
+        } else {
+            assert_eq!(receipt.state, State::Failed);
+            assert_eq!(
+                receipt.error_code.as_deref(),
+                Some(error_codes::HTTP_STATUS)
+            );
+        }
+        assert!(receipt.effect_may_have_occurred);
+        assert!(receipt.stdout_truncated && receipt.truncated && !receipt.stderr_truncated);
+        assert_eq!(
+            receipt.body_truncation_reason,
+            Some(if stall {
+                BodyTruncationReason::DeadlineExceeded
+            } else {
+                BodyTruncationReason::BodyReadFailed
+            })
+        );
+        assert_eq!(
+            receipt
+                .decode_and_validate_output(1024)
+                .unwrap()
+                .stdout
+                .as_slice(),
+            b"prefix"
+        );
+        session.send(BridgeMessage::ExecuteReq(req.clone())).await;
+        assert_eq!(session.receipt(&req).await, receipt);
+        session.ack(&req).await;
+    }
+    for code in [
+        error_codes::NODE_HTTP_REQUEST_FAILED,
+        error_codes::CANCELLED,
+    ] {
+        let req = peer.http(&url, 1024);
+        session.start(&req).await;
+        let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_headers(&mut stream).await.unwrap();
+        if code == error_codes::CANCELLED {
+            session
+                .send(BridgeMessage::CancelReq(CancelReqPayload {
+                    execution_id: req.execution_id,
+                }))
+                .await;
+        } else {
+            stream.shutdown().await.unwrap();
+        }
+        let receipt = session.receipt(&req).await;
+        assert_eq!(receipt.state, State::Unknown);
+        assert!(receipt.effect_may_have_occurred);
+        assert_eq!(receipt.error_code.as_deref(), Some(code));
+        assert!(receipt.http_status.is_none() && receipt.body_truncation_reason.is_none());
+        session.ack(&req).await;
+    }
+    // Informational 101 without a final status leaves the HTTP outcome unknown,
+    // while 103 Early Hints followed by 200 succeeds normally.
+    for (raw, expected_state, expected_status, expected_code) in [
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n",
+            State::Unknown,
+            None,
+            Some(error_codes::NODE_HTTP_REQUEST_FAILED),
+        ),
+        (
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            State::Succeeded,
+            Some(200),
+            None,
+        ),
+    ] {
+        let req = peer.http(&url, 1024);
+        session.start(&req).await;
+        let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_headers(&mut stream).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let receipt = session.receipt(&req).await;
+        assert_eq!(receipt.state, expected_state);
+        assert_eq!(receipt.http_status, expected_status);
+        assert_eq!(receipt.error_code.as_deref(), expected_code);
+        assert!(receipt.effect_may_have_occurred);
+        session.ack(&req).await;
+    }
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    assert!(stop(&mut node, "TERM").await.success());
 }

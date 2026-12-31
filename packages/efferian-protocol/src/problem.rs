@@ -94,6 +94,9 @@ pub mod error_codes {
     pub const HISTORY_RESTORED: &str = "history_restored";
     pub const RECONCILIATION_REQUIRED: &str = "reconciliation_required";
     pub const INVALID_OUTPUT: &str = "invalid_output";
+    pub const INPUT_DELIVERY_FAILED: &str = "input_delivery_failed";
+    pub const OUTPUT_TOO_LARGE: &str = "output_too_large";
+    pub const CANCELLED: &str = "cancelled";
     pub const HTTP_STATUS: &str = "http_status";
     pub const UPSTREAM_TOOL_ERROR: &str = "upstream_tool_error";
     pub const LAST_ADMIN: &str = "last_admin";
@@ -103,6 +106,7 @@ pub mod error_codes {
     pub const INVALID_ARGUMENTS: &str = "invalid_arguments";
     pub const TARGET_REQUIRED: &str = "target_required";
     pub const REQUEST_ID_CONFLICT: &str = "request_id_conflict";
+    pub const REVISION_CONFLICT: &str = "revision_conflict";
     pub const REQUEST_ID_EXPIRED: &str = "request_id_expired";
     pub const NODE_OFFLINE: &str = "node_offline";
     pub const NODE_BUSY: &str = "node_busy";
@@ -122,6 +126,7 @@ pub mod error_codes {
     pub const NODE_STORAGE_ERROR: &str = "node_storage_error";
     pub const NODE_SPAWN_FAILED: &str = "node_spawn_failed";
     pub const NODE_PROCESS_SIGNALED: &str = "node_process_signaled";
+    pub const NODE_PROCESS_CLEANUP_FAILED: &str = "node_process_cleanup_failed";
     pub const NODE_EGRESS_DENIED: &str = "node_egress_denied";
     pub const NODE_HTTP_CONNECT_FAILED: &str = "node_http_connect_failed";
     pub const NODE_HTTP_REQUEST_FAILED: &str = "node_http_request_failed";

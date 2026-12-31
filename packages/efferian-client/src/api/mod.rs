@@ -1,4 +1,5 @@
 mod identity;
+mod tools;
 
 use std::time::Duration;
 
@@ -11,7 +12,9 @@ use serde::Deserialize;
 
 use crate::{
     AdminStatus, ClientError, HubClient, HubHealth, HubInfo, OpenApiResponse,
-    transport::{Auth, RequestTimeout, bounded_body, decode_json, decode_object, expect_status},
+    transport::{
+        Auth, RequestTimeout, bounded_body, decode_object, decode_strict_json_object, expect_status,
+    },
 };
 
 const OK: &[Status] = &[Status::OK];
@@ -93,7 +96,7 @@ impl HubClient {
             return Ok(OpenApiResponse::NotModified { etag });
         }
 
-        let document = decode_json(response).await?;
+        let document = decode_strict_json_object(response).await?;
         Ok(OpenApiResponse::Document { etag, document })
     }
 }

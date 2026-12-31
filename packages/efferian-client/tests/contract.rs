@@ -36,6 +36,9 @@ macro_rules! check {
     };
 }
 
+#[path = "contract/tools.rs"]
+mod tools;
+
 #[tokio::test]
 async fn sdk_exchanges_all_openapi_operations() -> TestResult {
     let (mut contract, client) = Contract::start().await?;
@@ -44,6 +47,7 @@ async fn sdk_exchanges_all_openapi_operations() -> TestResult {
     principals(&mut contract, &client).await?;
     tokens(&mut contract, &client).await?;
     events(&mut contract, &client).await?;
+    tools::exercise(&mut contract, &client).await?;
     contract.assert_complete()?;
     Ok(())
 }

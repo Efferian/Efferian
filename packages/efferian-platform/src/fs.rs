@@ -410,10 +410,11 @@ fn open_linked_file(
 ) -> Result<(File, Metadata), PlatformError> {
     let mut opened = open()?;
     // Atomic publication may unlink the previous file between open and fstat.
-    for _ in 0..3 {
+    for _ in 0..16 {
         if opened.1.nlink() != 0 {
             break;
         }
+        std::thread::yield_now();
         opened = open()?;
     }
     check_single_link(path, &opened.1)?;
@@ -505,6 +506,24 @@ fn open_sync_parent(parent: &Path) -> Result<File, PlatformError> {
 pub struct PrivateFs;
 
 impl PrivateFs {
+    /// Open an existing regular file with `O_NONBLOCK | O_CLOEXEC` so a path
+    /// replaced with a FIFO before `open(2)` cannot block the caller.
+    pub fn open_regular_file_nonblocking(path: &Path) -> Result<File, PlatformError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| PlatformError::io("open_regular_file", path, error))?;
+        let metadata = fd_metadata(path, &file)?;
+        if !metadata.is_file() {
+            return Err(PlatformError::UnexpectedFileType {
+                path: path.to_owned(),
+                expected: "a regular file",
+            });
+        }
+        Ok(file)
+    }
+
     /// Create a private directory and return its canonical path, syncing each
     /// newly created entry's parent directory.
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {

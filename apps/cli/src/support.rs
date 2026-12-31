@@ -1,21 +1,28 @@
 use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
 use clap::{Args, ValueEnum};
 use efferian_client::{ClientError, Page, PageQuery};
 use efferian_platform::{PlatformError, PrivateFs};
-use efferian_protocol::{SecretString, deserialize_object};
-use serde::{Serialize, de::DeserializeOwned};
+use efferian_protocol::{SecretString, ZeroizingBytes, deserialize_object, error_codes};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::{CliError, Result};
 
 const MAX_INPUT_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_BEARER_BYTES: u64 = 512;
+
+// Optional fields in deployment files may be omitted. An explicit null is invalid.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Output {
@@ -27,8 +34,10 @@ impl Output {
     pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
         match self {
             Self::Text => {
-                let text = serde_saphyr::to_string(value)
-                    .map_err(|_| CliError::message("could not encode command output"))?;
+                let text = Zeroizing::new(
+                    serde_saphyr::to_string(value)
+                        .map_err(|_| CliError::message("could not encode command output"))?,
+                );
                 io::stdout().lock().write_all(text.as_bytes())?;
             }
             Self::Json => {
@@ -93,12 +102,42 @@ impl Pagination {
     }
 }
 
-pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    read_regular_file_with_id(path, max_bytes).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn read_regular_file_with_id(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
+    read_file_with_flags(
+        path,
+        max_bytes,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+}
+
+fn read_file_with_flags(
+    path: &Path,
+    max_bytes: u64,
+    flags: libc::c_int,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(flags)
         .open(path)
-        .map_err(|error| CliError::message(format!("could not open {path:?}: {error}")))?;
+        .map_err(|error| {
+            if (flags & libc::O_NOFOLLOW) != 0 && error.raw_os_error() == Some(libc::ELOOP) {
+                CliError::message(format!("expected a regular file at {path:?}"))
+            } else {
+                CliError::message(format!("could not open {path:?}: {error}"))
+            }
+        })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(CliError::message(format!(
@@ -110,30 +149,77 @@ pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
             "{path:?} exceeds the {max_bytes}-byte limit"
         )));
     }
-    read_bounded(file, max_bytes)
+    let id = (metadata.dev(), metadata.ino());
+    let initial = usize::try_from(metadata.len()).unwrap_or(0);
+    Ok((read_bounded(file, max_bytes, initial)?, id))
 }
 
-fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
+pub(crate) fn read_bounded(
+    mut reader: impl Read,
+    max_bytes: u64,
+    initial_cap: usize,
+) -> Result<ZeroizingBytes> {
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = ZeroizingBytes::with_capacity(initial_cap.min(limit));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    loop {
+        match reader.read(&mut chunk[..]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                if !bytes.append_capped(&chunk[..n], limit, limit) {
+                    return Err(CliError::message(format!(
+                        "input exceeds the {max_bytes}-byte limit"
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Open an owned, single-link private regular file (mode 0400 or 0600),
+/// retrying briefly when a concurrent atomic replacement or unlink drops the
+/// opened inode's hard-link count to 0 between `open` and `fstat`.
+pub(crate) fn open_private_following_replace(
+    path: &Path,
+) -> std::result::Result<std::fs::File, efferian_platform::PlatformError> {
+    for _ in 0..16 {
+        match PrivateFs::open_private_file(path) {
+            Err(efferian_platform::PlatformError::InvalidHardLinkCount { nlink: 0, .. }) => {
+                std::thread::yield_now();
+                continue;
+            }
+            other => return other,
+        }
+    }
+    PrivateFs::open_private_file(path)
+}
+
+/// Read an owned, single-link private regular file (mode 0400 or 0600)
+/// directly into a zeroizing buffer without unzeroized intermediate Vec growth.
+pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    let file = open_private_following_replace(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > max_bytes {
         return Err(CliError::message(format!(
-            "input exceeds the {max_bytes}-byte limit"
+            "{path:?} exceeds the {max_bytes}-byte limit"
         )));
     }
-    Ok(std::mem::take(&mut *bytes))
+    let initial = usize::try_from(metadata.len()).unwrap_or(0);
+    read_bounded(file, max_bytes, initial)
 }
 
-fn read_input(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+fn read_input(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
     if path == Path::new("-") {
-        read_bounded(io::stdin().lock(), max_bytes)
+        read_bounded(io::stdin().lock(), max_bytes, 0)
     } else {
         read_file(path, max_bytes)
     }
 }
 
 pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = Zeroizing::new(read_input(path, MAX_INPUT_BYTES)?);
+    let bytes = read_input(path, MAX_INPUT_BYTES)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
     deserialize_object(&mut input)
         .and_then(|value| input.end().map(|()| value))
@@ -147,10 +233,10 @@ pub(crate) fn json_input<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(crate) fn read_bearer(path: Option<&Path>) -> Result<SecretString> {
-    let bytes = Zeroizing::new(match path {
-        Some(path) => PrivateFs::read_private_file(path, MAX_BEARER_BYTES + 2)?,
-        None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2)?,
-    });
+    let bytes = match path {
+        Some(path) => read_private_bounded(path, MAX_BEARER_BYTES + 2)?,
+        None => read_bounded(io::stdin().lock(), MAX_BEARER_BYTES + 2, 0)?,
+    };
     parse_bearer(&bytes)
 }
 
@@ -202,4 +288,246 @@ pub(crate) fn duration_ms(value: &str) -> std::result::Result<i64, &'static str>
 
 pub(crate) fn not_found(error: &PlatformError) -> bool {
     matches!(error, PlatformError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+}
+
+const MAX_PROBLEM_TEXT_BYTES: usize = 256;
+
+pub(crate) fn sanitize_problem_text(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            let escaped_len: usize = ch.escape_default().map(char::len_utf8).sum();
+            if clean.len() + escaped_len > MAX_PROBLEM_TEXT_BYTES {
+                return clean;
+            }
+            clean.extend(ch.escape_default());
+        } else {
+            if clean.len() + ch.len_utf8() > MAX_PROBLEM_TEXT_BYTES {
+                return clean;
+            }
+            clean.push(ch);
+        }
+    }
+    clean
+}
+
+/// Format a Hub client error with any safe single-line `extensions.path` and
+/// `detail` carried by a 400 validation `ProblemDetails` body.
+pub(crate) fn format_client_error(error: &ClientError) -> String {
+    let base = error.to_string();
+    match (error.status(), error.problem()) {
+        (Some(status), Some(problem)) => format_problem_error(&base, status.as_u16(), problem),
+        _ => base,
+    }
+}
+
+fn format_problem_error(
+    base: &str,
+    http_status: u16,
+    problem: &efferian_protocol::ProblemDetails,
+) -> String {
+    if http_status != 400
+        || problem.status != 400
+        || !matches!(
+            problem.code.as_str(),
+            error_codes::INVALID_INPUT | error_codes::INVALID_ARGUMENTS
+        )
+    {
+        return base.to_owned();
+    }
+    let path = problem
+        .extensions
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_problem_text);
+    let detail = problem
+        .detail
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(sanitize_problem_text);
+    match (path, detail) {
+        (Some(path), Some(detail)) => format!("{base}: {path}: {detail}"),
+        (Some(path), None) => format!("{base}: {path}"),
+        (None, Some(detail)) => format!("{base}: {detail}"),
+        (None, None) => base.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use efferian_protocol::{ProblemDetails, TraceId};
+    use serde_json::json;
+
+    #[test]
+    fn format_client_error_surfaces_sanitized_path_and_detail() {
+        let mut problem =
+            ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3");
+        problem.extensions.insert(
+            "path".into(),
+            json!("/candidate/definition/spec/runtime_ms"),
+        );
+        let formatted = format_problem_error(
+            "Hub returned HTTP 400 Bad Request: invalid_input (trace req_1)",
+            400,
+            &problem,
+        );
+        assert!(formatted.contains("invalid_input"), "{formatted}");
+        assert!(
+            formatted.contains("/candidate/definition/spec/runtime_ms"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("invalid runtime limit"), "{formatted}");
+        assert!(!formatted.contains('\x1b'), "{formatted}");
+        assert!(!formatted.contains('\u{2028}'), "{formatted}");
+        assert!(!formatted.contains('\u{2029}'), "{formatted}");
+        assert!(formatted.contains("\\u{2028}"), "{formatted}");
+        assert!(formatted.contains("\\u{2029}"), "{formatted}");
+
+        // 400 `invalid_arguments` also surfaces sanitized path and detail.
+        let mut bad_args = ProblemDetails::new(
+            400,
+            "invalid_arguments",
+            "Bad Request",
+            false,
+            TraceId::new(),
+        )
+        .with_detail("invalid process argument");
+        bad_args
+            .extensions
+            .insert("path".into(), json!("/candidate/definition/spec/args/0"));
+        let args_formatted = format_problem_error(
+            "Hub returned HTTP 400 Bad Request: invalid_arguments (trace req_args)",
+            400,
+            &bad_args,
+        );
+        assert!(
+            args_formatted.contains("/candidate/definition/spec/args/0: invalid process argument"),
+            "{args_formatted}"
+        );
+
+        // Atomic truncation never splits an escape sequence across the 256-byte cap.
+        let boundary = format!("{}\x1b", "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2));
+        assert_eq!(
+            sanitize_problem_text(&boundary),
+            "a".repeat(MAX_PROBLEM_TEXT_BYTES - 2)
+        );
+
+        // Non-400 wire status, mismatched status, or non-validation 400 codes
+        // keep only the base error summary.
+        let base_409 = "Hub returned HTTP 409 Conflict: revision_conflict (trace req_2)";
+        let mut conflict =
+            ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new())
+                .with_detail("spoofed server hint");
+        conflict.extensions.insert("path".into(), json!("/spoofed"));
+        assert_eq!(format_problem_error(base_409, 409, &conflict), base_409);
+
+        let base_500 = "Hub returned HTTP 500 Internal Server Error: invalid_input (trace req_3)";
+        assert_eq!(format_problem_error(base_500, 500, &problem), base_500);
+
+        let mut other_400 = ProblemDetails::new(
+            400,
+            "request_id_expired",
+            "Bad Request",
+            false,
+            TraceId::new(),
+        )
+        .with_detail("spoofed expired hint");
+        other_400
+            .extensions
+            .insert("path".into(), json!("/spoofed_expired"));
+        let base_other_400 = "Hub returned HTTP 400 Bad Request: request_id_expired (trace req_4)";
+        assert_eq!(
+            format_problem_error(base_other_400, 400, &other_400),
+            base_other_400
+        );
+    }
+
+    #[test]
+    fn read_private_bounded_handles_concurrent_atomic_replace_and_rejects_hardlinks() -> Result<()>
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("efferian-cli-priv-{}", uuid::Uuid::now_v7()));
+        let dir = PrivateFs::ensure_private_dir(&dir)?;
+        let _dir_guard = TempDirGuard(dir.clone());
+        let path = dir.join("secret.json");
+        PrivateFs::write_private_file_atomic(&dir, "secret.json", b"v0")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (first_tx, first_rx) = mpsc::channel();
+        let writer_stop = Arc::clone(&stop);
+        let writer_dir = dir.clone();
+        let writer = std::thread::spawn(move || -> std::result::Result<(), String> {
+            let mut n = 1usize;
+            while !writer_stop.load(Ordering::Relaxed) {
+                let payload = format!("v{n}");
+                PrivateFs::write_private_file_atomic(
+                    &writer_dir,
+                    "secret.json",
+                    payload.as_bytes(),
+                )
+                .map_err(|error| error.to_string())?;
+                if n == 1 {
+                    let _ = first_tx.send(());
+                }
+                n = n.wrapping_add(1);
+            }
+            Ok(())
+        });
+
+        let read_result: Result<()> = (|| {
+            first_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| CliError::message("writer did not publish initial replacement"))?;
+            let mut saw_updated = false;
+            for _ in 0..200 {
+                let data = read_private_bounded(&path, 1024)?;
+                let text = std::str::from_utf8(&data)
+                    .map_err(|_| CliError::message("replacement bytes must stay valid UTF-8"))?;
+                let suffix = text
+                    .strip_prefix('v')
+                    .ok_or_else(|| CliError::message("missing replacement prefix"))?;
+                let version: usize = suffix
+                    .parse()
+                    .map_err(|_| CliError::message("invalid replacement version"))?;
+                if version >= 1 {
+                    saw_updated = true;
+                }
+            }
+            if !saw_updated {
+                return Err(CliError::message(
+                    "expected to observe at least one replaced file",
+                ));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let writer_result = writer
+            .join()
+            .map_err(|_| CliError::message("writer thread panicked"))?
+            .map_err(CliError::message);
+        read_result?;
+        writer_result?;
+
+        // Multi-link files (`nlink >= 2`) must still be rejected immediately.
+        let link = dir.join("extra-link");
+        std::fs::hard_link(&path, &link)?;
+        assert!(read_private_bounded(&path, 1024).is_err());
+
+        Ok(())
+    }
 }

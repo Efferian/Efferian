@@ -1,16 +1,27 @@
 //! Pure validators used on both sides of the Hub–Node bridge.
 
+mod schema;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
 };
 
-use serde_json::Value;
 use url::Url;
 
 use crate::{
-    EgressPolicy, EgressUrlMode, ValidationError, canonicalize_ip,
+    EgressPolicy, EgressUrlMode, ToolValidationError, ValidationError, canonicalize_ip,
     profile::RESERVED_CONTROL_TOOL_NAMES, validate_egress_url,
+};
+
+pub use schema::{
+    ExactMultipleOfDivisor, INPUT_SCHEMA_PATTERN_DENSE_DFA_SIZE_LIMIT_BYTES,
+    INPUT_SCHEMA_PATTERN_DETERMINIZE_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES,
+    INPUT_SCHEMA_PATTERN_MAX_DFA_STATES, INPUT_SCHEMA_PATTERN_ONEPASS_SIZE_LIMIT_BYTES,
+    INPUT_SCHEMA_PATTERN_PREFILTER_DFA_SIZE_LIMIT_BYTES, INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES,
+    InputSchemaSummary, MAX_INPUT_SCHEMA_PATTERN_BYTES, MAX_INPUT_SCHEMA_PATTERN_ESCAPES,
+    MAX_INPUT_SCHEMA_PATTERN_PROPERTIES, MAX_INPUT_SCHEMA_PATTERNS, inspect_input_schema,
+    summarize_input_schema, validate_input_schema_structure,
 };
 
 /// Parse the origin and optional path prefix of a pinned Hub. A caller allowing
@@ -115,6 +126,9 @@ pub fn validate_http_path_segment(segment: &str) -> Result<(), ValidationError> 
 }
 
 /// Add only path segments and query pairs to a validated HTTP base URL.
+/// Exact `http::Uri` maximum representable byte length (`u16::MAX - 1`).
+pub const MAX_HTTP_URL_BYTES: usize = 65_534;
+
 pub fn resolve_http_url(
     base: &Url,
     dynamic_segments: &[String],
@@ -144,6 +158,9 @@ pub fn resolve_http_url(
     }
 
     let parsed = Url::parse(url.as_str()).map_err(|_| invalid)?;
+    if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
+        return Err(ValidationError::InvalidField("HTTP URL length"));
+    }
     if parsed.scheme() != base.scheme()
         || parsed.host() != base.host()
         || parsed.port_or_known_default() != base.port_or_known_default()
@@ -207,7 +224,7 @@ fn decoded_segment_eq(encoded: &str, expected: &str) -> bool {
     bytes.next().is_none()
 }
 
-fn hex_digit(byte: u8) -> Option<u8> {
+pub(super) fn hex_digit(byte: u8) -> Option<u8> {
     char::from(byte).to_digit(16).map(|value| value as u8)
 }
 
@@ -387,6 +404,7 @@ pub fn validate_absolute_path_syntax(path: &str) -> Result<(), ValidationError> 
     if !path.starts_with('/')
         || path.contains(['\0', '\r', '\n'])
         || path.split('/').any(|segment| segment == "..")
+        || path.trim_end_matches('/').ends_with("/.")
     {
         return Err(ValidationError::InvalidField("absolute path"));
     }
@@ -438,13 +456,15 @@ pub fn validate_ssh_user(user: &str) -> Result<(), ValidationError> {
 
 pub fn validate_ssh_path(path: &str) -> Result<(), ValidationError> {
     validate_absolute_path_syntax(path)?;
-    if path.chars().any(|ch| {
-        if ch.is_ascii() {
-            !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
-        } else {
-            ch.is_whitespace() || ch.is_control()
-        }
-    }) {
+    if path.ends_with('/')
+        || path.chars().any(|ch| {
+            if ch.is_ascii() {
+                !ch.is_ascii_alphanumeric() && !"/._-+,:@=".contains(ch)
+            } else {
+                ch.is_whitespace() || ch.is_control()
+            }
+        })
+    {
         return Err(ValidationError::InvalidField("SSH path"));
     }
     Ok(())
@@ -453,6 +473,27 @@ pub fn validate_ssh_path(path: &str) -> Result<(), ValidationError> {
 pub fn validate_ssh_command_token(token: &str, allow_empty: bool) -> Result<(), ValidationError> {
     if (!allow_empty && token.is_empty()) || token.contains(['\0', '\r', '\n']) {
         return Err(ValidationError::InvalidField("SSH command token"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ssh_fields(
+    host: &str,
+    port: u16,
+    user: &str,
+    command: &str,
+    known_hosts_file: &str,
+    identity_file: Option<&str>,
+) -> Result<(), ToolValidationError> {
+    use crate::validation_error::at;
+
+    validate_ssh_host(host).map_err(at("/host"))?;
+    validate_ssh_port(port).map_err(at("/port"))?;
+    validate_ssh_user(user).map_err(at("/user"))?;
+    validate_ssh_command_token(command, false).map_err(at("/command"))?;
+    validate_ssh_path(known_hosts_file).map_err(at("/known_hosts_file"))?;
+    if let Some(path) = identity_file {
+        validate_ssh_path(path).map_err(at("/identity_file"))?;
     }
     Ok(())
 }
@@ -526,112 +567,6 @@ pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
         || RESERVED_CONTROL_TOOL_NAMES.contains(&name)
     {
         return Err(ValidationError::InvalidField("public tool name"));
-    }
-    Ok(())
-}
-
-const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
-
-/// Gate references in positions occupied by Draft 2020-12 schemas and reject
-/// remote references or alternate draft declarations anywhere in the JSON tree.
-/// The consumer compiles the schema separately with external resolution disabled.
-pub fn validate_input_schema_structure(schema: &Value) -> Result<(), ValidationError> {
-    if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(ValidationError::InvalidField("object input schema"));
-    }
-    let mut pending = vec![schema];
-    while let Some(schema) = pending.pop() {
-        let Value::Object(schema) = schema else {
-            if schema.is_boolean() {
-                continue;
-            }
-            return Err(ValidationError::InvalidField("input subschema"));
-        };
-        for keyword in [
-            "$defs",
-            "properties",
-            "patternProperties",
-            "dependentSchemas",
-        ] {
-            if let Some(value) = schema.get(keyword) {
-                pending.extend(
-                    value
-                        .as_object()
-                        .ok_or(ValidationError::InvalidField("input subschema map"))?
-                        .values(),
-                );
-            }
-        }
-        for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-            if let Some(value) = schema.get(keyword) {
-                pending.extend(
-                    value
-                        .as_array()
-                        .ok_or(ValidationError::InvalidField("input subschema array"))?,
-                );
-            }
-        }
-        for keyword in [
-            "not",
-            "if",
-            "then",
-            "else",
-            "items",
-            "contains",
-            "additionalProperties",
-            "propertyNames",
-            "unevaluatedItems",
-            "unevaluatedProperties",
-            "contentSchema",
-        ] {
-            if let Some(value) = schema.get(keyword) {
-                pending.push(value);
-            }
-        }
-    }
-    // Walk non-data subtrees (including legacy `definitions` and custom keys
-    // reachable through local JSON Pointers) so no remote `$ref` or alternate
-    // `$schema` URI can hide outside standard Draft 2020-12 keywords, while
-    // leaving literal data keywords (`const`, `default`, `examples`, `enum`)
-    // and schema-map property names untouched.
-    let mut walk = vec![schema];
-    while let Some(node) = walk.pop() {
-        match node {
-            Value::Object(map) => {
-                if let Some(uri) = map.get("$schema")
-                    && uri.as_str() != Some(DRAFT_2020_12_SCHEMA_URI)
-                {
-                    return Err(ValidationError::InvalidField("input schema draft"));
-                }
-                for keyword in ["$ref", "$dynamicRef"] {
-                    if let Some(reference) = map.get(keyword)
-                        && !reference
-                            .as_str()
-                            .is_some_and(|reference| reference.starts_with('#'))
-                    {
-                        return Err(ValidationError::InvalidField(
-                            "non-local input schema reference",
-                        ));
-                    }
-                }
-                for (key, value) in map {
-                    match key.as_str() {
-                        "const" | "default" | "examples" | "enum" => continue,
-                        "$defs" | "definitions" | "properties" | "patternProperties"
-                        | "dependentSchemas" => {
-                            if let Some(entries) = value.as_object() {
-                                walk.extend(entries.values());
-                            } else {
-                                walk.push(value);
-                            }
-                        }
-                        _ => walk.push(value),
-                    }
-                }
-            }
-            Value::Array(items) => walk.extend(items),
-            _ => {}
-        }
     }
     Ok(())
 }

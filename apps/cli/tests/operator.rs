@@ -1,6 +1,8 @@
 #[path = "operator/history.rs"]
 mod history;
 mod support;
+#[path = "operator/tools.rs"]
+mod tools;
 
 use std::{
     fs::{self, Permissions},
@@ -522,18 +524,22 @@ fn check_preflight(harness: &Harness, requests: &[Request]) {
 fn old_commands_and_token_options_are_rejected_before_network_access() -> TestResult {
     let harness = Harness::new()?;
     for name in [
-        "apply",
-        "upstream",
-        "account",
-        "tool",
-        "profile",
-        "grant",
-        "tools",
-        "call",
-        "execution",
+        "apply", "upstream", "tool", "profile", "grant", "tools", "call",
     ] {
         let (output, requests) = harness.run(&[name, "--help"], vec![])?;
         assert!(!output.status.success(), "{name}");
+        assert!(stderr(&output).contains("unrecognized subcommand"));
+        assert!(requests.is_empty());
+    }
+    for (resource, verb) in [
+        ("account", "list"),
+        ("account", "rm"),
+        ("execution", "list"),
+        ("execution", "by-request"),
+        ("execution", "cancel"),
+    ] {
+        let (output, requests) = harness.run(&[resource, verb, "--help"], vec![])?;
+        assert!(!output.status.success(), "{resource} {verb}");
         assert!(stderr(&output).contains("unrecognized subcommand"));
         assert!(requests.is_empty());
     }

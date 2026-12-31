@@ -3,10 +3,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use efferian_protocol::{HistoryId, HubId, HubMode};
+use efferian_protocol::{
+    DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, HistoryId, HubId,
+    HubMode, RequestId,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -15,13 +18,17 @@ use super::access::bump_access_revision;
 use super::actor::{MAX_WORK_BYTES, WriteTx, WriteTxError};
 use super::lifecycle::{OpenedDb, WAL_FILE, WalCheckpointOutcome, truncate_checkpoint};
 use super::next_revision;
-use super::{PAGE_SIZE, StorageError, StorageHandle};
+use super::{PAGE_SIZE, StorageConfig, StorageError, StorageHandle};
 
 const GC_ROWS: usize = 32;
 const PRUNE_EVENTS_LIMIT: usize = GC_ROWS - 1;
 const REACTIVE_VACUUM_MIN_FREE_PAGES: u32 = 64;
 const SAMPLE_COMMITS: usize = 100;
 const SHORT_CHECKPOINT: Duration = Duration::from_millis(50);
+/// Reserve one 4 KiB page per in-flight execution so settling active work
+/// (started/finished events + execution update + B-tree split headroom) and
+/// emergency node revocation never exhaust the 15% reserve above 85%.
+pub(super) const ACTIVE_EXECUTION_RESERVE_PAGES: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -68,8 +75,12 @@ impl Pages {
     }
 
     fn percent(self, cap: u32) -> u32 {
-        // A validated writer budget always covers at most u32::MAX pages.
-        let ratio = u64::from(self.count.saturating_sub(self.free)) * 100 / u64::from(cap);
+        self.projected_percent(cap, 0)
+    }
+
+    fn projected_percent(self, cap: u32, extra_pages: u64) -> u32 {
+        let used = u64::from(self.count.saturating_sub(self.free));
+        let ratio = used.saturating_add(extra_pages).saturating_mul(100) / u64::from(cap);
         u32::try_from(ratio).unwrap_or(u32::MAX)
     }
 }
@@ -84,6 +95,35 @@ fn pressure(percent: u32) -> StoragePressure {
 
 pub(crate) fn storage_pressure(conn: &Connection, cap: u32) -> rusqlite::Result<StoragePressure> {
     Ok(pressure(Pages::read(conn)?.percent(cap)))
+}
+
+pub(super) fn storage_pressure_with_reserve(
+    conn: &Connection,
+    cap: u32,
+    reserve_pages: u64,
+) -> rusqlite::Result<(StoragePressure, StoragePressure)> {
+    let pages = Pages::read(conn)?;
+    Ok((
+        pressure(pages.percent(cap)),
+        pressure(pages.projected_percent(cap, reserve_pages)),
+    ))
+}
+
+impl StorageConfig {
+    /// Keep a replay key through its last admissible millisecond and allow a
+    /// full day of receipt delivery after the execution deadline, plus skew.
+    /// Compute once at acceptance so retention can use the expiry index.
+    pub(super) fn execution_expiry(&self, now: i64, deadline: i64, request_id: RequestId) -> i64 {
+        let key = request_id
+            .timestamp_ms()
+            .saturating_add(DEFAULT_REQUEST_ID_MAX_AGE_MS + 1);
+        let receipt = deadline.saturating_add(
+            efferian_protocol::RECEIPT_DELIVERY_MS + DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS,
+        );
+        now.saturating_add(self.execution_ttl_ms)
+            .max(key)
+            .max(receipt)
+    }
 }
 
 impl StorageHandle {
@@ -141,14 +181,18 @@ impl StorageHandle {
 }
 
 impl WriteTx<'_> {
-    pub(super) fn observe_storage_pressure(&mut self) -> Result<StoragePressure, StorageError> {
-        let current = storage_pressure(self.conn(), self.config.max_page_count)?;
-        self.note_pressure_observation(current);
-        Ok(current)
+    pub(super) fn active_execution_reserve_pages(&self) -> u64 {
+        (self.active_execution_count() as u64).saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES)
     }
 
-    /// Check whether current page usage or writing `extra_bytes` of overflow
-    /// payload would reach the 85% hard reserve threshold.
+    pub(super) fn remaining_active_reserve_pages(&self) -> u64 {
+        (self.active_execution_count().saturating_sub(1) as u64)
+            .saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES)
+    }
+
+    /// Check whether current page usage, settlement reserve for other active
+    /// executions, or writing `extra_bytes` of overflow payload would reach the
+    /// 85% hard reserve threshold.
     pub(super) fn would_hit_hard_pressure(
         &mut self,
         extra_bytes: usize,
@@ -161,15 +205,67 @@ impl WriteTx<'_> {
             return Ok(true);
         }
         // Each SQLite overflow page stores PAGE_SIZE - 4 payload bytes (4-byte next pointer).
-        let extra_pages = (extra_bytes as u64).div_ceil(u64::from(PAGE_SIZE - 4));
-        let used = u64::from(pages.count.saturating_sub(pages.free));
-        let projected = used.saturating_add(extra_pages).saturating_mul(100) / u64::from(cap);
-        Ok(projected >= 85)
+        let extra_pages = (extra_bytes as u64)
+            .div_ceil(u64::from(PAGE_SIZE - 4))
+            .saturating_add(self.remaining_active_reserve_pages());
+        Ok(pressure(pages.projected_percent(cap, extra_pages)) == StoragePressure::Hard)
     }
 
-    /// Read the current transaction's page usage after the replay lookup.
+    pub(super) fn check_catalog_pressure(&mut self, extra_pages: u64) -> Result<(), StorageError> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        self.note_pressure_observation(pressure(pages.percent(cap)));
+        let projected = extra_pages.saturating_add(self.active_execution_reserve_pages());
+        if pressure(pages.projected_percent(cap, projected)) != StoragePressure::Normal {
+            self.note_catalog_pressure();
+            return Err(StorageError::StoragePressure);
+        }
+        Ok(())
+    }
+
+    /// Allow a Node that owns active executions to reconnect and deliver
+    /// receipts even after `ExecuteAck`/`NodeDisconnected` pushed the full
+    /// admission reserve past 85%, while still enforcing the 85% actual floor
+    /// and a 90% flapping cap over half the active-execution reserve.
+    pub(crate) fn check_active_node_reconnect_pressure<E>(
+        &mut self,
+    ) -> Result<(), WriteTxError<E>> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        let actual = pressure(pages.percent(cap));
+        self.note_pressure_observation(actual);
+        let reconnect_reserve = self.active_execution_count().div_ceil(2) as u64;
+        if actual == StoragePressure::Hard || pages.projected_percent(cap, reconnect_reserve) >= 90
+        {
+            self.note_hard_pressure_projected();
+            return Err(WriteTxError::StoragePressure);
+        }
+        Ok(())
+    }
+
+    /// Read the current transaction's page usage plus active-execution reserve.
     pub(crate) fn check_hard_storage_pressure<E>(&mut self) -> Result<(), WriteTxError<E>> {
-        if self.observe_storage_pressure()? == StoragePressure::Hard {
+        self.check_hard_storage_pressure_with(0)
+    }
+
+    pub(super) fn check_hard_storage_pressure_with<E>(
+        &mut self,
+        extra_pages: u64,
+    ) -> Result<(), WriteTxError<E>> {
+        let cap = self.config.max_page_count;
+        let pages = Pages::read(self.conn())?;
+        let actual = pressure(pages.percent(cap));
+        self.note_pressure_observation(actual);
+        let projected = self
+            .active_execution_reserve_pages()
+            .saturating_add(extra_pages);
+        if actual == StoragePressure::Hard
+            || pressure(pages.projected_percent(cap, projected)) == StoragePressure::Hard
+        {
+            // Always signal hard reclamation, even when uncommitted writes inside
+            // this savepoint pushed `actual >= 85%` (which will roll back below
+            // 85% after returning `StoragePressure`).
+            self.note_hard_pressure_projected();
             return Err(WriteTxError::StoragePressure);
         }
         Ok(())
@@ -179,8 +275,13 @@ impl WriteTx<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SoftState {
     Idle,
-    Active { defer_next_work: bool },
-    Exhausted { at_hard: bool },
+    Active {
+        defer_next_work: bool,
+        force_hard: bool,
+    },
+    Exhausted {
+        at_hard: bool,
+    },
 }
 
 pub(super) struct Maintenance {
@@ -198,11 +299,16 @@ pub(super) struct Maintenance {
     event_write_debt: usize,
     next_lane: usize,
     unsampled_commits: usize,
+    active_waiters: Arc<AtomicUsize>,
     gc_errors: Arc<AtomicU64>,
 }
 
 impl Maintenance {
-    pub(super) fn new(db: &OpenedDb, gc_errors: Arc<AtomicU64>) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        db: &OpenedDb,
+        active_waiters: Arc<AtomicUsize>,
+        gc_errors: Arc<AtomicU64>,
+    ) -> Result<Self, StorageError> {
         let live_events_count = db
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
@@ -211,6 +317,7 @@ impl Maintenance {
         let soft = if used_percent >= 75 {
             SoftState::Active {
                 defer_next_work: true,
+                force_hard: false,
             }
         } else {
             SoftState::Idle
@@ -233,12 +340,61 @@ impl Maintenance {
             event_write_debt: 0,
             next_lane: 0,
             unsampled_commits: 0,
+            active_waiters,
             gc_errors,
         })
     }
 
     pub(super) fn level(&self) -> StoragePressure {
         pressure(self.used_percent)
+    }
+
+    fn enqueue_scheduled(&mut self) {
+        for step in GcStep::SCHEDULED {
+            if step == GcStep::Agent && self.purge_pending {
+                continue;
+            }
+            if !self.scheduled_steps.contains(&step) {
+                self.scheduled_steps.push_back(step);
+            }
+        }
+    }
+
+    /// A rejected forecast can leave actual usage below the soft watermark.
+    /// Recover expired data promptly via indexed scheduled sweeps, while
+    /// keeping an already-exhausted soft pass asleep until the periodic GC
+    /// interval elapses or actual usage crosses >= 85% so repeated catalog
+    /// rejections cannot force full-index soft scans on every writer turn.
+    pub(super) fn request_reclamation(&mut self) {
+        self.enqueue_scheduled();
+    }
+
+    /// A projected hard-pressure rejection (`actual < 85%`, `projected >= 85%`
+    /// via active-execution reserve) must wake result reclamation once with
+    /// recency grace bypassed so fresh blobs are evicted instead of wedging
+    /// execution admission for up to `soft_pressure_grace_ms`. If the pass
+    /// finds nothing to reclaim (`changed == 0`), it latches
+    /// `SoftState::Exhausted { at_hard: true }` so subsequent 503s do not spin.
+    pub(super) fn request_hard_reclamation(&mut self) {
+        match self.soft {
+            SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
+                self.enqueue_scheduled();
+                self.soft = SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: true,
+                };
+            }
+            SoftState::Active { force_hard, .. } => {
+                if !force_hard {
+                    self.enqueue_scheduled();
+                }
+                self.soft = SoftState::Active {
+                    defer_next_work: true,
+                    force_hard: true,
+                };
+            }
+            SoftState::Exhausted { at_hard: true } => {}
+        }
     }
 
     /// Give retention and soft reclamation time to recover capacity between
@@ -250,7 +406,8 @@ impl Maintenance {
             && matches!(
                 self.soft,
                 SoftState::Active {
-                    defer_next_work: true
+                    defer_next_work: true,
+                    ..
                 }
             );
         defer_retention || defer_soft
@@ -290,24 +447,43 @@ impl Maintenance {
         {
             self.sample(db)?;
         }
-        if committed
-            && wrote_result_blob
-            && !matches!(
-                self.soft,
-                SoftState::Idle | SoftState::Exhausted { at_hard: false }
-            )
-        {
-            self.soft = SoftState::Active {
-                defer_next_work: true,
+        if committed && wrote_result_blob {
+            self.soft = match self.soft {
+                SoftState::Idle => SoftState::Idle,
+                SoftState::Exhausted { at_hard: false } => SoftState::Exhausted { at_hard: false },
+                SoftState::Active { force_hard, .. } => SoftState::Active {
+                    defer_next_work: true,
+                    force_hard,
+                },
+                SoftState::Exhausted { at_hard: true } => {
+                    if self.used_percent >= 75 {
+                        SoftState::Active {
+                            defer_next_work: true,
+                            force_hard: false,
+                        }
+                    } else {
+                        SoftState::Idle
+                    }
+                }
             };
         }
         Ok(())
     }
 
-    fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<()> {
-        self.used_percent = Pages::read(&db.conn)?.percent(db.config.max_page_count);
-        if self.used_percent < 65
-            || (self.used_percent < 75 && matches!(self.soft, SoftState::Exhausted { .. }))
+    fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<Pages> {
+        let pages = Pages::read(&db.conn)?;
+        self.used_percent = pages.percent(db.config.max_page_count);
+        if (self.used_percent < 65
+            && !matches!(
+                self.soft,
+                SoftState::Exhausted { at_hard: true }
+                    | SoftState::Active {
+                        force_hard: true,
+                        ..
+                    }
+            ))
+            || (self.used_percent < 75
+                && matches!(self.soft, SoftState::Exhausted { at_hard: false }))
         {
             self.soft = SoftState::Idle;
         } else if self.used_percent >= 85 {
@@ -315,6 +491,7 @@ impl Maintenance {
                 SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
                     self.soft = SoftState::Active {
                         defer_next_work: true,
+                        force_hard: false,
                     };
                 }
                 SoftState::Active { .. } | SoftState::Exhausted { at_hard: true } => {}
@@ -322,10 +499,11 @@ impl Maintenance {
         } else if self.used_percent >= 75 && matches!(self.soft, SoftState::Idle) {
             self.soft = SoftState::Active {
                 defer_next_work: true,
+                force_hard: false,
             };
         }
         self.unsampled_commits = 0;
-        Ok(())
+        Ok(pages)
     }
 
     pub(super) fn wait_for(&self, db: &OpenedDb, now: Duration) -> Duration {
@@ -349,19 +527,17 @@ impl Maintenance {
             self.next_gc = now.saturating_add(db.config.gc_interval);
             self.held_lanes = [false; GcLane::COUNT];
             self.purge_pending = purging_principal(&db.conn)?.is_some();
-            for step in GcStep::SCHEDULED {
-                if step == GcStep::Agent && self.purge_pending {
-                    continue;
-                }
-                if !self.scheduled_steps.contains(&step) {
-                    self.scheduled_steps.push_back(step);
-                }
-            }
+            self.enqueue_scheduled();
             self.periodic_vacuum_pending = true;
             self.sample(db)?;
             if matches!(self.soft, SoftState::Exhausted { .. }) {
-                self.soft = SoftState::Active {
-                    defer_next_work: false,
+                self.soft = if self.used_percent >= 75 {
+                    SoftState::Active {
+                        defer_next_work: false,
+                        force_hard: false,
+                    }
+                } else {
+                    SoftState::Idle
                 };
             }
         }
@@ -433,7 +609,14 @@ impl Maintenance {
                 }
             }
             GcLane::Soft => {
-                let at_hard = self.used_percent >= 85;
+                let force_hard = matches!(
+                    self.soft,
+                    SoftState::Active {
+                        force_hard: true,
+                        ..
+                    }
+                );
+                let at_hard = self.used_percent >= 85 || force_hard;
                 let grace_ms = db.config.soft_pressure_grace_ms;
                 let finished_before = if at_hard || grace_ms == 0 {
                     i64::MAX
@@ -446,26 +629,53 @@ impl Maintenance {
                 if changed != 0 {
                     self.reactive_vacuum_pending = true;
                 }
-                self.sample(db)?;
+                let pages = self.sample(db)?;
+                let still_projected_hard = force_hard && {
+                    let active = self.active_waiters.load(Ordering::Acquire) as u64;
+                    let reserve = active
+                        .saturating_add(1)
+                        .saturating_mul(ACTIVE_EXECUTION_RESERVE_PAGES);
+                    pressure(pages.projected_percent(db.config.max_page_count, reserve))
+                        == StoragePressure::Hard
+                };
                 if changed == 0 {
-                    // If usage has already returned to Normal (< 75%) and no
-                    // reclaimable results remain, clear the hysteresis latch so
-                    // future normal-pressure results are never evicted on commit.
-                    // If an unsampled write crossed >= 85% while this pass used
-                    // the soft recency grace, stay active so the next turn runs
-                    // with grace bypassed.
-                    self.soft = if self.used_percent < 75 {
+                    // If usage has already returned to Normal (< 75%) and this
+                    // was not a projected-hard sweep, clear the hysteresis latch
+                    // so future normal-pressure results are never evicted on
+                    // commit. When `force_hard` found zero reclaimable blobs
+                    // (including after a rolled-back savepoint B-tree split),
+                    // latch `Exhausted { at_hard: true }` so repeated 503s do
+                    // not spin GC or defer work. If an unsampled write crossed
+                    // >= 85% while this pass used the soft recency grace, stay
+                    // active so the next turn runs with grace bypassed.
+                    self.soft = if self.used_percent < 75 && !force_hard {
                         SoftState::Idle
                     } else if !at_hard && self.used_percent >= 85 {
                         SoftState::Active {
                             defer_next_work: true,
+                            force_hard: false,
                         }
                     } else {
                         SoftState::Exhausted { at_hard }
                     };
+                } else if force_hard {
+                    self.soft = if still_projected_hard {
+                        SoftState::Active {
+                            defer_next_work: false,
+                            force_hard: true,
+                        }
+                    } else if self.used_percent >= 75 {
+                        SoftState::Active {
+                            defer_next_work: false,
+                            force_hard: false,
+                        }
+                    } else {
+                        SoftState::Idle
+                    };
                 } else if matches!(self.soft, SoftState::Active { .. }) {
                     self.soft = SoftState::Active {
                         defer_next_work: false,
+                        force_hard: false,
                     };
                 }
             }
@@ -702,7 +912,8 @@ fn release_results(
         "UPDATE executions SET sealed_result_blob = NULL, result_bytes = 0, revision = ?2,
           result_status = CASE WHEN result_expires_at_ms <= ?1 THEN 'expired' ELSE 'lost' END,
           summary_json = CASE WHEN result_expires_at_ms <= ?1 THEN summary_json
-                         ELSE json_set(summary_json, '$.loss_reason', 'storage_pressure') END
+                         ELSE json_set(summary_json, '$.loss_reason', 'storage_pressure',
+                                       '$.truncated', json('true')) END
          WHERE rowid = ?3",
     )?;
     for (rowid, revision) in &batch {

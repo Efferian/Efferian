@@ -39,7 +39,7 @@ impl Restart {
             id: ExecutionId::new(),
             key: fixture_key(identity.history_id),
         };
-        storage::insert_running(&conn, running.id, running.key, now_ms())?;
+        storage::insert_running(&conn, running.id, running.key, now_ms(), RUNTIME_MS)?;
         let mut failure = Completed::failure(expired, error_codes::NODE_BUSY, false).metadata;
         failure.finished_at_ms = now_ms() - storage::UNACKED_TTL_MS - 1;
         storage::reject(&conn, &failure)?;

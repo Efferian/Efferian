@@ -110,12 +110,17 @@ fn check_direct_edges(package: &Package, paths: &BTreeMap<&str, PathBuf>) -> Res
             return Err(format!("forbidden direct dependency: {edge}").into());
         }
     }
-    let optional = match consumer {
-        PROTOCOL => Some("utoipa"),
-        PLATFORM => Some("tokio"),
-        _ => None,
+    let optional_deps: &[&str] = match consumer {
+        PROTOCOL => &[
+            "utoipa",
+            "jsonschema-regex",
+            "regex-automata",
+            "regex-syntax",
+        ],
+        PLATFORM => &["tokio"],
+        _ => &[],
     };
-    if let Some(name) = optional {
+    for &name in optional_deps {
         let mut declarations = package
             .dependencies
             .iter()
@@ -178,6 +183,7 @@ fn check_app_features(app: &str, bin: &str, packages: &BTreeMap<&str, &Package>)
         {
             for (name, feature, expected) in [
                 (PROTOCOL, "openapi", app == HUB),
+                (PROTOCOL, "schema-regex", app == HUB || app == CLI),
                 (PLATFORM, "process", app == NODE),
             ] {
                 if package_id == packages[name].id {
@@ -231,7 +237,11 @@ fn gate_crate_dag() -> Result {
         }
         check_direct_edges(p, &paths)?;
     }
-    for (name, feature) in [(PROTOCOL, "openapi"), (PLATFORM, "process")] {
+    for (name, feature) in [
+        (PROTOCOL, "openapi"),
+        (PROTOCOL, "schema-regex"),
+        (PLATFORM, "process"),
+    ] {
         let defaults = cargo(&[
             "tree",
             "-p",

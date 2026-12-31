@@ -627,3 +627,100 @@ async fn execution_revision_overflow_rolls_back_without_publishing() -> TestResu
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+async fn sweep(handle: &StorageHandle, limit: usize) -> TestResult<usize> {
+    Ok(handle
+        .execute_work(0, move |tx| {
+            Ok::<_, WriteTxError<Infallible>>(tx.expire_deadlines(limit)?)
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn deadline_sweep_survives_restart_and_leaves_confirmed_outcomes_alone() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let first_id = handle
+        .invoke(f.request(RequestId::new()))
+        .await?
+        .execution_id;
+    let second_key = RequestId::new();
+    let second = handle.invoke(f.request(second_key)).await?.execution_id;
+    let settled_key = RequestId::new();
+    let settled = handle.invoke(f.request(settled_key)).await?.execution_id;
+    assert!(
+        handle
+            .apply_execute_ack(
+                f.node,
+                1,
+                ExecuteAckPayload {
+                    execution_id: second,
+                    started_at_ms: 0,
+                }
+            )
+            .await?
+    );
+    assert_eq!(
+        handle
+            .apply_receipt(f.receipt(settled, settled_key, TerminalExecutionState::Failed))
+            .await?,
+        ReceiptOutcome::AppliedTerminal,
+    );
+    f.set_wall_ms(29_999);
+    assert_eq!(sweep(&handle, 2).await?, 0);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    let (handle, runtime) = f.start()?;
+    let mut pending = handle
+        .subscribe_waiter(second)
+        .await?
+        .ok_or("no restored waiter")?;
+    let initial = observe(&handle, settled).await?;
+    f.set_wall_ms(30_000);
+    assert_eq!(sweep(&handle, 1).await?, 1);
+    assert_eq!(handle.status_snapshot().await?.active_waiters_count, 1);
+    f.set_wall_ms(30_001);
+    assert_eq!(sweep(&handle, 2).await?, 1);
+    assert_eq!(sweep(&handle, 2).await?, 0);
+    assert_eq!(pending.borrow_and_update().state, ExecutionState::Unknown);
+    assert_eq!(handle.status_snapshot().await?.active_waiters_count, 0);
+    assert_eq!(
+        observe(&handle, settled).await?,
+        Observation {
+            head: initial.head + 2,
+            ..initial
+        }
+    );
+    for id in [first_id, second] {
+        let row = observe(&handle, id).await?;
+        assert_eq!(row.state, ExecutionState::Unknown);
+        assert_eq!(row.summary.effect_may_have_occurred, Some(true));
+        assert_eq!(
+            row.summary.error_code.as_deref(),
+            Some(error_codes::DEADLINE_EXCEEDED)
+        );
+    }
+    let before = observe(&handle, second).await?;
+    for outcome in [
+        ReceiptOutcome::LateReceiptRecorded,
+        ReceiptOutcome::AlreadyTerminalOwned,
+    ] {
+        assert_eq!(
+            handle
+                .apply_receipt(f.receipt(second, second_key, TerminalExecutionState::Failed))
+                .await?,
+            outcome,
+        );
+    }
+    assert_eq!(
+        observe(&handle, second).await?,
+        Observation {
+            head: before.head + 1,
+            revision: before.revision + 1,
+            late_at: Some(30_001),
+            ..before
+        }
+    );
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

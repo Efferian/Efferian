@@ -13,6 +13,7 @@ mod fs;
 mod lock;
 #[cfg(feature = "process")]
 mod process;
+pub mod stderr;
 
 pub use clock::{MonoInstant, MonotonicClock};
 pub use error::PlatformError;

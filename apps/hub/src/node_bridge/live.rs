@@ -12,8 +12,8 @@ use std::{
 use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
 use efferian_protocol::{
-    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecuteReqPayload, ExecutionId, HubMode,
-    MAX_BRIDGE_FRAME_BYTES, NodeId, ReceiptAckPayload, encode_bridge_frame,
+    BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecutionId, HubMode, MAX_BRIDGE_FRAME_BYTES,
+    NodeId, ReceiptAckPayload, ZeroizingBytes, encode_bridge_frame,
 };
 use futures_util::future::{AbortHandle, BoxFuture};
 use http::StatusCode;
@@ -21,9 +21,10 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::Instant,
 };
-use zeroize::Zeroizing;
 
-use super::{BridgeCloseReason, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode};
+use super::{
+    BridgeCloseReason, ExecuteFrame, NodeDispatcher, NodeLiveStatus, NodeSendError, ReadyNode,
+};
 use crate::{
     http::{ApiError, ApiResult},
     storage::StorageHandle,
@@ -41,6 +42,8 @@ const RATE_BURST: Duration = Duration::from_secs(4);
 const RATE_COST: Duration = Duration::from_secs(1);
 const BYTE_UNIT: usize = 1024;
 
+const MAX_BRIDGE_CPU_OFFLOAD: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct LiveNodeBridge {
     shared: Arc<Shared>,
@@ -51,6 +54,7 @@ struct Shared {
     vault: Arc<Vault>,
     hub_cap: usize,
     handshakes: Arc<Semaphore>,
+    cpu_offload: Arc<Semaphore>,
     registry: Mutex<Registry>,
     receipt_count: AtomicUsize,
     activity: Notify,
@@ -80,7 +84,7 @@ struct SessionIo {
 }
 
 struct Outgoing {
-    frame: Zeroizing<Vec<u8>>,
+    frame: ZeroizingBytes,
     _bytes: Option<OwnedSemaphorePermit>,
     _slot: Option<OwnedSemaphorePermit>,
     _receipt: Option<ReceiptInFlight>,
@@ -107,14 +111,14 @@ struct ReceiptInFlight(Arc<Shared>);
 
 impl ReceiptInFlight {
     fn new(shared: &Arc<Shared>) -> Self {
-        shared.receipt_count.fetch_add(1, Ordering::Relaxed);
+        shared.receipt_count.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(shared))
     }
 }
 
 impl Drop for ReceiptInFlight {
     fn drop(&mut self) {
-        self.0.receipt_count.fetch_sub(1, Ordering::Relaxed);
+        self.0.receipt_count.fetch_sub(1, Ordering::SeqCst);
         self.0.activity.notify_one();
     }
 }
@@ -130,6 +134,27 @@ struct HandshakeGuard {
     node_id: NodeId,
     slot: Arc<HandshakeSlot>,
     armed: bool,
+}
+
+impl HandshakeGuard {
+    /// Atomically abort an in-flight or just-committed registration under the
+    /// registry lock. Returns `Some(epoch)` when a committed live session was
+    /// removed and the caller must run `disconnect()`, ensuring every
+    /// committed `node.connected` pairs with `node.disconnected`.
+    fn abort(mut self) -> Option<u64> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let mut registry = self.shared.registry();
+        self.slot.aborted.store(true, Ordering::Relaxed);
+        let epoch = self.slot.registered_epoch.load(Ordering::Relaxed);
+        if epoch != 0 && registry.unregister(self.node_id, epoch) && !registry.shutting_down {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for HandshakeGuard {
@@ -276,6 +301,7 @@ impl LiveNodeBridge {
                 vault,
                 hub_cap,
                 handshakes: Arc::new(Semaphore::new(128)),
+                cpu_offload: Arc::new(Semaphore::new(MAX_BRIDGE_CPU_OFFLOAD)),
                 registry: Mutex::new(Registry::default()),
                 receipt_count: AtomicUsize::new(0),
                 activity: Notify::new(),
@@ -351,7 +377,7 @@ impl SessionIo {
         })
     }
 
-    fn enqueue_execute(&self, frame: Zeroizing<Vec<u8>>) -> Result<(), NodeSendError> {
+    fn enqueue_execute(&self, frame: ZeroizingBytes) -> Result<(), NodeSendError> {
         let slot = Arc::clone(&self.data_slots)
             .try_acquire_owned()
             .map_err(|_| NodeSendError::Full)?;
@@ -411,28 +437,21 @@ impl NodeDispatcher for LiveNodeBridge {
         registry.ready(node_id)?.ready
     }
 
-    fn try_send_execute(
-        &self,
-        node_id: NodeId,
-        epoch: u64,
-        request: ExecuteReqPayload,
-    ) -> Result<(), NodeSendError> {
+    fn try_send_execute(&self, frame: ExecuteFrame) -> Result<(), NodeSendError> {
         if self.shared.storage.hub_mode() != HubMode::Live
-            || request.request_key.origin_history_id != *self.shared.storage.history_id()
+            || frame.key.origin_history_id != *self.shared.storage.history_id()
         {
             return Err(NodeSendError::Closed);
         }
-        let frame = encode_bridge_frame(&BridgeEnvelope {
-            epoch,
-            message: BridgeMessage::ExecuteReq(request),
-        })
-        .map_err(|_| NodeSendError::Full)?;
         let registry = self.shared.registry();
+        if registry.shutting_down {
+            return Err(NodeSendError::ShuttingDown);
+        }
         let session = registry
-            .ready(node_id)
-            .filter(|entry| entry.epoch == epoch)
+            .ready(frame.node_id)
+            .filter(|entry| entry.epoch == frame.epoch)
             .ok_or(NodeSendError::Closed)?;
-        session.socket.enqueue_execute(frame)
+        session.socket.enqueue_execute(frame.bytes)
     }
 
     fn try_send_cancel(
@@ -482,7 +501,7 @@ impl NodeDispatcher for LiveNodeBridge {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(1200),
                     self.shared
-                        .wait_until(|| self.shared.receipt_count.load(Ordering::Relaxed) == 0),
+                        .wait_until(|| self.shared.receipt_count.load(Ordering::SeqCst) == 0),
                 )
                 .await;
             }

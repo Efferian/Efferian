@@ -8,7 +8,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    ResultLossReason, TerminalExecutionState, ValidationError, error_codes,
+    ResultLossReason, TerminalExecutionState, ValidationError, ZeroizingBytes, error_codes,
     wire::{deserialize_object, strict_struct},
 };
 
@@ -17,8 +17,21 @@ pub const DEFAULT_OUTPUT_BYTES: u32 = MAX_OUTPUT_BYTES;
 pub const MAX_EXECUTION_ERROR_CODE_BYTES: usize = 64;
 pub const MAX_EXECUTION_ERROR_MESSAGE_BYTES: usize = 512;
 
+crate::wire::string_enum! {
+    /// Why the Node captured only a prefix after receiving an HTTP status.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    pub enum BodyTruncationReason {
+        BodyLimit => "body_limit",
+        BodyReadFailed => "body_read_failed",
+        DeadlineExceeded => "deadline_exceeded",
+        Cancelled => "cancelled",
+        NodeRevoked => "node_revoked",
+    }
+}
+
 strict_struct! {
-    /// Summary persisted for an execution. Active executions can have an empty summary.
+    /// Summary persisted for an execution. Output data is stored separately.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ExecutionSummary {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,9 +44,12 @@ strict_struct! {
         pub error_code: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub effect_may_have_occurred: Option<bool>,
-        /// The producer returned only part of its output, even if that part is available.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        /// True for either a shortened stream or the loss of the entire result.
         pub truncated: bool,
+        pub stdout_truncated: bool,
+        pub stderr_truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub body_truncation_reason: Option<BodyTruncationReason>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub loss_reason: Option<ResultLossReason>,
     }
@@ -68,56 +84,70 @@ pub fn validate_error_message(message: Option<&str>) -> Result<(), ValidationErr
     Ok(())
 }
 
-pub(crate) fn validate_terminal_fields(
-    state: TerminalExecutionState,
-    effect_may_have_occurred: bool,
-    error_code: Option<&str>,
-    loss_reason: Option<ResultLossReason>,
-    has_result: bool,
-    truncated: bool,
-) -> Result<(), ValidationError> {
-    use TerminalExecutionState::{Cancelled, Failed, TimedOut, Unknown};
-    use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
-
-    let rejected = matches!(
-        error_code,
-        Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
-    );
-    if (matches!(state, Unknown | Cancelled | TimedOut) && !effect_may_have_occurred)
-        || (rejected && (state != Failed || effect_may_have_occurred))
-    {
-        return Err(ValidationError::InvalidReceipt);
-    }
-    if loss_reason.is_some()
-        && (has_result || (loss_reason != Some(ResultLossReason::StoragePressure) && !truncated))
-    {
-        return Err(ValidationError::InvalidReceipt);
-    }
-    let restarted = loss_reason == Some(ResultLossReason::NodeRestarted);
-    if restarted != (error_code == Some(error_codes::NODE_RESTARTED))
-        || (restarted && state != Unknown)
-    {
-        return Err(ValidationError::InvalidReceipt);
-    }
-    validate_error_code(error_code)
-}
-
 pub fn validate_terminal_summary(
     state: TerminalExecutionState,
     summary: &ExecutionSummary,
     has_result: bool,
 ) -> Result<(), ValidationError> {
-    let Some(effect) = summary.effect_may_have_occurred else {
+    use TerminalExecutionState::{Failed, Succeeded, Unknown};
+    use error_codes::{NODE_BUSY, NODE_STORAGE_ERROR, NODE_STORAGE_PRESSURE};
+
+    let Some(effect_may_have_occurred) = summary.effect_may_have_occurred else {
         return Err(ValidationError::InvalidReceipt);
     };
-    validate_terminal_fields(
-        state,
-        effect,
-        summary.error_code.as_deref(),
-        summary.loss_reason,
-        has_result,
-        summary.truncated,
-    )
+    let error_code = summary.error_code.as_deref();
+    let rejected = matches!(
+        error_code,
+        Some(NODE_BUSY | NODE_STORAGE_ERROR | NODE_STORAGE_PRESSURE)
+    );
+    if !effect_may_have_occurred
+        && (state != Failed
+            || summary.exit_code.is_some()
+            || summary.http_status.is_some()
+            || has_result
+            || summary.truncated)
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    if (rejected && (state != Failed || effect_may_have_occurred))
+        || (state == Succeeded
+            && (error_code.is_some() || summary.exit_code.is_some_and(|code| code != 0)))
+        || (summary.exit_code.is_some() && summary.http_status.is_some())
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    if let Some(status) = summary.http_status {
+        let http_matches = match status {
+            200..=299 => state == Succeeded && error_code.is_none(),
+            300..=999 => state == Failed && error_code == Some(error_codes::HTTP_STATUS),
+            _ => false,
+        };
+        if !http_matches || summary.stderr_truncated {
+            return Err(ValidationError::InvalidReceipt);
+        }
+    }
+    if (summary.loss_reason.is_some() && has_result)
+        || summary.truncated
+            != (summary.stdout_truncated
+                || summary.stderr_truncated
+                || summary.loss_reason.is_some())
+        || summary.body_truncation_reason.is_some()
+            != (summary.http_status.is_some() && summary.stdout_truncated)
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    let restarted = summary.loss_reason == Some(ResultLossReason::NodeRestarted);
+    if restarted != (error_code == Some(error_codes::NODE_RESTARTED))
+        || (restarted
+            && (state != Unknown
+                || summary.exit_code.is_some()
+                || summary.http_status.is_some()
+                || summary.stdout_truncated
+                || summary.stderr_truncated))
+    {
+        return Err(ValidationError::InvalidReceipt);
+    }
+    validate_error_code(error_code)
 }
 
 strict_enum! {
@@ -125,46 +155,107 @@ strict_enum! {
     decode = object,
     #[derive(Clone, PartialEq)]
     pub enum StoredResult {
-        Managed {
+        TextStreams {
             stdout: String,
             stderr: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            exit_code: Option<i32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            http_status: Option<u16>,
         },
-        UpstreamMcp {
-            result: UpstreamMcpResult,
+        Http {
+            body: String,
         },
-    }
-}
-
-impl StoredResult {
-    /// Enforce the raw byte limit before decoding the two streams independently.
-    pub fn managed_from_bytes(
-        stdout: &[u8],
-        stderr: &[u8],
-        exit_code: Option<i32>,
-        http_status: Option<u16>,
-        max_output_bytes: u32,
-    ) -> Result<Self, ValidationError> {
-        check_output_lengths(stdout.len(), stderr.len(), max_output_bytes)?;
-        Ok(Self::Managed {
-            stdout: String::from_utf8_lossy(stdout).into_owned(),
-            stderr: String::from_utf8_lossy(stderr).into_owned(),
-            exit_code,
-            http_status,
-        })
+        JsonValueAndStderr {
+            /// An explicit null is a value. A failed operation omits this field.
+            #[serde(default, deserialize_with = "crate::strict_json::deserialize_optional_value", skip_serializing_if = "Option::is_none")]
+            value: Option<Value>,
+            stderr: String,
+        },
     }
 }
 
 impl fmt::Debug for StoredResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            Self::Managed { .. } => "StoredResult::Managed",
-            Self::UpstreamMcp { .. } => "StoredResult::UpstreamMcp",
+            Self::TextStreams { .. } => "StoredResult::TextStreams",
+            Self::Http { .. } => "StoredResult::Http",
+            Self::JsonValueAndStderr { .. } => "StoredResult::JsonValueAndStderr",
         };
         f.debug_struct(name).finish_non_exhaustive()
+    }
+}
+
+fn zeroize_json_value(root: &mut Value) {
+    let mut stack = vec![std::mem::take(root)];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::String(mut text) => crate::wire::zeroize_string(&mut text),
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => {
+                for (mut key, val) in map {
+                    crate::wire::zeroize_string(&mut key);
+                    stack.push(val);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
+impl Drop for StoredResult {
+    fn drop(&mut self) {
+        match self {
+            Self::TextStreams { stdout, stderr } => {
+                crate::wire::zeroize_string(stdout);
+                crate::wire::zeroize_string(stderr);
+            }
+            Self::Http { body } => {
+                crate::wire::zeroize_string(body);
+            }
+            Self::JsonValueAndStderr { value, stderr } => {
+                if let Some(value) = value {
+                    zeroize_json_value(value);
+                }
+                crate::wire::zeroize_string(stderr);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::ZEROIZED_NON_EMPTY_STRINGS;
+
+    #[test]
+    fn zeroize_json_value_and_stored_result_drop_scrub_all_strings() {
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
+        let mut value = serde_json::json!({
+            "token": "sensitive-value",
+            "nested": [{"secret": "inner"}]
+        });
+        zeroize_json_value(&mut value);
+        assert_eq!(value, Value::Null);
+        assert_eq!(
+            ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get),
+            5,
+            "all object keys and string values (token, sensitive-value, nested, secret, inner) must be zeroized"
+        );
+
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
+        drop(StoredResult::TextStreams {
+            stdout: "out".into(),
+            stderr: "err".into(),
+        });
+        drop(StoredResult::Http {
+            body: "secret-body".into(),
+        });
+        drop(StoredResult::JsonValueAndStderr {
+            value: Some(serde_json::json!({"k": "v"})),
+            stderr: "diag".into(),
+        });
+        assert_eq!(
+            ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get),
+            6,
+            "Drop for StoredResult must zeroize stdout, stderr, body, and nested JSON strings/keys"
+        );
     }
 }
 
@@ -174,7 +265,7 @@ crate::wire::string_enum! {
     pub enum UpstreamMcpResultType { Complete => "complete" }
 }
 
-/// Compatibility contract for the CallToolResult value produced by the MCP SDK.
+/// The CallToolResult value produced by the MCP SDK.
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -236,8 +327,8 @@ impl<'de> Deserialize<'de> for UpstreamMcpResult {
 
 /// Raw execution output after both streams have been checked against one byte budget.
 pub struct DecodedOutput {
-    pub stdout: Zeroizing<Vec<u8>>,
-    pub stderr: Zeroizing<Vec<u8>>,
+    pub stdout: ZeroizingBytes,
+    pub stderr: ZeroizingBytes,
 }
 
 impl fmt::Debug for DecodedOutput {
@@ -247,6 +338,46 @@ impl fmt::Debug for DecodedOutput {
             .field("stderr_len", &self.stderr.len())
             .finish()
     }
+}
+
+pub(crate) fn validate_output_encoding(
+    stdout: Option<&str>,
+    stderr: Option<&str>,
+    max_output_bytes: u32,
+) -> Result<(), ValidationError> {
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
+    let stdout_len = decoded_base64_len(stdout)?;
+    let stderr_len = decoded_base64_len(stderr)?;
+    check_output_lengths(stdout_len, stderr_len, max_output_bytes)?;
+    validate_base64_stream(stdout)?;
+    validate_base64_stream(stderr)
+}
+
+fn validate_base64_stream(encoded: &str) -> Result<(), ValidationError> {
+    if !encoded.is_ascii() {
+        return Err(ValidationError::InvalidOutputEncoding);
+    }
+    const CHUNK_CHARS: usize = 4096;
+    let mut scratch = Zeroizing::new([0u8; CHUNK_CHARS / 4 * 3]);
+    let mut offset = 0;
+    while offset < encoded.len() {
+        let end = (offset + CHUNK_CHARS).min(encoded.len());
+        let chunk = &encoded[offset..end];
+        let expected = if end == encoded.len() {
+            decoded_base64_len(chunk)?
+        } else {
+            chunk.len() / 4 * 3
+        };
+        let actual = STANDARD
+            .decode_slice(chunk, &mut *scratch)
+            .map_err(|_| ValidationError::InvalidOutputEncoding)?;
+        if actual != expected {
+            return Err(ValidationError::InvalidOutputEncoding);
+        }
+        offset = end;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_output(
@@ -293,8 +424,8 @@ pub(crate) fn decoded_base64_len(encoded: &str) -> Result<usize, ValidationError
 pub(crate) fn decode_base64(
     encoded: &str,
     decoded_len: usize,
-) -> Result<Zeroizing<Vec<u8>>, ValidationError> {
-    let mut bytes = Zeroizing::new(vec![0; decoded_len]);
+) -> Result<ZeroizingBytes, ValidationError> {
+    let mut bytes = ZeroizingBytes::zeroed(decoded_len);
     let actual = STANDARD
         .decode_slice(encoded, &mut bytes)
         .map_err(|_| ValidationError::InvalidOutputEncoding)?;

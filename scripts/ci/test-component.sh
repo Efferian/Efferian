@@ -21,6 +21,7 @@ echo "Testing $component (default features)"
         function hint(pkg, target, features, name) {
             if (target) print "Rerun: make rerun case=" pkg "/" target "/" features "/" name
         }
+        /^---- (openapi_contracts_pass_with_the_feature_enabled|schema_regex_passes_with_the_feature_enabled) stdout ----$/ { enclosing = $2 }
         /^error: test failed, to rerun pass / {
             sub(/`$/, "")
             target = ""
@@ -32,7 +33,9 @@ echo "Testing $component (default features)"
             if ($7 == "`-p" && $8 ~ /^efferian-[a-z-]+$/) {
                 mode = "default"
                 if ($8 == "efferian-platform") mode = "process"
-                if ($8 == "efferian-protocol") mode = "openapi"
+                if ($8 == "efferian-protocol") {
+                    mode = (enclosing == "schema_regex_passes_with_the_feature_enabled") ? "schema-regex" : "openapi"
+                }
                 for (i = 1; i <= count; i++) hint($8, target, mode, inner[i])
             }
             count = 0

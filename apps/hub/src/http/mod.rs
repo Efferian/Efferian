@@ -6,17 +6,17 @@ mod extract;
 mod headers;
 mod pagination;
 mod system;
+mod tools;
 
 use std::sync::{Arc, OnceLock};
 
+pub(crate) use admission::SlotMap;
 use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn_with_state};
 use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
 use efferian_protocol::{PrincipalKind, error_codes as code};
 use http::StatusCode;
-use serde::Serialize;
-use tokio::sync::watch;
-use utoipa::ToSchema;
+use tokio::sync::{Semaphore, watch};
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::{
@@ -35,9 +35,63 @@ pub use extract::{
     API_LIMIT, ApiCaller, ApiJson, ApiPath, ApiQuery, ENROLLMENT_LIMIT, EmptyBody,
     EnrollmentCaller, NodeCaller,
 };
+pub(crate) use extract::{
+    Admin, ApiResourceName, ApiSlug, CandidateRawJson, NodeOperatorCaller, SizedApiJson,
+    SubjectOperatorCaller, TestRawJson, TokenMintCaller, decode_raw_api_json,
+};
 pub(crate) use pagination::{
     Page, PagePosition, PageQuery, PageScope, checked_page_limit, cursor_schema,
 };
+
+/// Maximum concurrent Application-lane CPU jobs on Tokio's blocking pool.
+/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), and shutdown (1),
+/// total blocking tasks stay strictly below `HUB_MAX_BLOCKING_THREADS` (64),
+/// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
+pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
+
+/// Maximum concurrent large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
+/// decodes on `cpu_offload`. Bounds transient memory from buffered
+/// non-kind-first tagged enums or large account payloads without affecting
+/// small (`< 4 KiB`) requests.
+pub(crate) const MAX_LARGE_JSON_DECODES: usize = 4;
+
+/// Maximum queued large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
+/// requests per decode bulkhead before failing fast with `503 overloaded`.
+/// Matches `candidate_pending` and `test_prepare_pending` (`64 * 256 KiB <= 16 MiB`).
+pub(crate) const MAX_PENDING_LARGE_JSON_DECODES: usize = 64;
+
+/// Offload JSON parsing, sensitive detail serialization, and large JSON AST
+/// drops to `cpu_offload` once a payload reaches 4 KiB so dense sub-16 KiB
+/// bursts never stall Tokio workers on 2-vCPU hosts.
+pub(crate) const JSON_OFFLOAD_BYTES: usize = 4 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct DecodeBulkhead {
+    pending: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+}
+
+impl DecodeBulkhead {
+    fn new(active: usize, pending: usize) -> Self {
+        Self {
+            pending: Arc::new(Semaphore::new(pending)),
+            active: Arc::new(Semaphore::new(active)),
+        }
+    }
+
+    pub(crate) fn try_reserve_pending(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.pending)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())
+    }
+
+    pub(crate) async fn acquire_active(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.active)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -46,6 +100,11 @@ pub(crate) struct AppState {
     pub clock: Arc<dyn StorageClock>,
     pub config: Arc<Config>,
     pub bridge: Arc<dyn NodeDispatcher>,
+    pub schemas: Arc<crate::catalog::SchemaCache>,
+    pub waiters: crate::execution::detail::WaiterLimits,
+    pub cpu_offload: Arc<Semaphore>,
+    pub large_json_decodes: DecodeBulkhead,
+    pub admin_large_json_decodes: DecodeBulkhead,
     shutdown: watch::Sender<bool>,
 }
 
@@ -58,12 +117,55 @@ impl AppState {
         bridge: Arc<dyn NodeDispatcher>,
     ) -> Self {
         Self {
+            schemas: Arc::default(),
+            waiters: crate::execution::detail::WaiterLimits::new(&config),
+            cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
+            large_json_decodes: DecodeBulkhead::new(
+                MAX_LARGE_JSON_DECODES,
+                MAX_PENDING_LARGE_JSON_DECODES,
+            ),
+            admin_large_json_decodes: DecodeBulkhead::new(
+                MAX_LARGE_JSON_DECODES,
+                MAX_PENDING_LARGE_JSON_DECODES,
+            ),
             storage,
             vault,
             clock,
             config,
             bridge,
             shutdown: watch::channel(false).0,
+        }
+    }
+
+    /// Runs Application-lane CPU work on Tokio's blocking pool behind a bounded
+    /// permit moved into the blocking task so Control/Auth `ReadPool` reads
+    /// never queue behind app bursts and disconnected clients cannot pile up
+    /// detached blocking jobs.
+    pub(crate) async fn run_cpu<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.cpu_offload)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| ApiError::internal())
+    }
+
+    /// Drops heavy JSON ASTs on the bounded CPU-offload pool when `size_hint`
+    /// reaches the offload threshold so Tokio workers do not stall freeing
+    /// thousands of heap allocations.
+    pub(crate) async fn drop_cpu<T: Send + 'static>(&self, value: T, size_hint: usize) {
+        if size_hint < JSON_OFFLOAD_BYTES {
+            drop(value);
+        } else {
+            let _ = self.run_cpu(move || drop(value)).await;
         }
     }
 
@@ -82,21 +184,22 @@ impl AppState {
 
 /// Recheck operational admission inside the write transaction.
 pub(crate) fn require_live(tx: &WriteTx<'_>) -> Result<(), WriteTxError<ApiError>> {
-    let live: bool = tx
-        .conn()
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")?
-        .query_row([], |row| row.get(0))?;
-    if !live {
+    if !is_live(tx.conn())? {
         return Err(WriteTxError::Domain(ApiError::admission_closed()));
     }
     Ok(())
+}
+
+fn is_live(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE id = 1 AND mode = 'live')")?
+        .query_row([], |row| row.get(0))
 }
 
 #[derive(Default)]
 pub(crate) struct RouteGroups {
     pub application: OpenApiRouter<AppState>,
     pub control: OpenApiRouter<AppState>,
-    pub enrollment_api: OpenApiRouter<AppState>,
+    pub small_application: OpenApiRouter<AppState>,
     pub enrollment_exchange: OpenApiRouter<AppState>,
     pub node_handshake: OpenApiRouter<AppState>,
     pub event_stream: OpenApiRouter<AppState>,
@@ -107,7 +210,7 @@ impl RouteGroups {
         system::routes()
             .merge(self.application)
             .merge(self.control)
-            .merge(self.enrollment_api)
+            .merge(self.small_application)
             .merge(self.enrollment_exchange)
             .merge(self.node_handshake)
             .merge(self.event_stream)
@@ -117,7 +220,7 @@ impl RouteGroups {
         Self {
             application: self.application.merge(other.application),
             control: self.control.merge(other.control),
-            enrollment_api: self.enrollment_api.merge(other.enrollment_api),
+            small_application: self.small_application.merge(other.small_application),
             enrollment_exchange: self.enrollment_exchange.merge(other.enrollment_exchange),
             node_handshake: self.node_handshake.merge(other.node_handshake),
             event_stream: self.event_stream.merge(other.event_stream),
@@ -125,21 +228,27 @@ impl RouteGroups {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
-    Created,
-    Updated,
-    Unchanged,
+pub(crate) use efferian_protocol::Outcome;
+
+pub(crate) const fn outcome_status(outcome: Outcome) -> StatusCode {
+    match outcome {
+        Outcome::Created => StatusCode::CREATED,
+        Outcome::Updated | Outcome::Unchanged => StatusCode::OK,
+    }
 }
 
-impl Outcome {
-    pub(crate) const fn status(self) -> StatusCode {
-        match self {
-            Self::Created => StatusCode::CREATED,
-            Self::Updated | Self::Unchanged => StatusCode::OK,
-        }
+/// Check access against the same snapshot as the catalog or execution record.
+pub(crate) fn refresh_admin(
+    conn: &rusqlite::Connection,
+    credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
+    now_ms: i64,
+) -> ApiResult<AuthContext> {
+    let ctx = crate::vault::auth::refresh_api(conn, credential, now_ms)?;
+    authorize_admin(&ctx)?;
+    if !is_live(conn)? {
+        return Err(ApiError::admission_closed());
     }
+    Ok(ctx)
 }
 
 pub(crate) fn point_missing(ctx: &AuthContext, mutating: bool) -> ApiError {
@@ -150,7 +259,7 @@ pub(crate) fn point_missing(ctx: &AuthContext, mutating: bool) -> ApiError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperatorScope {
     /// Global admin, Member, or Orchestrator (principal and token-revoke mutations).
     SubjectOperator,
@@ -166,27 +275,54 @@ pub(crate) fn require_unrestricted_operator(
     ctx: &AuthContext,
     scope: OperatorScope,
 ) -> ApiResult<()> {
-    match authorize_admin(ctx) {
+    check_operator_scope(
+        authorize_admin(ctx),
+        ctx.caller.kind,
+        ctx.caller.is_orchestrator,
+        ctx.token.is_unrestricted(),
+        scope,
+    )
+}
+
+pub(crate) fn require_authenticated_operator(
+    caller: &crate::vault::auth::AuthenticatedApi,
+    scope: OperatorScope,
+) -> ApiResult<()> {
+    check_operator_scope(
+        caller.admin_authz.clone(),
+        caller.caller_kind,
+        caller.is_orchestrator,
+        caller.unrestricted_token,
+        scope,
+    )
+}
+
+fn check_operator_scope(
+    admin_authz: Result<(), AuthzError>,
+    caller_kind: PrincipalKind,
+    is_orchestrator: bool,
+    unrestricted_token: bool,
+    scope: OperatorScope,
+) -> ApiResult<()> {
+    match admin_authz {
         Ok(()) => return Ok(()),
         Err(error @ AuthzError::UnrestrictedTokenRequired) => return Err(error.into()),
         Err(_) => {}
     }
     let eligible = match scope {
-        OperatorScope::SubjectOperator => {
-            ctx.caller.kind == PrincipalKind::Member || ctx.caller.is_orchestrator
-        }
+        OperatorScope::SubjectOperator => caller_kind == PrincipalKind::Member || is_orchestrator,
         OperatorScope::TokenMint => {
-            if ctx.caller.is_orchestrator {
+            if is_orchestrator {
                 return Ok(());
             }
-            ctx.caller.kind == PrincipalKind::Member
+            caller_kind == PrincipalKind::Member
         }
-        OperatorScope::NodeOperator => ctx.caller.is_orchestrator,
+        OperatorScope::NodeOperator => is_orchestrator,
     };
     if !eligible {
         return Err(ApiError::forbidden());
     }
-    if !ctx.token.is_unrestricted() {
+    if !unrestricted_token {
         return Err(AuthzError::UnrestrictedTokenRequired.into());
     }
     Ok(())
@@ -194,6 +330,7 @@ pub(crate) fn require_unrestricted_operator(
 
 fn production_routes() -> RouteGroups {
     system::admin_routes()
+        .merge(tools::routes())
         .merge(crate::principals::routes())
         .merge(crate::tokens::routes())
         .merge(crate::nodes::routes())
@@ -264,8 +401,8 @@ fn assemble_routes(
         (Arc::clone(&admission), ApiLane::Control),
         admission::api,
     ));
-    let enrollment_api =
-        limited(routes.enrollment_api, ENROLLMENT_LIMIT).layer(from_fn_with_state(
+    let small_application =
+        limited(routes.small_application, ENROLLMENT_LIMIT).layer(from_fn_with_state(
             (Arc::clone(&admission), ApiLane::Application),
             admission::api,
         ));
@@ -282,7 +419,7 @@ fn assemble_routes(
     let (router, mut doc) = RouteGroups {
         application,
         control,
-        enrollment_api,
+        small_application,
         enrollment_exchange,
         node_handshake,
         event_stream,
@@ -297,14 +434,19 @@ fn assemble_routes(
             Arc::new(system::OpenApiArtifact::build(&doc)?)
         }
     };
-    Ok(router
+    let inner = router
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, code::METHOD_NOT_ALLOWED)
         })
         .layer(Extension(artifact))
-        .layer(from_fn_with_state(policy, headers::guard))
-        .with_state(state))
+        .with_state(state);
+    // Run `headers::guard` outside `inner` so pre-routing 400/403/409/426
+    // rejections on disallowed methods never pass through `MethodRouter`'s
+    // `method_not_allowed_fallback` wrapper and never leak an `Allow` header.
+    Ok(Router::new()
+        .fallback_service(inner)
+        .layer(from_fn_with_state(policy, headers::guard)))
 }
 
 fn limited(router: OpenApiRouter<AppState>, bytes: usize) -> OpenApiRouter<AppState> {

@@ -2,9 +2,14 @@
 //!
 //! Build a [HubClient] with the Hub URL and attach an [ApiToken] for authenticated
 //! API calls. Pin both the [Hub ID](HubClientBuilder::hub_id) and the
-//! [history ID](HubClientBuilder::history_id) before changing state. The client
-//! verifies both against the public [HubClient::info] response before its first
-//! mutation and before each enrollment exchange and bridge connection.
+//! [history ID](HubClientBuilder::history_id) before changing state, preparing
+//! tools or reading accounts and executions. The client verifies both against
+//! the public [HubClient::info] response before its first such API request and
+//! before each enrollment exchange and bridge connection.
+//!
+//! [HubClient::plan_tool] and [HubClient::put_tool] prepare a revision without
+//! executing it. [HubClient::test_tool] may cause external effects and never
+//! retries a lost POST. Use [HubClient::get_execution] to read an accepted test.
 //!
 //! Clones share a connection pool, TLS settings and immutable pins. Recovering a
 //! Hub creates a new history. Verify it and build a new client to use that history.

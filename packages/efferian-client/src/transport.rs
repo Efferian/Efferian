@@ -3,7 +3,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -11,7 +11,7 @@ use std::{
 
 use efferian_protocol::{
     API_CONTRACT_VERSION, HEADER_CONTRACT_VERSION, HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId,
-    HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, canonicalize_ip,
+    HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, ZeroizingBytes, canonicalize_ip,
     deserialize_object, hub_url_is_loopback, parse_hub_base_url,
 };
 use reqwest::{
@@ -74,6 +74,8 @@ bearer_credential!(/// Enrolled node credential for opening the Hub WebSocket br
 
 pub(crate) enum Auth<'a> {
     Api,
+    /// Catalog and execution reads are scoped to a verified installation too.
+    PinnedApi,
     Enrollment(&'a EnrollmentToken),
     Node(&'a NodeToken),
 }
@@ -245,7 +247,7 @@ impl HubClientBuilder {
         self
     }
 
-    /// Pin the history to which mutations, exchanges and bridge connections belong.
+    /// Pin the history used for mutations, tool preparation, tests and bridge connections.
     pub fn history_id(mut self, history_id: HistoryId) -> Self {
         self.history_id = Some(history_id);
         self
@@ -292,7 +294,7 @@ impl HubClientBuilder {
     }
 
     pub fn build(self) -> Result<HubClient, ClientError> {
-        self.build_with_localhost_resolver(TokioResolver)
+        self.build_with_localhost_resolver(SystemResolver::new())
     }
 
     fn build_with_localhost_resolver(
@@ -319,9 +321,15 @@ impl HubClientBuilder {
             .use_preconfigured_tls(tls_config(self.ca_cert_pem.as_deref())?);
         if plaintext && loopback {
             transport = transport.no_proxy();
-            if base_url.host_str() == Some("localhost") && !self.allow_insecure_http {
-                transport = transport.dns_resolver(Arc::new(LoopbackOnlyResolver(resolver)));
-            }
+        }
+        if plaintext
+            && loopback
+            && base_url.host_str() == Some("localhost")
+            && !self.allow_insecure_http
+        {
+            transport = transport.dns_resolver(Arc::new(LoopbackOnlyResolver(resolver)));
+        } else {
+            transport = transport.dns_resolver(Arc::new(resolver));
         }
         let client = transport.build().map_err(ClientError::http)?;
 
@@ -383,6 +391,21 @@ impl HubClient {
         Ok(())
     }
 
+    fn require_pins(&self) -> Result<(), ClientError> {
+        if self.transport.hub_id.is_none() || self.transport.history_id.is_none() {
+            return Err(ClientError::MissingHistoryPin);
+        }
+        Ok(())
+    }
+
+    /// Verify both configured pins anonymously before a credentialed read such
+    /// as [Self::me]. Clones share this successful check with pinned requests.
+    /// Use [Self::info] to fetch the current identity on every call.
+    pub async fn verify_identity(&self) -> Result<(), ClientError> {
+        self.require_pins()?;
+        self.verify_pins(&Auth::Api).await.map(drop)
+    }
+
     pub(crate) fn public_get(&self, endpoint: &str) -> Result<RequestBuilder, ClientError> {
         Ok(self.transport.client.get(self.url(&[endpoint])?))
     }
@@ -402,7 +425,7 @@ impl HubClient {
     }
 
     /// An incompatible Hub can ignore new headers. Verify its public contract
-    /// before sending any mutation or presenting an enrollment or node credential.
+    /// before sending any pinned request or presenting an enrollment or node credential.
     pub(crate) async fn request(
         &self,
         method: Method,
@@ -419,12 +442,12 @@ impl HubClient {
         auth: Auth<'_>,
     ) -> Result<(RequestBuilder, Option<Instant>), ClientError> {
         let url = self.url(path)?;
-        let mutating = method != Method::GET || !matches!(auth, Auth::Api);
-        if mutating && (self.transport.hub_id.is_none() || self.transport.history_id.is_none()) {
-            return Err(ClientError::MissingHistoryPin);
+        let requires_pins = method != Method::GET || !matches!(auth, Auth::Api);
+        if requires_pins {
+            self.require_pins()?;
         }
         let secret = match auth {
-            Auth::Api => self
+            Auth::Api | Auth::PinnedApi => self
                 .api_token
                 .as_ref()
                 .ok_or(ClientError::MissingApiToken)?
@@ -438,8 +461,8 @@ impl HubClient {
             .request(method, url)
             .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION);
         let mut deadline = None;
-        if mutating {
-            let (remaining, limit) = self.verify_before_write(&auth).await?;
+        if requires_pins {
+            let (remaining, limit) = self.verify_pins(&auth).await?;
             deadline = Some(limit);
             if !matches!(auth, Auth::Node(_)) {
                 request = request.timeout(remaining);
@@ -450,7 +473,7 @@ impl HubClient {
         }
         // On both feeds the cursor identifies the history. Leave a stale
         // position to the Hub so it can return 410 with the current bounds.
-        let event_feed = !mutating && matches!(path, ["events"] | ["events", "stream"]);
+        let event_feed = !requires_pins && matches!(path, ["events"] | ["events", "stream"]);
         if !event_feed && let Some(id) = self.transport.history_id {
             request = request.header(HEADER_HISTORY_ID, id.to_string());
         }
@@ -466,13 +489,10 @@ impl HubClient {
     // Every caller has its own budget, including time queued behind another
     // clone's check. A failed check never initializes the shared probe, and
     // dropping one caller keeps the in-flight probe alive for remaining waiters.
-    async fn verify_before_write(
-        &self,
-        auth: &Auth<'_>,
-    ) -> Result<(Duration, Instant), ClientError> {
+    async fn verify_pins(&self, auth: &Auth<'_>) -> Result<(Duration, Instant), ClientError> {
         let budget = match auth {
             Auth::Node(_) => self.transport.handshake_timeout,
-            Auth::Api | Auth::Enrollment(_) => self.transport.json_timeout,
+            Auth::Api | Auth::PinnedApi | Auth::Enrollment(_) => self.transport.json_timeout,
         };
         let deadline = deadline_after(budget)?;
         let elapsed = || ClientError::Timeout("checking the Hub identity");
@@ -483,7 +503,7 @@ impl HubClient {
                 .ok_or_else(elapsed)
         };
         match auth {
-            Auth::Api => self.ensure_api_verified(deadline).await?,
+            Auth::Api | Auth::PinnedApi => self.ensure_api_verified(deadline).await?,
             Auth::Enrollment(_) | Auth::Node(_) => {
                 let budget = remaining()?;
                 self.info_with_timeout(budget).await?;
@@ -569,13 +589,49 @@ fn validate_segment(segment: &str) -> Result<&str, ClientError> {
     }
 }
 
-struct TokioResolver;
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
 
-impl Resolve for TokioResolver {
+fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
+}
+
+struct SystemResolver {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl SystemResolver {
+    fn new() -> Self {
+        Self {
+            slots: Arc::clone(dns_lookup_slots()),
+        }
+    }
+}
+
+impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
-            let resolved = tokio::net::lookup_host((name.as_str().to_owned(), 0)).await?;
-            Ok(Box::new(resolved) as Addrs)
+            let permit = slots.try_acquire_owned().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "DNS lookup concurrency limit reached",
+                )
+            })?;
+            let host = name.as_str().to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("eff-dns".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    let result = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                        .map(|addrs| addrs.collect::<Vec<_>>());
+                    let _ = tx.send(result);
+                })?;
+            let resolved = rx
+                .await
+                .map_err(|_| io::Error::other("DNS resolution worker stopped"))??;
+            Ok(Box::new(resolved.into_iter()) as Addrs)
         })
     }
 }
@@ -667,7 +723,9 @@ pub(crate) async fn expect_status(
             bounded_body(response, PROBLEM_RESPONSE_LIMIT),
         )
         .await
+        && efferian_protocol::validate_strict_json(&body).is_ok()
         && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
+        && problem.status == status.as_u16()
     {
         return Err(ClientError::Problem {
             status,
@@ -702,31 +760,72 @@ pub(crate) async fn decode_json<T: DeserializeOwned>(response: Response) -> Resu
     decode_object(&body)
 }
 
+pub(crate) async fn decode_strict_json_object(
+    response: Response,
+) -> Result<serde_json::Value, ClientError> {
+    let body = bounded_body(response, JSON_RESPONSE_LIMIT).await?;
+    decode_object_with_depth(&body, efferian_protocol::MAX_JSON_DEPTH)
+}
+
 // Serde's default struct decoder also accepts positional arrays. Every JSON
 // success response on the Hub API is a named object, including credentials.
 pub(crate) fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    // Allow `+2` wrapper levels around embedded `MAX_JSON_DEPTH` payloads
+    // (`ExecutionDetail.payload.value`), where `deserialize_optional_value`
+    // independently enforces `MAX_JSON_DEPTH` on `value`.
+    decode_object_with_depth(body, efferian_protocol::MAX_JSON_DEPTH + 2)
+}
+
+fn decode_object_with_depth<T: DeserializeOwned>(
+    body: &[u8],
+    max_depth: usize,
+) -> Result<T, ClientError> {
+    let mut strict = serde_json::Deserializer::from_slice(body);
+    efferian_protocol::validate_strict_json_with_depth(&mut strict, max_depth)
+        .map_err(ClientError::invalid_json)?;
+    strict.end().map_err(ClientError::invalid_json)?;
+    if let Some(offset) = efferian_protocol::first_lossy_json_number_offset(body) {
+        let (line, column) = byte_offset_line_column(body, offset);
+        return Err(ClientError::InvalidJson { line, column });
+    }
     let mut decoder = serde_json::Deserializer::from_slice(body);
     let value = deserialize_object(&mut decoder).map_err(ClientError::invalid_json)?;
     decoder.end().map_err(ClientError::invalid_json)?;
     Ok(value)
 }
 
+fn byte_offset_line_column(bytes: &[u8], offset: usize) -> (usize, usize) {
+    let prefix = &bytes[..offset.min(bytes.len())];
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    for (idx, &byte) in prefix.iter().enumerate() {
+        if byte == b'\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let column = String::from_utf8_lossy(&prefix[line_start..])
+        .chars()
+        .count()
+        + 1;
+    (line, column)
+}
+
 pub(crate) async fn bounded_body(
     mut response: Response,
     limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+) -> Result<ZeroizingBytes, ClientError> {
+    // Avoid unzeroized Vec reallocations when accumulating sensitive responses.
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err(ClientError::ResponseTooLarge { limit });
     }
-    let mut body = Zeroizing::new(Vec::new());
+    let cap_ceiling = declared.map_or(limit, |length| (length as usize).min(limit));
+    let mut body = ZeroizingBytes::new();
     while let Some(chunk) = response.chunk().await.map_err(ClientError::http)? {
-        if chunk.len() > limit - body.len() {
+        if !body.append_capped(&chunk, cap_ceiling, limit) {
             return Err(ClientError::ResponseTooLarge { limit });
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
@@ -882,5 +981,29 @@ mod tests {
                 .is_ok_and(|res| res.is_ok_and(|inner| inner.is_ok())),
             "queued follower must discard the panicked probe and run a fresh check"
         );
+    }
+
+    #[tokio::test]
+    async fn system_resolver_rejects_immediately_when_concurrency_slots_are_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = SystemResolver {
+            slots: Arc::clone(&slots),
+        };
+        let held = slots.acquire_owned().await?;
+        let name: Name = "localhost".parse()?;
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .ok_or("saturated DNS slots must fail fast")?;
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .ok_or("expected io::Error on DNS saturation")?;
+        assert_eq!(io_err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let name: Name = "localhost".parse()?;
+        assert!(resolver.resolve(name).await.is_ok());
+        Ok(())
     }
 }

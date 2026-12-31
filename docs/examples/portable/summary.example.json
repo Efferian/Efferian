@@ -1,0 +1,4 @@
+{
+  "items": [{"sku": "A1"}, {"sku": "B2"}],
+  "options": {"reference": "demo-1", "include_location": true}
+}

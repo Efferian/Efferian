@@ -117,7 +117,8 @@ async fn follow(client: &HubClient, after: Option<String>, kinds: &[EventKind]) 
 }
 
 fn event_error(error: &ClientError, confirmed: Option<&str>) -> CliError {
-    if let Some(problem) = error.problem()
+    if error.status().is_some_and(|status| status.as_u16() == 410)
+        && let Some(problem) = error.problem()
         && problem.status == 410
         && problem.code == error_codes::RESYNC_REQUIRED
     {

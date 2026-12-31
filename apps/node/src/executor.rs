@@ -6,14 +6,13 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use efferian_platform::{FileLock, MonotonicClock, PrivateFs};
 use efferian_protocol::{
-    ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputLossReason, RequestKey,
-    ResolvedAction, TerminalExecutionState, ValidationError, error_codes,
+    BridgeCodecError, ExecuteReqPayload, ExecuteResPayload, ExecutionId, OutputBudget,
+    OutputLossReason, RequestKey, ResolvedAction, TerminalExecutionState, ValidationError,
+    ZeroizingBytes, encode_execute_res_frame, error_codes,
 };
 use tokio::sync::{oneshot, watch};
-use zeroize::Zeroizing;
 
 use crate::{Error, config::Settings, now_ms};
 
@@ -52,7 +51,7 @@ pub(crate) struct Prepared {
     execution: ExecutionIdentity,
     operation: Operation,
     runtime: Duration,
-    output_limit: usize,
+    budget: OutputBudget,
 }
 
 enum Operation {
@@ -62,8 +61,8 @@ enum Operation {
 
 pub(crate) struct Completed {
     pub metadata: ExecuteResPayload,
-    stdout: Option<Zeroizing<Box<[u8]>>>,
-    stderr: Option<Zeroizing<Box<[u8]>>>,
+    stdout: Option<ZeroizingBytes>,
+    stderr: Option<ZeroizingBytes>,
 }
 
 impl Executor {
@@ -96,7 +95,7 @@ impl Executor {
     pub fn prepare(&self, request: ExecuteReqPayload) -> Result<Prepared, &'static str> {
         let execution = ExecutionIdentity::from(&request);
         let runtime = Duration::from_millis(request.runtime_ms);
-        let output_limit = request.max_output_bytes as usize;
+        let budget = request.action.output_budget(request.max_output_bytes);
         let operation = match request.action {
             ResolvedAction::Http { .. } => Operation::Http(
                 self.client.clone(),
@@ -108,7 +107,7 @@ impl Executor {
             execution,
             operation,
             runtime,
-            output_limit,
+            budget,
         })
     }
 
@@ -129,7 +128,7 @@ impl Executor {
 pub(super) struct RunContext {
     pub execution: ExecutionIdentity,
     pub runtime: Duration,
-    pub output_limit: usize,
+    pub budget: OutputBudget,
     pub stop: watch::Receiver<Stop>,
     pub control: watch::Receiver<Stop>,
     pub started: oneshot::Sender<()>,
@@ -145,7 +144,7 @@ impl Prepared {
         let ctx = RunContext {
             execution: self.execution,
             runtime: self.runtime,
-            output_limit: self.output_limit,
+            budget: self.budget,
             stop,
             control,
             started,
@@ -175,6 +174,9 @@ impl Completed {
             error_message: None,
             stdout_b64: None,
             stderr_b64: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            body_truncation_reason: None,
             truncated: false,
             loss_reason: None,
             finished_at_ms: now_ms(),
@@ -239,57 +241,63 @@ impl Completed {
         self.metadata.loss_reason = Some(OutputLossReason::RamCap);
     }
 
-    pub fn payload(&self) -> ExecuteResPayload {
-        let mut payload = self.metadata.clone();
-        payload.stdout_b64 = self
-            .stdout
-            .as_ref()
-            .map(|bytes| STANDARD.encode(bytes.as_ref()));
-        payload.stderr_b64 = self
-            .stderr
-            .as_ref()
-            .map(|bytes| STANDARD.encode(bytes.as_ref()));
-        payload
+    pub fn encode_frame(&self, epoch: u64) -> Result<ZeroizingBytes, BridgeCodecError> {
+        encode_execute_res_frame(
+            epoch,
+            &self.metadata,
+            self.stdout.as_ref().map(|bytes| bytes.as_ref()),
+            self.stderr.as_ref().map(|bytes| bytes.as_ref()),
+        )
     }
 
-    fn capture(&mut self, capture: Capture) {
-        self.metadata.truncated |= capture.truncated;
-        self.stdout = compact(capture.stdout);
-        self.stderr = compact(capture.stderr);
+    fn capture(&mut self, stdout: Capture, stderr: Option<Capture>) {
+        self.metadata.stdout_truncated = stdout.truncated();
+        self.metadata.stderr_truncated = stderr.as_ref().is_some_and(Capture::truncated);
+        self.metadata.truncated = self.metadata.stdout_truncated || self.metadata.stderr_truncated;
+        self.stdout = compact(stdout.bytes);
+        self.stderr = stderr.and_then(|stream| compact(stream.bytes));
     }
 }
 
-fn compact(mut bytes: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Box<[u8]>>> {
-    (!bytes.is_empty()).then(|| Zeroizing::new(std::mem::take(&mut *bytes).into_boxed_slice()))
+fn compact(bytes: ZeroizingBytes) -> Option<ZeroizingBytes> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.capacity() == bytes.len() {
+        return Some(bytes);
+    }
+    let mut exact = ZeroizingBytes::with_capacity(bytes.len());
+    exact.extend_from_slice(&bytes);
+    Some(exact)
 }
 
 struct Capture {
-    stdout: Zeroizing<Vec<u8>>,
-    stderr: Zeroizing<Vec<u8>>,
-    remaining: usize,
-    truncated: bool,
+    bytes: ZeroizingBytes,
+    limit: usize,
+    overflow: bool,
+    eof: bool,
 }
 
 impl Capture {
-    fn new(limit: usize) -> Self {
+    fn new(limit: u32) -> Self {
         Self {
-            stdout: Zeroizing::new(Vec::new()),
-            stderr: Zeroizing::new(Vec::new()),
-            remaining: limit,
-            truncated: false,
+            bytes: ZeroizingBytes::new(),
+            limit: limit as usize,
+            overflow: false,
+            eof: false,
         }
     }
 
-    fn append(&mut self, stderr: bool, bytes: &[u8]) {
-        let read = self.remaining.min(bytes.len());
-        let output = if stderr {
-            &mut self.stderr
-        } else {
-            &mut self.stdout
-        };
-        output.extend_from_slice(&bytes[..read]);
-        self.remaining -= read;
-        self.truncated |= read < bytes.len();
+    fn append(&mut self, bytes: &[u8]) {
+        let read = (self.limit - self.bytes.len()).min(bytes.len());
+        let _ = self
+            .bytes
+            .append_capped(&bytes[..read], self.limit, self.limit);
+        self.overflow |= read < bytes.len();
+    }
+
+    fn truncated(&self) -> bool {
+        self.overflow || !self.eof
     }
 }
 
@@ -322,15 +330,10 @@ pub(crate) async fn deadline(start: efferian_platform::MonoInstant, runtime: Dur
 #[cfg(test)]
 impl Completed {
     pub(crate) fn with_fixture_stdout(id: ExecutionId, key: RequestKey, len: usize) -> Self {
-        let mut result = Self::failure(
-            ExecutionIdentity { id, key },
-            error_codes::NODE_HTTP_REQUEST_FAILED,
-            true,
-        );
+        let mut result = Self::timed_out(ExecutionIdentity { id, key });
         result.metadata.exit_code = Some(42);
-        result.metadata.http_status = Some(503);
         if len > 0 {
-            result.stdout = Some(Zeroizing::new(vec![b'x'; len].into_boxed_slice()));
+            result.stdout = Some(ZeroizingBytes::from(vec![b'x'; len]));
         }
         result
     }

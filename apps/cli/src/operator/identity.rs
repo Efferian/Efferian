@@ -166,7 +166,10 @@ impl TokenCommand {
                         result.token_id, result.token_id
                     ))
                 })?;
-                eprintln!("Token ID {}", result.token_id);
+                efferian_platform::stderr::write_stderr_bounded(
+                    &format!("Token ID {}\n", result.token_id),
+                    std::time::Duration::from_millis(100),
+                );
                 Ok(())
             }
             Self::Revoke { id } => {

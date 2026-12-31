@@ -11,7 +11,6 @@ use efferian_platform::{FileLock, PlatformError, PrivateFs};
 use efferian_protocol::{HistoryId, HubId, validate::validate_slug};
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant, Version};
-use zeroize::Zeroizing;
 
 use crate::{
     CliError, Result,
@@ -234,7 +233,8 @@ impl ContextStore {
         let allow_insecure_http = plain_http && args.allow_insecure_http;
         let ca_cert_pem = match (args.ca_cert, args.clear_ca_cert) {
             (Some(path), _) => Some(
-                String::from_utf8(read_file(&path, MAX_CA_BYTES)?)
+                std::str::from_utf8(&read_file(&path, MAX_CA_BYTES)?)
+                    .map(str::to_owned)
                     .map_err(|_| CliError::message("CA bundle must contain UTF-8 PEM text"))?,
             ),
             (None, true) => None,
@@ -385,11 +385,20 @@ impl ContextStore {
                 .remove(&name)
                 .ok_or_else(|| missing_context(&name))?;
             let path = self.directory.join(&context.token_file);
-            let bytes = match PrivateFs::read_private_file(&path, MAX_BEARER_BYTES + 2) {
-                Ok(bytes) => Zeroizing::new(bytes),
+            let file = match crate::support::open_private_following_replace(&path) {
+                Ok(file) => file,
                 Err(error) if not_found(&error) && attempt + 1 < TOKEN_READ_ATTEMPTS => continue,
                 Err(error) => return Err(error.into()),
             };
+            let metadata = file.metadata()?;
+            if metadata.len() > MAX_BEARER_BYTES + 2 {
+                return Err(CliError::message(format!(
+                    "{path:?} exceeds the {}-byte limit",
+                    MAX_BEARER_BYTES + 2
+                )));
+            }
+            let initial = usize::try_from(metadata.len()).unwrap_or(0);
+            let bytes = crate::support::read_bounded(file, MAX_BEARER_BYTES + 2, initial)?;
             let token = parse_bearer(&bytes)?;
             let client = context.client(ApiToken::new(token.expose_secret())?)?;
             return Ok((context, client));

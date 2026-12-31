@@ -7,12 +7,13 @@ use efferian_protocol::{
     TerminalExecutionState, TokenId, ToolId, validate_publication_bindings,
     validate_terminal_summary,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
 
 use super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::cutover::SubmissionValidationError;
 use super::events::{id, json, scalar, scalar_text};
+use super::maintenance::ACTIVE_EXECUTION_RESERVE_PAGES;
 use super::{StorageError, WriteError, read_principal};
 
 mod transitions;
@@ -26,14 +27,8 @@ pub(crate) use fixture::{InvokeResource, InvokeWrite};
 /// A profile submission carries its own pinned coordinates. Tool tests pin the
 /// exact tool version directly and never synthesize a profile or edition.
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "invocation routes are closed until admission is wired"
-    )
-)]
 pub(crate) enum Invocation<'a> {
+    #[cfg_attr(not(test), expect(dead_code, reason = "profile admission is closed"))]
     Profile(&'a InvokeRequest),
     ToolTest {
         key: RequestKey,
@@ -46,6 +41,7 @@ pub(crate) enum Invocation<'a> {
 }
 
 pub(crate) struct NewExecutionWrite<'a> {
+    pub execution_id: ExecutionId,
     pub invocation: Invocation<'a>,
     pub token: TokenId,
     pub arguments: &'a PreparedArgumentsDigest,
@@ -58,16 +54,13 @@ pub(crate) struct NewExecutionWrite<'a> {
 pub(crate) struct RecordedInvocation {
     pub execution_id: ExecutionId,
     pub request_digest: String,
+    pub definition_digest: String,
     pub tool_id: ToolId,
     pub tool_version: NonZeroU64,
     pub snapshot: ExecutionSnapshot,
 }
 
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no public consumer of the admission result yet")
-)]
 pub(crate) struct InvokeOutcome {
     pub execution_id: ExecutionId,
     pub snapshot: ExecutionSnapshot,
@@ -167,6 +160,43 @@ impl super::StorageHandle {
 
 type AdmissionResult<T> = Result<T, WriteTxError<InvokeWriteError>>;
 
+/// Read through the caller's authorized snapshot, including earlier
+/// successful savepoints when invoked on the writer connection.
+pub(crate) fn lookup_invocation_replay(
+    conn: &Connection,
+    key: RequestKey,
+) -> rusqlite::Result<Option<RecordedInvocation>> {
+    conn.prepare_cached(
+        "SELECT e.execution_id, e.request_digest, e.tool_id, e.tool_version,
+                e.state, e.finished_at_ms, r.definition_digest
+         FROM executions e JOIN tool_revisions r
+           ON r.tool_id = e.tool_id AND r.version = e.tool_version
+         WHERE e.origin_history_id = ?1 AND e.caller_principal_id = ?2 AND e.request_id = ?3",
+    )?
+    .query_row(
+        params![
+            key.origin_history_id.to_string(),
+            key.caller_principal_id.to_string(),
+            key.request_id.canonical_str()
+        ],
+        |row| {
+            Ok(RecordedInvocation {
+                execution_id: id(row, 0)?,
+                request_digest: row.get(1)?,
+                tool_id: id(row, 2)?,
+                tool_version: NonZeroU64::new(row.get(3)?)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, 0))?,
+                snapshot: ExecutionSnapshot {
+                    state: scalar(row, 4)?,
+                    finished_at_ms: row.get(5)?,
+                },
+                definition_digest: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+}
+
 impl WriteTx<'_> {
     /// Earlier successful savepoints in this batch are visible to the lookup.
     pub(crate) fn lookup_invocation_replay(
@@ -176,42 +206,11 @@ impl WriteTx<'_> {
     ) -> AdmissionResult<Option<RecordedInvocation>> {
         self.validate_request_key(caller, key)
             .map_err(|e| WriteTxError::Domain(e.into()))?;
-        Ok(self
-            .conn()
-            .prepare_cached(
-                "SELECT execution_id, request_digest, tool_id, tool_version, state, finished_at_ms
-             FROM executions
-             WHERE origin_history_id = ?1 AND caller_principal_id = ?2 AND request_id = ?3",
-            )?
-            .query_row(
-                params![
-                    key.origin_history_id.to_string(),
-                    caller.to_string(),
-                    key.request_id.canonical_str()
-                ],
-                |row| {
-                    Ok(RecordedInvocation {
-                        execution_id: id(row, 0)?,
-                        request_digest: row.get(1)?,
-                        tool_id: id(row, 2)?,
-                        tool_version: NonZeroU64::new(row.get(3)?)
-                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, 0))?,
-                        snapshot: ExecutionSnapshot {
-                            state: scalar(row, 4)?,
-                            finished_at_ms: row.get(5)?,
-                        },
-                    })
-                },
-            )
-            .optional()?)
+        Ok(lookup_invocation_replay(self.conn(), key)?)
     }
 
     /// The caller supplies authorized inputs and a digest prepared off the writer.
     /// The same pinned metadata drives both the final digest and every stored ID.
-    #[allow(
-        dead_code,
-        reason = "storage admission seam before invocation routes open"
-    )]
     pub(crate) fn insert_execution(
         &mut self,
         caller: PrincipalId,
@@ -228,7 +227,7 @@ impl WriteTx<'_> {
             .filter(|principal| principal.disabled_at_ms.is_none())
             .ok_or(WriteTxError::Domain(InvokeWriteError::PrincipalUnavailable))?;
         if recorded.is_none() {
-            self.check_hard_storage_pressure()?;
+            self.check_hard_storage_pressure_with(ACTIVE_EXECUTION_RESERVE_PAGES)?;
         }
         let action = self.resolve_action(request.invocation, recorded.as_ref())?;
         let digest = request
@@ -298,7 +297,7 @@ impl WriteTx<'_> {
             Some((account, version)) => (Some(account.to_string()), Some(signed(version.get())?)),
             None => (None, None),
         };
-        let execution_id = ExecutionId::new();
+        let execution_id = request.execution_id;
         self.conn().prepare_cached(
             "INSERT INTO executions(execution_id, invoke_kind, origin_history_id, request_id, request_digest,
                  caller_principal_id, owner_at_accept, caller_token_id, profile_id, edition_id, tool_id,
@@ -332,7 +331,7 @@ impl WriteTx<'_> {
             started_at,
             now,
             now.saturating_add(self.config.result_ttl_ms),
-            now.saturating_add(self.config.execution_ttl_ms),
+            self.config.execution_expiry(now, request.deadline_at_ms, key.request_id),
         ])?;
         if state == ExecutionState::Running {
             self.append_event(
@@ -357,11 +356,13 @@ impl WriteTx<'_> {
             state,
             finished_at_ms: None,
         };
+        let waiter = self.stage_waiter_register(execution_id, snapshot);
+        self.check_hard_storage_pressure()?;
         Ok(InvokeOutcome {
             execution_id,
             snapshot,
             replayed: false,
-            waiter: Some(self.stage_waiter_register(execution_id, snapshot)),
+            waiter: Some(waiter),
         })
     }
 

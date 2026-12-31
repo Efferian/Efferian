@@ -1,8 +1,9 @@
 use std::{convert::Infallible, num::NonZeroU64};
 
 use efferian_protocol::{
-    DiscoveryMode, ExecutionMode, HistoryId, HubId, InvokeKind, PreparedArgumentsDigest,
-    PublicationBinding, RequestDigestInput, RequestId, Target, compute_request_digest,
+    DiscoveryMode, ExecutionId, ExecutionMode, HistoryId, HubId, InvokeKind,
+    PreparedArgumentsDigest, PublicationBinding, RequestDigestInput, RequestId, Target,
+    compute_request_digest,
 };
 use rusqlite::params;
 
@@ -130,6 +131,7 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         tx.conn().execute("UPDATE profiles SET active_edition_id = last_edition_id, disabled_at_ms = NULL", [])?;
         let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
             tx.insert_execution(caller, NewExecutionWrite {
+                execution_id: ExecutionId::new(),
                 invocation: Invocation::Profile(request),
                 token,
                 arguments: &arguments,
@@ -161,6 +163,7 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
                 Err(WriteTxError::Domain(InvokeWriteError::Submission(error))) if error == expected
             ));
             let write = NewExecutionWrite {
+                execution_id: ExecutionId::new(),
                 invocation: Invocation::ToolTest {
                     key,
                     tool_id,
@@ -252,6 +255,7 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
                 )))
             ));
             let write = NewExecutionWrite {
+                execution_id: ExecutionId::new(),
                 invocation: Invocation::Profile(&invoke),
                 token,
                 arguments: &arguments,

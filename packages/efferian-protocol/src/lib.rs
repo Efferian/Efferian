@@ -47,11 +47,15 @@ pub mod event;
 pub mod mcp_headers;
 pub mod profile;
 pub mod result;
+#[cfg(feature = "schema-regex")]
+mod schema_regex;
 pub mod secret;
 pub mod ssh_key;
 pub mod ssrf;
+mod strict_json;
 pub mod token_limits;
 pub mod tool;
+pub mod tools_api;
 pub mod validate;
 mod validation_error;
 mod wire;
@@ -62,10 +66,23 @@ pub use bridge::*;
 pub use event::*;
 pub use profile::*;
 pub use result::*;
+#[cfg(feature = "schema-regex")]
+pub use schema_regex::verify_deterministic_pattern;
 pub use secret::*;
 pub use ssh_key::*;
 pub use ssrf::*;
+pub use strict_json::{
+    MAX_JSON_DEPTH, deserialize_strict_json, deserialize_strict_json_with_depth,
+    find_lossy_json_number_path, first_lossy_json_number_offset, is_exact_json_number,
+    parse_strict_json, validate_strict_json, validate_strict_json_with_depth,
+};
 pub use tool::*;
+pub use tools_api::*;
 pub use validate::*;
-pub use validation_error::ValidationError;
-pub use wire::{deserialize_object, json_fits_byte_limit};
+pub use validation_error::{
+    MAX_ERROR_PATH_SEGMENT_BYTES, ToolValidationError, ValidationError, truncate_json_pointer,
+};
+pub use wire::{
+    KindFirstValue, ZeroizingBytes, deserialize_object, deserialize_version, json_fits_byte_limit,
+    zeroize_string,
+};

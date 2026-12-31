@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ClientError, HubClient,
-    transport::{Auth, RequestTimeout, deadline_after, expect_status_before},
+    transport::{Auth, RequestTimeout, deadline_after, decode_object, expect_status_before},
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -130,8 +130,7 @@ impl EventStream {
             self.line.extend_from_slice(&self.pending.split_to(count));
             if newline.is_some() {
                 let _ = self.pending.split_to(1);
-                let frame =
-                    serde_json::from_slice(&self.line).map_err(ClientError::invalid_json)?;
+                let frame: EventStreamFrame = decode_object(&self.line)?;
                 self.line.clear();
                 if let EventStreamFrame::Event { next_cursor, event } = &frame {
                     let cursor =

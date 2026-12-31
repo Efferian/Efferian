@@ -182,6 +182,11 @@ impl Fixture {
         request_id: RequestId,
         state: TerminalExecutionState,
     ) -> ReceiptWrite {
+        let (exit_code, error_code) = if state == TerminalExecutionState::Succeeded {
+            (Some(0), None)
+        } else {
+            (Some(42), Some("receipt_code".to_owned()))
+        };
         ReceiptWrite {
             execution_id,
             request_key: self.key(request_id),
@@ -190,9 +195,9 @@ impl Fixture {
             frame_epoch: 1,
             sealed_result_blob: Some(vec![1, 2, 3]),
             summary: ExecutionSummary {
-                exit_code: Some(42),
+                exit_code,
                 duration_ms: Some(5),
-                error_code: Some("receipt_code".to_owned()),
+                error_code,
                 effect_may_have_occurred: Some(true),
                 ..ExecutionSummary::default()
             },
@@ -216,10 +221,21 @@ impl Drop for Fixture {
 
 pub(super) fn command(node_ids: Vec<NodeId>, account_id: Option<AccountId>) -> ToolSpec {
     ToolSpec::Command {
+        io: efferian_protocol::IoMode::Text,
         program: "/bin/echo".into(),
         args: vec![],
         cwd: "/work".into(),
-        env: Default::default(),
+        env: if account_id.is_some() {
+            [(
+                "TOKEN".to_owned(),
+                efferian_protocol::EnvBinding::Secret {
+                    key: "token".to_owned(),
+                },
+            )]
+            .into()
+        } else {
+            Default::default()
+        },
         account_id,
         target_selector: TargetSelector::Fixed { node_ids },
         runtime_ms: 30_000,
@@ -575,11 +591,16 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
     let request = RequestId::new();
     let exec = handle.invoke(f.request(request)).await?.execution_id;
     let principal = f.principal;
+    let original = serde_json::to_string(&ExecutionSummary {
+        effect_may_have_occurred: Some(true),
+        ..ExecutionSummary::default()
+    })?;
+    let persisted = original.clone();
     handle.execute_work(0, move |tx| {
         tx.conn().execute(
-            "UPDATE executions SET state = 'unknown', summary_json = '{\"effect_may_have_occurred\":true}',
+            "UPDATE executions SET state = 'unknown', summary_json = ?2,
              sealed_result_blob = X'ff', result_status = 'available', result_bytes = 1, finished_at_ms = 1 WHERE execution_id = ?1",
-            [exec.to_string()],
+            params![exec.to_string(), persisted],
         )?;
         tx.stage_waiter_finish(exec, ExecutionSnapshot { state: ExecutionState::Unknown, finished_at_ms: Some(1) });
         Ok::<_, WriteTxError<Infallible>>(())
@@ -610,14 +631,7 @@ async fn late_receipt_is_deduplicated_even_after_event_pruning() -> TestResult {
             [exec.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?)))?;
         Ok::<_, StorageError>(row)
     }).await?;
-    assert_eq!(
-        row,
-        (
-            "unknown".to_owned(),
-            "{\"effect_may_have_occurred\":true}".to_owned(),
-            vec![255]
-        )
-    );
+    assert_eq!(row, ("unknown".to_owned(), original, vec![255]));
     for _ in 0..2 {
         handle
             .execute_work(0, move |tx| {
@@ -735,11 +749,12 @@ async fn hard_admission_uses_current_pages_and_preserves_replay_and_control() ->
     assert_eq!(result_bytes, 0);
     assert!(!has_blob);
     let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert!(summary.truncated);
     assert_eq!(
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)
     );
-    assert_eq!(summary.exit_code, Some(42));
+    assert_eq!(summary.exit_code, Some(0));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
     let (handle, runtime) = f.start()?;
@@ -825,6 +840,7 @@ async fn soft_pressure_drops_oversized_result_blob_before_piercing_reserve() -> 
     assert_eq!(result_bytes, 0);
     assert!(!has_blob);
     let summary: ExecutionSummary = serde_json::from_str(&summary_json)?;
+    assert!(summary.truncated);
     assert_eq!(
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)
@@ -939,6 +955,7 @@ async fn leaf_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_pr
     assert!(!target_row.3);
     assert_eq!(target_row.4, 2);
     let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
+    assert!(summary.truncated);
     assert_eq!(
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)
@@ -1072,6 +1089,7 @@ async fn event_split_crossing_hard_threshold_rolls_back_new_blob_and_preserves_p
     assert!(!target_row.3);
     assert_eq!(target_row.4, 2);
     let summary: ExecutionSummary = serde_json::from_str(&target_row.5)?;
+    assert!(summary.truncated);
     assert_eq!(
         summary.loss_reason,
         Some(efferian_protocol::ResultLossReason::StoragePressure)

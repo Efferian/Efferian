@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::actor::{ExecutionSnapshot, WriteTx, WriteTxError};
 use super::super::events::{id, insert_event, json_write_error, opt_id, scalar, scalar_text};
-use super::super::{StorageError, StoragePressure, WriteError, next_revision, storage_pressure};
+use super::super::maintenance::storage_pressure_with_reserve;
+use super::super::{StorageError, StoragePressure, WriteError, next_revision};
 use super::{InvalidReceipt, PreparedReceipt, ReceiptOutcome};
 
 pub(crate) struct ReceiptTarget {
@@ -150,7 +151,9 @@ impl WriteTx<'_> {
         frame_epoch: u64,
         execution_id: ExecutionId,
     ) -> Result<bool, StorageError> {
-        if self.active_node_epoch(node_id)? != Some(frame_epoch) {
+        if self.dispatch_pending(execution_id)
+            || self.active_node_epoch(node_id)? != Some(frame_epoch)
+        {
             return Ok(false);
         }
         let sql = format!(
@@ -241,7 +244,11 @@ impl WriteTx<'_> {
             ])?;
         let active: HashSet<_> = roster.active_execution_ids.into_iter().collect();
         for row in self.active_executions(node_id)? {
-            if active.contains(&row.id) {
+            if self.dispatch_pending(row.id) {
+                if row.dispatch_epoch != epoch {
+                    self.finish_unsent(&row, code::NODE_DISCONNECTED_BEFORE_DISPATCH)?;
+                }
+            } else if active.contains(&row.id) {
                 if row.state == ExecutionState::Accepted {
                     self.start_accepted(&row)?;
                 }
@@ -272,6 +279,9 @@ impl WriteTx<'_> {
             || receipt.request_key.origin_history_id != self.history_id
         {
             return Ok(ReceiptOutcome::HistoryChanged);
+        }
+        if self.dispatch_pending(receipt.execution_id) {
+            return Ok(ReceiptOutcome::NotOwnedOrNotFound);
         }
         let Some(row) = read_receipt_target(
             self.conn(),
@@ -317,9 +327,83 @@ impl WriteTx<'_> {
         node: NodeId,
     ) -> Result<(), StorageError> {
         for row in self.active_executions(node)? {
-            self.finish_unknown(&row, actor, code::NODE_REVOKED)?;
+            if self.dispatch_pending(row.id) {
+                self.finish_unsent(&row, code::NODE_REVOKED)?;
+            } else {
+                self.finish_unknown(&row, actor, code::NODE_REVOKED)?;
+            }
         }
         Ok(())
+    }
+
+    /// Only the writer holding an unsent frame can prove a negative outcome.
+    /// An earlier command may already have finished this execution.
+    pub(crate) fn finish_undispatched(
+        &mut self,
+        execution_id: ExecutionId,
+        reason: &'static str,
+    ) -> Result<(), StorageError> {
+        let sql = format!(
+            "SELECT {NODE_FIELDS} FROM executions WHERE execution_id = ?1
+             AND origin_history_id = ?2 AND state IN ('accepted','running')"
+        );
+        let row = self
+            .conn()
+            .prepare_cached(&sql)?
+            .query_row(
+                params![execution_id.to_string(), self.history_id.to_string()],
+                ReceiptTarget::read,
+            )
+            .optional()?;
+        if let Some(row) = row {
+            self.finish_unsent(&row, reason)?;
+        }
+        Ok(())
+    }
+
+    fn finish_unsent(
+        &mut self,
+        row: &ReceiptTarget,
+        reason: &'static str,
+    ) -> Result<(), StorageError> {
+        self.finish_active(
+            row,
+            ActorId::Hub(self.hub_id),
+            TerminalExecutionState::Failed,
+            ExecutionSummary {
+                error_code: Some(reason.to_owned()),
+                effect_may_have_occurred: Some(false),
+                ..ExecutionSummary::default()
+            },
+            None,
+            false,
+        )
+    }
+
+    /// Bound both the writer turn and the number of events published together.
+    pub(crate) fn expire_deadlines(&mut self, limit: usize) -> Result<usize, StorageError> {
+        let sql = format!(
+            "SELECT {NODE_FIELDS} FROM executions INDEXED BY idx_executions_active_deadline
+             WHERE state IN ('accepted','running') AND deadline_at_ms <= ?1
+               AND origin_history_id = ?2 AND executor_kind = 'node'
+             ORDER BY deadline_at_ms LIMIT ?3"
+        );
+        let rows = self
+            .conn()
+            .prepare_cached(&sql)?
+            .query_map(
+                params![self.now_ms(), self.history_id.to_string(), limit],
+                ReceiptTarget::read,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in &rows {
+            if self.dispatch_pending(row.id) {
+                self.finish_unsent(row, code::DEADLINE_EXCEEDED)?;
+            } else {
+                self.finish_unknown(row, ActorId::Hub(self.hub_id), code::DEADLINE_EXCEEDED)?;
+            }
+        }
+        Ok(rows.len())
     }
 
     fn finish_unknown(
@@ -355,6 +439,8 @@ impl WriteTx<'_> {
         // usage would already enter the 85% hard reserve.
         let mut blob = match blob {
             Some(bytes) if self.would_hit_hard_pressure(bytes.len())? => {
+                self.note_catalog_pressure();
+                summary.truncated = true;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
                 None
             }
@@ -381,6 +467,7 @@ impl WriteTx<'_> {
         };
         let stored_event = if let Some(bytes) = blob {
             let cap = self.config.max_page_count;
+            let remaining_reserve = self.remaining_active_reserve_pages();
             let sp = self.savepoint()?;
             write_finished_execution(
                 &sp,
@@ -401,13 +488,15 @@ impl WriteTx<'_> {
                 actor,
                 build_event(&summary),
             )?;
-            let post = storage_pressure(&sp, cap)?;
-            if post == StoragePressure::Hard {
-                // B-tree leaf, ptrmap, or events splits pushed actual usage into
-                // the 85% hard reserve; roll back both writes and finalize
-                // without the blob so earlier fresh results are not evicted by
-                // hard-pressure GC.
+            let (actual, projected) = storage_pressure_with_reserve(&sp, cap, remaining_reserve)?;
+            if projected == StoragePressure::Hard {
+                // B-tree leaf, ptrmap, or events splits pushed actual or
+                // reserved usage into the 85% hard reserve; roll back both
+                // writes and finalize without the blob so earlier fresh results
+                // and in-flight execution settlements remain protected.
                 sp.finish()?;
+                self.note_catalog_pressure();
+                summary.truncated = true;
                 summary.loss_reason = Some(ResultLossReason::StoragePressure);
                 blob = None;
                 write_finished_execution(
@@ -420,7 +509,7 @@ impl WriteTx<'_> {
                     next_rev,
                     late_at,
                 )?;
-                let stored = insert_event(
+                insert_event(
                     self.conn(),
                     hub_id,
                     history_id,
@@ -428,12 +517,10 @@ impl WriteTx<'_> {
                     event_ttl_ms,
                     actor,
                     build_event(&summary),
-                )?;
-                let _ = self.observe_storage_pressure()?;
-                stored
+                )?
             } else {
                 sp.commit()?;
-                self.note_pressure_observation(post);
+                self.note_pressure_observation(actual);
                 stored
             }
         } else {

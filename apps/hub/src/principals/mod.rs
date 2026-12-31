@@ -5,14 +5,14 @@ mod introspection;
 
 use axum::{Json, extract::State};
 use efferian_authz::{PrincipalAccess, authorize_principal_manage};
-use efferian_protocol::{ActorId, PrincipalId, ProblemDetails, validate_resource_name};
+use efferian_protocol::{ActorId, PrincipalId, ProblemDetails};
 use http::StatusCode;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
-    ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageQuery, PageScope, RouteGroups, point_missing, require_live,
-    require_unrestricted_operator,
+    ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResourceName, ApiResult, AppState,
+    EmptyBody, OperatorScope, Page, PageQuery, PageScope, RouteGroups, SubjectOperatorCaller,
+    point_missing, require_live, require_unrestricted_operator,
 };
 use crate::node_bridge::BridgeCloseReason;
 use crate::storage::{PriorityKind, WriteTxError, read_principal};
@@ -24,9 +24,9 @@ pub(crate) fn routes() -> RouteGroups {
     RouteGroups {
         application: OpenApiRouter::new()
             .routes(routes!(list))
-            .routes(routes!(get, put, delete))
             .routes(routes!(enable))
             .routes(introspection::me_route()),
+        small_application: OpenApiRouter::new().routes(routes!(get, put, delete)),
         control: OpenApiRouter::new().routes(routes!(disable)),
         ..RouteGroups::default()
     }
@@ -68,7 +68,7 @@ async fn list(
     get,
     path = "/v1/principals/{principal_ref}",
     tag = "Principals",
-    params(("principal_ref" = String, Path, description = "Principal name")),
+    params(("principal_ref" = String, Path, pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description = "Principal name")),
     responses(
         (status = 200, description = "Principal metadata", body = Principal),
         (status = 404, description = "Principal does not exist", body = ProblemDetails, content_type = "application/problem+json")
@@ -78,9 +78,8 @@ async fn list(
 async fn get(
     State(state): State<AppState>,
     ApiCaller(caller): ApiCaller,
-    ApiPath(name): ApiPath<String>,
+    ApiResourceName(name): ApiResourceName,
 ) -> ApiResult<Json<Principal>> {
-    validate_resource_name(&name).map_err(|_| ApiError::bad_input())?;
     let clock = state.clock;
     let principal = state
         .storage
@@ -99,7 +98,7 @@ async fn get(
     put,
     path = "/v1/principals/{principal_ref}",
     tag = "Principals",
-    params(("principal_ref" = String, Path, description = "Principal name")),
+    params(("principal_ref" = String, Path, pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", description = "Principal name")),
     request_body = PrincipalPut,
     responses(
         (status = 200, description = "Principal updated or unchanged", body = PrincipalPutResponse),
@@ -111,18 +110,17 @@ async fn get(
 )]
 async fn put(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
-    ApiPath(name): ApiPath<String>,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
+    ApiResourceName(name): ApiResourceName,
     ApiJson(request): ApiJson<PrincipalPut>,
 ) -> ApiResult<(StatusCode, Json<PrincipalPutResponse>)> {
-    validate_resource_name(&name).map_err(|_| ApiError::bad_input())?;
     let new_id = request.new_id();
     let bytes = name.len() + request.work_bytes();
     let config = state.config;
     let result = state
         .storage
         .execute_work(bytes, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             upsert_principal(tx, &ctx, &config, name, new_id, request)
         })
@@ -144,7 +142,7 @@ async fn put(
 )]
 async fn disable(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
@@ -152,7 +150,7 @@ async fn disable(
     state
         .storage
         .execute_priority(PriorityKind::DisablePrincipal, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
@@ -187,14 +185,14 @@ async fn disable(
 )]
 async fn enable(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     state
         .storage
         .execute_work(0, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =
@@ -220,14 +218,14 @@ async fn enable(
 )]
 async fn delete(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(principal): ApiPath<PrincipalId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     state
         .storage
         .execute_work(0, move |tx| {
-            let ctx = refresh_api(tx.conn(), &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let target =

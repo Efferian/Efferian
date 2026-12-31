@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::http::{
-    ApiCaller, ApiError, ApiJson, ApiPath, ApiResult, AppState, EnrollmentCaller, require_live,
+    Admin, ApiError, ApiJson, ApiPath, ApiResult, AppState, EnrollmentCaller, NodeOperatorCaller,
+    require_live,
 };
 use crate::node_bridge::{BridgeCloseReason, NodeDispatcher};
 use crate::storage::{PrincipalLiveness, WriteTx, WriteTxError, principal_liveness};
@@ -79,7 +80,7 @@ pub(super) struct EnrollmentExchanged {
 )]
 pub(super) async fn mint_enrollment(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    NodeOperatorCaller(credential): NodeOperatorCaller,
     ApiJson(input): ApiJson<MintEnrollment>,
 ) -> ApiResult<(StatusCode, Json<EnrollmentIssued>)> {
     validate_resource_name(&input.target_node_name).map_err(|_| ApiError::bad_input())?;
@@ -106,7 +107,7 @@ pub(super) async fn mint_enrollment(
             require_live(tx)?;
             let conn = tx.conn();
             let now = tx.now_ms();
-            let ctx = refresh_api(conn, &caller.credential, now)?;
+            let ctx = refresh_api(conn, &credential, now)?;
             let policy = OrchestratorLimits {
                 enrollment_ttl_ms: state.config.orchestrator_enrollment_ttl_ms,
                 ..OrchestratorLimits::default()
@@ -177,7 +178,7 @@ pub(super) async fn mint_enrollment(
 )]
 pub(super) async fn mint_reenrollment(
     State(state): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    Admin(credential): Admin,
     ApiPath(node_id): ApiPath<NodeId>,
     ApiJson(input): ApiJson<MintReenrollment>,
 ) -> ApiResult<(StatusCode, Json<EnrollmentIssued>)> {
@@ -193,7 +194,7 @@ pub(super) async fn mint_reenrollment(
             require_live(tx)?;
             let conn = tx.conn();
             let now = tx.now_ms();
-            let ctx = refresh_api(conn, &caller.credential, now)?;
+            let ctx = refresh_api(conn, &credential, now)?;
             let expires_at_ms = prepare_reenrollment(&ctx, input.ttl_ms)?;
             let node = stored_node(conn, node_id)?.ok_or_else(ApiError::not_found)?;
             node.require_history(tx.history_id)?;

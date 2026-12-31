@@ -59,11 +59,7 @@ impl WriteTx<'_> {
         if self.history_id != plan.history_id {
             return Err(Error::HistoryChanged);
         }
-        let revision: u64 = self
-            .conn()
-            .prepare_cached("SELECT access_revision FROM hub_meta WHERE id = 1")?
-            .query_row([], |row| row.get(0))?;
-        if plan.access_revision != revision {
+        if plan.access_revision != super::access_revision(self.conn())? {
             return Err(Error::AccessRevisionConflict);
         }
         let profile = self

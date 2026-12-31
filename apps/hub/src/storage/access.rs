@@ -141,11 +141,16 @@ impl super::StorageHandle {
     }
 }
 
+/// Read from the same snapshot as the registration or grant being checked.
+pub(crate) fn access_revision(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.prepare_cached("SELECT access_revision FROM hub_meta WHERE id = 1")?
+        .query_row([], |row| row.get(0))
+}
+
 /// Shared by the writer and GC within the transaction that changes access.
 pub(crate) fn bump_access_revision(conn: &Connection, now: i64) -> rusqlite::Result<i64> {
-    let revision = conn
-        .prepare_cached("SELECT access_revision FROM hub_meta WHERE id = 1")?
-        .query_row([], |row| row.get(0))?;
+    let revision = i64::try_from(access_revision(conn)?)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))?;
     let next = next_revision(revision)?;
     conn.prepare_cached(
         "UPDATE hub_meta SET access_revision = ?1, updated_at_ms = ?2 WHERE id = 1",

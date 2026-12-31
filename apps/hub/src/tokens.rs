@@ -18,7 +18,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::http::{
     ApiCaller, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, AppState, EmptyBody, OperatorScope,
-    Page, PageScope, RouteGroups, checked_page_limit, point_missing, require_unrestricted_operator,
+    Page, PageScope, RouteGroups, SubjectOperatorCaller, TokenMintCaller, checked_page_limit,
+    point_missing, require_unrestricted_operator,
 };
 use crate::operations::{active_token_count, normalize_token_label};
 use crate::storage::{
@@ -129,7 +130,7 @@ async fn list_tokens(
 )]
 async fn mint_token(
     State(app): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    TokenMintCaller(credential): TokenMintCaller,
     ApiJson(body): ApiJson<MintToken>,
 ) -> ApiResult<(StatusCode, Json<MintedToken>)> {
     let MintToken {
@@ -177,7 +178,7 @@ async fn mint_token(
         .execute_work::<_, ApiError, _>(payload_bytes, move |tx| {
             let conn = tx.conn();
             let now = tx.now_ms();
-            let ctx = refresh_api(conn, &caller.credential, now)?;
+            let ctx = refresh_api(conn, &credential, now)?;
             require_unrestricted_operator(&ctx, OperatorScope::TokenMint)?;
             let target =
                 read_principal(conn, principal_id)?.ok_or_else(|| point_missing(&ctx, true))?;
@@ -237,14 +238,14 @@ async fn mint_token(
 )]
 async fn revoke_token(
     State(app): State<AppState>,
-    ApiCaller(caller): ApiCaller,
+    SubjectOperatorCaller(credential): SubjectOperatorCaller,
     ApiPath(token_id): ApiPath<TokenId>,
     _: EmptyBody,
 ) -> ApiResult<StatusCode> {
     app.storage
         .execute_priority::<_, ApiError, _>(PriorityKind::RevokeToken, move |tx| {
             let conn = tx.conn();
-            let ctx = refresh_api(conn, &caller.credential, tx.now_ms())?;
+            let ctx = refresh_api(conn, &credential, tx.now_ms())?;
             require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
             let principal_id = conn
                 .prepare_cached(

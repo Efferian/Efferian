@@ -179,7 +179,7 @@ async fn receipt_limit_for_terminal() -> TestResult {
     // A newer revision with a larger budget must not relax the one pinned
     // when the Hub accepted this execution.
     let mut revision = serde_json::to_value(&tool.definition)?;
-    revision["spec"]["max_output_bytes"] = json!(8);
+    revision["spec"]["max_output_bytes"] = json!(16);
     let digest = canonical_json_sha256(&revision)?;
     f.hub
         .write(move |conn| {
@@ -198,7 +198,7 @@ async fn receipt_limit_for_terminal() -> TestResult {
         })
         .await?;
     let mut oversized = job.result();
-    oversized.stdout_b64 = Some("YWJjZGVmZ2g=".to_owned()); // 8 bytes, action limit 4
+    oversized.stdout_b64 = Some("YWJjZGVmZ2g=".to_owned()); // 8 total bytes fit but stdout is limited to 4
     send(
         &mut socket,
         epoch,
@@ -295,6 +295,7 @@ async fn receipt_summary_excludes_diagnostics_and_distinguishes_lost_output() ->
         result.error_code = code.map(str::to_owned);
         result.loss_reason = loss;
         result.truncated = truncated;
+        result.stdout_truncated = truncated && loss.is_none();
         if state != TerminalExecutionState::Succeeded {
             result.exit_code = None;
             result.error_message = Some("private diagnostic".to_owned());
@@ -321,18 +322,14 @@ async fn receipt_summary_excludes_diagnostics_and_distinguishes_lost_output() ->
                     caller_principal_id: job.key.caller_principal_id,
                 };
                 let plaintext = fixture.hub.state.vault.open_execution(&aad, blob)?;
-                // Managed result v2, stdout "abcd", empty stderr, exit code 0.
-                assert_eq!(
-                    plaintext.as_slice(),
-                    b"\x02\0\x01\0\0\0\x04abcd\0\0\0\0\0\0\0\0"
-                );
+                // Text streams v2, stdout "abcd", empty stderr.
+                assert_eq!(plaintext.as_slice(), b"\x02T\0\0\0\0\x04abcd\0\0\0\0");
             }
             assert_eq!((saved.revision, saved.finished, saved.late), (2, 1, 0));
             assert_eq!(saved.summary["loss_reason"], json!(loss));
-            assert_eq!(
-                saved.summary.get("truncated"),
-                truncated.then_some(&Value::Bool(true))
-            );
+            assert_eq!(saved.summary["truncated"], truncated);
+            assert_eq!(saved.summary["stdout_truncated"], result.stdout_truncated);
+            assert_eq!(saved.summary["stderr_truncated"], false);
             assert_eq!(saved.summary["error_code"], json!(code));
             assert_eq!(
                 saved.summary["effect_may_have_occurred"],

@@ -1,8 +1,14 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, Parser, Subcommand};
+use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
-    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, PlatformOs, RosterSyncPayload,
+    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, MAX_RUNTIME_MS, PlatformOs,
+    RosterSyncPayload,
 };
 use serde::Deserialize;
 
@@ -106,11 +112,30 @@ pub(crate) struct Settings {
     pub roster: RosterSyncPayload,
 }
 
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn read_config_file(path: &Path) -> Result<String, Error> {
+    let file = PrivateFs::open_regular_file_nonblocking(path).map_err(|error| match error {
+        PlatformError::UnexpectedFileType { .. } => {
+            Error::Invalid("Node configuration path must be a regular file")
+        }
+        other => Error::from(other),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::Invalid(
+            "Node configuration file exceeds the 1 MiB byte limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid("invalid Node configuration file"))
+}
+
 impl Settings {
     pub fn load(args: Serve) -> Result<Self, Error> {
         let config = args.config.or_else(|| path_env("EFFERIAN_NODE_CONFIG"));
         let file: SettingsFile = match config {
-            Some(path) => toml::from_str(&fs::read_to_string(path)?)
+            Some(path) => toml::from_str(&read_config_file(&path)?)
                 .map_err(|_| Error::Invalid("invalid Node configuration file"))?,
             None => SettingsFile::default(),
         };
@@ -163,7 +188,7 @@ impl Settings {
             DEFAULT_MAX_PAGE_COUNT,
         )?;
         if !(1..=MAX_NODE_CONCURRENT_EXECUTIONS).contains(&max_concurrent)
-            || !(1..=86_400_000).contains(&max_runtime_ms)
+            || !(1..=MAX_RUNTIME_MS).contains(&max_runtime_ms)
             || !(64..=MAX_PAGE_COUNT).contains(&max_page_count)
         {
             return Err(Error::Invalid(
@@ -277,4 +302,38 @@ fn roots(cli: Vec<PathBuf>, key: &str, file: Option<Vec<PathBuf>>) -> Result<Vec
         }
     }
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejects_fifo_and_oversize_files_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "efferian-node-config-guards-{}",
+            efferian_protocol::NodeId::new()
+        )));
+        fs::create_dir_all(&dir.0)?;
+        let fifo = dir.0.join("config.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(read_config_file(&fifo).is_err());
+
+        let huge = dir.0.join("oversize.toml");
+        fs::write(&huge, vec![b' '; (MAX_CONFIG_BYTES + 1) as usize])?;
+        assert!(read_config_file(&huge).is_err());
+        Ok(())
+    }
 }

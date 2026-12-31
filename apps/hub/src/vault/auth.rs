@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use efferian_authz::{AuthContext, AuthzError, TokenScope, authorize_admin, check_active};
+use efferian_authz::{
+    AuthContext, AuthzError, NodeReadScope, TokenScope, authorize_admin, authorize_node_list,
+    check_active,
+};
 use efferian_protocol::{
     AccessCapability, Capability, EditionSelector, EnrollmentId, GrantEntry, Limit, NodeId,
     PrincipalId, PrincipalKind, Target, TokenId,
@@ -78,8 +81,18 @@ impl<Id: fmt::Debug> fmt::Debug for VerifiedCredential<Id> {
 #[derive(Clone)]
 pub struct AuthenticatedApi {
     pub principal_id: PrincipalId,
-    pub is_global_admin: bool,
+    pub caller_kind: PrincipalKind,
+    pub is_orchestrator: bool,
+    pub unrestricted_token: bool,
+    pub admin_authz: Result<(), efferian_authz::AuthzError>,
+    pub node_list_scope: Result<NodeReadScope, efferian_authz::AuthzError>,
     pub credential: VerifiedCredential<TokenId>,
+}
+
+impl AuthenticatedApi {
+    pub fn is_global_admin(&self) -> bool {
+        self.admin_authz.is_ok()
+    }
 }
 
 #[derive(Clone)]
@@ -157,10 +170,15 @@ pub fn authenticate_api(
         |r| (r.key_id, &r.verifier),
     )?;
     let context = api_context(conn, token_id, &row, now_ms)?;
-    let is_global_admin = authorize_admin(&context).is_ok();
+    let admin_authz = authorize_admin(&context);
+    let node_list_scope = authorize_node_list(&context);
     Ok(AuthenticatedApi {
         principal_id: context.caller.principal_id,
-        is_global_admin,
+        caller_kind: context.caller.kind,
+        is_orchestrator: context.caller.is_orchestrator,
+        unrestricted_token: context.token.is_unrestricted(),
+        admin_authz,
+        node_list_scope,
         credential: VerifiedCredential {
             id: token_id,
             key_id: ACTIVE_KEY_ID,

@@ -8,6 +8,7 @@ use efferian_protocol::{ExecutionId, ExecutionState, HistoryId, HubId, HubMode};
 use rusqlite::{Connection, ErrorCode, Savepoint, Transaction, TransactionBehavior};
 use tokio::sync::{broadcast, oneshot, watch};
 
+use super::catalog::CatalogUsage;
 use super::events::{RevocationSignal, RevocationWatch, StoredEvent};
 use super::lifecycle::{
     LockedStateDir, OpenedDb, WalCheckpointOutcome, close_writer, database_path,
@@ -55,7 +56,8 @@ pub struct StorageRuntime {
     mailbox: Arc<Mailbox>,
     readers: Arc<ReadPool>,
     stopped: watch::Receiver<bool>,
-    thread: Option<JoinHandle<(ShutdownReport, LockedStateDir)>>,
+    done: Option<oneshot::Receiver<(ShutdownReport, LockedStateDir)>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -79,16 +81,19 @@ impl StorageRuntime {
 
     pub async fn shutdown(mut self) -> ShutdownReport {
         self.begin_shutdown();
-        let Some(thread) = self.thread.take() else {
+        let (Some(done), Some(thread)) = (self.done.take(), self.thread.take()) else {
             return ShutdownReport::Failed(StorageError::ActorStopped);
         };
-        match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok((report, lock))) => {
+        match done.await {
+            Ok((report, lock)) => {
+                let _ = thread.join();
                 drop(lock);
                 report
             }
-            Ok(Err(_)) => ShutdownReport::Failed(StorageError::ActorStopped),
-            Err(error) => ShutdownReport::Failed(error.into()),
+            Err(_) => {
+                let _ = thread.join();
+                ShutdownReport::Failed(StorageError::ActorStopped)
+            }
         }
     }
 
@@ -117,6 +122,11 @@ impl StorageHandle {
 
     pub fn hub_mode(&self) -> HubMode {
         self.hub_mode
+    }
+
+    /// One sender per active execution, including restored rows with no HTTP observers.
+    pub(crate) fn has_active_executions(&self) -> bool {
+        self.active_waiters.load(Ordering::Acquire) != 0
     }
 
     #[cfg(test)]
@@ -319,14 +329,16 @@ impl OpenedDb {
             revocations: revocations.downgrade(),
         };
         let mut actor = DbActor {
+            catalog: CatalogUsage::read(&self.conn)?,
             waiters,
-            active_waiters,
-            maintenance: Maintenance::new(&self, gc_errors)?,
+            active_waiters: Arc::clone(&active_waiters),
+            maintenance: Maintenance::new(&self, active_waiters, gc_errors)?,
             events,
             revocations,
         };
         let writer_mailbox = Arc::clone(&mailbox);
         let writer_readers = Arc::clone(&readers);
+        let (done_tx, done_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("hub-sqlite".into())
             .spawn(move || {
@@ -344,7 +356,7 @@ impl OpenedDb {
                 stopped_tx.send_replace(true);
                 writer_readers.wait_drained();
                 let (report, lock) = finish_writer(self, result);
-                (report, lock)
+                let _ = done_tx.send((report, lock));
             })?;
         Ok((
             handle,
@@ -352,6 +364,7 @@ impl OpenedDb {
                 mailbox,
                 readers,
                 stopped: stopped_rx,
+                done: Some(done_rx),
                 thread: Some(thread),
             },
         ))
@@ -383,6 +396,7 @@ fn finish_writer(
 }
 
 struct DbActor {
+    catalog: CatalogUsage,
     waiters: Waiters,
     active_waiters: Arc<AtomicUsize>,
     maintenance: Maintenance,
@@ -429,14 +443,32 @@ impl DbActor {
         let mut probe = PressureProbe {
             cached: self.maintenance.level(),
             changed: false,
+            catalog: self.catalog,
+            catalog_pressure: false,
+            hard_pressure_projected: false,
         };
-        let (outcome, fatal_commit) =
+        let (outcome, mut wrote_wal, fatal_commit) =
             run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
-        let appended = effects.events.len();
+        let mut appended = effects.events.len();
         let wrote_result_blob = effects.wrote_result_blob;
         let committed = matches!(outcome, BatchOutcome::Committed);
+        if committed {
+            self.catalog = probe.catalog;
+        }
         let result = match (outcome, fatal_commit) {
-            (BatchOutcome::Committed, _) => self.publish(effects),
+            (BatchOutcome::Committed, _) => {
+                // Session registration and revocation hooks must have taken effect
+                // before testing the final destination of any accepted request.
+                let dispatches = std::mem::take(&mut effects.dispatches);
+                let published = self.publish(effects);
+                let sent = self.dispatch(db, dispatches, &mut probe).map(|extra| {
+                    appended += extra;
+                    if extra > 0 {
+                        wrote_wal = true;
+                    }
+                });
+                published.and(sent)
+            }
             (_, Some(error)) => Err(error),
             _ if db.conn.is_autocommit() => Ok(()),
             _ => db
@@ -455,13 +487,51 @@ impl DbActor {
         }
         self.maintenance.after_write(
             db,
-            committed,
+            wrote_wal,
             bytes,
             wrote_result_blob,
             appended,
-            probe.changed,
+            probe.changed || probe.catalog_pressure || probe.hard_pressure_projected,
         )?;
-        Ok(committed)
+        if probe.hard_pressure_projected {
+            self.maintenance.request_hard_reclamation();
+        } else if probe.catalog_pressure {
+            self.maintenance.request_reclamation();
+        }
+        Ok(wrote_wal)
+    }
+
+    /// Run once, only on a proven commit, before any reply or next writer turn.
+    /// The callbacks only inspect committed state and try a nonblocking enqueue.
+    fn dispatch(
+        &mut self,
+        db: &OpenedDb,
+        dispatches: Vec<Dispatch>,
+        probe: &mut PressureProbe,
+    ) -> Result<usize, StorageError> {
+        let mut rejected = Vec::new();
+        for (id, send) in dispatches {
+            if let Some(reason) = send(&db.conn, db.clock.wall_now_ms())? {
+                rejected.push((id, reason));
+            }
+        }
+        if rejected.is_empty() {
+            return Ok(0);
+        }
+
+        // We still own the proof of non-delivery. Persist those failures together
+        // on this connection, without scheduling or waiting on our own mailbox.
+        let mut transaction = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
+        let empty = Effects::default();
+        let mut tx = WriteTx::begin(db, &mut transaction, &empty, &self.waiters, probe)?;
+        for (id, reason) in rejected {
+            tx.finish_undispatched(id, reason)?;
+        }
+        let settled = tx.commit()?;
+        transaction.commit()?;
+        let events = settled.events.len();
+        self.publish(settled)?;
+        Ok(events)
     }
 
     fn publish(&mut self, effects: Effects) -> Result<(), StorageError> {
@@ -502,26 +572,49 @@ fn run_transaction(
     effects: &mut Effects,
     waiters: &Waiters,
     probe: &mut PressureProbe,
-) -> (BatchOutcome, Option<StorageError>) {
+) -> (BatchOutcome, bool, Option<StorageError>) {
     let Ok(mut tx) = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate) else {
-        return (BatchOutcome::Aborted, None);
+        return (BatchOutcome::Aborted, false, None);
     };
+    let mut committed_writes = false;
     for command in commands {
-        if tx.is_autocommit()
-            || run_command(db, &mut tx, command.as_mut(), effects, waiters, probe).is_err()
-        {
-            if !tx.is_autocommit() {
-                let _ = tx.rollback();
+        if tx.is_autocommit() {
+            return (BatchOutcome::Aborted, false, None);
+        }
+        let before_changes = tx.total_changes();
+        match run_command(db, &mut tx, command.as_mut(), effects, waiters, probe) {
+            Ok(true) if tx.total_changes() != before_changes => committed_writes = true,
+            Ok(_) => {}
+            Err(()) => {
+                let error = if tx.is_autocommit() {
+                    None
+                } else {
+                    tx.rollback().err().map(StorageError::from)
+                };
+                return (BatchOutcome::Aborted, false, error);
             }
-            return (BatchOutcome::Aborted, None);
         }
     }
+    if !committed_writes {
+        // Every command in the batch either left the database untouched or
+        // rolled back its savepoint on a local error (e.g. storage pressure).
+        // Roll back the outer transaction so SQLite does not flush restored
+        // dirty pages to the WAL or bump `PRAGMA data_version`.
+        return match tx.rollback() {
+            Ok(()) => (BatchOutcome::Committed, false, None),
+            Err(error) => (BatchOutcome::Aborted, false, Some(error.into())),
+        };
+    }
     match tx.execute_batch("COMMIT") {
-        Ok(()) => (BatchOutcome::Committed, None),
+        Ok(()) => (BatchOutcome::Committed, true, None),
         // A connection that has already left the transaction cannot prove it
         // rolled back. Stop publication and require a fresh database snapshot.
-        Err(error) if tx.is_autocommit() => (BatchOutcome::Unknown, Some(error.into())),
-        Err(_) => (BatchOutcome::Unknown, None),
+        Err(error) if tx.is_autocommit() => (BatchOutcome::Unknown, false, Some(error.into())),
+        Err(_) => (
+            BatchOutcome::Unknown,
+            false,
+            tx.rollback().err().map(StorageError::from),
+        ),
     }
 }
 
@@ -532,27 +625,21 @@ fn run_command(
     effects: &mut Effects,
     waiters: &Waiters,
     probe: &mut PressureProbe,
-) -> Result<(), ()> {
-    let mut write = WriteTx {
-        savepoint: tx.savepoint().map_err(|_| ())?,
-        config: &db.config,
-        hub_id: db.hub_id,
-        history_id: db.history_id,
-        hub_mode: db.hub_mode,
-        now_ms: db.clock.wall_now_ms(),
-        effects: Effects::default(),
-        batch_waiters: &effects.registered,
-        waiters,
-        probe,
-    };
+) -> Result<bool, ()> {
+    let mut write = WriteTx::begin(db, tx, effects, waiters, probe).map_err(|_| ())?;
     let succeeded = command.run(&mut write);
     if write.conn().is_autocommit() {
         return Err(());
     }
+    let committed = matches!(succeeded, CommandResult::Success);
     if let Some(staged) = write.finish(succeeded)? {
         effects.extend(staged);
     }
-    if tx.is_autocommit() { Err(()) } else { Ok(()) }
+    if tx.is_autocommit() {
+        Err(())
+    } else {
+        Ok(committed)
+    }
 }
 
 // Most rows share one origin. Scan only active executions at startup.
@@ -586,6 +673,12 @@ fn restore_waiters(conn: &Connection, history_id: HistoryId) -> Result<Waiters, 
     Ok(waiters)
 }
 
+// Returning a reason proves the frame never reached the session queue.
+type Dispatch = (
+    ExecutionId,
+    Box<dyn FnOnce(&Connection, i64) -> Result<Option<&'static str>, StorageError> + Send>,
+);
+
 #[derive(Default)]
 struct Effects {
     events: Vec<StoredEvent>,
@@ -594,6 +687,7 @@ struct Effects {
     updated: Vec<(ExecutionId, ExecutionSnapshot)>,
     finished: Vec<(ExecutionId, ExecutionSnapshot)>,
     hooks: Vec<Box<dyn FnOnce() + Send>>,
+    dispatches: Vec<Dispatch>,
     wrote_result_blob: bool,
 }
 
@@ -605,6 +699,7 @@ impl Effects {
         self.updated.extend(other.updated);
         self.finished.extend(other.finished);
         self.hooks.extend(other.hooks);
+        self.dispatches.extend(other.dispatches);
         self.wrote_result_blob |= other.wrote_result_blob;
     }
 }
@@ -612,29 +707,62 @@ impl Effects {
 struct PressureProbe {
     cached: StoragePressure,
     changed: bool,
+    catalog: CatalogUsage,
+    catalog_pressure: bool,
+    hard_pressure_projected: bool,
 }
 
 pub(crate) struct WriteTx<'a> {
     savepoint: Savepoint<'a>,
     pub(super) config: &'a StorageConfig,
+    pub(super) catalog: CatalogUsage,
     pub(crate) hub_id: HubId,
     pub(crate) history_id: HistoryId,
     pub(crate) hub_mode: HubMode,
     now_ms: i64,
     effects: Effects,
     batch_waiters: &'a Waiters,
+    batch_finished: usize,
+    batch_dispatches: &'a [Dispatch],
     waiters: &'a Waiters,
     probe: &'a mut PressureProbe,
 }
 
 #[allow(dead_code, reason = "write transaction seams for hub modules")]
-impl WriteTx<'_> {
+impl<'a> WriteTx<'a> {
+    fn begin(
+        db: &'a OpenedDb,
+        transaction: &'a mut Transaction<'_>,
+        batch: &'a Effects,
+        waiters: &'a Waiters,
+        probe: &'a mut PressureProbe,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            savepoint: transaction.savepoint()?,
+            config: &db.config,
+            hub_id: db.hub_id,
+            history_id: db.history_id,
+            hub_mode: db.hub_mode,
+            now_ms: db.clock.wall_now_ms(),
+            catalog: probe.catalog,
+            effects: Effects::default(),
+            batch_waiters: &batch.registered,
+            batch_finished: batch.finished.len(),
+            batch_dispatches: &batch.dispatches,
+            waiters,
+            probe,
+        })
+    }
+
+    fn commit(self) -> rusqlite::Result<Effects> {
+        self.savepoint.commit()?;
+        self.probe.catalog = self.catalog;
+        Ok(self.effects)
+    }
+
     fn finish(self, result: CommandResult) -> Result<Option<Effects>, ()> {
         match result {
-            CommandResult::Success => {
-                self.savepoint.commit().map_err(|_| ())?;
-                Ok(Some(self.effects))
-            }
+            CommandResult::Success => self.commit().map(Some).map_err(|_| ()),
             CommandResult::LocalError => {
                 self.savepoint.finish().map_err(|_| ())?;
                 Ok(None)
@@ -659,6 +787,14 @@ impl WriteTx<'_> {
         self.probe.changed |= level != self.probe.cached;
     }
 
+    pub(super) fn note_catalog_pressure(&mut self) {
+        self.probe.catalog_pressure = true;
+    }
+
+    pub(super) fn note_hard_pressure_projected(&mut self) {
+        self.probe.hard_pressure_projected = true;
+    }
+
     pub(crate) fn note_result_blob_written(&mut self) {
         self.effects.wrote_result_blob = true;
     }
@@ -669,6 +805,24 @@ impl WriteTx<'_> {
 
     pub(crate) fn stage_revocation(&mut self, signal: RevocationSignal) {
         self.effects.revocations.push(signal);
+    }
+
+    pub(crate) fn stage_dispatch(
+        &mut self,
+        id: ExecutionId,
+        send: impl FnOnce(&Connection, i64) -> Result<Option<&'static str>, StorageError>
+        + Send
+        + 'static,
+    ) {
+        self.effects.dispatches.push((id, Box::new(send)));
+    }
+
+    /// The proof only covers this command and earlier successful savepoints.
+    pub(crate) fn dispatch_pending(&self, id: ExecutionId) -> bool {
+        self.batch_dispatches
+            .iter()
+            .chain(&self.effects.dispatches)
+            .any(|(pending, _)| *pending == id)
     }
 
     pub(crate) fn stage_waiter_register(
@@ -708,6 +862,17 @@ impl WriteTx<'_> {
         snapshot: ExecutionSnapshot,
     ) {
         self.effects.finished.push((execution_id, snapshot));
+    }
+
+    /// Exact active execution count including committed rows and earlier
+    /// successful savepoints in the current writer batch.
+    pub(super) fn active_execution_count(&self) -> usize {
+        self.waiters
+            .len()
+            .saturating_add(self.batch_waiters.len())
+            .saturating_add(self.effects.registered.len())
+            .saturating_sub(self.batch_finished)
+            .saturating_sub(self.effects.finished.len())
     }
 
     /// Runs on the writer thread after event publication and must return promptly.

@@ -112,8 +112,17 @@ pub(super) fn is_mutation(method: &Method) -> bool {
     )
 }
 
+fn has_single_segment_after(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
 pub(super) fn requires_pins(method: &Method, path: &str) -> bool {
-    is_mutation(method) || (*method == Method::GET && path == BRIDGE_PATH)
+    is_mutation(method)
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && (path == BRIDGE_PATH
+                || has_single_segment_after(path, "/v1/accounts/")
+                || has_single_segment_after(path, "/v1/executions/")))
 }
 
 fn verify_contract(headers: &HeaderMap, required: bool) -> ApiResult<()> {

@@ -92,6 +92,10 @@ pub(crate) fn restore(
         }
         other => other.into(),
     })?;
+    // Release the exclusive state lock before writing the recovery credential
+    // to stdout so a stalled stdout pipe cannot keep `hub.lock` held after
+    // durable publication.
+    drop(lock);
     output
         .write(&credential.secret)
         .map_err(|error| OperationError::RestoreOutput(Box::new(error)))

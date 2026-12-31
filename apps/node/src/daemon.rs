@@ -55,6 +55,7 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
     }));
     let state = LockedState::acquire(&settings.state_dir, false)?;
     let identity = storage::inspect(&state, settings.max_page_count)?;
+    storage::verify_writer_path(&state)?;
     let (credential_id, token) = read_token::<NodeId>(Some(&state.token()))?;
     if credential_id != identity.node_id {
         return Err(Error::Invalid(
@@ -111,6 +112,7 @@ struct Runtime<'a> {
 struct Active {
     key: RequestKey,
     started_at_ms: i64,
+    expires_at_ms: i64,
     stop: watch::Sender<Stop>,
     started: oneshot::Receiver<()>,
 }
@@ -318,11 +320,12 @@ impl<'a> Runtime<'a> {
         window.started = true;
         let mut end = link.end_signal();
         while link.outcome().is_none() {
-            self.pump(link, epoch, window).await?;
+            let blocked = self.pump(link, epoch, window).await?;
             let until = window.next_deadline();
             tokio::select! {
                 biased;
                 _ = Link::ended(&mut end) => break,
+                _ = link.receipt_slot.acquire(), if blocked => {},
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
                         diagnostic!("Node ReceiptAck timed out for execution {id}");
@@ -446,6 +449,7 @@ impl<'a> Runtime<'a> {
         {
             return self.reject(execution, error_codes::NODE_BUSY).await;
         }
+        let runtime_ms = request.runtime_ms;
         let prepared = match self.executor.prepare(request) {
             Ok(prepared) => prepared,
             Err(code) => return self.reject(execution, code).await,
@@ -455,15 +459,14 @@ impl<'a> Runtime<'a> {
         // this reservation until we can hand the accepted action to its task.
         let started_at_ms = now_ms();
         self.reserving = Some(execution);
-        if self
+        let Ok(expires_at_ms) = self
             .store
-            .call(move |conn| storage::insert_running(conn, id, key, started_at_ms))
+            .call(move |conn| storage::insert_running(conn, id, key, started_at_ms, runtime_ms))
             .await
-            .is_err()
-        {
+        else {
             self.reserving = None;
             return self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
-        }
+        };
         if *control.borrow() != Stop::Running
             || ack_execute(link, epoch, id, started_at_ms).is_err()
         {
@@ -477,7 +480,7 @@ impl<'a> Runtime<'a> {
                 self.cache(
                     Completed::failure(execution, error_codes::NODE_STORAGE_ERROR, false),
                     Backing::Running,
-                    started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                    expires_at_ms,
                 )?;
             }
             return Err(Error::HubConnection);
@@ -490,6 +493,7 @@ impl<'a> Runtime<'a> {
             Active {
                 key,
                 started_at_ms,
+                expires_at_ms,
                 stop,
                 started: started_rx,
             },
@@ -523,17 +527,13 @@ impl<'a> Runtime<'a> {
     ) -> Result<(), Error> {
         let result = Completed::failure(execution, code, false);
         let receipt = result.metadata.clone();
-        let expires = receipt
-            .finished_at_ms
-            .saturating_add(storage::UNACKED_TTL_MS);
-        if self
+        let Ok(expires) = self
             .store
             .call(move |conn| storage::reject(conn, &receipt))
             .await
-            .is_err()
-        {
+        else {
             return self.volatile(execution, error_codes::NODE_STORAGE_ERROR);
-        }
+        };
         self.cache(result, Backing::Terminal, expires)
     }
 
@@ -562,12 +562,13 @@ impl<'a> Runtime<'a> {
             Ok(result) => {
                 let id = result.metadata.execution_id;
                 let active = self.active.remove(&id)?;
-                let expires = active.started_at_ms.saturating_add(storage::UNACKED_TTL_MS);
                 let pre_start =
                     is_pre_start_failure(&result.metadata).then(|| (id, result.metadata.clone()));
                 // Insert into `pending` synchronously before any `.await` so
                 // cancellation can never discard a popped JoinSet outcome.
-                let _ = self.pending.insert(result, Backing::Running, expires);
+                let _ = self
+                    .pending
+                    .insert(result, Backing::Running, active.expires_at_ms);
                 pre_start
             }
             Err(error) => {
@@ -743,8 +744,13 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    async fn pump(&self, link: &Link, epoch: u64, window: &mut Window) -> Result<(), Error> {
+    // Return true when the writer still owns the frame buffer. Keep receiving
+    // controls and ACKs while the writer drains, even with unused ACK credit.
+    async fn pump(&self, link: &Link, epoch: u64, window: &mut Window) -> Result<bool, Error> {
         while window.has_credit() {
+            if link.receipt_slot.available_permits() == 0 {
+                return Ok(true);
+            }
             if let Some(snapshot) = window.snapshot.as_mut() {
                 if let Some(id) = snapshot.memory.pop_front() {
                     if let Some(receipt) = self.pending.get(id) {
@@ -795,7 +801,7 @@ impl<'a> Runtime<'a> {
             };
             window.push(link, epoch, &receipt.result, receipt.backing.is_durable())?;
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn fatal(
@@ -876,10 +882,10 @@ impl<'a> Runtime<'a> {
                             Some(error_codes::NODE_SHUTTING_DOWN),
                         ),
                         Backing::Running,
-                        entry.started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
+                        entry.expires_at_ms,
                     );
                 } else {
-                    awaiting_immediate.insert(id, entry.started_at_ms);
+                    awaiting_immediate.insert(id, entry.expires_at_ms);
                 }
             }
             while !awaiting_immediate.is_empty() {
@@ -889,12 +895,10 @@ impl<'a> Runtime<'a> {
                 match result {
                     Ok(completed) => {
                         let id = completed.metadata.execution_id;
-                        if let Some(started_at_ms) = awaiting_immediate.remove(&id) {
-                            let _ = self.pending.insert(
-                                completed,
-                                Backing::Running,
-                                started_at_ms.saturating_add(storage::UNACKED_TTL_MS),
-                            );
+                        if let Some(expires_at_ms) = awaiting_immediate.remove(&id) {
+                            let _ = self
+                                .pending
+                                .insert(completed, Backing::Running, expires_at_ms);
                         }
                     }
                     Err(error) => {
@@ -978,11 +982,14 @@ impl<'a> Runtime<'a> {
         window: &mut Window,
     ) -> Result<(), Error> {
         while link.outcome().is_none() {
-            self.pump(link, epoch, window).await?;
-            if window.in_flight.is_empty() {
+            let blocked = self.pump(link, epoch, window).await?;
+            if !blocked && window.in_flight.is_empty() {
                 return Ok(());
             }
-            let Some(received) = link.inbound.recv().await else {
+            let Some(received) = (tokio::select! {
+                _ = link.receipt_slot.acquire(), if blocked => continue,
+                frame = link.inbound.recv() => frame,
+            }) else {
                 return Ok(());
             };
             if received.frame.epoch != epoch {
@@ -1060,9 +1067,10 @@ impl Window {
         // Count a repeat against the same bounded window. A retry never
         // extends the original acknowledgement deadline.
         if self.has_credit()
+            && link.receipt_slot.available_permits() > 0
             && let Some(sent) = self.in_flight.get_mut(&result.metadata.execution_id)
         {
-            link.send(epoch, BridgeMessage::ExecuteRes(result.payload()))?;
+            link.send_receipt(epoch, result)?;
             sent.frames += 1;
         }
         Ok(())
@@ -1076,7 +1084,7 @@ impl Window {
         durable: bool,
     ) -> Result<(), Error> {
         let sent_at = MonotonicClock::now()?;
-        link.send(epoch, BridgeMessage::ExecuteRes(result.payload()))?;
+        link.send_receipt(epoch, result)?;
         self.in_flight.insert(
             result.metadata.execution_id,
             Flight {

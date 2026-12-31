@@ -281,7 +281,7 @@ CREATE TABLE executions (
     created_at_ms          INTEGER NOT NULL,
     result_expires_at_ms   INTEGER NOT NULL,
     expires_at_ms          INTEGER NOT NULL,
-    summary_json           TEXT    NOT NULL DEFAULT '{}',
+    summary_json           TEXT    NOT NULL DEFAULT '{"truncated":false,"stdout_truncated":false,"stderr_truncated":false}',
     sealed_result_blob     BLOB,
     UNIQUE (origin_history_id, caller_principal_id, request_id),
     FOREIGN KEY (profile_id, edition_id) REFERENCES profile_editions(profile_id, edition_id) ON DELETE RESTRICT,

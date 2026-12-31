@@ -1,16 +1,27 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
-use serde::{Deserialize, Serialize, de::IgnoredAny};
-use zeroize::Zeroizing;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny};
 
 use crate::{
-    ExecutionId, ExecutionSummary, HistoryId, HubId, MAX_OUTPUT_BYTES, NodeId, OutputLossReason,
-    PlatformOs, RequestKey, ResolvedAction, SecretString, TerminalExecutionState, ValidationError,
-    result::{DecodedOutput, decode_output},
-    wire::{deserialize_object, strict_struct},
+    BodyTruncationReason, ExecutionId, ExecutionSummary, HistoryId, HubId, MAX_OUTPUT_BYTES,
+    NodeId, OutputLossReason, PlatformOs, RequestKey, ResolvedAction, SecretString,
+    TerminalExecutionState, ValidationError, ZeroizingBytes,
+    result::{DecodedOutput, check_output_lengths, decode_output, validate_terminal_summary},
+    wire::{BoundedJsonError, deserialize_object, encode_json, strict_struct, zeroize_string},
 };
 
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
+pub const RECEIPT_DELIVERY_MS: i64 = 86_400_000;
+
+/// The Hub starts its deadline at acceptance. Node reserves the same interval
+/// from its own start time before the additional receipt delivery window.
+pub fn execution_deadline_ms(started_ms: i64, runtime_ms: u64) -> i64 {
+    started_ms
+        .saturating_add_unsigned(runtime_ms)
+        .saturating_add(30_000)
+}
+
 pub const MAX_BRIDGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ROSTER_CWD_ROOTS: usize = 64;
 pub const MAX_ROSTER_CWD_ROOT_BYTES: usize = 8 * 1024;
@@ -164,50 +175,117 @@ strict_struct! {
     }
 }
 
-strict_struct! {
-    #[derive(Clone, PartialEq, Eq)]
-    pub struct ExecuteResPayload {
-        pub execution_id: ExecutionId,
-        pub request_key: RequestKey,
-        pub state: TerminalExecutionState,
-        pub effect_may_have_occurred: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub exit_code: Option<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub http_status: Option<u16>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub error_code: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub error_message: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub stdout_b64: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub stderr_b64: Option<String>,
-        pub truncated: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub loss_reason: Option<OutputLossReason>,
-        pub finished_at_ms: i64,
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ExecuteResPayload {
+    pub execution_id: ExecutionId,
+    pub request_key: RequestKey,
+    pub state: TerminalExecutionState,
+    pub effect_may_have_occurred: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub truncated: bool,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_truncation_reason: Option<BodyTruncationReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_reason: Option<OutputLossReason>,
+    pub finished_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr_b64: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ExecuteResPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct ScrubString(String);
+
+        impl ScrubString {
+            fn into_inner(mut self) -> String {
+                std::mem::take(&mut self.0)
+            }
+        }
+
+        impl Drop for ScrubString {
+            fn drop(&mut self) {
+                zeroize_string(&mut self.0);
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            execution_id: ExecutionId,
+            request_key: RequestKey,
+            state: TerminalExecutionState,
+            effect_may_have_occurred: bool,
+            exit_code: Option<i32>,
+            http_status: Option<u16>,
+            error_code: Option<String>,
+            error_message: Option<ScrubString>,
+            truncated: bool,
+            stdout_truncated: bool,
+            stderr_truncated: bool,
+            body_truncation_reason: Option<BodyTruncationReason>,
+            loss_reason: Option<OutputLossReason>,
+            finished_at_ms: i64,
+            stdout_b64: Option<ScrubString>,
+            stderr_b64: Option<ScrubString>,
+        }
+
+        let fields: Fields = crate::wire::deserialize_object(deserializer)?;
+        Ok(Self {
+            execution_id: fields.execution_id,
+            request_key: fields.request_key,
+            state: fields.state,
+            effect_may_have_occurred: fields.effect_may_have_occurred,
+            exit_code: fields.exit_code,
+            http_status: fields.http_status,
+            error_code: fields.error_code,
+            error_message: fields.error_message.map(ScrubString::into_inner),
+            truncated: fields.truncated,
+            stdout_truncated: fields.stdout_truncated,
+            stderr_truncated: fields.stderr_truncated,
+            body_truncation_reason: fields.body_truncation_reason,
+            loss_reason: fields.loss_reason,
+            finished_at_ms: fields.finished_at_ms,
+            stdout_b64: fields.stdout_b64.map(ScrubString::into_inner),
+            stderr_b64: fields.stderr_b64.map(ScrubString::into_inner),
+        })
+    }
+}
+
+impl Drop for ExecuteResPayload {
+    fn drop(&mut self) {
+        if let Some(stdout) = &mut self.stdout_b64 {
+            zeroize_string(stdout);
+        }
+        if let Some(stderr) = &mut self.stderr_b64 {
+            zeroize_string(stderr);
+        }
+        if let Some(message) = &mut self.error_message {
+            zeroize_string(message);
+        }
     }
 }
 
 impl ExecuteResPayload {
-    fn validate_receipt(&self) -> Result<(), ValidationError> {
-        crate::result::validate_error_message(self.error_message.as_deref())?;
-        crate::result::validate_terminal_fields(
-            self.state,
-            self.effect_may_have_occurred,
-            self.error_code.as_deref(),
-            self.loss_reason.map(Into::into),
-            self.stdout_b64.is_some() || self.stderr_b64.is_some(),
-            self.truncated,
-        )
-    }
-
     pub fn decode_and_validate_output(
         &self,
         max_output_bytes: u32,
     ) -> Result<DecodedOutput, ValidationError> {
-        self.validate_receipt()?;
+        self.summary(None)?;
         decode_output(
             self.stdout_b64.as_deref(),
             self.stderr_b64.as_deref(),
@@ -217,16 +295,39 @@ impl ExecuteResPayload {
 
     /// Convert the metadata of a validated receipt to a terminal summary.
     pub fn summary(&self, duration_ms: Option<u64>) -> Result<ExecutionSummary, ValidationError> {
-        self.validate_receipt()?;
-        Ok(ExecutionSummary {
+        self.checked_summary(
+            duration_ms,
+            self.stdout_b64.is_some(),
+            self.stderr_b64.is_some(),
+        )
+    }
+
+    fn checked_summary(
+        &self,
+        duration_ms: Option<u64>,
+        has_stdout: bool,
+        has_stderr: bool,
+    ) -> Result<ExecutionSummary, ValidationError> {
+        if self.http_status.is_some() && has_stderr {
+            return Err(ValidationError::InvalidReceipt);
+        }
+        crate::result::validate_error_message(self.error_message.as_deref())?;
+        // Bound the only string copied into the summary before cloning it.
+        crate::result::validate_error_code(self.error_code.as_deref())?;
+        let summary = ExecutionSummary {
             exit_code: self.exit_code,
             http_status: self.http_status,
             duration_ms,
             error_code: self.error_code.clone(),
             effect_may_have_occurred: Some(self.effect_may_have_occurred),
             truncated: self.truncated,
+            stdout_truncated: self.stdout_truncated,
+            stderr_truncated: self.stderr_truncated,
+            body_truncation_reason: self.body_truncation_reason,
             loss_reason: self.loss_reason.map(Into::into),
-        })
+        };
+        validate_terminal_summary(self.state, &summary, has_stdout || has_stderr)?;
+        Ok(summary)
     }
 }
 
@@ -319,7 +420,12 @@ impl BridgeEnvelope {
             BridgeMessage::ExecuteReq(payload) => payload.validate_wire(),
             BridgeMessage::RosterSync(payload) => payload.validate_wire(),
             BridgeMessage::ExecuteRes(payload) => {
-                payload.decode_and_validate_output(MAX_OUTPUT_BYTES)?;
+                payload.summary(None)?;
+                crate::result::validate_output_encoding(
+                    payload.stdout_b64.as_deref(),
+                    payload.stderr_b64.as_deref(),
+                    MAX_OUTPUT_BYTES,
+                )?;
                 Ok(())
             }
             _ => Ok(()),
@@ -344,56 +450,83 @@ struct WireFrame<'a, T> {
     payload: &'a T,
 }
 
-fn write_frame<T: Serialize>(
-    writer: &mut impl io::Write,
-    envelope: &BridgeEnvelope,
+fn encode_message<T: Serialize>(
+    epoch: u64,
+    kind: BridgeKind,
     payload: &T,
-) -> serde_json::Result<()> {
-    serde_json::to_writer(
-        writer,
-        &WireFrame {
-            v: BRIDGE_PROTOCOL_VERSION,
-            epoch: envelope.epoch,
-            kind: envelope.kind(),
-            payload,
+) -> Result<ZeroizingBytes, BridgeCodecError> {
+    let frame = WireFrame {
+        v: BRIDGE_PROTOCOL_VERSION,
+        epoch,
+        kind,
+        payload,
+    };
+    encode_json(&frame, MAX_BRIDGE_FRAME_BYTES).map_err(|error| match error {
+        BoundedJsonError::TooLarge => BridgeCodecError::FrameTooLarge,
+        BoundedJsonError::Serialization => BridgeCodecError::InvalidFrame,
+    })
+}
+
+pub fn encode_bridge_frame(envelope: &BridgeEnvelope) -> Result<ZeroizingBytes, BridgeCodecError> {
+    envelope.validate_wire()?;
+    let epoch = envelope.epoch;
+    let kind = envelope.kind();
+    match &envelope.message {
+        BridgeMessage::HelloAck(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::ExecuteReq(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::CancelReq(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::ReceiptAck(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::RosterSync(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::ExecuteAck(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::ExecuteRes(payload) => encode_message(epoch, kind, payload),
+        BridgeMessage::SyncComplete(payload) => encode_message(epoch, kind, payload),
+    }
+}
+
+/// Encode a pending Node receipt directly from its borrowed raw streams.
+/// The only output-sized allocation is the final frame, even on retransmission.
+pub fn encode_execute_res_frame(
+    epoch: u64,
+    metadata: &ExecuteResPayload,
+    stdout: Option<&[u8]>,
+    stderr: Option<&[u8]>,
+) -> Result<ZeroizingBytes, BridgeCodecError> {
+    struct Base64Bytes<'a>(&'a [u8]);
+
+    impl Serialize for Base64Bytes<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_str(&Base64Display::new(self.0, &STANDARD))
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Receipt<'a> {
+        #[serde(flatten)]
+        metadata: &'a ExecuteResPayload,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stdout_b64: Option<Base64Bytes<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stderr_b64: Option<Base64Bytes<'a>>,
+    }
+
+    if metadata.stdout_b64.is_some() || metadata.stderr_b64.is_some() {
+        return Err(ValidationError::InvalidReceipt.into());
+    }
+    metadata.checked_summary(None, stdout.is_some(), stderr.is_some())?;
+    check_output_lengths(
+        stdout.map_or(0, <[u8]>::len),
+        stderr.map_or(0, <[u8]>::len),
+        MAX_OUTPUT_BYTES,
+    )?;
+    encode_message(
+        epoch,
+        BridgeKind::ExecuteRes,
+        &Receipt {
+            metadata,
+            stdout_b64: stdout.map(Base64Bytes),
+            stderr_b64: stderr.map(Base64Bytes),
         },
     )
-}
-
-fn write_message(writer: &mut impl io::Write, envelope: &BridgeEnvelope) -> serde_json::Result<()> {
-    match &envelope.message {
-        BridgeMessage::HelloAck(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::ExecuteReq(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::CancelReq(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::ReceiptAck(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::RosterSync(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::ExecuteAck(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::ExecuteRes(payload) => write_frame(writer, envelope, payload),
-        BridgeMessage::SyncComplete(payload) => write_frame(writer, envelope, payload),
-    }
-}
-
-pub fn encode_bridge_frame(
-    envelope: &BridgeEnvelope,
-) -> Result<Zeroizing<Vec<u8>>, BridgeCodecError> {
-    envelope.validate_wire()?;
-
-    let size = crate::wire::bounded_json_len(MAX_BRIDGE_FRAME_BYTES, |writer| {
-        write_message(writer, envelope)
-    })
-    .map_err(|error| match error {
-        crate::wire::BoundedJsonError::TooLarge => BridgeCodecError::FrameTooLarge,
-        crate::wire::BoundedJsonError::Serialization => BridgeCodecError::InvalidFrame,
-    })?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-    {
-        let mut writer = crate::wire::BoundedBuffer::new(&mut bytes, size);
-        write_message(&mut writer, envelope).map_err(|_| BridgeCodecError::InvalidFrame)?;
-    }
-    if bytes.len() != size {
-        return Err(BridgeCodecError::InvalidFrame);
-    }
-    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -468,4 +601,45 @@ pub fn decode_bridge_frame(
     };
     envelope.validate_wire()?;
     Ok(envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ExecutionId, HistoryId, PrincipalId, PrincipalKind, RequestId,
+        wire::ZEROIZED_NON_EMPTY_STRINGS,
+    };
+
+    #[test]
+    fn partial_execute_res_deserialization_scrubs_all_three_sensitive_fields() {
+        let payload = serde_json::json!({
+            "execution_id": ExecutionId::new(),
+            "request_key": {
+                "origin_history_id": HistoryId::new(),
+                "caller_principal_id": PrincipalId::new_for_kind(PrincipalKind::Admin),
+                "request_id": RequestId::new()
+            },
+            "state": "failed",
+            "effect_may_have_occurred": true,
+            "error_code": "non_zero_exit",
+            "error_message": "secret-error-message",
+            "truncated": false,
+            "stdout_truncated": false,
+            "stderr_truncated": false,
+            "finished_at_ms": 1,
+            "stdout_b64": "c2VjcmV0LXN0ZG91dA==",
+            "stderr_b64": "c2VjcmV0LXN0ZGVycg==",
+            "unexpected_trailing_field": true
+        });
+        let raw = serde_json::to_vec(&payload).unwrap_or_default();
+        ZEROIZED_NON_EMPTY_STRINGS.with(|count| count.set(0));
+        let result: Result<ExecuteResPayload, _> = serde_json::from_slice(&raw);
+        assert!(result.is_err());
+        let scrubbed = ZEROIZED_NON_EMPTY_STRINGS.with(std::cell::Cell::get);
+        assert_eq!(
+            scrubbed, 3,
+            "error_message, stdout_b64, and stderr_b64 must all be zeroized on partial failure"
+        );
+    }
 }
