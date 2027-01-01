@@ -220,18 +220,24 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
     assert_eq!(status, StatusCode::CREATED, "{v2}");
     let after_v2 = counts(&hub).await?;
     assert_eq!(after_v2[3], 2);
-    // Once version > 1, retrying with the older v1 base edition ID resolves
-    // idempotently to 200 OK unchanged with the active v2 edition ID.
+    // Once version > 1, retrying with the immediate previous v1 base edition ID
+    // resolves idempotently to 200 OK unchanged with the active v2 edition ID,
+    // while an unrelated/forged edition ID still conflicts with 409.
     let (status, same_v2) = publish(&hub, &replacement).await?;
     assert_eq!(status, StatusCode::OK, "{same_v2}");
     assert_eq!(same_v2["outcome"], "unchanged");
     assert_eq!(same_v2["edition_id"], v2["edition_id"]);
     assert_eq!(same_v2["version"], 2);
     assert_eq!(counts(&hub).await?, after_v2);
+    let mut forged_v2 = replacement.clone();
+    forged_v2["publication"]["expected"]["edition_id"] = json!(EditionId::new());
+    assert_conflict(publish(&hub, &forged_v2).await?);
 
-    // A stale Absent plan can resolve to `unchanged` only at version 1; after
-    // v1(A) -> v2(B) -> v3(A), neither a stale Absent(B) plan at v2 nor a stale
-    // Absent(A) plan at v3 may borrow the active edition.
+    // A stale Absent plan can resolve to `unchanged` only at version 1, and an
+    // Existing plan can resolve to `unchanged` only against the active edition
+    // or its immediate predecessor; after v1(A) -> v2(B) -> v3(A), stale
+    // Absent(B) at v2, stale Absent(A) at v3, and stale Existing(E1) at v3 must
+    // all conflict, while retrying plan_v3 (whose base is E2) resolves to 200.
     let comp_a = composition(&fresh, &["alpha"]);
     let comp_b = composition(&fresh, &["beta"]);
     let (status, absent_a) = hub
@@ -258,6 +264,14 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
         )
         .await?;
     assert_eq!(status, StatusCode::CREATED, "{cycle_v1}");
+    let (status, plan_v1_existing_a) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/plan",
+            Some(comp_a.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{plan_v1_existing_a}");
     // Repeated Absent publish at version 1 succeeds as unchanged.
     let (status, cycle_v1_retry) = hub
         .request_admin(
@@ -292,7 +306,8 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
         )
         .await?,
     );
-    // Advance cycle to v3(A): stale Absent(A) at version 3 must conflict.
+    // Advance cycle to v3(A): stale Absent(A) and stale Existing(E1) must
+    // conflict, while retrying plan_v3 (immediate predecessor E2) succeeds.
     let (status, plan_v3) = hub
         .request_admin(Method::POST, "/v1/profiles/cycle/plan", Some(comp_a))
         .await?;
@@ -306,14 +321,27 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
         .await?;
     assert_eq!(status, StatusCode::CREATED, "{cycle_v3}");
     assert_eq!(cycle_v3["version"], 3);
-    assert_conflict(
-        hub.request_admin(
+    for stale in [&absent_a, &plan_v1_existing_a] {
+        assert_conflict(
+            hub.request_admin(
+                Method::POST,
+                "/v1/profiles/cycle/publish",
+                Some(stale["publication"].clone()),
+            )
+            .await?,
+        );
+    }
+    let (status, cycle_v3_retry) = hub
+        .request_admin(
             Method::POST,
             "/v1/profiles/cycle/publish",
-            Some(absent_a["publication"].clone()),
+            Some(plan_v3["publication"].clone()),
         )
-        .await?,
-    );
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{cycle_v3_retry}");
+    assert_eq!(cycle_v3_retry["outcome"], "unchanged");
+    assert_eq!(cycle_v3_retry["edition_id"], cycle_v3["edition_id"]);
+    assert_eq!(cycle_v3_retry["version"], 3);
     hub.shutdown().await;
     Ok(())
 }

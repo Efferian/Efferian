@@ -22,57 +22,27 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use super::{
     ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
 };
+use crate::http::Held;
 
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Complete canonical JSON array of discovered tools plus each element's byte
-/// span and pre-computed SHA-256 contract digest so callers can build
-/// `UpstreamDetail` without re-parsing or re-hashing the 1 MiB catalog.
-#[derive(Debug)]
-pub(crate) struct DiscoveredCatalog {
-    pub bytes: Vec<u8>,
-    pub entries: Vec<((usize, usize), String)>,
+/// Validated, pre-hashed literal and authentication headers for a single
+/// upstream discovery run, constructed and dropped off Tokio workers.
+pub(crate) struct DiscoveryHeaders {
+    literals: HeaderMap,
+    auth: Option<(HeaderName, SecretString)>,
 }
 
-pub(crate) async fn discover<F>(
-    egress: EgressClient,
-    slots: Arc<Semaphore>,
-    cpu: Arc<Semaphore>,
-    url: String,
-    headers: BTreeMap<String, String>,
-    auth: Option<(String, SecretString)>,
-    check: impl Fn() -> F + Send + Sync + 'static,
-) -> ApiResult<DiscoveredCatalog>
-where
-    F: Future<Output = ApiResult<()>> + Send + 'static,
-{
-    let (client, _owner) = BoundedHttpClient::new(egress, slots, cpu, headers, auth, check)?;
-    tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url))
-        .await
-        .map_err(|_| timed_out())?
-}
-
-impl BoundedHttpClient {
-    pub(super) fn new<F>(
-        egress: EgressClient,
-        slots: Arc<Semaphore>,
-        cpu: Arc<Semaphore>,
+impl DiscoveryHeaders {
+    pub(crate) fn build(
         headers: BTreeMap<String, String>,
         auth: Option<(String, SecretString)>,
-        check: impl Fn() -> F + Send + Sync + 'static,
-    ) -> ApiResult<(Self, watch::Receiver<()>)>
-    where
-        F: Future<Output = ApiResult<()>> + Send + 'static,
-    {
-        let permit = slots
-            .try_acquire_owned()
-            .map_err(|_| ApiError::overloaded())?;
+    ) -> ApiResult<Self> {
         // Leave room for the SDK, authentication and HTTP framing headers.
         if headers.len() > MAX_UPSTREAM_HEADERS {
             return Err(ApiError::bad_input());
         }
-        let (owner, guard) = watch::channel(());
         let mut literals =
             HeaderMap::try_with_capacity(headers.len()).map_err(|_| ApiError::bad_input())?;
         for (name, value) in headers {
@@ -90,19 +60,62 @@ impl BoundedHttpClient {
             }
             None => None,
         };
+        Ok(Self { literals, auth })
+    }
+}
+
+/// Complete canonical JSON array of discovered tools plus each element's byte
+/// span and pre-computed SHA-256 contract digest so callers can build
+/// `UpstreamDetail` without re-parsing or re-hashing the 1 MiB catalog.
+#[derive(Debug)]
+pub(crate) struct DiscoveredCatalog {
+    pub bytes: Vec<u8>,
+    pub entries: Vec<((usize, usize), String)>,
+}
+
+pub(crate) async fn discover<F>(
+    egress: EgressClient,
+    held_headers: Held<DiscoveryHeaders>,
+    cpu: Arc<Semaphore>,
+    url: String,
+    check: impl Fn() -> F + Send + Sync + 'static,
+) -> ApiResult<(DiscoveredCatalog, Option<Held<DiscoveryHeaders>>)>
+where
+    F: Future<Output = ApiResult<()>> + Send + 'static,
+{
+    let (client, _owner) = BoundedHttpClient::new(egress, held_headers, cpu, check);
+    tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url))
+        .await
+        .map_err(|_| timed_out())?
+}
+
+impl BoundedHttpClient {
+    pub(super) fn new<F>(
+        egress: EgressClient,
+        held_headers: Held<DiscoveryHeaders>,
+        cpu: Arc<Semaphore>,
+        check: impl Fn() -> F + Send + Sync + 'static,
+    ) -> (Self, watch::Receiver<()>)
+    where
+        F: Future<Output = ApiResult<()>> + Send + 'static,
+    {
+        let (owner, guard) = watch::channel(());
+        let (permit, headers) = held_headers.into_parts();
         let scan = Arc::new(Scan {
-            _permit: permit,
             owner,
             cpu,
-            literals,
-            auth,
+            headers,
             check: Box::new(move || Box::pin(check())),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
+            permit,
         });
-        Ok((Self { egress, scan }, guard))
+        (Self { egress, scan }, guard)
     }
 
-    pub(super) async fn run(self, url: String) -> ApiResult<DiscoveredCatalog> {
+    pub(super) async fn run(
+        self,
+        url: String,
+    ) -> ApiResult<(DiscoveredCatalog, Option<Held<DiscoveryHeaders>>)> {
         let scan = self.scan.clone();
         let config = StreamableHttpClientTransportConfig::with_uri(url)
             .max_concurrent_requests(1)
@@ -125,7 +138,9 @@ impl BoundedHttpClient {
         .await;
         let tools = scan.collect(&peer).await;
         peer.close().await.map_err(|_| ApiError::internal())?;
-        tools
+        let catalog = tools?;
+        let cleanup = Arc::try_unwrap(scan).ok().map(Scan::into_cleanup);
+        Ok((catalog, cleanup))
     }
 }
 
@@ -188,16 +203,19 @@ enum Exchange {
 pub(super) struct Scan {
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
-    literals: HeaderMap,
-    auth: Option<(HeaderName, SecretString)>,
+    headers: DiscoveryHeaders,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
     exchange: Mutex<Exchange>,
-    // Keep `_permit` last so Rust's top-to-bottom drop order scrubs `auth`
-    // and frees `literals`/`exchange` strictly before releasing the slot.
-    _permit: OwnedSemaphorePermit,
+    // Keep `permit` last so Rust's top-to-bottom drop order scrubs `headers.auth`
+    // and frees `headers.literals`/`exchange` strictly before releasing the slot.
+    permit: OwnedSemaphorePermit,
 }
 
 impl Scan {
+    fn into_cleanup(self) -> Held<DiscoveryHeaders> {
+        Held::new(self.headers, self.permit)
+    }
+
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange
             .lock()
@@ -221,15 +239,28 @@ impl Scan {
 
     pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
         (self.check)().await?;
-        headers
-            .try_reserve(self.literals.len() + usize::from(self.auth.is_some()))
+        if self.headers.literals.is_empty() {
+            if let Some((name, secret)) = &self.headers.auth {
+                headers.try_reserve(1).map_err(|_| ApiError::bad_input())?;
+                add_header(headers, name.clone(), header_value(secret.expose_secret())?)?;
+            }
+            return Ok(());
+        }
+        let mut combined = self.headers.literals.clone();
+        combined
+            .try_reserve(headers.len() + usize::from(self.headers.auth.is_some()))
             .map_err(|_| ApiError::bad_input())?;
-        for (key, value) in &self.literals {
-            add_header(headers, key.clone(), value.clone())?;
+        for (name, value) in headers.iter() {
+            add_header(&mut combined, name.clone(), value.clone())?;
         }
-        if let Some((name, secret)) = &self.auth {
-            add_header(headers, name.clone(), header_value(secret.expose_secret())?)?;
+        if let Some((name, secret)) = &self.headers.auth {
+            add_header(
+                &mut combined,
+                name.clone(),
+                header_value(secret.expose_secret())?,
+            )?;
         }
+        *headers = combined;
         Ok(())
     }
 

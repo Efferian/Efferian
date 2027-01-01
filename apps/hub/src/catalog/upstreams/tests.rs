@@ -870,3 +870,63 @@ async fn tightened_egress_policy_blocks_discovery_before_outbound_request() -> T
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn discovery_slots_gate_before_offload_and_hold_through_save() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-bulkhead", loopback()?, 1000).await?;
+    let source = &put(
+        &hub,
+        ENDPOINT,
+        registration(&server.url),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    let initial_slots = hub.state.discovery_slots.available_permits();
+    let cpu_total = hub.state.cpu_offload.available_permits();
+
+    // 1. When all discovery_slots are occupied, discover fails fast with 503
+    //    overloaded before touching ReadPool or cpu_offload (even with zero
+    //    cpu_offload permits available).
+    let slots_held = std::sync::Arc::clone(&hub.state.discovery_slots)
+        .acquire_many_owned(initial_slots as u32)
+        .await?;
+    let cpu_held = std::sync::Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let overloaded = tokio::time::timeout(
+        Duration::from_secs(3),
+        finish(
+            discover(&hub, source, None),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    )
+    .await??;
+    assert_eq!(overloaded["code"], error_codes::OVERLOADED);
+    assert!(server.requests.try_recv().is_err());
+    drop(cpu_held);
+    drop(slots_held);
+    assert_eq!(hub.state.discovery_slots.available_permits(), initial_slots);
+
+    // 2. Once admitted, the discovery slot remains held across DB persistence
+    //    (`discovery.save`) and response encoding, then releases cleanly.
+    let (release, anchor) = crate::test_support::pause_writer(&hub.state.storage).await?;
+    let handle = discover(&hub, source, None);
+    server
+        .begin(None)
+        .await?
+        .send(page("jobs"))
+        .map_err(|_| "request cancelled")?;
+    crate::test_support::wait_for_queue(&hub.state.storage, 1).await?;
+    assert_eq!(
+        hub.state.discovery_slots.available_permits(),
+        initial_slots - 1
+    );
+    release.send(()).map_err(|_| "writer stopped")?;
+    anchor.await?;
+    let ok = finish(handle, StatusCode::OK).await?;
+    assert_eq!(ok["tools"][0]["tool"]["name"], "jobs");
+    assert_eq!(hub.state.discovery_slots.available_permits(), initial_slots);
+    hub.shutdown().await;
+    Ok(())
+}

@@ -42,6 +42,7 @@ pub(crate) enum SubmissionValidationError {
 pub(crate) struct ProfileHead {
     pub profile_id: ProfileId,
     pub last_edition_id: EditionId,
+    pub previous_edition_id: Option<EditionId>,
     pub last_version: NonZeroU64,
     pub disabled_at_ms: Option<i64>,
     pub deleted: bool,
@@ -50,15 +51,18 @@ pub(crate) struct ProfileHead {
 impl ProfileHead {
     pub fn read(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Self>> {
         conn.prepare_cached(
-            "SELECT profile_id, active_edition_id, last_edition_id, last_version,
-                    disabled_at_ms, deleted_at_ms IS NOT NULL
+            "SELECT profile_id, active_edition_id, last_edition_id, previous_edition_id,
+                    last_version, disabled_at_ms, deleted_at_ms IS NOT NULL
              FROM profiles WHERE slug = ?1",
         )?
         .query_row([slug], |row| {
             let active_edition_id: Option<EditionId> = opt_id(row, 1)?;
             let last_edition_id: EditionId = id(row, 2)?;
-            let disabled_at_ms: Option<i64> = row.get(4)?;
-            let deleted: bool = row.get(5)?;
+            let previous_edition_id: Option<EditionId> = opt_id(row, 3)?;
+            let last_version = NonZeroU64::new(row.get(4)?)
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(4, 0))?;
+            let disabled_at_ms: Option<i64> = row.get(5)?;
+            let deleted: bool = row.get(6)?;
             if (deleted && disabled_at_ms.is_none())
                 || active_edition_id != disabled_at_ms.is_none().then_some(last_edition_id)
             {
@@ -68,11 +72,22 @@ impl ProfileHead {
                     rusqlite::types::Type::Text,
                 ));
             }
+            let previous_valid = match previous_edition_id {
+                None => last_version == NonZeroU64::MIN,
+                Some(prev) => last_version > NonZeroU64::MIN && prev != last_edition_id,
+            };
+            if !previous_valid {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    3,
+                    "previous_edition_id".into(),
+                    rusqlite::types::Type::Text,
+                ));
+            }
             Ok(Self {
                 profile_id: id(row, 0)?,
                 last_edition_id,
-                last_version: NonZeroU64::new(row.get(3)?)
-                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, 0))?,
+                previous_edition_id,
+                last_version,
                 disabled_at_ms,
                 deleted,
             })
@@ -189,7 +204,7 @@ impl PublicationGuard {
                     && if unchanged {
                         row.active().is_some()
                             && (row.last_edition_id == edition_id
-                                || row.last_version > NonZeroU64::MIN)
+                                || row.previous_edition_id == Some(edition_id))
                     } else {
                         row.last_edition_id == edition_id
                     }

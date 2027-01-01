@@ -39,14 +39,18 @@ async fn scan(
     let attempts = Arc::new(AtomicUsize::new(0));
     let checks = attempts.clone();
     let egress = EgressClient::new(policy()?)?;
+    let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+    let headers = DiscoveryHeaders::build(
+        BTreeMap::from([("X-Example".into(), "fixture".into())]),
+        Some(("X-Auth".into(), SecretString::new("auth-marker"))),
+    )?;
+    let held_headers = crate::http::Held::new(headers, permit);
     let task = async {
         discover(
             egress,
-            Arc::new(Semaphore::new(32)),
+            held_headers,
             Arc::new(Semaphore::new(1)),
             uri,
-            BTreeMap::from([("X-Example".into(), "fixture".into())]),
-            Some(("X-Auth".into(), SecretString::new("auth-marker"))),
             move || {
                 let count = checks.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -59,7 +63,7 @@ async fn scan(
             },
         )
         .await
-        .map(|catalog| catalog.bytes)
+        .map(|(catalog, _cleanup)| catalog.bytes)
     };
     let serve = async {
         for index in 0..count {
@@ -334,17 +338,18 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
+        let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+        let held_headers =
+            crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
         let mut task = Box::pin(discover(
             EgressClient::new(policy()?)?,
-            Arc::new(Semaphore::new(32)),
+            held_headers,
             Arc::new(Semaphore::new(1)),
             url,
-            BTreeMap::new(),
-            None,
             || async { Ok(()) },
         ));
         let (mut socket, _, _) = tokio::select! {
-            result = &mut task => return Err(format!("unexpected early result: {result:?}").into()),
+            result = &mut task => return Err(format!("unexpected early result: {:?}", result.map(|(cat, _)| cat)).into()),
             request = read_request(&listener) => request?,
         };
         socket.write_all(format!(
@@ -362,13 +367,14 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
 async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
+    let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+    let held_headers =
+        crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
     let task = tokio::spawn(discover(
         EgressClient::new(policy()?)?,
-        Arc::new(Semaphore::new(32)),
+        held_headers,
         Arc::new(Semaphore::new(1)),
         url,
-        BTreeMap::new(),
-        None,
         || async { Ok(()) },
     ));
     let (socket, _, request) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
@@ -394,14 +400,16 @@ async fn cancellation_releases_the_connection_and_physical_client_slot() -> Test
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let configured = || -> TestResult<_> {
+            let permit = Arc::clone(&slots)
+                .try_acquire_owned()
+                .map_err(|_| ApiError::overloaded())?;
+            let headers = DiscoveryHeaders::build(BTreeMap::new(), None)?;
             Ok(BoundedHttpClient::new(
                 egress.clone(),
-                Arc::clone(&slots),
+                crate::http::Held::new(headers, permit),
                 Arc::new(Semaphore::new(1)),
-                BTreeMap::new(),
-                None,
                 || async { Ok(()) },
-            )?)
+            ))
         };
         let (client, owner) = configured()?;
         let task = tokio::spawn(async move {

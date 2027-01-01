@@ -107,10 +107,13 @@ pub(crate) async fn discover_upstream(
             invalid_input("/account").with_validation_error(ValidationError::InvalidAccount)
         );
     }
+    let permit = std::sync::Arc::clone(&state.discovery_slots)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::overloaded())?;
     let policy = state.config.egress_policy();
     let clock = state.clock.clone();
     let caller = credential.clone();
-    let (raw_reg, sealed) = state
+    let held_snapshot = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &caller, clock.wall_now_ms())?;
@@ -125,54 +128,71 @@ pub(crate) async fn discover_upstream(
                     read_sealed_account(conn, AccountTarget::Upstream { upstream_id }, &pin),
                 )
             });
-            Ok((raw_reg, sealed))
+            Ok::<_, ApiError>(crate::http::Held::new((raw_reg, sealed), permit))
         })
         .await?;
     let vault = state.vault.clone();
     let target = AccountTarget::Upstream {
         upstream_id: request.upstream_id,
     };
-    let (source, auth) = state
+    let (held_prepared, header_bytes) = state
         .run_cpu(move || {
-            let (live_ok, source) =
-                raw_reg.into_live_registration(&policy, request.config_version)?;
-            let mut account_conflict = false;
-            let auth = match sealed {
-                None => None,
-                Some((pin, Ok(sealed))) => {
-                    let AccountSecretPayload::HttpAuth { auth } =
-                        decrypt_account(&vault, target, &pin, &sealed)?
-                    else {
-                        return Err(ApiError::internal());
-                    };
-                    validate_upstream_mcp_auth_header_name(auth.header_name())
-                        .map_err(|_| ApiError::internal())?;
-                    // A valid Basic credential may expand past the account request
-                    // size when base64-encoded. Keep room for the name and prefix.
-                    let mut remaining = 2 * MAX_API_BODY_BYTES;
-                    let header = auth
-                        .resolve_header(&mut remaining)
-                        .map_err(|_| ApiError::internal())?;
-                    if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
-                        return Err(ApiError::internal());
+            let mut header_bytes = 0usize;
+            let held = held_snapshot.try_map(|(raw_reg, sealed)| {
+                header_bytes = raw_reg.headers_len();
+                let (live_ok, source) =
+                    raw_reg.into_live_registration(&policy, request.config_version)?;
+                let mut account_conflict = false;
+                let auth = match sealed {
+                    None => None,
+                    Some((pin, Ok(sealed))) => {
+                        let AccountSecretPayload::HttpAuth { auth } =
+                            decrypt_account(&vault, target, &pin, &sealed)?
+                        else {
+                            return Err(ApiError::internal());
+                        };
+                        validate_upstream_mcp_auth_header_name(auth.header_name())
+                            .map_err(|_| ApiError::internal())?;
+                        // A valid Basic credential may expand past the account request
+                        // size when base64-encoded. Keep room for the name and prefix.
+                        let mut remaining = 2 * MAX_API_BODY_BYTES;
+                        let header = auth
+                            .resolve_header(&mut remaining)
+                            .map_err(|_| ApiError::internal())?;
+                        if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
+                            return Err(ApiError::internal());
+                        }
+                        header_bytes = header_bytes.saturating_add(header.0.len());
+                        Some(header)
                     }
-                    Some(header)
+                    Some((_, Err(WriteTxError::Domain(_)))) => {
+                        account_conflict = true;
+                        None
+                    }
+                    Some((_, Err(err))) => return Err(err.into()),
+                };
+                if !live_ok || account_conflict {
+                    return Err(conflict());
                 }
-                Some((_, Err(WriteTxError::Domain(_)))) => {
-                    account_conflict = true;
-                    None
-                }
-                Some((_, Err(err))) => return Err(err.into()),
-            };
-            if !live_ok || account_conflict {
-                return Err(conflict());
-            }
-            Ok::<_, ApiError>((source, auth))
+                let headers = egress::DiscoveryHeaders::build(source.headers, auth)
+                    .map_err(|_| ApiError::internal())?;
+                Ok::<_, ApiError>((source.public, source.url, source.proof, headers))
+            })?;
+            Ok::<_, ApiError>((held, header_bytes))
         })
         .await??;
 
+    let egress = match state.egress_client().await {
+        Ok(egress) => egress,
+        Err(err) => {
+            state.drop_cpu(held_prepared, header_bytes).await;
+            return Err(err);
+        }
+    };
+    let (permit, (public, url, proof, headers)) = held_prepared.into_parts();
+    let held_headers = crate::http::Held::new(headers, permit);
     let discovery = Discovery {
-        proof: source.proof,
+        proof,
         account: request.account,
     };
     let storage = state.storage.clone();
@@ -191,31 +211,53 @@ pub(crate) async fn discover_upstream(
                 .await
         }
     };
-    let egress = state.egress_client().await?;
     let mut shutdown = state.shutdown_receiver();
-    let catalog = tokio::select! {
+    let (catalog, cleanup) = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
         result = egress::discover(
             egress,
-            state.discovery_slots.clone(),
+            held_headers,
             state.cpu_offload.clone(),
-            source.url,
-            source.headers,
-            auth,
+            url,
             check,
         ) => result?,
     };
     if catalog.bytes.len() > MAX_DISCOVERED_BYTES {
+        let drop_bytes = header_bytes.saturating_add(catalog.bytes.len());
+        state.drop_cpu((catalog, cleanup), drop_bytes).await;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             error_codes::UPSTREAM_INVALID_RESPONSE,
         ));
     }
-    let raw = String::from_utf8(catalog.bytes).map_err(|_| ApiError::internal())?;
-    let (now, raw) = discovery.save(state, credential, raw).await?;
+    let raw = match String::from_utf8(catalog.bytes) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let bytes = err.into_bytes();
+            let drop_bytes = header_bytes.saturating_add(bytes.len());
+            state
+                .drop_cpu((bytes, catalog.entries, cleanup), drop_bytes)
+                .await;
+            return Err(ApiError::internal());
+        }
+    };
     let entries = catalog.entries;
+    let raw_len = raw.len();
+    let (now, raw) = match discovery.save(state, credential, raw).await {
+        Ok(saved) => saved,
+        Err(err) => {
+            state
+                .drop_cpu((entries, cleanup), header_bytes.saturating_add(raw_len))
+                .await;
+            return Err(err);
+        }
+    };
     state
-        .run_cpu(move || encode_detail_canonical(&source.public, now, &raw, &entries))
+        .run_cpu(move || {
+            let encoded = encode_detail_canonical(&public, now, &raw, &entries);
+            drop((raw, entries, cleanup));
+            encoded
+        })
         .await?
 }

@@ -2,7 +2,7 @@
 
 mod bounded_http;
 
-pub(crate) use bounded_http::discover;
+pub(crate) use bounded_http::{DiscoveryHeaders, discover};
 
 use std::sync::Arc;
 use std::time::Duration;

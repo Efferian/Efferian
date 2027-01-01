@@ -29,14 +29,14 @@ fn policy() -> TestResult<EgressPolicy> {
 
 fn loopback_client() -> TestResult<(BoundedHttpClient, watch::Receiver<()>)> {
     let egress = EgressClient::new(policy()?)?;
+    let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+    let headers = DiscoveryHeaders::build(BTreeMap::new(), None)?;
     Ok(BoundedHttpClient::new(
         egress,
-        Arc::new(Semaphore::new(32)),
+        crate::http::Held::new(headers, permit),
         Arc::new(Semaphore::new(1)),
-        BTreeMap::new(),
-        None,
         || async { Ok(()) },
-    )?)
+    ))
 }
 
 async fn read_request(
@@ -241,15 +241,20 @@ async fn standalone_stream_resume_delete_and_replay_do_not_connect() -> TestResu
 async fn credential_header_is_private_and_never_overrides_registered_headers() -> TestResult {
     let egress = EgressClient::new(policy()?)?;
     let slots = Arc::new(Semaphore::new(1));
-    let configured = |name: &str| {
-        BoundedHttpClient::new(
-            egress.clone(),
-            Arc::clone(&slots),
-            Arc::new(Semaphore::new(1)),
+    let configured = |name: &str| -> ApiResult<(BoundedHttpClient, watch::Receiver<()>)> {
+        let permit = Arc::clone(&slots)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())?;
+        let headers = DiscoveryHeaders::build(
             BTreeMap::from([("X-User".into(), "configuration".into())]),
             Some((name.into(), SecretString::new("auth-marker"))),
+        )?;
+        Ok(BoundedHttpClient::new(
+            egress.clone(),
+            crate::http::Held::new(headers, permit),
+            Arc::new(Semaphore::new(1)),
             || async { Ok(()) },
-        )
+        ))
     };
     for name in ["x-user", "host", "Mcp-Param-Id", "mcp-name"] {
         assert!(configured(name).is_err());
@@ -258,11 +263,16 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
     let mut headers = HeaderMap::new();
     client.scan.authorize(&mut headers).await?;
     assert_eq!(headers["authorization"], "auth-marker");
+    assert_eq!(headers["x-user"], "configuration");
     assert!(!format!("{headers:?}").contains("auth-marker"));
     let mut existing = HeaderMap::new();
     existing.insert("authorization", HeaderValue::from_static("other"));
     assert!(client.scan.authorize(&mut existing).await.is_err());
     assert_eq!(existing["authorization"], "other");
+    let mut colliding_literal = HeaderMap::new();
+    colliding_literal.insert("x-user", HeaderValue::from_static("caller"));
+    assert!(client.scan.authorize(&mut colliding_literal).await.is_err());
+    assert_eq!(colliding_literal["x-user"], "caller");
     Ok(())
 }
 
@@ -276,22 +286,24 @@ async fn literal_header_limit_reserves_space_for_request_framing() -> TestResult
         let literals = (0..count)
             .map(|index| (format!("x-{index}"), String::new()))
             .collect();
-        let client = BoundedHttpClient::new(
-            egress.clone(),
-            Arc::clone(&slots),
-            Arc::new(Semaphore::new(1)),
+        let headers = DiscoveryHeaders::build(
             literals,
             Some(("Authorization".into(), SecretString::new("auth-marker"))),
-            || async { Ok(()) },
         );
         if count == MAX_UPSTREAM_HEADERS {
-            let (client, _owner) = client?;
+            let permit = Arc::clone(&slots).try_acquire_owned()?;
+            let (client, _owner) = BoundedHttpClient::new(
+                egress.clone(),
+                crate::http::Held::new(headers?, permit),
+                Arc::new(Semaphore::new(1)),
+                || async { Ok(()) },
+            );
             let mut headers = HeaderMap::new();
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
             client.scan.authorize(&mut headers).await?;
             assert_eq!(headers.len(), count + 2);
         } else {
-            assert!(client.is_err());
+            assert!(headers.is_err());
         }
     }
     Ok(())

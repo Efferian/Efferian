@@ -38,6 +38,27 @@ fn digest(value: &impl Serialize) -> Result<String, ValidationError> {
     canonical_json_sha256(&json).map_err(|_| ValidationError::InvalidJson)
 }
 
+fn digest_http_body(body: Option<&crate::HttpBodyBinding>) -> Result<String, ValidationError> {
+    let mut hasher = crate::CanonicalHasher::new();
+    match body {
+        None => hasher.update_raw(b"null"),
+        Some(crate::HttpBodyBinding::LiteralJson { value }) => {
+            hasher.update_raw(br#"{"kind":"literal_json","value":"#);
+            hasher
+                .update_value(value)
+                .map_err(|_| ValidationError::InvalidJson)?;
+            hasher.update_raw(b"}");
+        }
+        Some(other) => {
+            // `kind` precedes `name`/`value` lexicographically in every variant.
+            hasher
+                .update_serialized(other)
+                .map_err(|_| ValidationError::InvalidJson)?;
+        }
+    }
+    Ok(hasher.finish())
+}
+
 /// Fields an operator can compare independently of the assigned revision ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionFields {
@@ -112,7 +133,7 @@ impl RevisionFields {
             } => {
                 field_digests.insert("query".into(), digest(query)?);
                 field_digests.insert("headers".into(), digest(headers)?);
-                field_digests.insert("body".into(), digest(body)?);
+                field_digests.insert("body".into(), digest_http_body(body.as_ref())?);
                 RevisionDetails::Http {
                     method: *method,
                     base_url: base_url.clone(),

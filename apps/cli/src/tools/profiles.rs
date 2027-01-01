@@ -408,7 +408,12 @@ impl ProfileCommand {
                     .map_err(|error| {
                         CliError::message(crate::support::format_client_error(&error))
                     })?;
-                runtime.output.print(&response)
+                runtime.output.print(&response).map_err(|error| {
+                    CliError::message(format!(
+                        "could not print confirmed disable of {} edition {} (access_revision {}). {error}",
+                        response.slug, response.edition_id, response.access_revision
+                    ))
+                })
             }
         }
     }

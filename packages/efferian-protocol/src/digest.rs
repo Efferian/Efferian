@@ -19,9 +19,12 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
-/// Checks whether the canonical JSON encoding of `value` matches `expected`
+/// Checks whether the compact JSON encoding of `value` matches `expected`
 /// byte-for-byte without allocating an intermediate output buffer.
-pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<bool, DigestError> {
+pub fn canonical_serialized_matches(
+    value: &impl Serialize,
+    expected: &[u8],
+) -> Result<bool, DigestError> {
     struct ExactMatchWriter<'a> {
         remaining: &'a [u8],
         mismatch: bool,
@@ -46,11 +49,17 @@ pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<b
         remaining: expected,
         mismatch: false,
     };
-    match serde_json::to_writer(&mut writer, &SortedJson(value)) {
+    match serde_json::to_writer(&mut writer, value) {
         Ok(()) => Ok(writer.remaining.is_empty()),
         Err(_) if writer.mismatch => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Checks whether the canonical JSON encoding of `value` matches `expected`
+/// byte-for-byte without allocating an intermediate output buffer.
+pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<bool, DigestError> {
+    canonical_serialized_matches(&SortedJson(value), expected)
 }
 
 /// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.

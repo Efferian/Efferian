@@ -1151,7 +1151,8 @@ async fn profile_replay_uses_the_original_edition_after_publication_and_restart(
             params![next.to_string(),profile.to_string()],
         )?;
         tx.conn().execute(
-            "UPDATE profiles SET active_edition_id = ?1, last_edition_id = ?1, last_version = 2 WHERE profile_id = ?2",
+            "UPDATE profiles SET previous_edition_id = last_edition_id, active_edition_id = ?1,
+                last_edition_id = ?1, last_version = 2 WHERE profile_id = ?2",
             params![next.to_string(),profile.to_string()],
         )?;
         Ok::<_, WriteTxError<Infallible>>(())

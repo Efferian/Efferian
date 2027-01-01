@@ -1034,7 +1034,8 @@ impl Write {
                     }
                 }
                 tx.conn().prepare_cached(
-                    "UPDATE profiles SET active_edition_id = ?2, last_edition_id = ?2,
+                    "UPDATE profiles SET previous_edition_id = last_edition_id,
+                        active_edition_id = ?2, last_edition_id = ?2,
                         last_version = ?3, disabled_at_ms = NULL, updated_at_ms = ?4 WHERE profile_id = ?1",
                 )?.execute(params![profile, edition, next.version.get(), now])?;
             } else {

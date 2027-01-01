@@ -464,9 +464,9 @@ impl PreparedAccount {
                     let headers = super::upstreams::parse_canonical_headers(&raw)?;
                     if !available {
                         upstream_conflict = true;
-                    } else if auth_header.is_some_and(|name| {
-                        headers.keys().any(|key| key.eq_ignore_ascii_case(name))
-                    }) {
+                    } else if auth_header
+                        .is_some_and(|name| headers.contains_key(&name.to_ascii_lowercase()))
+                    {
                         return Err(invalid_input("/secret")
                             .with_validation_error(ValidationError::HeaderCollision));
                     }

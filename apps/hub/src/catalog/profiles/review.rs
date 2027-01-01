@@ -488,6 +488,7 @@ mod tests {
         let head = ProfileHead {
             profile_id,
             last_edition_id: active_edition,
+            previous_edition_id: None,
             last_version: NonZeroU64::MIN,
             disabled_at_ms: None,
             deleted: false,

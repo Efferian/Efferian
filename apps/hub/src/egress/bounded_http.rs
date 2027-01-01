@@ -23,7 +23,7 @@ mod discovery;
 mod reply;
 mod sse;
 
-pub(crate) use discovery::discover;
+pub(crate) use discovery::{DiscoveryHeaders, discover};
 use discovery::{Expected, Scan};
 use reply::{Frame, Reply};
 use sse::SseStream;

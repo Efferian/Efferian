@@ -187,17 +187,20 @@ CREATE INDEX idx_tool_revisions_upstream ON tool_revisions(upstream_id);
 CREATE INDEX idx_tool_revisions_account ON tool_revisions(account_id);
 
 CREATE TABLE profiles (
-    profile_id        TEXT    PRIMARY KEY NOT NULL,
-    slug              TEXT    NOT NULL UNIQUE,
-    active_edition_id TEXT,
-    last_edition_id   TEXT    NOT NULL,
-    last_version      INTEGER NOT NULL CHECK (last_version > 0),
-    deleted_at_ms     INTEGER CHECK (deleted_at_ms IS NULL OR disabled_at_ms IS NOT NULL),
-    disabled_at_ms    INTEGER,
-    created_at_ms     INTEGER NOT NULL,
-    updated_at_ms     INTEGER NOT NULL,
+    profile_id          TEXT    PRIMARY KEY NOT NULL,
+    slug                TEXT    NOT NULL UNIQUE,
+    active_edition_id   TEXT,
+    last_edition_id     TEXT    NOT NULL,
+    previous_edition_id TEXT,
+    last_version        INTEGER NOT NULL CHECK (last_version > 0),
+    deleted_at_ms       INTEGER CHECK (deleted_at_ms IS NULL OR disabled_at_ms IS NOT NULL),
+    disabled_at_ms      INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
     CHECK ((active_edition_id IS NULL AND disabled_at_ms IS NOT NULL)
         OR (active_edition_id IS NOT NULL AND active_edition_id = last_edition_id AND disabled_at_ms IS NULL)),
+    CHECK ((last_version = 1 AND previous_edition_id IS NULL)
+        OR (last_version > 1 AND previous_edition_id IS NOT NULL AND previous_edition_id != last_edition_id)),
     FOREIGN KEY (profile_id, active_edition_id)
         REFERENCES profile_editions(profile_id, edition_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED
 );

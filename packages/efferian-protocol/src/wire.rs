@@ -102,8 +102,12 @@ impl ZeroizingBytes {
         self.0.push(byte);
     }
 
-    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::string::FromUtf8Error> {
-        String::from_utf8(std::mem::take(&mut self.0))
+    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::str::Utf8Error> {
+        String::from_utf8(std::mem::take(&mut self.0)).map_err(|err| {
+            let utf8_err = err.utf8_error();
+            let _scrub = Self(err.into_bytes());
+            utf8_err
+        })
     }
 }
 
