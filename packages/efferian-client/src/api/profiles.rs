@@ -8,12 +8,13 @@ use std::{
 use efferian_protocol::{
     ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector,
     ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
-    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget, PublicationBinding,
-    PublicationDependencies, RevisionDetails, RevisionReview, Target, TargetImpact, ToolId,
-    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
-    validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
-    validate_publication_bindings, validate_script_interpreter, validate_ssh_host,
-    validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
+    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, PrincipalKind, ProfileTarget,
+    PublicationBinding, PublicationDependencies, RevisionDetails, RevisionReview, Target,
+    TargetImpact, ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex,
+    json_fits_byte_limit, resolve_http_url, validate_absolute_path_syntax,
+    validate_command_program, validate_egress_url_syntax, validate_publication_bindings,
+    validate_script_interpreter, validate_ssh_host, validate_ssh_path, validate_ssh_port,
+    validate_ssh_user, validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -139,6 +140,7 @@ impl HubClient {
         if let Some(edition) = &state.edition {
             let mut composition = edition.composition();
             if edition.profile_id != state.profile_id
+                || !edition.published_by.matches_kind(PrincipalKind::Admin)
                 || edition.version > state.last_version
                 || (edition.edition_id == state.last_edition_id)
                     != (edition.version == state.last_version)
@@ -596,6 +598,7 @@ fn grants_match(
         if !targets.insert(group.target) || group.grants.is_empty() {
             return false;
         }
+        let mut assignments = BTreeSet::new();
         for grant in &group.grants {
             let valid = match grant.selector {
                 EditionSelector::Follow {} => grant.stays_active,
@@ -604,7 +607,10 @@ fn grants_match(
                         && grant.stays_active == (outcome == Outcome::Unchanged)
                 }
             };
-            if !valid || !grants.insert(grant.grant_id) {
+            if !valid
+                || !grants.insert(grant.grant_id)
+                || !assignments.insert((grant.principal_id, grant.capability, grant.selector))
+            {
                 return false;
             }
         }

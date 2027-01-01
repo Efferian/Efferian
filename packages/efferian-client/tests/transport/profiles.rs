@@ -81,7 +81,11 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
     exchange(serve, client.plan_profile("reports", &request)).await??;
     let mut extra = response["diff"]["revisions"][0].clone();
     extra["tool_id"] = json!(ToolId::new());
+    let grant = &response["impact"][0]["grants"][0];
+    let mut duplicate = grant.clone();
+    duplicate["grant_id"] = json!(GrantId::new());
     for (field, wrong) in [
+        ("/impact/0/grants", json!([grant, duplicate])),
         ("/impact/0/target/node_id", json!(NodeId::new())),
         (
             "/diff/revisions",
@@ -927,6 +931,25 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     with_grant["impact"] = impact;
     let serve = respond(&listener, "201 Created", PUBLISH, with_grant.clone());
     exchange(serve, client.publish_profile("reports", &body)).await??;
+    let mut multiple = with_grant.clone();
+    let grant = &with_grant["impact"][0]["grants"][0];
+    let mut other = grant.clone();
+    other["grant_id"] = json!(GrantId::new());
+    multiple["impact"][0]["grants"] = json!([grant, other]);
+    let serve = respond(&listener, "201 Created", PUBLISH, multiple.clone());
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    // The same principal can hold distinct capabilities and selectors.
+    let mut follow = other.clone();
+    follow["grant_id"] = json!(GrantId::new());
+    follow["selector"] = json!({"kind":"follow"});
+    follow["stays_active"] = json!(true);
+    other["capability"] = json!("invoke");
+    multiple["impact"][0]["grants"] = json!([grant, other, follow]);
+    let serve = respond(&listener, "201 Created", PUBLISH, multiple);
+    exchange(serve, client.publish_profile("reports", &body)).await??;
     // The global position of "two" can stay at 2 even if this target
     // previously saw only "two". The first name may have been elsewhere.
     let mut partial = with_grant.clone();
@@ -1034,6 +1057,8 @@ async fn exact_profile_get_requires_the_selected_edition_even_when_disabled() ->
         ("/edition/edition_id", json!(last)),
         ("/edition/version", json!(3)),
         ("/edition/profile_id", json!(ProfileId::new())),
+        ("/edition/published_by", json!(PrincipalId::new_service())),
+        ("/edition/published_by", json!(PrincipalId::new_agent())),
         ("/edition/archive_expires_at_ms", Value::Null),
         ("/active_edition_id", json!(last)),
         ("/edition", Value::Null),
