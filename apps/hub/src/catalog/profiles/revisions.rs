@@ -10,7 +10,7 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId,
+    AccountId, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId,
     EgressPolicy, MAX_API_BODY_BYTES, MAX_HTTP_URL_BYTES, MAX_TOOL_DEFINITION_BYTES, NodeId,
     ProfileEdition, PublicationBinding, PublicationDependencies, RevisionReview, SsrfError,
     TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec, Upstream,
@@ -122,14 +122,6 @@ pub(super) struct Facts {
 pub(super) struct Checked {
     pub proofs: Proofs,
     pub facts: Facts,
-}
-
-const fn expected_account_kind(kind: ToolKind) -> AccountKind {
-    match kind {
-        ToolKind::Command | ToolKind::Script => AccountKind::SecretKv,
-        ToolKind::Http | ToolKind::UpstreamRef => AccountKind::HttpAuth,
-        ToolKind::Ssh => AccountKind::SshKey,
-    }
 }
 
 struct RowPayload {
@@ -782,7 +774,7 @@ pub(super) fn read_raw(
                         pin: AccountPin {
                             account_id: acc_id,
                             secret_version: static_accounts[index].secret_version,
-                            kind: expected_account_kind(kind),
+                            kind: kind.expected_account_kind(),
                         },
                         upstream: upstream_id,
                     };

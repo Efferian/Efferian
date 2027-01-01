@@ -670,11 +670,32 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
         let mut expected_resp = response.clone();
         if absent {
             body.expected = ProfileExpected::Absent;
-            // A stale Absent retry cannot accept version > 1.
-            let serve = respond(&listener, "200 OK", PUBLISH, response.clone());
+            // Absent only accepts (201, created, v1, empty impact) or (200, unchanged, v1).
+            for (status, outcome, version) in [
+                ("200 OK", "unchanged", 2),
+                ("201 Created", "created", 2),
+                ("201 Created", "updated", 1),
+                ("201 Created", "updated", 2),
+            ] {
+                let mut bad = response.clone();
+                bad["outcome"] = json!(outcome);
+                bad["version"] = json!(version);
+                let serve = respond(&listener, status, PUBLISH, bad);
+                assert!(
+                    matches!(
+                        exchange(serve, client.publish_profile(&body)).await?,
+                        Err(ClientError::ResponseMismatch("profile publish outcome"))
+                    ),
+                    "{status}/{outcome}/v{version}"
+                );
+            }
+            let mut created_with_impact = with_grant.clone();
+            created_with_impact["outcome"] = json!("created");
+            created_with_impact["version"] = json!(1);
+            let serve = respond(&listener, "201 Created", PUBLISH, created_with_impact);
             assert!(matches!(
                 exchange(serve, client.publish_profile(&body)).await?,
-                Err(ClientError::ResponseMismatch("profile publish outcome"))
+                Err(ClientError::ResponseMismatch("created profile impact"))
             ));
             expected_resp["version"] = json!(1);
         }

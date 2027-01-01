@@ -38,6 +38,7 @@ const EVENTS: &str = "text/event-stream";
 struct BoundedHttpClient {
     egress: EgressClient,
     scan: Arc<Scan>,
+    _worker_alive: tokio::sync::watch::Receiver<()>,
 }
 
 // The worker may log its transport error. Keep the specific, safe API failure

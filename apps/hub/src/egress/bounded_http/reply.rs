@@ -6,7 +6,9 @@ use efferian_protocol::{
     DiscoveredUpstreamTool, MAX_DISCOVERED_BYTES, MAX_DISCOVERED_TOOLS, MAX_JSON_DEPTH,
     deserialize_strict_json_with_depth, first_lossy_json_number_offset, sha256_hex,
 };
-use rmcp::model::{DiscoverResult, ListToolsResult, RequestId, ServerJsonRpcMessage, ServerResult};
+use rmcp::model::{
+    DiscoverResult, ListToolsResult, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
+};
 use serde_json::Value;
 
 use super::{
@@ -102,10 +104,18 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
             if !hello.result_type.is_complete() {
                 return Err(invalid());
             }
+            if !hello
+                .supported_versions
+                .contains(&ProtocolVersion::V_2026_07_28)
+            {
+                return Err(invalid());
+            }
             // Peer info is retained and logged by rmcp. Drop arbitrary
-            // provider metadata, including extension configuration.
+            // provider metadata, including extension configuration and
+            // unrequested protocol versions, before crossing back to Tokio.
             hello.meta = None;
             hello.instructions = None;
+            hello.supported_versions = vec![ProtocolVersion::V_2026_07_28];
             let tools = hello.capabilities.tools;
             hello.capabilities = Default::default();
             hello.capabilities.tools = tools;
@@ -173,20 +183,23 @@ fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
         if !catalog.seen.insert(contract.name.clone()) {
             return Err(invalid());
         }
-        let json = contract.canonical_json_bytes().map_err(|_| invalid())?;
+        let json = String::from_utf8(contract.canonical_json_bytes().map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
         // Include the closing bracket even if the provider sends more pages.
         let additional = json.len() + usize::from(comma) + 1;
-        if catalog.bytes.len() + additional > MAX_DISCOVERED_BYTES {
+        if catalog.json.len() + additional > MAX_DISCOVERED_BYTES {
             return Err(invalid());
         }
-        catalog.bytes.reserve(additional);
+        catalog.json.reserve(additional);
         if comma {
-            catalog.bytes.push(b',');
+            catalog.json.push(',');
         }
-        let start = catalog.bytes.len();
-        catalog.bytes.extend_from_slice(&json);
-        let end = catalog.bytes.len();
-        catalog.entries.push(((start, end), sha256_hex(&json)));
+        let start = catalog.json.len();
+        catalog.json.push_str(&json);
+        let end = catalog.json.len();
+        catalog
+            .entries
+            .push(((start, end), sha256_hex(json.as_bytes())));
         names.push(contract.name);
     }
     Ok(Page { names, catalog })
@@ -224,13 +237,70 @@ mod tests {
         };
         assert!(serde_json::to_vec(&reply.message)?.len() < 256);
         let page = reply.page.ok_or("missing raw projection")?;
-        let tool: DiscoveredUpstreamTool = serde_json::from_slice(&page.catalog.bytes[1..])?;
+        let tool: DiscoveredUpstreamTool = serde_json::from_str(&page.catalog.json[1..])?;
         assert_eq!(
             tool.input_schema,
             payload["result"]["tools"][0]["inputSchema"]
         );
         assert_eq!(tool.description.as_deref(), Some("help"));
         assert!(decode(&raw, &RequestId::Number(3), Expected::List(page.catalog)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn discover_reply_drops_unrequested_protocol_versions_and_rejects_incompatible_lists()
+    -> TestResult {
+        let mut noisy_versions: Vec<String> =
+            (0..4096).map(|i| format!("2099-01-{i:04}")).collect();
+        let incompatible = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "supportedVersions": noisy_versions,
+                "resultType": "complete",
+                "capabilities": {"tools": {}},
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }
+        });
+        assert!(
+            decode(
+                &serde_json::to_vec(&incompatible)?,
+                &RequestId::Number(1),
+                Expected::Discover,
+            )
+            .is_err()
+        );
+
+        noisy_versions.push("2026-07-28".to_owned());
+        let compatible = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "supportedVersions": noisy_versions,
+                "resultType": "complete",
+                "capabilities": {"tools": {}},
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }
+        });
+        let Frame::Response(reply) = decode(
+            &serde_json::to_vec(&compatible)?,
+            &RequestId::Number(1),
+            Expected::Discover,
+        )?
+        else {
+            return Err("missing reply".into());
+        };
+        assert!(serde_json::to_vec(&reply.message)?.len() < 256);
+        let ServerJsonRpcMessage::Response(response) = reply.message else {
+            return Err("expected response".into());
+        };
+        let ServerResult::DiscoverResult(hello) = response.result else {
+            return Err("expected discover result".into());
+        };
+        assert_eq!(
+            hello.supported_versions,
+            vec![ProtocolVersion::V_2026_07_28]
+        );
         Ok(())
     }
 }

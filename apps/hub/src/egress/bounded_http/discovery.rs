@@ -27,10 +27,12 @@ use crate::http::Held;
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAMING_HEADROOM: usize = 8;
+const ENTRY_OVERHEAD: usize =
+    std::mem::size_of::<HeaderName>() + std::mem::size_of::<HeaderValue>();
 
 /// Validated, pre-hashed literal and authentication headers for a single
 /// upstream discovery run, constructed on `cpu_offload` and dropped off
-/// Tokio workers on completed (`Ok` or `Err`) runs.
+/// Tokio workers on completed (`Ok`, `Err`, or timeout) runs.
 pub(crate) struct DiscoveryHeaders {
     literals: HeaderMap,
     auth: Option<(HeaderName, SecretString)>,
@@ -52,7 +54,10 @@ impl DiscoveryHeaders {
         let mut bytes = 0usize;
         for (name, value) in headers {
             validate_upstream_mcp_header_name(&name).map_err(|_| ApiError::bad_input())?;
-            bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+            bytes = bytes
+                .saturating_add(ENTRY_OVERHEAD)
+                .saturating_add(name.len())
+                .saturating_add(value.len());
             add_header(&mut literals, header_name(&name)?, header_value(&value)?)?;
         }
         let auth = match auth {
@@ -65,6 +70,7 @@ impl DiscoveryHeaders {
                     return Err(ApiError::bad_input());
                 }
                 bytes = bytes
+                    .saturating_add(ENTRY_OVERHEAD)
                     .saturating_add(name.as_str().len())
                     .saturating_add(value.expose_secret().len());
                 Some((name, value))
@@ -88,7 +94,7 @@ impl DiscoveryHeaders {
 /// `UpstreamDetail` without re-parsing or re-hashing the 1 MiB catalog.
 #[derive(Debug)]
 pub(crate) struct DiscoveredCatalog {
-    pub bytes: Vec<u8>,
+    pub json: String,
     pub entries: Vec<((usize, usize), String)>,
 }
 
@@ -102,11 +108,20 @@ pub(crate) async fn discover<F>(
 where
     F: Future<Output = ApiResult<()>> + Send + 'static,
 {
-    let (client, _owner) = BoundedHttpClient::new(egress, held_headers, cpu, check);
-    match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
-        Ok(done) => done,
-        Err(_) => (Err(timed_out()), None),
-    }
+    let (client, owner, worker_done) = BoundedHttpClient::new(egress, held_headers, cpu, check);
+    let scan = Arc::clone(&client.scan);
+    let result = match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
+        Ok(result) => result,
+        Err(_) => Err(timed_out()),
+    };
+    // Drop `owner` to cancel any in-flight `post` immediately, then wait for
+    // `rmcp`'s transport worker to drop its last `BoundedHttpClient` clone so
+    // `Arc::try_unwrap(scan)` reclaims `Held<DiscoveryHeaders>` deterministically
+    // on `Ok`, bootstrap/mid-stream `Err`, and `DISCOVERY_TIMEOUT`.
+    drop(owner);
+    worker_done.closed().await;
+    let cleanup = Arc::try_unwrap(scan).ok().map(|scan| scan.headers);
+    (result, cleanup)
 }
 
 impl BoundedHttpClient {
@@ -115,11 +130,12 @@ impl BoundedHttpClient {
         held_headers: Held<DiscoveryHeaders>,
         cpu: Arc<Semaphore>,
         check: impl Fn() -> F + Send + Sync + 'static,
-    ) -> (Self, watch::Receiver<()>)
+    ) -> (Self, watch::Receiver<()>, watch::Sender<()>)
     where
         F: Future<Output = ApiResult<()>> + Send + 'static,
     {
         let (owner, guard) = watch::channel(());
+        let (worker_done, worker_alive) = watch::channel(());
         let scan = Arc::new(Scan {
             owner,
             cpu,
@@ -127,13 +143,18 @@ impl BoundedHttpClient {
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
             headers: held_headers,
         });
-        (Self { egress, scan }, guard)
+        (
+            Self {
+                egress,
+                scan,
+                _worker_alive: worker_alive,
+            },
+            guard,
+            worker_done,
+        )
     }
 
-    pub(super) async fn run(
-        self,
-        url: String,
-    ) -> (ApiResult<DiscoveredCatalog>, Option<Held<DiscoveryHeaders>>) {
+    pub(super) async fn run(self, url: String) -> ApiResult<DiscoveredCatalog> {
         let scan = self.scan.clone();
         let config = StreamableHttpClientTransportConfig::with_uri(url)
             .max_concurrent_requests(1)
@@ -141,7 +162,7 @@ impl BoundedHttpClient {
             .max_sse_event_size(MAX_RESPONSE_BYTES)
             .reinit_on_expired_session(false);
         let transport = StreamableHttpClientTransport::with_client(self, config);
-        let result = match ()
+        match ()
             .serve_with_lifecycle(
                 transport,
                 ClientLifecycleMode::Discover {
@@ -162,9 +183,7 @@ impl BoundedHttpClient {
                 }
             }
             Err(_) => Err(scan.failure()),
-        };
-        let cleanup = Arc::try_unwrap(scan).ok().map(|scan| scan.headers);
-        (result, cleanup)
+        }
     }
 }
 
@@ -191,7 +210,7 @@ fn add_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> 
 // only with a valid response, after both wire budgets have been enforced.
 pub(super) struct Catalog {
     pub seen: BTreeSet<String>,
-    pub bytes: Vec<u8>,
+    pub json: String,
     pub entries: Vec<((usize, usize), String)>,
 }
 
@@ -199,7 +218,7 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             seen: BTreeSet::new(),
-            bytes: vec![b'['],
+            json: String::from("["),
             entries: Vec::new(),
         }
     }
@@ -262,24 +281,31 @@ impl Scan {
         let configured = &self.headers.value;
         if configured.literals.is_empty() {
             if let Some((name, secret)) = &configured.auth {
-                headers.try_reserve(1).map_err(|_| ApiError::bad_input())?;
-                add_header(headers, name.clone(), header_value(secret.expose_secret())?)?;
+                headers.try_reserve(1).map_err(|_| ApiError::internal())?;
+                add_header(
+                    headers,
+                    name.clone(),
+                    header_value(secret.expose_secret()).map_err(|_| ApiError::internal())?,
+                )
+                .map_err(|_| ApiError::internal())?;
             }
             return Ok(());
         }
         let mut combined = configured.literals.clone();
         combined
             .try_reserve(headers.len() + usize::from(configured.auth.is_some()))
-            .map_err(|_| ApiError::bad_input())?;
+            .map_err(|_| ApiError::internal())?;
         for (name, value) in headers.iter() {
-            add_header(&mut combined, name.clone(), value.clone())?;
+            add_header(&mut combined, name.clone(), value.clone())
+                .map_err(|_| ApiError::internal())?;
         }
         if let Some((name, secret)) = &configured.auth {
             add_header(
                 &mut combined,
                 name.clone(),
-                header_value(secret.expose_secret())?,
-            )?;
+                header_value(secret.expose_secret()).map_err(|_| ApiError::internal())?,
+            )
+            .map_err(|_| ApiError::internal())?;
         }
         *headers = combined;
         Ok(())
@@ -324,10 +350,10 @@ impl Scan {
             }
             catalog = page.catalog;
             let Some(cursor) = listed.next_cursor else {
-                catalog.bytes.push(b']');
-                catalog.bytes.shrink_to_fit();
+                catalog.json.push(']');
+                catalog.json.shrink_to_fit();
                 return Ok(DiscoveredCatalog {
-                    bytes: catalog.bytes,
+                    json: catalog.json,
                     entries: catalog.entries,
                 });
             };

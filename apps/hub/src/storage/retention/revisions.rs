@@ -119,6 +119,14 @@ fn scan_edition_bindings(
         _definition_digest: IgnoredAny,
     }
 
+    struct BindingKeyObject(BindingKey);
+
+    impl<'de> serde::Deserialize<'de> for BindingKeyObject {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            efferian_protocol::deserialize_object(deserializer).map(Self)
+        }
+    }
+
     struct BindingsVisitor<F>(F);
 
     impl<'de, F: FnMut(Revision)> serde::de::Visitor<'de> for BindingsVisitor<F> {
@@ -133,7 +141,7 @@ fn scan_edition_bindings(
             mut seq: A,
         ) -> Result<usize, A::Error> {
             let mut count = 0usize;
-            while let Some(item) = seq.next_element::<BindingKey>()? {
+            while let Some(BindingKeyObject(item)) = seq.next_element::<BindingKeyObject>()? {
                 count += 1;
                 if count > MAX_PROFILE_BINDINGS {
                     return Err(serde::de::Error::custom("too many bindings"));

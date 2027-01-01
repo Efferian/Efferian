@@ -163,10 +163,11 @@ impl ToolSpec {
 
     pub const fn expected_account_kind(&self) -> Option<AccountKind> {
         match self {
-            Self::Command { .. } | Self::Script { .. } => Some(AccountKind::SecretKv),
-            Self::Http { .. } => Some(AccountKind::HttpAuth),
-            Self::Ssh { .. } => Some(AccountKind::SshKey),
-            Self::UpstreamRef { .. } => None,
+            Self::UpstreamRef {
+                account_mode: UpstreamAccountMode::CallerBound,
+                ..
+            } => None,
+            _ => Some(self.kind().expected_account_kind()),
         }
     }
 

@@ -90,7 +90,15 @@ impl AccountCommand {
                 // Never echo server-supplied 400 detail/path on a request that
                 // transmits secret material.
                 let response = runtime.client.put_shared_account(&slug, &request).await?;
-                runtime.output.print(&response)
+                runtime.output.print(&response).map_err(|error| {
+                    CliError::message(format!(
+                        "could not print confirmed shared account {} ({}, {}, secret_version {}). {error}",
+                        response.account.slug,
+                        super::outcome_label(response.outcome),
+                        response.account.account_id,
+                        response.account.secret_version
+                    ))
+                })
             }
         }
     }

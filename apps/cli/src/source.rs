@@ -13,10 +13,11 @@ use std::{
 
 use efferian_protocol::{
     AccountId, AccountKind, AccountPin, CanonicalHasher, MAX_API_BODY_BYTES,
-    MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolPlanRequest, ToolSpec,
-    ToolValidationError, UpstreamId, ValidationError, ZeroizingBytes, canonical_json_sha256,
-    deserialize_strict_json, find_lossy_json_number_path, json_fits_byte_limit, sha256_hex,
-    truncate_json_pointer, validate_slug, verify_deterministic_pattern,
+    MAX_ERROR_PATH_SEGMENT_BYTES, NodeId, ToolCandidate, ToolDefinition, ToolKind, ToolPlanRequest,
+    ToolSpec, ToolValidationError, UpstreamId, ValidationError, ZeroizingBytes,
+    canonical_json_sha256, deserialize_strict_json, find_lossy_json_number_path,
+    json_fits_byte_limit, sha256_hex, truncate_json_pointer, validate_slug,
+    verify_deterministic_pattern,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -48,7 +49,7 @@ impl OperationBody {
     pub fn account_kind(&self) -> Option<AccountKind> {
         match self {
             Self::Managed(source) => source.definition.spec.expected_account_kind(),
-            Self::Upstream(_) => Some(AccountKind::HttpAuth),
+            Self::Upstream(_) => Some(ToolKind::UpstreamRef.expected_account_kind()),
         }
     }
 

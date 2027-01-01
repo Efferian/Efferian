@@ -19,10 +19,12 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
-/// Checks whether the compact JSON encoding of `value` matches `expected`
-/// byte-for-byte without allocating an intermediate output buffer. Callers are
-/// responsible for supplying a canonically ordered serializer (for example,
-/// `BTreeMap` or `SortedJson`).
+/// Checks whether the raw compact `serde_json` encoding of `value` matches
+/// `expected` byte-for-byte without allocating an intermediate output buffer.
+/// Does not recursively sort nested `serde_json::Value` maps or normalize
+/// `-0.0`/`0.0`; callers must pass a canonically ordered type such as
+/// `BTreeMap<String, String>` or a struct with lexicographically ordered scalar
+/// fields.
 pub fn compact_json_matches(value: &impl Serialize, expected: &[u8]) -> Result<bool, DigestError> {
     struct ExactMatchWriter<'a> {
         remaining: &'a [u8],

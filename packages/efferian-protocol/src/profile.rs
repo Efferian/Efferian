@@ -277,6 +277,8 @@ impl ProfilePlanRequest {
 }
 
 impl Publication {
+    /// Compares normalized compositions. Both `self` and `expected` must have
+    /// been normalized via [`ProfilePlanRequest::normalize`] first.
     pub fn matches_composition(&self, expected: &ProfilePlanRequest) -> bool {
         self.discovery_mode == expected.discovery_mode
             && self.ordered_bindings == expected.ordered_bindings

@@ -113,8 +113,14 @@ impl ZeroizingBytes {
 
 impl Zeroize for ZeroizingBytes {
     fn zeroize(&mut self) {
+        #[cfg(test)]
+        let had_bytes = !self.0.is_empty();
         self.0.as_mut_slice().zeroize();
         self.0.spare_capacity_mut().zeroize();
+        #[cfg(test)]
+        if had_bytes && self.0.iter().all(|&b| b == 0) {
+            ZEROIZED_NON_EMPTY_BYTES.with(|count| count.set(count.get() + 1));
+        }
         self.0.clear();
     }
 }
@@ -188,6 +194,8 @@ impl io::Write for ZeroizingBytes {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static ZEROIZED_NON_EMPTY_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     pub(crate) static ZEROIZED_NON_EMPTY_STRINGS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -1084,12 +1092,19 @@ mod tests {
 
     #[test]
     fn zeroizing_bytes_into_utf8_string_handles_valid_and_invalid_utf8() {
+        let count = || super::ZEROIZED_NON_EMPTY_BYTES.with(std::cell::Cell::get);
+
+        let before_ok = count();
         let mut ok = ZeroizingBytes::with_capacity(5);
         ok.extend_from_slice(b"hello");
         assert_eq!(ok.into_utf8_string().ok().as_deref(), Some("hello"));
+        assert_eq!(count(), before_ok);
 
+        let before_bad = count();
         let mut bad = ZeroizingBytes::with_capacity(4);
         bad.extend_from_slice(&[0xff, 0xfe, b'a']);
-        assert!(bad.into_utf8_string().is_err());
+        let err: Result<String, std::str::Utf8Error> = bad.into_utf8_string();
+        assert_eq!(err.err().map(|e| e.valid_up_to()), Some(0));
+        assert_eq!(count(), before_bad + 1);
     }
 }

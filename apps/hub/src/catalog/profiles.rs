@@ -827,6 +827,17 @@ fn encode_report(report: &impl Serialize) -> ApiResult<Vec<u8>> {
                 self.overflow = true;
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
+            if next > self.buf.capacity() {
+                let target = self
+                    .buf
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(next)
+                    .min(RESPONSE_BYTES);
+                self.buf
+                    .try_reserve_exact(target - self.buf.len())
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            }
             self.buf.extend_from_slice(bytes);
             Ok(bytes.len())
         }

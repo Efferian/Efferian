@@ -229,25 +229,15 @@ pub(crate) async fn discover_upstream(
             return Err(err);
         }
     };
-    if catalog.bytes.len() > MAX_DISCOVERED_BYTES {
-        let drop_bytes = header_bytes.saturating_add(catalog.bytes.len());
+    if catalog.json.len() > MAX_DISCOVERED_BYTES {
+        let drop_bytes = header_bytes.saturating_add(catalog.json.len());
         state.drop_cpu((catalog, cleanup), drop_bytes).await;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             error_codes::UPSTREAM_INVALID_RESPONSE,
         ));
     }
-    let raw = match String::from_utf8(catalog.bytes) {
-        Ok(raw) => raw,
-        Err(err) => {
-            let bytes = err.into_bytes();
-            let drop_bytes = header_bytes.saturating_add(bytes.len());
-            state
-                .drop_cpu((bytes, catalog.entries, cleanup), drop_bytes)
-                .await;
-            return Err(ApiError::internal());
-        }
-    };
+    let raw = catalog.json;
     let entries = catalog.entries;
     let raw_len = raw.len();
     let (now, raw) = match discovery.save(state, credential, raw).await {

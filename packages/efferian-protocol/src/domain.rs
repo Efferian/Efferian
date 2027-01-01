@@ -206,6 +206,16 @@ wire_enum! {
     }
 }
 
+impl ToolKind {
+    pub const fn expected_account_kind(self) -> AccountKind {
+        match self {
+            Self::Command | Self::Script => AccountKind::SecretKv,
+            Self::Http | Self::UpstreamRef => AccountKind::HttpAuth,
+            Self::Ssh => AccountKind::SshKey,
+        }
+    }
+}
+
 wire_enum! {
     pub enum IoMode {
         Text => "text",

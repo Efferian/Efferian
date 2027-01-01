@@ -39,14 +39,15 @@ async fn scan(
     let attempts = Arc::new(AtomicUsize::new(0));
     let checks = attempts.clone();
     let egress = EgressClient::new(policy()?)?;
-    let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).try_acquire_owned()?;
     let headers = DiscoveryHeaders::build(
         BTreeMap::from([("X-Example".into(), "fixture".into())]),
         Some(("X-Auth".into(), SecretString::new("auth-marker"))),
     )?;
     let held_headers = crate::http::Held::new(headers, permit);
     let task = async {
-        discover(
+        let (result, cleanup) = discover(
             egress,
             held_headers,
             Arc::new(Semaphore::new(1)),
@@ -62,9 +63,12 @@ async fn scan(
                 }
             },
         )
-        .await
-        .0
-        .map(|catalog| catalog.bytes)
+        .await;
+        assert!(cleanup.is_some());
+        assert_eq!(slots.available_permits(), 0);
+        drop(cleanup);
+        assert_eq!(slots.available_permits(), 1);
+        result.map(|catalog| catalog.json.into_bytes())
     };
     let serve = async {
         for index in 0..count {
@@ -339,7 +343,8 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
-        let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slots).try_acquire_owned()?;
         let held_headers =
             crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
         let mut task = Box::pin(discover(
@@ -356,11 +361,24 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
         socket.write_all(format!(
             "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nWWW-Authenticate: provider-marker\r\nLocation: /other\r\nContent-Length: 4096\r\n\r\n"
         ).as_bytes()).await?;
-        assert_failure(tokio::time::timeout(DEADLINE, task).await?.0, error)?;
+        let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await?;
+        assert_failure(result, error)?;
+        assert!(cleanup.is_some());
+        assert_eq!(slots.available_permits(), 0);
+        drop(cleanup);
+        assert_eq!(slots.available_permits(), 1);
         assert!(
             matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
     }
+    let incompatible = scan(JSON, 1, usize::MAX, |_, request| {
+        rpc(
+            &request["id"],
+            r#"{"supportedVersions":["2025-11-25"],"resultType":"complete","capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}"#,
+        )
+    })
+    .await?;
+    assert_failure(incompatible, invalid())?;
     Ok(())
 }
 
@@ -368,7 +386,8 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
 async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
-    let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).try_acquire_owned()?;
     let held_headers =
         crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
     let task = tokio::spawn(discover(
@@ -387,7 +406,12 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::time::resume();
-    assert_failure(tokio::time::timeout(DEADLINE, task).await??.0, timed_out())?;
+    let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await??;
+    assert_failure(result, timed_out())?;
+    assert!(cleanup.is_some());
+    assert_eq!(slots.available_permits(), 0);
+    drop(cleanup);
+    assert_eq!(slots.available_permits(), 1);
     let read = tokio::time::timeout(DEADLINE, stalled.read_u8()).await?;
     assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
     Ok(())
@@ -412,7 +436,7 @@ async fn cancellation_releases_the_connection_and_physical_client_slot() -> Test
                 || async { Ok(()) },
             ))
         };
-        let (client, owner) = configured()?;
+        let (client, owner, _worker_done) = configured()?;
         let task = tokio::spawn(async move {
             let _owner = owner;
             client.run(url).await

@@ -449,5 +449,21 @@ async fn prescan_paginates_by_rows_and_bytes_checks_plans_and_fails_closed() -> 
         .await?;
     assert_eq!(preserved, vec![1, 2, 3, 6]);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    // Positional JSON arrays inside `bindings_json` must fail closed just like `RawEdition::decode`.
+    let positional = serde_json::to_vec(&serde_json::json!([[
+        "p",
+        null,
+        false,
+        "auto",
+        15000,
+        f.tool,
+        1,
+        "0".repeat(64)
+    ]]))?;
+    assert!(matches!(
+        scan_edition_bindings(&positional, |_| {}),
+        Err(StorageError::InvalidDatabase("invalid edition bindings"))
+    ));
     Ok(())
 }

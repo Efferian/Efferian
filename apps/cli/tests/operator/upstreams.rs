@@ -392,3 +392,117 @@ fn upstream_add_surfaces_server_400_path_and_detail_only_after_info_verification
     );
     Ok(())
 }
+
+#[test]
+fn committed_upstream_and_account_mutations_report_on_broken_pipe() -> TestResult {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::process::Stdio;
+
+    let broken_stdout = || -> TestResult<Stdio> {
+        let (writer, reader) = UnixStream::pair()?;
+        drop(reader);
+        Ok(Stdio::from(OwnedFd::from(writer)))
+    };
+
+    let hub = Harness::new()?;
+    let up_id = UpstreamId::new();
+    let up_file = hub.directory.join("ci.yaml");
+    fs::write(
+        &up_file,
+        format!(
+            "url: {URL}\nheaders: {{X-Tenant: header-marker}}\nregistration_mode: streamable_http\ncontext_approved: false\n"
+        ),
+    )?;
+    let up = metadata(up_id, 1)?;
+    let put_up = json!({ "outcome": "created", "upstream": up });
+    let (output, requests) = hub.run_with_io(
+        &[
+            "upstream",
+            "add",
+            "ci",
+            "-f",
+            &up_file.display().to_string(),
+            "-o",
+            "json",
+        ],
+        vec![hub.info()?, Reply::json("201 Created", &put_up)?],
+        &[],
+        broken_stdout()?,
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    let err = stderr(&output);
+    assert!(err.contains("confirmed upstream ci"), "{err:?}");
+    assert!(err.contains(&up_id.to_string()), "{err:?}");
+    assert!(err.contains("config_version 1"), "{err:?}");
+    assert!(!err.contains("query-marker"), "{err:?}");
+    assert!(!err.contains("header-marker"), "{err:?}");
+
+    let get_up = json!({ "upstream": up, "discovered_at_ms": null, "tools": [] });
+    let discovered = json!({
+        "upstream": up,
+        "discovered_at_ms": 1234,
+        "tools": [],
+    });
+    let (output, requests) = hub.run_with_io(
+        &["upstream", "discover", "ci", "-o", "json"],
+        vec![
+            hub.info()?,
+            Reply::json("200 OK", &get_up)?,
+            Reply::json("200 OK", &discovered)?,
+        ],
+        &[],
+        broken_stdout()?,
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 3);
+    let err = stderr(&output);
+    assert!(err.contains("confirmed discovery of ci"), "{err:?}");
+    assert!(err.contains(&up_id.to_string()), "{err:?}");
+    assert!(err.contains("discovered_at_ms 1234"), "{err:?}");
+    assert!(err.contains("0 tools"), "{err:?}");
+
+    let acc_id = AccountId::new();
+    let secret_file = hub.directory.join("secret.json");
+    let secret = json!({
+        "kind": "http_auth",
+        "auth": { "kind": "bearer", "token": "epipe-secret-marker" },
+    });
+    fs::write(&secret_file, serde_json::to_vec(&secret)?)?;
+    fs::set_permissions(&secret_file, Permissions::from_mode(0o600))?;
+    let source = format!("file:{}", secret_file.display());
+    let put_acc = json!({
+        "outcome": "created",
+        "account": {
+            "slug": "reader",
+            "target": { "kind": "managed" },
+            "account_id": acc_id,
+            "kind": "http_auth",
+            "secret_version": 1,
+            "available": true,
+        },
+    });
+    let (output, requests) = hub.run_with_io(
+        &[
+            "account",
+            "put",
+            "reader",
+            "--shared",
+            "--secret-from",
+            &source,
+            "-o",
+            "json",
+        ],
+        vec![hub.info()?, Reply::json("201 Created", &put_acc)?],
+        &[],
+        broken_stdout()?,
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    let err = stderr(&output);
+    assert!(err.contains("confirmed shared account reader"), "{err:?}");
+    assert!(err.contains(&acc_id.to_string()), "{err:?}");
+    assert!(err.contains("secret_version 1"), "{err:?}");
+    assert!(!err.contains("epipe-secret-marker"), "{err:?}");
+    Ok(())
+}

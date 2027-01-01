@@ -88,7 +88,15 @@ impl UpstreamCommand {
                     .map_err(|error| {
                         CliError::message(crate::support::format_client_error(&error))
                     })?;
-                runtime.output.print(&response)
+                runtime.output.print(&response).map_err(|error| {
+                    CliError::message(format!(
+                        "could not print confirmed upstream {} ({}, {}, config_version {}). {error}",
+                        response.upstream.slug,
+                        super::outcome_label(response.outcome),
+                        response.upstream.upstream_id,
+                        response.upstream.config_version
+                    ))
+                })
             }
             Self::Get { slug } => runtime.output.print(&client.get_upstream(&slug).await?),
             Self::Discover { slug, account } => {
@@ -124,7 +132,18 @@ impl UpstreamCommand {
                         "discovery returned a different registration",
                     ));
                 }
-                runtime.output.print(&detail)
+                runtime.output.print(&detail).map_err(|error| {
+                    let discovered = detail
+                        .discovered_at_ms
+                        .map_or_else(|| "none".to_owned(), |ms| ms.to_string());
+                    CliError::message(format!(
+                        "could not print confirmed discovery of {} ({}, discovered_at_ms {}, {} tools). {error}",
+                        detail.upstream.slug,
+                        detail.upstream.upstream_id,
+                        discovered,
+                        detail.tools.len()
+                    ))
+                })
             }
         }
     }
