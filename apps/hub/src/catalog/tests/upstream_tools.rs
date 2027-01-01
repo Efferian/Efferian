@@ -78,6 +78,57 @@ fn initial_stage(id: UpstreamId, candidate: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn selecting_a_cached_method_waits_for_cpu_and_can_be_cancelled() -> TestResult {
+    use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+
+    let hub = TestHub::start("select-cpu", Config::default(), 1000).await?;
+    let id = register(&hub).await?;
+    let mut jobs = method("jobs");
+    let stale = candidate(id, &jobs)?;
+    jobs.input_schema["const"] = json!(vec!["x"; 32768]);
+    let selected = candidate(id, &jobs)?;
+    observe(&hub, &[jobs]).await?;
+    let before = counts(&hub).await?;
+    let cpu = &hub.state.cpu_offload;
+    for (verb, path, body) in [
+        (Method::POST, PLAN, json!({"candidate":stale})),
+        (Method::POST, PLAN, json!({"candidate":selected})),
+        (Method::PUT, PUT, initial_stage(id, &selected)),
+    ] {
+        // Even a stale digest needs the cached tree. A small request must
+        // queue for CPU before it can discover the mismatch.
+        assert!(serde_json::to_vec(&body)?.len() < crate::http::JSON_OFFLOAD_BYTES);
+        let slots = cpu.forget_permits(cpu.available_permits());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut request = pin!(hub.request_admin(verb, path, Some(body)));
+            poll_fn(|cx| {
+                assert!(
+                    request.as_mut().poll(cx).is_pending(),
+                    "selected before CPU admission"
+                );
+                cpu.add_permits(1);
+                match cpu.forget_permits(1) {
+                    0 => Poll::Ready(()),
+                    _ => Poll::Pending,
+                }
+            })
+            .await;
+            // Drop the queued request before it can start a blocking job.
+        })
+        .await?;
+        assert_eq!(cpu.available_permits(), 1);
+        cpu.add_permits(slots - 1);
+    }
+    assert_conflict(
+        hub.request_admin(Method::POST, PLAN, Some(json!({"candidate":stale})))
+            .await?,
+    );
+    assert_eq!(counts(&hub).await?, before);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_contract_is_rechecked_after_discovery_in_the_same_batch() -> TestResult {
     let request_id = RequestId::new();
     let hub = TestHub::start(

@@ -1,12 +1,12 @@
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, DiscoveredUpstreamTool,
-    EgressPolicy, MAX_FIXED_TARGET_NODES, MAX_TOOL_DEFINITION_BYTES, ManagedAccount, NodeId,
-    Outcome, PrincipalId, TargetSelector, ToolCandidate, ToolDefinition, ToolExpected, ToolId,
-    ToolKind, ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec,
-    ToolSummary, ToolValidationError, UpstreamAccountMode, UpstreamId, ValidationError,
-    canonical_json_bytes, compute_input_schema_sha256, error_codes, is_sha256_hex, sha256_hex,
+    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
+    MAX_FIXED_TARGET_NODES, MAX_TOOL_DEFINITION_BYTES, ManagedAccount, NodeId, Outcome,
+    PrincipalId, TargetSelector, ToolCandidate, ToolDefinition, ToolExpected, ToolId, ToolKind,
+    ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec, ToolSummary,
+    ToolValidationError, UpstreamAccountMode, UpstreamId, ValidationError, canonical_json_bytes,
+    compute_input_schema_sha256, error_codes, is_sha256_hex, sha256_hex,
     validate_upstream_tool_name,
 };
 use http::StatusCode;
@@ -18,7 +18,7 @@ use super::{
     check_account, conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
     schema::CandidateCompilePermit,
     targets::Selection,
-    upstreams::{DiscoveryProof, select_contract},
+    upstreams::{DiscoveryProof, DiscoverySnapshot},
 };
 use crate::{
     http::{ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin},
@@ -306,8 +306,8 @@ impl TargetProof {
                 },
                 ToolSummary::Upstream { tool_name, .. },
             ) => {
-                let (_, proof) =
-                    select_contract(conn, *upstream_id, tool_name, contract_digest, policy)?;
+                let (_, proof) = DiscoverySnapshot::read(conn, *upstream_id, policy)?
+                    .select(tool_name, contract_digest)?;
                 Ok(Self::Upstream(proof))
             }
             _ => Err(ApiError::internal()),
@@ -330,9 +330,8 @@ enum Source {
         sealed_account: Option<ApiResult<Vec<u8>>>,
     },
     Upstream {
-        tool: DiscoveredUpstreamTool,
+        discovery: DiscoverySnapshot,
         contract_digest: String,
-        proof: DiscoveryProof,
     },
 }
 
@@ -403,20 +402,13 @@ impl ToolSnapshot {
                 if let Some(pin) = account {
                     check_upstream_account(conn, *upstream_id, &pin)?;
                 }
-                let (tool, proof) = select_contract(
-                    conn,
-                    *upstream_id,
-                    upstream_tool_name,
-                    &contract_digest,
-                    policy,
-                )?;
+                let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy)?;
                 Ok(Self {
                     definition,
                     account,
                     source: Source::Upstream {
-                        tool,
+                        discovery,
                         contract_digest,
-                        proof,
                     },
                 })
             }
@@ -520,12 +512,12 @@ impl PreparedTool {
         } = snapshot;
         let (example, targets, sealed_account) = match source {
             Source::Upstream {
-                tool,
+                discovery,
                 contract_digest,
-                proof,
             } => {
                 let ToolSpec::UpstreamRef {
                     upstream_id,
+                    ref upstream_tool_name,
                     account_mode,
                     runtime_ms,
                     ..
@@ -533,6 +525,7 @@ impl PreparedTool {
                 else {
                     return Err(ApiError::internal());
                 };
+                let (tool, proof) = discovery.select(upstream_tool_name, &contract_digest)?;
                 let frozen = definition
                     .freeze_revision(
                         Some((upstream_id, &tool)),

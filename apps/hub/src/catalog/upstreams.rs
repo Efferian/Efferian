@@ -381,36 +381,44 @@ pub(crate) async fn get_upstream(
         .await?
 }
 
-fn selection(
-    conn: &Connection,
-    upstream_id: UpstreamId,
-    policy: &EgressPolicy,
-) -> ApiResult<(Vec<DiscoveredUpstreamTool>, DiscoveryProof)> {
-    let source = registration(conn, upstream_id)?;
-    source.check(policy)?;
-    let (observed, raw) = cache_bytes(conn, upstream_id)?;
-    if observed.is_none() {
-        return Err(conflict());
-    }
-    Ok((decode_cache(&raw)?, source.proof))
+/// Keep the observation compact until the blocking job that consumes it.
+pub(super) struct DiscoverySnapshot {
+    raw: String,
+    proof: DiscoveryProof,
 }
 
-pub(super) fn select_contract(
-    conn: &Connection,
-    upstream_id: UpstreamId,
-    tool_name: &str,
-    digest: &str,
-    policy: &EgressPolicy,
-) -> ApiResult<(DiscoveredUpstreamTool, DiscoveryProof)> {
-    let (tools, proof) = selection(conn, upstream_id, policy)?;
-    let tool = tools
-        .into_iter()
-        .find(|t| t.name == tool_name)
-        .ok_or_else(conflict)?;
-    if tool.contract_digest().map_err(|_| ApiError::internal())? != digest {
-        return Err(conflict());
+impl DiscoverySnapshot {
+    pub(super) fn read(
+        conn: &Connection,
+        upstream_id: UpstreamId,
+        policy: &EgressPolicy,
+    ) -> ApiResult<Self> {
+        let source = registration(conn, upstream_id)?;
+        source.check(policy)?;
+        let (observed, raw) = cache_bytes(conn, upstream_id)?;
+        if observed.is_none() {
+            return Err(conflict());
+        }
+        Ok(Self {
+            raw,
+            proof: source.proof,
+        })
     }
-    Ok((tool, proof))
+
+    pub(super) fn select(
+        self,
+        tool_name: &str,
+        digest: &str,
+    ) -> ApiResult<(DiscoveredUpstreamTool, DiscoveryProof)> {
+        let tool = decode_cache(&self.raw)?
+            .into_iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(conflict)?;
+        if tool.contract_digest().map_err(|_| ApiError::internal())? != digest {
+            return Err(conflict());
+        }
+        Ok((tool, self.proof))
+    }
 }
 
 /// One cache read per destination, one comparison per selected method.
@@ -421,7 +429,8 @@ pub(super) fn check_contracts<'a>(
     contracts: impl IntoIterator<Item = (&'a str, &'a str)>,
     policy: &EgressPolicy,
 ) -> ApiResult<DiscoveryProof> {
-    let (tools, proof) = selection(conn, upstream_id, policy)?;
+    let DiscoverySnapshot { raw, proof } = DiscoverySnapshot::read(conn, upstream_id, policy)?;
+    let tools = decode_cache(&raw)?;
     if !proof.context_approved {
         return Err(conflict());
     }
