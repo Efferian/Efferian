@@ -194,6 +194,14 @@ impl ToolDefinition {
                 match body {
                     Some(HttpBodyBinding::ArgText { name }) => fields.required(name, true),
                     Some(HttpBodyBinding::ArgJson { name }) => fields.required(name, false),
+                    Some(HttpBodyBinding::LiteralJson { value })
+                        if !crate::strict_json::within_depth(value, crate::MAX_JSON_DEPTH) =>
+                    {
+                        Err(ToolValidationError::new(
+                            "/value",
+                            ValidationError::InvalidField("HTTP JSON body depth"),
+                        ))
+                    }
                     _ => Ok(()),
                 }
                 .map_err(|issue| issue.under("body").under("spec"))

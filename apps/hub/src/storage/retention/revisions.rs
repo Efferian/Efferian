@@ -5,7 +5,7 @@ use std::{
 };
 
 use efferian_protocol::{
-    EditionId, HistoryId, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, ToolId, deserialize_version,
+    HistoryId, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, ToolId, deserialize_version,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::IgnoredAny;
@@ -162,141 +162,96 @@ fn scan_edition_bindings(
 
 const PRE_SCAN_PAGE_BYTES: usize = 512 * 1024;
 
+pub(super) const HAS_EXPIRED_CANDIDATES: &str = "SELECT EXISTS(
+    SELECT 1 FROM tool_revisions INDEXED BY idx_tool_revisions_stage
+    WHERE stage_expires_at_ms <= ?1
+      AND NOT EXISTS (
+          SELECT 1 FROM executions e
+          WHERE e.tool_id = tool_revisions.tool_id
+            AND e.tool_version = tool_revisions.version
+      )
+)";
+
+pub(super) const PRE_SCAN_PAGE: &str = "SELECT rowid, octet_length(bindings_json),
+        CASE WHEN octet_length(bindings_json) <= ?3 THEN bindings_json END
+    FROM profile_editions
+    WHERE rowid > ?1
+    ORDER BY rowid
+    LIMIT ?2";
+
 fn has_expired_candidates(conn: &Connection, cutoff: i64) -> Result<bool, StorageError> {
     Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(
-                 SELECT 1 FROM tool_revisions INDEXED BY idx_tool_revisions_stage
-                 WHERE stage_expires_at_ms <= ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM executions e
-                       WHERE e.tool_id = tool_revisions.tool_id
-                         AND e.tool_version = tool_revisions.version
-                   )
-             )",
-        )?
+        .prepare_cached(HAS_EXPIRED_CANDIDATES)?
         .query_row([cutoff], |row| row.get(0))?)
 }
 
 struct PreScanPage {
-    rows: Vec<(EditionId, Vec<u8>)>,
-    next: Option<String>,
+    rows: Vec<Vec<u8>>,
+    last_rowid: i64,
+    has_more: bool,
 }
 
 /// Read one bounded page of immutable `profile_editions.bindings_json` rows
-/// ordered by primary key `edition_id` so the RO snapshot and WAL read-mark
-/// stay short and JSON scanning happens outside `ReadPool`.
-fn pre_scan_page(conn: &Connection, after: &str) -> Result<PreScanPage, StorageError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT edition_id, octet_length(bindings_json),
-                CASE WHEN octet_length(bindings_json) <= ?3 THEN bindings_json END
-         FROM profile_editions
-         WHERE edition_id > ?1
-         ORDER BY edition_id
-         LIMIT ?2",
-    )?;
-    let mut rows = stmt.query(params![after, GC_ROWS, MAX_API_BODY_BYTES])?;
+/// ordered by `rowid` so the RO snapshot and WAL read-mark stay short and
+/// JSON scanning happens off `ReadPool` and off Tokio async workers.
+///
+/// `collect_archives` runs strictly before `collect_revisions` in the single
+/// catalog-GC consumer, so `profile_editions` is append-only during a revision
+/// sweep and every concurrently published edition receives `rowid > last_rowid`.
+fn pre_scan_page(conn: &Connection, after_rowid: i64) -> Result<PreScanPage, StorageError> {
+    let mut stmt = conn.prepare_cached(PRE_SCAN_PAGE)?;
+    let mut rows = stmt.query(params![after_rowid, GC_ROWS, MAX_API_BODY_BYTES])?;
     let mut page = Vec::new();
     let mut bytes = 0usize;
-    let mut last_cursor = None;
+    let mut last_rowid = after_rowid;
+    let mut fetched = 0usize;
+    let mut broke_on_bytes = false;
     while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        if rowid == i64::MAX {
+            return Err(StorageError::InvalidDatabase("edition rowid overflow"));
+        }
         let len: usize = row.get(1)?;
         if len > MAX_API_BODY_BYTES {
             return Err(StorageError::InvalidDatabase("oversized edition bindings"));
         }
         if !page.is_empty() && bytes.saturating_add(len) > PRE_SCAN_PAGE_BYTES {
+            broke_on_bytes = true;
             break;
         }
-        let edition_id: EditionId = id(row, 0)?;
-        let cursor: String = row.get(0)?;
         let raw: Option<String> = row.get(2)?;
         let raw = raw
             .ok_or(StorageError::InvalidDatabase("oversized edition bindings"))?
             .into_bytes();
         bytes = bytes.saturating_add(raw.len());
-        last_cursor = Some(cursor);
-        page.push((edition_id, raw));
+        last_rowid = rowid;
+        fetched += 1;
+        page.push(raw);
     }
     Ok(PreScanPage {
         rows: page,
-        next: last_cursor,
+        last_rowid,
+        has_more: broke_on_bytes || fetched == GC_ROWS,
     })
 }
 
-#[cfg(test)]
-fn pre_scan_referenced(
-    conn: &Connection,
-) -> Result<(HashSet<EditionId>, HashSet<Revision>), StorageError> {
-    let mut known_editions = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut after = String::new();
-    loop {
-        let page = pre_scan_page(conn, &after)?;
-        if page.rows.is_empty() {
-            return Ok((known_editions, seen));
-        }
-        for (edition_id, raw) in page.rows {
-            scan_edition_bindings(&raw, |key| {
-                seen.insert(key);
-            })?;
-            known_editions.insert(edition_id);
-        }
-        let Some(cursor) = page.next else {
-            return Ok((known_editions, seen));
-        };
-        after = cursor;
-    }
-}
-
-#[cfg(test)]
-fn referenced(conn: &Connection, keys: &[Revision]) -> Result<u32, StorageError> {
-    let (held, _, _) = referenced_new(conn, keys, &HashSet::new())?;
-    Ok(held)
-}
-
-/// Because `profile_editions.bindings_json` is immutable after commit and
-/// `edition_id` is a non-reused UUIDv7 PK, scan only the covering PK index and
-/// fetch/parse `bindings_json` exclusively for editions published since the
-/// sweep's initial pre-scan (or previous batches).
-fn referenced_new(
-    conn: &Connection,
-    keys: &[Revision],
-    known_editions: &HashSet<EditionId>,
-) -> Result<(u32, Vec<EditionId>, Vec<Revision>), StorageError> {
-    let mut ids = conn.prepare_cached("SELECT edition_id FROM profile_editions")?;
-    let mut rows = ids.query([])?;
-    let mut body_stmt = conn.prepare_cached(
-        "SELECT octet_length(bindings_json), bindings_json FROM profile_editions
-         WHERE edition_id = ?1",
-    )?;
+fn scan_page_rows(
+    rows: Vec<Vec<u8>>,
+    known_referenced: &mut HashSet<Revision>,
+    keys: Option<&[Revision]>,
+) -> Result<u32, StorageError> {
     let mut held = 0_u32;
-    let mut new_editions = Vec::new();
-    let mut new_refs = Vec::new();
-    while let Some(row) = rows.next()? {
-        let edition_id: EditionId = id(row, 0)?;
-        if known_editions.contains(&edition_id) {
-            continue;
-        }
-        let mut body_rows = body_stmt.query([edition_id.to_string()])?;
-        let Some(body) = body_rows.next()? else {
-            continue;
-        };
-        if body.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
-            return Err(StorageError::InvalidDatabase("oversized edition bindings"));
-        }
-        let raw = body
-            .get_ref(1)?
-            .as_bytes()
-            .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
-        scan_edition_bindings(raw, |key| {
-            new_refs.push(key);
-            if let Ok(index) = keys.binary_search(&key) {
+    for raw in rows {
+        scan_edition_bindings(&raw, |key| {
+            known_referenced.insert(key);
+            if let Some(keys) = keys
+                && let Ok(index) = keys.binary_search(&key)
+            {
                 held |= 1 << index;
             }
         })?;
-        new_editions.push(edition_id);
     }
-    Ok((held, new_editions, new_refs))
+    Ok(held)
 }
 
 impl WriteTx<'_> {
@@ -367,6 +322,47 @@ impl WriteTx<'_> {
 }
 
 impl StorageHandle {
+    /// Scan all `profile_editions` with `rowid > after_rowid` in bounded
+    /// paginated RO snapshots, offloading JSON decoding and set updates to
+    /// `spawn_blocking` so neither `ReadPool` nor Tokio async workers run
+    /// `scan_edition_bindings`.
+    async fn scan_editions_since(
+        &self,
+        mut after_rowid: i64,
+        mut known_referenced: Arc<HashSet<Revision>>,
+        keys: Option<Arc<Vec<Revision>>>,
+    ) -> SweepResult<(i64, Arc<HashSet<Revision>>, u32)> {
+        let mut held = 0_u32;
+        loop {
+            let page = self
+                .read_snapshot(move |conn| pre_scan_page(conn, after_rowid))
+                .await?;
+            if page.rows.is_empty() {
+                return Ok((after_rowid, known_referenced, held));
+            }
+            let has_more = page.has_more;
+            after_rowid = page.last_rowid;
+            let page_rows = page.rows;
+            let batch_keys = keys.clone();
+            let (updated_refs, page_held) = tokio::task::spawn_blocking(move || {
+                let mut set = Arc::unwrap_or_clone(known_referenced);
+                let page_held = scan_page_rows(
+                    page_rows,
+                    &mut set,
+                    batch_keys.as_deref().map(Vec::as_slice),
+                )?;
+                Ok::<_, StorageError>((Arc::new(set), page_held))
+            })
+            .await
+            .map_err(StorageError::from)??;
+            known_referenced = updated_refs;
+            held |= page_held;
+            if !has_more {
+                return Ok((after_rowid, known_referenced, held));
+            }
+        }
+    }
+
     pub(super) async fn collect_revisions(&self, cutoff: i64) -> SweepResult<()> {
         // Fast indexed check before scanning profile_editions on ticks with no
         // expired unreferenced candidates.
@@ -378,33 +374,12 @@ impl StorageHandle {
         }
         // Scan retained profile editions in short paginated RO snapshots so
         // ReadPool slots and WAL read-marks are released between pages and JSON
-        // parsing runs outside SQLite. Any newly published edition during the
-        // sweep is still fenced by register_revisions -> referenced_new -> remove.
-        let mut known_editions = HashSet::new();
-        let mut known_referenced = HashSet::new();
-        let mut after = String::new();
-        loop {
-            let cursor = after.clone();
-            let page = self
-                .read_snapshot(move |conn| pre_scan_page(conn, &cursor))
-                .await?;
-            if page.rows.is_empty() {
-                break;
-            }
-            for (edition_id, raw) in page.rows {
-                scan_edition_bindings(&raw, |key| {
-                    known_referenced.insert(key);
-                })?;
-                known_editions.insert(edition_id);
-            }
-            let Some(next_cursor) = page.next else {
-                break;
-            };
-            after = next_cursor;
-            tokio::task::yield_now().await;
-        }
-        let mut known_editions = Arc::new(known_editions);
-        let mut known_referenced = Arc::new(known_referenced);
+        // parsing runs in `spawn_blocking`. Any newly published edition during
+        // the sweep receives `rowid > last_rowid` and is fenced by
+        // `register_revisions -> scan_editions_since -> remove_revisions`.
+        let (mut last_rowid, mut known_referenced, _) = self
+            .scan_editions_since(0, Arc::new(HashSet::new()), None)
+            .await?;
         let mut cursor = (i64::MIN, String::new(), 0);
         loop {
             let referenced_set = Arc::clone(&known_referenced);
@@ -432,15 +407,11 @@ impl StorageHandle {
                     tx.register_revisions(keys)
                 })
                 .await?;
-            let keys = Arc::clone(&ticket.keys);
-            let editions = Arc::clone(&known_editions);
-            let (held, new_editions, new_refs) = self
-                .read_snapshot(move |conn| referenced_new(conn, &keys, &editions))
+            let (next_rowid, next_refs, held) = self
+                .scan_editions_since(last_rowid, known_referenced, Some(Arc::clone(&ticket.keys)))
                 .await?;
-            if !new_editions.is_empty() {
-                Arc::make_mut(&mut known_editions).extend(new_editions);
-                Arc::make_mut(&mut known_referenced).extend(new_refs);
-            }
+            last_rowid = next_rowid;
+            known_referenced = next_refs;
             if held.count_ones() as usize == ticket.keys.len() {
                 // Dropping ticket releases the Weak registration without a
                 // no-op writer transaction or queue budget charge.

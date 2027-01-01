@@ -576,8 +576,11 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
         }
     }
 
-    // CLI stderr escapes C0/C1/DEL/bidi controls on clap parse errors,
-    // offline `check -f`, and runtime `cli.run()` CliError paths.
+    // CLI stderr escapes C0/C1/DEL/bidi controls: on clap parse errors (exit 2)
+    // clap strips C0 ANSI/BEL controls while leaving C1 (`\u{009b}`) and bidi
+    // (`\u{202e}`) raw for `write_stderr_safe`; on offline `check -f` and
+    // `profile plan` (exit 1) `sanitize_problem_text` + `write_stderr_safe`
+    // escape all four controls.
     let bad_arg = "\x1b]0;pwn\x07\u{009b}31m\u{202e}x";
     let clap_out = std::process::Command::new(env!("CARGO_BIN_EXE_efferian"))
         .args(["profile", "get", "reports", "--edition-id", bad_arg])

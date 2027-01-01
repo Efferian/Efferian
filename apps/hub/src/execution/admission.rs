@@ -4,11 +4,11 @@
 use std::{num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    AccountPin, DEFAULT_REQUEST_ID_MAX_AGE_MS, DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, ExecutionId,
-    InvokeKind, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, ManagedAccount, NodeId,
-    PreparedArgumentsDigest, RequestDigestMetadata, RequestKey, Target, TargetSelector, TokenId,
-    ToolDefinition, ToolId, ToolKind, ToolSpec, ToolTestRequest, ValidationError,
-    error_codes as code, is_sha256_hex, sha256_hex,
+    AccountPin, AccountTarget, DEFAULT_REQUEST_ID_MAX_AGE_MS,
+    DEFAULT_REQUEST_ID_MAX_FUTURE_SKEW_MS, ExecutionId, InvokeKind, MAX_TOOL_DEFINITION_BYTES,
+    MAX_WAIT_MS, ManagedAccount, NodeId, PreparedArgumentsDigest, RequestDigestMetadata,
+    RequestKey, Target, TargetSelector, TokenId, ToolDefinition, ToolId, ToolKind, ToolSpec,
+    ToolTestRequest, ValidationError, error_codes as code, is_sha256_hex, sha256_hex,
 };
 use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -361,7 +361,10 @@ impl Test {
         let sealed_account = self
             .account
             .as_ref()
-            .map(|pin| catalog::read_sealed_account(conn, pin).map_err(ApiError::from))
+            .map(|pin| {
+                catalog::read_sealed_account(conn, AccountTarget::Managed, pin)
+                    .map_err(ApiError::from)
+            })
             .transpose();
         let node_epoch = self.node_epoch(conn).map_err(ApiError::from);
         Ok(Preflight {
@@ -582,31 +585,43 @@ impl Test {
         conn.prepare_cached(
             "SELECT t.tool_id, t.kind, t.disabled_at_ms IS NOT NULL OR t.deleted_at_ms IS NOT NULL,
                     r.definition_digest, r.input_schema_sha256, r.account_id, r.upstream_id IS NOT NULL,
-                    CASE WHEN ?3 THEN r.definition_json END
+                    octet_length(r.definition_json),
+                    CASE WHEN ?3 AND octet_length(r.definition_json) <= ?4
+                         THEN r.definition_json END
              FROM tools t LEFT JOIN tool_revisions r
                ON t.tool_id = r.tool_id AND r.version = ?2 AND r.version <= t.last_version
-             WHERE t.slug = ?1"
-        )?.query_row(params![self.slug, version, load_body], |row| {
-            if id::<ToolId>(row, 0)? != self.tool_id || row.get::<_, bool>(2)? {
-                return Ok(Err(revision_conflict()));
-            }
-            let Some(digest) = row.get::<_,Option<String>>(3)? else {
-                return Ok(Err(ApiError::not_found()));
-            };
-            let kind: ToolKind = scalar(row, 1)?;
-            if digest != self.definition_digest || kind == ToolKind::UpstreamRef
-                || opt_id(row, 5)? != self.account.map(|pin| pin.account_id)
-                || row.get::<_,bool>(6)?
-            {
-                return Ok(Err(revision_conflict()));
-            }
-            Ok(Ok(Revision {
-                kind,
-                schema_digest: row.get(4)?,
-                body: row.get(7)?,
-            }))
-        }).optional()?.ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?
-        .map_err(WriteTxError::Domain)
+             WHERE t.slug = ?1",
+        )?
+        .query_row(
+            params![self.slug, version, load_body, MAX_TOOL_DEFINITION_BYTES],
+            |row| {
+                if id::<ToolId>(row, 0)? != self.tool_id || row.get::<_, bool>(2)? {
+                    return Ok(Err(WriteTxError::Domain(revision_conflict())));
+                }
+                let Some(digest) = row.get::<_, Option<String>>(3)? else {
+                    return Ok(Err(WriteTxError::Domain(ApiError::not_found())));
+                };
+                let kind: ToolKind = scalar(row, 1)?;
+                let definition_len: usize = row.get(7)?;
+                if definition_len > MAX_TOOL_DEFINITION_BYTES {
+                    return Ok(Err(WriteTxError::Domain(revision_conflict())));
+                }
+                if digest != self.definition_digest
+                    || kind == ToolKind::UpstreamRef
+                    || opt_id(row, 5)? != self.account.map(|pin| pin.account_id)
+                    || row.get::<_, bool>(6)?
+                {
+                    return Ok(Err(WriteTxError::Domain(revision_conflict())));
+                }
+                Ok(Ok(Revision {
+                    kind,
+                    schema_digest: row.get(4)?,
+                    body: row.get(8)?,
+                }))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?
     }
 
     fn commit(
@@ -631,7 +646,7 @@ impl Test {
             return Err(WriteTxError::Domain(revision_conflict()));
         }
         if let Some(pin) = &self.account {
-            catalog::check_account(tx.conn(), pin)?;
+            catalog::check_account(tx.conn(), AccountTarget::Managed, pin)?;
         }
         let ready = self.ready(tx.conn(), ctx)?;
         if ready.epoch != prepared.epoch {

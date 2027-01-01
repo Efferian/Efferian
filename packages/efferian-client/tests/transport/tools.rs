@@ -254,10 +254,18 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         .as_object_mut()
         .ok_or("missing metadata")?
         .remove("payload");
-    let serve = respond(&listener, "200 OK", "GET /v1/executions/", metadata);
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", metadata.clone());
     let protected = exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await??;
     assert!(protected.payload.is_none());
     assert_eq!(protected.state, ExecutionState::Succeeded);
+
+    let mut bad_digest = metadata;
+    bad_digest["definition_digest"] = json!("not-a-sha256");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", bad_digest);
+    assert!(matches!(
+        exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await?,
+        Err(ClientError::ResponseMismatch("execution metadata"))
+    ));
     let query = ExecutionQuery {
         sensitive: true,
         ..Default::default()

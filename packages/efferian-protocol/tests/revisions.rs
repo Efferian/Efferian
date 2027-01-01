@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use efferian_protocol::*;
 use serde_json::{Value, json};
 
@@ -371,5 +373,86 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     }
     let bad_cwd_bytes = canonical_json_bytes(&serde_json::to_value(&bad_cwd)?)?;
     assert!(ToolRevisionDefinition::decode(&bad_cwd_bytes, ToolKind::Command).is_err());
+
+    // Http LiteralJson enforces MAX_JSON_DEPTH (64 allowed, 65 rejected) and
+    // preserves exact PartialEq round-trip including 0.0/-0.0 normalization.
+    let nested = |depth: usize| {
+        let mut value = json!(0.0);
+        for _ in 0..depth {
+            value = Value::Array(vec![value]);
+        }
+        value
+    };
+    let http_tool = |body_value: Value| ToolDefinition {
+        description: Some("http tool".into()),
+        input_schema: Some(json!({
+            "type": "object",
+            "properties": {"x": {"type": "number", "minimum": -0.0}},
+            "additionalProperties": false
+        })),
+        annotations: None,
+        spec: ToolSpec::Http {
+            method: HttpMethod::Post,
+            base_url: "https://api.example/v1".into(),
+            path_segments: vec![],
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: Some(HttpBodyBinding::LiteralJson { value: body_value }),
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: vec![nodes[0]],
+            },
+            runtime_ms: 1000,
+            max_output_bytes: 1024,
+        },
+    };
+    let ok_http = http_tool(nested(MAX_JSON_DEPTH)).freeze_revision(
+        None,
+        1000,
+        1000,
+        &EgressPolicy::default(),
+    )?;
+    assert_eq!(
+        ToolRevisionDefinition::decode(&ok_http.canonical_bytes()?, ToolKind::Http)?,
+        ok_http
+    );
+    let Err(deep_err) = http_tool(nested(MAX_JSON_DEPTH + 1)).freeze_revision(
+        None,
+        1000,
+        1000,
+        &EgressPolicy::default(),
+    ) else {
+        return Err("expected HTTP JSON body depth error".into());
+    };
+    assert_eq!(
+        deep_err.error,
+        ValidationError::InvalidField("HTTP JSON body depth")
+    );
+
+    // DiscoveredUpstreamTool::contract_digest & canonical_json_bytes match
+    // canonical_json_sha256(to_value) across all 8 optional-field masks, escapes, and +-0.0.
+    for mask in 0_u8..8 {
+        let tool = DiscoveredUpstreamTool {
+            name: "run_report".into(),
+            description: (mask & 1 != 0).then(|| "line1\n\"quoted\"\\tail".into()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"z": {"type": "number", "minimum": -0.0}, "a": {"type": "string"}},
+                "additionalProperties": false
+            }),
+            output_schema: (mask & 2 != 0).then(|| {
+                json!({
+                    "type": "object",
+                    "properties": {"b": {"const": 0.0}, "a": {"type": "boolean"}},
+                    "additionalProperties": false
+                })
+            }),
+            annotations: (mask & 4 != 0)
+                .then(|| json!({"readOnlyHint": true, "x-extra": {"b": -0.0, "a": "ok"}})),
+        };
+        let value = serde_json::to_value(&tool)?;
+        assert_eq!(tool.canonical_json_bytes()?, canonical_json_bytes(&value)?);
+        assert_eq!(tool.contract_digest()?, canonical_json_sha256(&value)?);
+    }
     Ok(())
 }

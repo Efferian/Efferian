@@ -262,21 +262,6 @@ impl AppState {
         }
     }
 
-    /// Offload encoding of upstream registration responses. Encode large JSON
-    /// trees in the job that builds them and pass bytes to `catalog_json` so
-    /// cancellation cannot drop the tree while waiting for a permit.
-    async fn catalog_response(
-        &self,
-        status: StatusCode,
-        body: impl serde::Serialize + Send + 'static,
-    ) -> ApiResult<Response> {
-        let bytes = self
-            .run_cpu(move || serde_json::to_vec(&body))
-            .await?
-            .map_err(|_| ApiError::internal())?;
-        Ok(catalog_json(status, bytes))
-    }
-
     pub(crate) fn is_accepting(&self) -> bool {
         !*self.shutdown.borrow()
     }

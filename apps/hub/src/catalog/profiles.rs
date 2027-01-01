@@ -20,7 +20,10 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::{Credential, conflict, invalid_input, next_version, targets::check_nodes};
+use super::{
+    Credential, conflict, invalid_input, next_version, targets::check_nodes,
+    upstreams::DiscoverySnapshot,
+};
 use crate::{
     http::{ApiError, ApiResult, AppState, JSON_OFFLOAD_BYTES, refresh_admin},
     storage::{
@@ -153,16 +156,6 @@ impl RawEdition {
         }
         Ok(edition)
     }
-}
-
-fn read_edition(
-    conn: &Connection,
-    head: ProfileHead,
-    edition_id: EditionId,
-) -> ApiResult<(ProfileEdition, usize)> {
-    let raw = RawEdition::read(conn, head, edition_id)?;
-    let bytes = raw.bytes;
-    Ok((raw.decode()?, bytes))
 }
 
 struct HeldProfileRead {
@@ -349,16 +342,19 @@ impl RawTarget {
     }
 }
 
+#[derive(Clone)]
 enum PreparedIntent {
     Plan(Arc<ProfilePlanRequest>),
     Publish(Arc<Publication>, PublicationGuard),
 }
 
+type CachedPrevious = (EditionId, Arc<ProfileEdition>, usize);
+
 struct RawInspection {
     target: RawTarget,
     outcome: Outcome,
     head: Option<ProfileHead>,
-    previous: Option<ProfileEdition>,
+    previous: Option<Arc<ProfileEdition>>,
     unchanged: bool,
     guard: PublicationGuard,
     groups: BTreeMap<Target, TargetImpact>,
@@ -367,9 +363,67 @@ struct RawInspection {
     archived_bytes: usize,
 }
 
+enum InspectionRead {
+    NeedsPrevious(RawEdition),
+    Ready(RawInspection),
+}
+
+struct HeldInspectionRead {
+    read: InspectionRead,
+    permit: OwnedSemaphorePermit,
+}
+
+struct HeldRawEdition {
+    raw: RawEdition,
+    permit: OwnedSemaphorePermit,
+}
+
 struct HeldRawInspection {
     raw: RawInspection,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
+}
+
+struct InspectionParts {
+    publication: Publication,
+    preview: bool,
+    outcome: Outcome,
+    head: Option<ProfileHead>,
+    previous: Option<Arc<ProfileEdition>>,
+    unchanged: bool,
+    guard: PublicationGuard,
+    groups: BTreeMap<Target, TargetImpact>,
+    budget: review::Budget,
+    archived_bytes: usize,
+}
+
+enum RowsStep<R> {
+    Done(R),
+    Stream {
+        state: Box<(InspectionParts, revisions::RowsChecked)>,
+        permit: OwnedSemaphorePermit,
+    },
+}
+
+enum UpstreamStep {
+    Drifted,
+    Snapshot(DiscoverySnapshot),
+}
+
+struct HeldUpstreamRead {
+    step: UpstreamStep,
+    permit: OwnedSemaphorePermit,
+}
+
+struct HeldSnapshotVerify {
+    snapshot: DiscoverySnapshot,
+    methods: Vec<(String, String)>,
+    permit: OwnedSemaphorePermit,
+}
+
+struct HeldFinalize {
+    parts: InspectionParts,
+    rows: revisions::RowsChecked,
+    permit: OwnedSemaphorePermit,
 }
 
 fn read_inspection(
@@ -378,7 +432,8 @@ fn read_inspection(
     credential: &Credential,
     slug: &str,
     intent: PreparedIntent,
-) -> ApiResult<RawInspection> {
+    cached_previous: Option<&CachedPrevious>,
+) -> ApiResult<InspectionRead> {
     refresh_admin(conn, credential, state.clock.wall_now_ms())?;
     let hub_id = *state.storage.hub_id();
     let history_id = *state.storage.history_id();
@@ -426,11 +481,20 @@ fn read_inspection(
         ),
     };
 
+    // Never JSON-parse `profile_editions` on `ReadPool`: return the raw bytes
+    // for offloaded decoding on a cache miss and reuse the decoded immutable
+    // edition on the next snapshot.
     let (previous, archived_bytes) = match head.and_then(|h| h.active().map(|id| (h, id))) {
-        Some((head, id)) => {
-            let (edition, bytes) = read_edition(conn, head, id)?;
-            (Some(edition), bytes)
-        }
+        Some((head, id)) => match cached_previous {
+            Some((cached_id, edition, bytes)) if *cached_id == id => {
+                (Some(Arc::clone(edition)), *bytes)
+            }
+            _ => {
+                return Ok(InspectionRead::NeedsPrevious(RawEdition::read(
+                    conn, head, id,
+                )?));
+            }
+        },
         None => (None, 0),
     };
     let unchanged = previous.as_ref().is_some_and(|edition| {
@@ -449,7 +513,9 @@ fn read_inspection(
     };
     let mut budget = review::Budget::default();
     let groups = review::grants(conn, head, unchanged, &mut budget)?;
-    let previous_for_revisions = previous.as_ref().filter(|_| preview || !groups.is_empty());
+    let previous_for_revisions = previous
+        .as_deref()
+        .filter(|_| preview || !groups.is_empty());
     let policy = state.config.egress_policy();
     let revisions = revisions::read_raw(
         conn,
@@ -459,7 +525,7 @@ fn read_inspection(
         previous_for_revisions,
         preview,
     )?;
-    Ok(RawInspection {
+    Ok(InspectionRead::Ready(RawInspection {
         target,
         outcome,
         head,
@@ -470,7 +536,7 @@ fn read_inspection(
         revisions,
         budget,
         archived_bytes,
-    })
+    }))
 }
 
 struct FinishedInspection {
@@ -482,47 +548,233 @@ struct FinishedInspection {
     current_nodes: Vec<NodeId>,
 }
 
-impl RawInspection {
-    fn finish(
-        mut self,
-        max_runtime_ms: u64,
-        policy: &efferian_protocol::EgressPolicy,
-    ) -> ApiResult<FinishedInspection> {
-        let preview = self.target.is_plan();
-        let publication = self.target.into_publication(self.guard);
-        if preview && !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
-            return Err(ApiError::too_large());
-        }
-        let checked = self.revisions.verify(
-            &publication.dependencies,
-            max_runtime_ms,
-            policy,
-            &mut self.budget,
-        )?;
-        let (diff, impact) = review::project(
-            self.groups,
-            self.head,
-            self.previous.as_ref(),
-            &publication,
-            self.unchanged,
-            checked.facts,
-            &mut self.budget,
-        )?;
-        let plan = ProfilePlan {
-            publication,
-            outcome: self.outcome,
-            diff,
-            impact,
-        };
-        Ok(FinishedInspection {
-            plan,
-            proofs: checked.proofs,
-            head: self.head,
-            guard: self.guard,
-            archived_bytes: self.archived_bytes,
-            current_nodes: checked.current_nodes,
-        })
+fn finalize_inspection(
+    mut parts: InspectionParts,
+    rows: revisions::RowsChecked,
+) -> ApiResult<FinishedInspection> {
+    let checked = rows.finish(&parts.publication.dependencies)?;
+    if parts.preview && !json_fits_byte_limit(&parts.publication, MAX_API_BODY_BYTES) {
+        return Err(ApiError::too_large());
     }
+    let (diff, impact) = review::project(
+        parts.groups,
+        parts.head,
+        parts.previous.as_deref(),
+        &parts.publication,
+        parts.unchanged,
+        checked.facts,
+        &mut parts.budget,
+    )?;
+    let plan = ProfilePlan {
+        publication: parts.publication,
+        outcome: parts.outcome,
+        diff,
+        impact,
+    };
+    Ok(FinishedInspection {
+        plan,
+        proofs: checked.proofs,
+        head: parts.head,
+        guard: parts.guard,
+        archived_bytes: parts.archived_bytes,
+        current_nodes: checked.current_nodes,
+    })
+}
+
+async fn inspect_attempt<R, F>(
+    state: &AppState,
+    credential: &Credential,
+    slug: &str,
+    intent: PreparedIntent,
+    cached_previous: &mut Option<CachedPrevious>,
+    project: F,
+) -> ApiResult<Option<R>>
+where
+    R: Send + 'static,
+    F: FnOnce(FinishedInspection) -> ApiResult<R> + Send + 'static,
+{
+    let max_runtime_ms = state.config.max_runtime_ms;
+    let policy = state.config.egress_policy();
+    let mut permit = state.acquire_permit(&state.profile_reviews).await?;
+    let mut decoded_previous = false;
+    let (raw, permit) = loop {
+        let (app, proof) = (state.clone(), credential.clone());
+        let slug_owned = slug.to_owned();
+        let intent_clone = intent.clone();
+        let cached = cached_previous.clone();
+        let held = state
+            .storage
+            .read_snapshot(move |conn| {
+                let read = read_inspection(
+                    conn,
+                    &app,
+                    &proof,
+                    &slug_owned,
+                    intent_clone,
+                    cached.as_ref(),
+                )?;
+                Ok::<_, ApiError>(HeldInspectionRead { read, permit })
+            })
+            .await?;
+        match held.read {
+            InspectionRead::NeedsPrevious(raw_edition) => {
+                let held_edition = HeldRawEdition {
+                    raw: raw_edition,
+                    permit: held.permit,
+                };
+                let (edition_id, edition, bytes, returned_permit) = state
+                    .run_cpu(move || {
+                        let HeldRawEdition { raw, permit } = held_edition;
+                        let edition_id = raw.edition_id;
+                        let bytes = raw.bytes;
+                        let edition = raw.decode()?;
+                        Ok::<_, ApiError>((edition_id, edition, bytes, permit))
+                    })
+                    .await??;
+                *cached_previous = Some((edition_id, Arc::new(edition), bytes));
+                if decoded_previous {
+                    return Ok(None);
+                }
+                decoded_previous = true;
+                permit = returned_permit;
+            }
+            InspectionRead::Ready(raw) => break (raw, held.permit),
+        }
+    };
+
+    let held_raw = HeldRawInspection { raw, permit };
+    let policy_owned = policy.clone();
+    let mut project = Some(project);
+    let step = state
+        .run_cpu(move || {
+            let HeldRawInspection { mut raw, permit } = held_raw;
+            let preview = raw.target.is_plan();
+            let publication = raw.target.into_publication(raw.guard);
+            let rows = raw
+                .revisions
+                .verify_rows(max_runtime_ms, &policy_owned, &mut raw.budget)?;
+            let parts = InspectionParts {
+                publication,
+                preview,
+                outcome: raw.outcome,
+                head: raw.head,
+                previous: raw.previous,
+                unchanged: raw.unchanged,
+                guard: raw.guard,
+                groups: raw.groups,
+                budget: raw.budget,
+                archived_bytes: raw.archived_bytes,
+            };
+            if !rows.has_upstreams() {
+                let finished = finalize_inspection(parts, rows)?;
+                let output = project.take().ok_or_else(ApiError::internal)?(finished)?;
+                drop(permit);
+                return Ok::<_, ApiError>((RowsStep::Done(output), None));
+            }
+            Ok((
+                RowsStep::Stream {
+                    state: Box::new((parts, rows)),
+                    permit,
+                },
+                project,
+            ))
+        })
+        .await??;
+
+    let (parts, mut rows, mut permit, project) = match step {
+        (RowsStep::Done(output), _) => return Ok(Some(output)),
+        (RowsStep::Stream { state, permit }, Some(project)) => {
+            let (parts, rows) = *state;
+            (parts, rows, permit, project)
+        }
+        _ => return Err(ApiError::internal()),
+    };
+
+    // Stream each upstream's discovery catalog strictly one at a time so peak
+    // raw snapshot RAM stays <= 1 MiB per request while every 500 corruption
+    // check still completes ahead of any 409/413.
+    let snap_rev = parts.guard.access_revision();
+    for pending in rows.take_upstreams() {
+        let proof = credential.clone();
+        let clock = state.clock.clone();
+        let policy_read = policy.clone();
+        let upstream_id = pending.upstream_id;
+        let expected_proof = pending.proof;
+        let held_upstream = state
+            .storage
+            .read_snapshot(move |conn| {
+                refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                if access_revision(conn)? != snap_rev {
+                    return Ok::<_, ApiError>(HeldUpstreamRead {
+                        step: UpstreamStep::Drifted,
+                        permit,
+                    });
+                }
+                let snapshot = DiscoverySnapshot::read(conn, upstream_id, &policy_read)?
+                    .ok_or_else(ApiError::internal)?;
+                let step = if snapshot.proof() == expected_proof {
+                    UpstreamStep::Snapshot(snapshot)
+                } else {
+                    UpstreamStep::Drifted
+                };
+                Ok(HeldUpstreamRead { step, permit })
+            })
+            .await?;
+        let snapshot = match held_upstream.step {
+            UpstreamStep::Drifted => return Ok(None),
+            UpstreamStep::Snapshot(snapshot) => snapshot,
+        };
+        let check_contracts = !rows.has_conflict() && !pending.methods.is_empty();
+        let held_verify = HeldSnapshotVerify {
+            snapshot,
+            methods: pending.methods,
+            permit: held_upstream.permit,
+        };
+        let (outcome, returned_permit) = state
+            .run_cpu(move || {
+                let HeldSnapshotVerify {
+                    snapshot,
+                    methods,
+                    permit,
+                } = held_verify;
+                let verified = snapshot.decode_verified()?;
+                let outcome = if check_contracts {
+                    let pairs = methods
+                        .iter()
+                        .map(|(name, digest)| (name.as_str(), digest.as_str()));
+                    Some(verified.check_contracts(pairs)?)
+                } else {
+                    drop(verified);
+                    None
+                };
+                Ok::<_, ApiError>((outcome, permit))
+            })
+            .await??;
+        permit = returned_permit;
+        if let Some(proof) = outcome {
+            rows.record_upstream(proof);
+        }
+    }
+
+    let held_finalize = HeldFinalize {
+        parts,
+        rows,
+        permit,
+    };
+    let output = state
+        .run_cpu(move || {
+            let HeldFinalize {
+                parts,
+                rows,
+                permit,
+            } = held_finalize;
+            let finished = finalize_inspection(parts, rows)?;
+            let output = project(finished)?;
+            drop(permit);
+            Ok::<_, ApiError>(output)
+        })
+        .await??;
+    Ok(Some(output))
 }
 
 /// Encode a review/publish reply in a single pass while enforcing the 8 MiB
@@ -583,38 +835,27 @@ pub(crate) async fn plan_profile(
         normalize()?
     };
     let request = Arc::new(request);
-    let max_runtime_ms = state.config.max_runtime_ms;
-    let policy = state.config.egress_policy();
+    let mut cached_previous = None;
     for _ in 0..=2 {
-        let permit = state.acquire_permit(&state.profile_reviews).await?;
-        let (app, proof) = (state.clone(), credential.clone());
-        let slug = slug.clone();
-        let req = Arc::clone(&request);
-        let held = state
-            .storage
-            .read_snapshot(move |conn| {
-                let raw = read_inspection(conn, &app, &proof, &slug, PreparedIntent::Plan(req))?;
-                Ok::<_, ApiError>(HeldRawInspection {
-                    raw,
-                    _permit: permit,
-                })
-            })
-            .await?;
-        let policy = policy.clone();
-        let (bytes, current_nodes, snap_rev) = state
-            .run_cpu(move || {
-                let held = held;
-                let _permit = held._permit;
-                let raw = held.raw;
-                let finished = raw.finish(max_runtime_ms, &policy)?;
+        let Some((bytes, current_nodes, snap_rev)) = inspect_attempt(
+            state,
+            credential,
+            &slug,
+            PreparedIntent::Plan(Arc::clone(&request)),
+            &mut cached_previous,
+            |finished| {
                 let bytes = encode_report(&finished.plan)?;
-                Ok::<_, ApiError>((
+                Ok((
                     bytes,
                     finished.current_nodes,
                     finished.guard.access_revision(),
                 ))
-            })
-            .await??;
+            },
+        )
+        .await?
+        else {
+            continue;
+        };
         if current_nodes.is_empty() {
             return Ok(bytes);
         }
@@ -657,9 +898,7 @@ struct NewEdition {
 }
 
 fn prepare_publish(
-    raw: RawInspection,
-    max_runtime_ms: u64,
-    policy: &efferian_protocol::EgressPolicy,
+    finished: FinishedInspection,
 ) -> ApiResult<(Write, PublishResponse, Vec<NodeId>)> {
     let FinishedInspection {
         plan:
@@ -675,7 +914,7 @@ fn prepare_publish(
         archived_bytes,
         current_nodes,
         ..
-    } = raw.finish(max_runtime_ms, policy)?;
+    } = finished;
     let (profile_id, edition_id, version) = match head {
         None => (ProfileId::new(), EditionId::new(), NonZeroU64::MIN),
         Some(head) if outcome == Outcome::Unchanged => {
@@ -824,40 +1063,24 @@ pub(crate) async fn publish_profile(
         normalize()?
     };
     let request = Arc::new(request);
-    let max_runtime_ms = state.config.max_runtime_ms;
-    let policy = state.config.egress_policy();
+    let mut cached_previous = None;
     for _ in 0..=2 {
-        let permit = state.acquire_permit(&state.profile_reviews).await?;
-        let (app, proof) = (state.clone(), credential.clone());
-        let slug = slug.clone();
-        let original = Arc::clone(&request);
-        let held = state
-            .storage
-            .read_snapshot(move |conn| {
-                let raw = read_inspection(
-                    conn,
-                    &app,
-                    &proof,
-                    &slug,
-                    PreparedIntent::Publish(original, guard),
-                )?;
-                Ok::<_, ApiError>(HeldRawInspection {
-                    raw,
-                    _permit: permit,
-                })
-            })
-            .await?;
-        let policy = policy.clone();
-        let (write, response, current_nodes) = state
-            .run_cpu(move || {
-                let held = held;
-                let _permit = held._permit;
-                let raw = held.raw;
-                let (write, result, current_nodes) = prepare_publish(raw, max_runtime_ms, &policy)?;
+        let Some((write, response, current_nodes)) = inspect_attempt(
+            state,
+            credential,
+            &slug,
+            PreparedIntent::Publish(Arc::clone(&request), guard),
+            &mut cached_previous,
+            |finished| {
+                let (write, result, current_nodes) = prepare_publish(finished)?;
                 let response = (result.outcome, encode_report(&result)?);
-                Ok::<_, ApiError>((write, response, current_nodes))
-            })
-            .await??;
+                Ok((write, response, current_nodes))
+            },
+        )
+        .await?
+        else {
+            continue;
+        };
         if !current_nodes.is_empty() {
             let proof = credential.clone();
             let clock = state.clock.clone();

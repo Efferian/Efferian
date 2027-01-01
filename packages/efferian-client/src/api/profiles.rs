@@ -8,6 +8,7 @@ use efferian_protocol::{
     MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
     PrincipalKind, ProfileExpected, RevisionDetails, RevisionReview, TargetImpact,
     UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit,
+    validate_upstream_address, validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -200,6 +201,8 @@ fn valid_revision_review(review: &RevisionReview) -> bool {
     }
     match &review.details {
         RevisionDetails::UpstreamRef {
+            address,
+            tool_name,
             destination_digest,
             contract_digest,
             account_mode,
@@ -211,6 +214,8 @@ fn valid_revision_review(review: &RevisionReview) -> bool {
                     == review.account_id.is_some()
                 && review.max_output_bytes.is_none()
                 && review.node_ids.is_empty()
+                && validate_upstream_address(address).is_ok()
+                && validate_upstream_tool_name(tool_name).is_ok()
                 && is_sha256_hex(destination_digest)
                 && is_sha256_hex(contract_digest)
                 && output_schema_sha256.as_deref().is_none_or(is_sha256_hex)
@@ -221,7 +226,7 @@ fn valid_revision_review(review: &RevisionReview) -> bool {
             };
             if output_bytes > MAX_OUTPUT_BYTES
                 || !(1..=MAX_FIXED_TARGET_NODES).contains(&review.node_ids.len())
-                || review.node_ids.iter().collect::<BTreeSet<_>>().len() != review.node_ids.len()
+                || !review.node_ids.windows(2).all(|pair| pair[0] < pair[1])
             {
                 return false;
             }

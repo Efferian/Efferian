@@ -9,18 +9,19 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
-    MAX_TOOL_DEFINITION_BYTES, NodeId, ProfileEdition, PublicationBinding, PublicationDependencies,
-    RevisionReview, SsrfError, TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec,
-    Upstream, UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
+    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+    EgressPolicy, MAX_TOOL_DEFINITION_BYTES, NodeId, ProfileEdition, PublicationBinding,
+    PublicationDependencies, RevisionReview, SsrfError, TargetSelector, ToolId, ToolKind,
+    ToolRevisionDefinition, ToolSpec, Upstream, UpstreamContractDependency, UpstreamId,
+    ValidationError, sha256_hex,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Statement, params};
 
 use super::{ApiError, ApiResult, conflict, review};
 use crate::{
     catalog::{
-        accounts::{check_account, check_upstream_account},
-        upstreams::{self, DiscoveryProof, DiscoverySnapshot, RawRegistration},
+        accounts::check_account,
+        upstreams::{self, DiscoveryProof, RawRegistration},
     },
     storage::{WriteTxError, opt_id, scalar},
 };
@@ -35,10 +36,11 @@ struct Account {
 
 impl Account {
     fn check(&self, conn: &Connection) -> Result<(), WriteTxError<ApiError>> {
-        match self.upstream {
-            Some(id) => check_upstream_account(conn, id, &self.pin),
-            None => check_account(conn, &self.pin),
-        }
+        let target = match self.upstream {
+            Some(upstream_id) => AccountTarget::Upstream { upstream_id },
+            None => AccountTarget::Managed,
+        };
+        check_account(conn, target, &self.pin)
     }
 }
 
@@ -132,17 +134,126 @@ struct RawRow {
 pub(super) struct RawRevisions {
     rows: Vec<RawRow>,
     plan_conflict: bool,
-    accounts_check: ApiResult<()>,
     account_proofs: Vec<Account>,
     raw_destinations: BTreeMap<UpstreamId, RawRegistration>,
-    snapshots: BTreeMap<UpstreamId, DiscoverySnapshot>,
+    upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
     preview: bool,
 }
 
+pub(super) struct PendingUpstream {
+    pub upstream_id: UpstreamId,
+    pub proof: DiscoveryProof,
+    pub methods: Vec<(String, String)>,
+}
+
+pub(super) struct RowsChecked {
+    proofs: Proofs,
+    facts: Facts,
+    current_nodes: Vec<NodeId>,
+    upstreams: Vec<PendingUpstream>,
+    first_conflict: Option<ApiError>,
+    too_large: bool,
+    selected: BTreeSet<UpstreamContractDependency>,
+}
+
+impl RowsChecked {
+    pub(super) fn has_upstreams(&self) -> bool {
+        !self.upstreams.is_empty()
+    }
+
+    pub(super) fn take_upstreams(&mut self) -> Vec<PendingUpstream> {
+        std::mem::take(&mut self.upstreams)
+    }
+
+    pub(super) fn has_conflict(&self) -> bool {
+        self.first_conflict.is_some()
+    }
+
+    pub(super) fn record_upstream(&mut self, proof: Option<DiscoveryProof>) {
+        match proof {
+            Some(proof) => self.proofs.discoveries.push(proof),
+            None => {
+                self.first_conflict.get_or_insert_with(conflict);
+            }
+        }
+    }
+
+    pub(super) fn finish(self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
+        if let Some(err) = self.first_conflict {
+            return Err(err);
+        }
+        if self
+            .selected
+            .into_iter()
+            .ne(dependencies.selected_upstreams.iter().cloned())
+        {
+            return Err(conflict());
+        }
+        if self.too_large {
+            return Err(ApiError::too_large());
+        }
+        Ok(Checked {
+            proofs: self.proofs,
+            facts: self.facts,
+            current_nodes: self.current_nodes,
+        })
+    }
+}
+
+fn read_row(
+    stmt: &mut Statement<'_>,
+    key: Key,
+    current_digest: Option<String>,
+    previous_digest: Option<String>,
+) -> ApiResult<Option<RawRow>> {
+    let mut query_rows = stmt.query(params![
+        key.0.to_string(),
+        key.1.get(),
+        MAX_TOOL_DEFINITION_BYTES,
+    ])?;
+    let Some(row) = query_rows.next()? else {
+        return Ok(None);
+    };
+    let kind: ToolKind = scalar(row, 0)?;
+    let active: bool = row.get(1)?;
+    let definition_digest: String = row.get(2)?;
+    let input_schema_sha256: String = row.get(3)?;
+    let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
+    let contract_digest: Option<String> = row.get(5)?;
+    let account_id: Option<AccountId> = opt_id(row, 6)?;
+    let definition_json: String = row
+        .get::<_, Option<String>>(7)?
+        .ok_or_else(ApiError::internal)?;
+    drop(query_rows);
+
+    match (
+        kind == ToolKind::UpstreamRef,
+        upstream_id.is_some(),
+        contract_digest.is_some(),
+    ) {
+        (true, true, true) | (false, false, false) => {}
+        _ => return Err(ApiError::internal()),
+    }
+    Ok(Some(RawRow {
+        key,
+        current_digest,
+        previous_digest,
+        kind,
+        active,
+        definition_digest,
+        input_schema_sha256,
+        upstream_id,
+        contract_digest,
+        account_id,
+        definition_json,
+    }))
+}
+
 /// Perform only indexed SQLite lookups on `ReadPool` (0 JSON parsing, 0
-/// SHA-256). Track client-submitted (`current`) and retained historical
-/// (`previous`) expectations independently so stale client digests return
-/// `409` while corrupted or missing historical rows always return `500`.
+/// SHA-256, 0 discovery catalog payloads). Track client-submitted (`current`)
+/// and retained historical (`previous`) expectations independently so stale
+/// client digests return `409` while corrupted or missing historical rows
+/// always return `500`.
 pub(super) fn read_raw(
     conn: &Connection,
     policy: &EgressPolicy,
@@ -180,7 +291,6 @@ pub(super) fn read_raw(
     let mut plan_conflict = false;
     let mut rows = Vec::new();
     let mut accounts = BTreeMap::new();
-    let mut accounts_check: ApiResult<()> = Ok(());
     let mut current_upstreams = BTreeSet::new();
     let mut previous_upstreams = BTreeSet::new();
 
@@ -193,40 +303,23 @@ pub(super) fn read_raw(
             continue;
         }
         let previous_digest = before_digests.remove(&key).map(str::to_owned);
-        let mut query_rows = stmt.query(params![
-            key.0.to_string(),
-            key.1.get(),
-            MAX_TOOL_DEFINITION_BYTES,
-        ])?;
-        let Some(row) = query_rows.next()? else {
+        let Some(raw_row) = read_row(
+            &mut stmt,
+            key,
+            Some(binding.definition_digest.clone()),
+            previous_digest.clone(),
+        )?
+        else {
             if previous_digest.is_some() {
                 return Err(ApiError::internal());
             }
             plan_conflict = true;
             continue;
         };
-        let kind: ToolKind = scalar(row, 0)?;
-        let active: bool = row.get(1)?;
-        let definition_digest: String = row.get(2)?;
-        let input_schema_sha256: String = row.get(3)?;
-        let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
-        let contract_digest: Option<String> = row.get(5)?;
-        let account_id: Option<AccountId> = opt_id(row, 6)?;
-        let definition_json: String = row
-            .get::<_, Option<String>>(7)?
-            .ok_or_else(ApiError::internal)?;
-        drop(query_rows);
-
-        if (kind == ToolKind::UpstreamRef) != (upstream_id.is_some() && contract_digest.is_some())
-            || (kind != ToolKind::UpstreamRef
-                && (upstream_id.is_some() || contract_digest.is_some()))
-        {
-            return Err(ApiError::internal());
-        }
-        if let Some(id) = upstream_id {
+        if let Some(id) = raw_row.upstream_id {
             current_upstreams.insert(id);
         }
-        if let Some(acc_id) = account_id {
+        if let Some(acc_id) = raw_row.account_id {
             let static_accounts = &dependencies.static_accounts;
             match static_accounts.binary_search_by_key(&acc_id, |a| a.account_id) {
                 Ok(index) => {
@@ -234,111 +327,62 @@ pub(super) fn read_raw(
                         pin: AccountPin {
                             account_id: acc_id,
                             secret_version: static_accounts[index].secret_version,
-                            kind: expected_account_kind(kind),
+                            kind: expected_account_kind(raw_row.kind),
                         },
-                        upstream: upstream_id,
+                        upstream: raw_row.upstream_id,
                     };
                     if accounts
                         .insert(acc_id, account)
                         .is_some_and(|prior| prior != account)
-                        && accounts_check.is_ok()
                     {
-                        accounts_check = Err(conflict());
+                        plan_conflict = true;
                     }
                 }
-                Err(_) if accounts_check.is_ok() => {
-                    accounts_check = Err(conflict());
+                Err(_) => {
+                    plan_conflict = true;
                 }
-                Err(_) => {}
             }
         }
-        rows.push(RawRow {
-            key,
-            current_digest: Some(binding.definition_digest.clone()),
-            previous_digest,
-            kind,
-            active,
-            definition_digest,
-            input_schema_sha256,
-            upstream_id,
-            contract_digest,
-            account_id,
-            definition_json,
-        });
+        rows.push(raw_row);
     }
 
     // Load remaining historical-only revisions so corrupt/missing DB rows
     // fail closed with 500 ahead of any deferred 409 conflict.
     for (key, prev_digest) in before_digests {
-        let mut query_rows = stmt.query(params![
-            key.0.to_string(),
-            key.1.get(),
-            MAX_TOOL_DEFINITION_BYTES,
-        ])?;
-        let Some(row) = query_rows.next()? else {
-            return Err(ApiError::internal());
-        };
-        let kind: ToolKind = scalar(row, 0)?;
-        let active: bool = row.get(1)?;
-        let definition_digest: String = row.get(2)?;
-        let input_schema_sha256: String = row.get(3)?;
-        let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
-        let contract_digest: Option<String> = row.get(5)?;
-        let account_id: Option<AccountId> = opt_id(row, 6)?;
-        let definition_json: String = row
-            .get::<_, Option<String>>(7)?
+        let raw_row = read_row(&mut stmt, key, None, Some(prev_digest.to_owned()))?
             .ok_or_else(ApiError::internal)?;
-        drop(query_rows);
-
-        if (kind == ToolKind::UpstreamRef) != (upstream_id.is_some() && contract_digest.is_some())
-            || (kind != ToolKind::UpstreamRef
-                && (upstream_id.is_some() || contract_digest.is_some()))
-        {
-            return Err(ApiError::internal());
-        }
-        if preview && let Some(id) = upstream_id {
+        if preview && let Some(id) = raw_row.upstream_id {
             previous_upstreams.insert(id);
         }
-        rows.push(RawRow {
-            key,
-            current_digest: None,
-            previous_digest: Some(prev_digest.to_owned()),
-            kind,
-            active,
-            definition_digest,
-            input_schema_sha256,
-            upstream_id,
-            contract_digest,
-            account_id,
-            definition_json,
-        });
+        rows.push(raw_row);
     }
 
-    if accounts_check.is_ok() && accounts.len() != dependencies.static_accounts.len() {
-        accounts_check = Err(conflict());
+    if accounts.len() != dependencies.static_accounts.len() {
+        plan_conflict = true;
     }
     let mut account_proofs = Vec::with_capacity(accounts.len());
     for account in accounts.into_values() {
         match account.check(conn) {
             Ok(()) => account_proofs.push(account),
-            Err(WriteTxError::Domain(conflict_err)) => {
-                if accounts_check.is_ok() {
-                    accounts_check = Err(conflict_err);
-                }
+            Err(WriteTxError::Domain(_)) => {
+                plan_conflict = true;
             }
             Err(err) => return Err(err.into()),
         }
     }
 
-    // Read each unique upstream strictly once; corruption fails closed with
-    // 500 immediately while live availability/approval/policy conflicts are
-    // carried on the snapshot so stored JSON integrity runs before any 409.
+    // Read compact registration metadata once per unique upstream without
+    // loading up to 1 MiB `discovered_tools_json` blobs here; each upstream
+    // catalog is streamed and verified one at a time after row verification.
     let mut raw_destinations: BTreeMap<UpstreamId, RawRegistration> = BTreeMap::new();
-    let mut snapshots: BTreeMap<UpstreamId, DiscoverySnapshot> = BTreeMap::new();
+    let mut upstream_proofs = Vec::with_capacity(current_upstreams.len());
     for id in &current_upstreams {
-        let (raw_reg, snapshot) = DiscoverySnapshot::read_for_profile(conn, *id, policy)?;
+        let raw_reg = upstreams::raw_metadata(conn, *id)?;
+        if !raw_reg.is_live_for_profile(policy)? {
+            plan_conflict = true;
+        }
+        upstream_proofs.push((*id, raw_reg.proof));
         raw_destinations.insert(*id, raw_reg);
-        snapshots.insert(*id, snapshot);
     }
     if preview {
         for id in previous_upstreams {
@@ -351,24 +395,24 @@ pub(super) fn read_raw(
     Ok(RawRevisions {
         rows,
         plan_conflict,
-        accounts_check,
         account_proofs,
         raw_destinations,
-        snapshots,
+        upstream_proofs,
         preview,
     })
 }
 
 impl RawRevisions {
     /// Run all CPU-bound cryptographic, structural, policy, header-metadata,
-    /// catalog-decoding, and review-projection work outside `ReadPool`.
-    pub(super) fn verify(
+    /// and review-projection work for tool revisions outside `ReadPool`, then
+    /// return compact per-upstream verification tasks for one-at-a-time
+    /// catalog streaming.
+    pub(super) fn verify_rows(
         self,
-        dependencies: &PublicationDependencies,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
         budget: &mut review::Budget,
-    ) -> ApiResult<Checked> {
+    ) -> ApiResult<RowsChecked> {
         let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
         for (id, raw_reg) in self.raw_destinations {
             if self.preview {
@@ -378,10 +422,13 @@ impl RawRevisions {
             }
         }
 
-        let mut first_conflict: Option<ApiError> =
-            (self.plan_conflict || self.snapshots.values().any(|s| !s.is_live())).then(conflict);
+        let mut first_conflict: Option<ApiError> = self.plan_conflict.then(conflict);
+        let mut too_large = false;
 
-        let mut proofs = Proofs::default();
+        let mut proofs = Proofs {
+            accounts: self.account_proofs,
+            ..Proofs::default()
+        };
         let mut facts = Facts::default();
         let mut current_nodes = BTreeSet::new();
         let mut methods: BTreeMap<UpstreamId, Vec<(String, String)>> = BTreeMap::new();
@@ -454,12 +501,16 @@ impl RawRevisions {
                 }
                 proofs.revisions.push(row.key);
             }
-            if self.preview && first_conflict.is_none() {
+            if self.preview && first_conflict.is_none() && !too_large {
                 let destination = upstream.and_then(|id| destinations.get(&id));
                 let projection =
                     review::revision(row.key.0, row.key.1, digest, revision, &nodes, destination)?;
-                budget.charge(&projection)?;
-                facts.reviews.push(projection);
+                if budget.charge(&projection).is_err() {
+                    too_large = true;
+                    facts.reviews.clear();
+                } else {
+                    facts.reviews.push(projection);
+                }
             }
             facts.targets.insert(
                 row.key,
@@ -471,52 +522,35 @@ impl RawRevisions {
             );
         }
 
-        // Stream and drop each upstream catalog strictly one at a time so peak
-        // AST memory stays O(1) while every 500 corruption error still surfaces
-        // ahead of any 409 conflict.
         let mut selected = BTreeSet::new();
-        for (upstream_id, snapshot) in self.snapshots {
-            let verified = snapshot.decode_verified()?;
-            if let Some(list) = methods.remove(&upstream_id) {
-                selected.extend(list.iter().map(|(_, contract_digest)| {
-                    UpstreamContractDependency {
+        let mut upstreams = Vec::with_capacity(self.upstream_proofs.len());
+        for (upstream_id, proof) in self.upstream_proofs {
+            let list = methods.remove(&upstream_id).unwrap_or_default();
+            selected.extend(
+                list.iter()
+                    .map(|(_, contract_digest)| UpstreamContractDependency {
                         upstream_id,
                         contract_digest: contract_digest.clone(),
-                    }
-                }));
-                if first_conflict.is_none() && self.accounts_check.is_ok() {
-                    let pairs = list
-                        .iter()
-                        .map(|(name, digest)| (name.as_str(), digest.as_str()));
-                    match verified.check_contracts(pairs)? {
-                        Some(proof) => proofs.discoveries.push(proof),
-                        None => {
-                            first_conflict.get_or_insert_with(conflict);
-                        }
-                    }
-                }
-            }
+                    }),
+            );
+            upstreams.push(PendingUpstream {
+                upstream_id,
+                proof,
+                methods: list,
+            });
         }
         if !methods.is_empty() {
             return Err(ApiError::internal());
         }
 
-        if let Some(err) = first_conflict {
-            return Err(err);
-        }
-        self.accounts_check?;
-        proofs.accounts = self.account_proofs;
-
-        if selected
-            .into_iter()
-            .ne(dependencies.selected_upstreams.iter().cloned())
-        {
-            return Err(conflict());
-        }
-        Ok(Checked {
+        Ok(RowsChecked {
             proofs,
             facts,
             current_nodes: current_nodes.into_iter().collect(),
+            upstreams,
+            first_conflict,
+            too_large,
+            selected,
         })
     }
 }

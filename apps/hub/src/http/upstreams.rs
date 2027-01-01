@@ -1,6 +1,6 @@
 //! Register a Streamable HTTP destination and explicitly refresh its catalog.
 
-use axum::{extract::State, response::Response};
+use axum::{Json, extract::State, response::Response};
 use efferian_protocol::{
     ProblemDetails, UpstreamDetail, UpstreamDiscoverRequest, UpstreamPutRequest,
     UpstreamPutResponse,
@@ -43,11 +43,9 @@ async fn put_upstream(
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
     ApiJson(request): ApiJson<UpstreamPutRequest>,
-) -> ApiResult<Response> {
+) -> ApiResult<(StatusCode, Json<UpstreamPutResponse>)> {
     let result = catalog::put_upstream(&state, &credential, slug, request).await?;
-    state
-        .catalog_response(outcome_status(result.outcome), result)
-        .await
+    Ok((outcome_status(result.outcome), Json(result)))
 }
 
 /// Read registration metadata and the last successful catalog without network access.

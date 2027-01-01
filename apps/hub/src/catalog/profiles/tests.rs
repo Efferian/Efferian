@@ -37,23 +37,17 @@ async fn prepare(
     let guard = PublicationGuard::normalize(&mut publication)?;
     let slug = publication.slug.clone();
     let publication = Arc::new(publication);
-    let state = hub.state.clone();
-    let max_runtime_ms = state.config.max_runtime_ms;
-    let policy = state.config.egress_policy();
-    let raw = hub
-        .state
-        .storage
-        .read_snapshot(move |conn| {
-            read_inspection(
-                conn,
-                &state,
-                &proof,
-                &slug,
-                PreparedIntent::Publish(publication, guard),
-            )
-        })
-        .await?;
-    let (write, response, _) = prepare_publish(raw, max_runtime_ms, &policy)?;
+    let mut cached_previous = None;
+    let (write, response, _) = inspect_attempt(
+        &hub.state,
+        &proof,
+        &slug,
+        PreparedIntent::Publish(publication, guard),
+        &mut cached_previous,
+        prepare_publish,
+    )
+    .await?
+    .ok_or("unexpected drift during test prepare")?;
     Ok((write, response))
 }
 

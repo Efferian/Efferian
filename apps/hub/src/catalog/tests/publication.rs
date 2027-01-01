@@ -1258,6 +1258,8 @@ async fn stale_digest_on_active_tool_returns_409_while_historical_and_upstream_c
 
     let original_discovered = String::from_utf8(canonical_json_bytes(&json!([method]))?)?;
     let percent_oversized_url = format!("https://ci.example/{}", "é".repeat(25_000));
+    let disallowed_ip_oversized_url = format!("http://127.0.0.1/{}", "é".repeat(25_000));
+    let insecure_http_oversized_url = format!("http://ci.example/{}", "é".repeat(25_000));
     let raw_oversized_url = format!("https://ci.example/{}", "a".repeat(70_000));
     for (label, url, approved, disabled, headers, discovered) in [
         (
@@ -1279,6 +1281,22 @@ async fn stale_digest_on_active_tool_returns_409_while_historical_and_upstream_c
         (
             "percent-encoded oversized url",
             percent_oversized_url.as_str(),
+            true,
+            None,
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "percent-encoded oversized url on disallowed ip (cold branch)",
+            disallowed_ip_oversized_url.as_str(),
+            true,
+            None,
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "percent-encoded oversized url on insecure http (cold branch)",
+            insecure_http_oversized_url.as_str(),
             true,
             None,
             "{}",
@@ -1348,6 +1366,25 @@ async fn stale_digest_on_active_tool_returns_409_while_historical_and_upstream_c
         );
         assert_eq!(problem["code"], error_codes::INTERNAL_ERROR, "{label}");
     }
+
+    // Valid policy-blocked URL (`DisallowedIp`) returns 409 revision_conflict (not 500).
+    let restored = original_discovered;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET url = 'http://127.0.0.1/mcp', context_approved = 1,
+                    disabled_at_ms = NULL, headers_template_json = '{}',
+                    discovered_tools_json = ?1
+             WHERE slug = 'ci'",
+            [restored],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .request_admin(Method::POST, "/v1/profiles/up_check/plan", Some(up_comp))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
 
     hub.shutdown().await;
     Ok(())

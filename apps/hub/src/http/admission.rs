@@ -213,16 +213,16 @@ pub(super) async fn api(
             })
             .await?
     };
+    // Enforce already-computed route authorization before recovery-mode gating
+    // and lane or per-principal slots so unauthorized or narrowed callers
+    // consistently get `403` instead of `503` (matching `refresh_admin`).
+    if let Some(policy) = explicit_route_auth(request.method(), request.uri().path()) {
+        policy.check(&authenticated)?;
+    }
     if admission.state.storage.hub_mode() != HubMode::Live
         && requires_live(request.method(), request.uri().path())
     {
         return Err(ApiError::admission_closed());
-    }
-    // Enforce already-computed route authorization before reserving lane or
-    // per-principal slots so unauthorized or narrowed callers consistently get
-    // `403` instead of retryable `503 overloaded` under load.
-    if let Some(policy) = explicit_route_auth(request.method(), request.uri().path()) {
-        policy.check(&authenticated)?;
     }
     let principal_id = authenticated.principal_id;
     let is_global_admin = authenticated.is_global_admin();

@@ -165,13 +165,20 @@ strict_struct! {
     }
 }
 
+/// Validate the public query-free canonical address projected from an upstream URL.
+pub fn validate_upstream_address(address: &str) -> Result<(), ValidationError> {
+    let parsed = parse_destination(address)?;
+    if parsed.query().is_some() || parsed.as_str() != address {
+        return Err(ValidationError::InvalidField("upstream metadata"));
+    }
+    Ok(())
+}
+
 impl Upstream {
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_slug(&self.slug)?;
-        let address = parse_destination(&self.address)?;
-        if address.query().is_some()
-            || address.as_str() != self.address
-            || !is_sha256_hex(&self.destination_digest)
+        validate_upstream_address(&self.address)?;
+        if !is_sha256_hex(&self.destination_digest)
             || i64::try_from(self.config_version.get()).is_err()
         {
             return Err(ValidationError::InvalidField("upstream metadata"));

@@ -313,6 +313,7 @@ pub(super) struct RawRegistration {
     slug: String,
     upstream_id: UpstreamId,
     available: bool,
+    observed: bool,
     url: String,
     registration_mode: RegistrationMode,
     raw_headers: String,
@@ -324,6 +325,7 @@ impl RawRegistration {
         let Some((
             slug,
             available,
+            observed,
             url,
             registration_mode,
             raw_headers,
@@ -332,7 +334,7 @@ impl RawRegistration {
             discovery_revision,
         )) = conn
             .prepare_cached(
-                "SELECT slug, disabled_at_ms IS NULL,
+                "SELECT slug, disabled_at_ms IS NULL, discovered_at_ms IS NOT NULL,
                         CASE WHEN octet_length(url) <= ?2 THEN url END,
                         registration_mode,
                         CASE WHEN octet_length(headers_template_json) <= ?3 THEN headers_template_json END,
@@ -349,12 +351,13 @@ impl RawRegistration {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, bool>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        scalar::<RegistrationMode>(row, 3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        version(row, 5)?,
-                        row.get::<_, bool>(6)?,
-                        row.get::<_, i64>(7)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        scalar::<RegistrationMode>(row, 4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        version(row, 6)?,
+                        row.get::<_, bool>(7)?,
+                        row.get::<_, i64>(8)?,
                     ))
                 },
             )
@@ -374,6 +377,7 @@ impl RawRegistration {
             slug,
             upstream_id,
             available,
+            observed,
             url,
             registration_mode,
             raw_headers,
@@ -386,6 +390,12 @@ impl RawRegistration {
     pub(super) fn is_live(&self, policy: &EgressPolicy) -> ApiResult<bool> {
         let policy_ok = check_stored_url(&self.url, policy)?;
         Ok(self.available && policy_ok)
+    }
+
+    /// Check stored URL integrity (`500` first) and full profile publication
+    /// liveness: available, context-approved, egress-allowed, and discovered.
+    pub(super) fn is_live_for_profile(&self, policy: &EgressPolicy) -> ApiResult<bool> {
+        Ok(self.is_live(policy)? && self.proof.context_approved && self.observed)
     }
 
     fn normalize_request(&self) -> ApiResult<UpstreamPutRequest> {
@@ -641,37 +651,8 @@ impl DiscoverySnapshot {
         }))
     }
 
-    /// Read an FK-referenced upstream for profile inspection (`plan`/`publish`)
-    /// without JSON-parsing or hashing `headers_template_json` on `ReadPool`.
-    ///
-    /// Missing FK rows, corrupt/oversized URLs, and oversized headers or
-    /// discovery caches fail closed immediately with `500`; live availability,
-    /// approval, egress policy, and discovery status are recorded in `live_ok`
-    /// so `cpu_offload` checks stored JSON integrity before returning `409`.
-    pub(super) fn read_for_profile(
-        conn: &Connection,
-        upstream_id: UpstreamId,
-        policy: &EgressPolicy,
-    ) -> ApiResult<(RawRegistration, Self)> {
-        let raw_reg = raw_metadata(conn, upstream_id)?;
-        let policy_ok = check_stored_url(&raw_reg.url, policy)?;
-        let (observed, raw) = cache_bytes(conn, upstream_id)?;
-        let live_ok =
-            raw_reg.available && raw_reg.proof.context_approved && policy_ok && observed.is_some();
-        let proof = raw_reg.proof;
-        Ok((
-            raw_reg,
-            Self {
-                raw,
-                observed: observed.is_some(),
-                live_ok,
-                proof,
-            },
-        ))
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        self.live_ok
+    pub(super) fn proof(&self) -> DiscoveryProof {
+        self.proof
     }
 
     pub(super) fn decode_verified(self) -> ApiResult<VerifiedDiscovery> {

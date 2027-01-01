@@ -140,11 +140,15 @@ pub(super) fn check_nodes(
                          AND n.revoked_at_ms IS NULL AND (?2 IS NULL OR
                              EXISTS (SELECT 1 FROM json_each(n.tags_json) WHERE value = ?2)))",
     )?;
+    let mut missing = false;
     for id in ids {
         let active: bool = query.query_row(params![id.to_string(), tag], |row| row.get(0))?;
         if !active {
-            return Err(WriteTxError::Domain(conflict()));
+            missing = true;
         }
+    }
+    if missing {
+        return Err(WriteTxError::Domain(conflict()));
     }
     Ok(())
 }

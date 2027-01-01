@@ -210,6 +210,7 @@ impl HubClient {
                 == Some(detail.max_output_bytes);
         if detail.invoke_kind != InvokeKind::ToolTest
             || detail.preview_truncated
+            || !is_sha256_hex(&detail.definition_digest)
             || !account_metadata_consistent
             || !budget_valid
             || detail.payload.is_some() != (detail.access == ResultAccess::Available)

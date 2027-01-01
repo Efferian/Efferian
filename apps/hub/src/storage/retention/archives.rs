@@ -29,10 +29,14 @@ pub(super) const ARCHIVES: &str = "SELECT archive_expires_at_ms, e.edition_id, e
 
 pub(super) const HAS_FILTERS: &str = "SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE limits_json IS NOT NULL AND limits_json != '[]')";
 
-pub(super) const LIMIT_EDITS: &str =
-    "SELECT token_id, octet_length(limits_json), limits_json FROM auth_tokens
-             WHERE token_id > ?1 AND limits_json IS NOT NULL AND limits_json != '[]'
-             ORDER BY token_id";
+const LIMIT_PAGE_BYTES: usize = 512 * 1024;
+
+pub(super) const LIMIT_EDITS: &str = "SELECT token_id, octet_length(limits_json),
+            CASE WHEN octet_length(limits_json) <= ?2 THEN limits_json END
+     FROM auth_tokens
+     WHERE token_id > ?1 AND limits_json IS NOT NULL AND limits_json != '[]'
+     ORDER BY token_id
+     LIMIT ?3";
 
 fn archives(
     conn: &Connection,
@@ -70,20 +74,54 @@ fn has_filters(conn: &Connection) -> Result<bool, StorageError> {
     Ok(conn.query_row(HAS_FILTERS, [], |row| row.get(0))?)
 }
 
+struct LimitPage {
+    rows: Vec<(TokenId, String)>,
+    last_cursor: Option<String>,
+    has_more: bool,
+}
+
+fn read_limit_page(conn: &Connection, after: &str) -> Result<LimitPage, StorageError> {
+    let mut stmt = conn.prepare_cached(LIMIT_EDITS)?;
+    let mut rows = stmt.query(params![after, MAX_API_BODY_BYTES, GC_ROWS])?;
+    let mut page = Vec::new();
+    let mut bytes = 0usize;
+    let mut last_cursor = None;
+    let mut fetched = 0usize;
+    let mut broke_on_bytes = false;
+    while let Some(row) = rows.next()? {
+        let len: usize = row.get(1)?;
+        if len > MAX_API_BODY_BYTES {
+            return Err(StorageError::InvalidDatabase("oversized token limits"));
+        }
+        if !page.is_empty() && bytes.saturating_add(len) > LIMIT_PAGE_BYTES {
+            broke_on_bytes = true;
+            break;
+        }
+        let token: TokenId = id(row, 0)?;
+        let cursor: String = row.get(0)?;
+        let before: String = row
+            .get::<_, Option<String>>(2)?
+            .ok_or(StorageError::InvalidDatabase("oversized token limits"))?;
+        bytes = bytes.saturating_add(before.len());
+        last_cursor = Some(cursor);
+        fetched += 1;
+        page.push((token, before));
+    }
+    Ok(LimitPage {
+        rows: page,
+        last_cursor,
+        has_more: broke_on_bytes || fetched == GC_ROWS,
+    })
+}
+
 impl Archive {
-    fn limit_edits(self, conn: &Connection, after: String) -> Result<Edits, StorageError> {
+    fn filter_limit_page(self, rows: Vec<(TokenId, String)>) -> Result<Edits, StorageError> {
         #[derive(serde::Deserialize)]
         struct Filters(#[serde(with = "efferian_protocol::token_limits")] Option<Vec<Limit>>);
 
-        let mut stmt = conn.prepare_cached(LIMIT_EDITS)?;
-        let mut rows = stmt.query([after])?;
         let mut entries = Vec::new();
         let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            if row.get::<_, usize>(1)? > MAX_API_BODY_BYTES {
-                return Err(StorageError::InvalidDatabase("oversized token limits"));
-            }
-            let before = row.get::<_, String>(2)?;
+        for (token, before) in rows {
             let Ok(Filters(Some(mut limits))) = serde_json::from_str(&before) else {
                 return Err(StorageError::InvalidDatabase("invalid token limits"));
             };
@@ -100,11 +138,11 @@ impl Archive {
                 let after = serde_json::to_string(&limits)
                     .map_err(|_| StorageError::InvalidDatabase("invalid token limits"))?;
                 let cost = before.len() + after.len() + size_of::<LimitEdit>();
-                if bytes + cost > MAX_WORK_BYTES {
+                if !entries.is_empty() && bytes + cost > MAX_WORK_BYTES {
                     break;
                 }
                 entries.push(LimitEdit {
-                    token: id(row, 0)?,
+                    token,
                     before,
                     after,
                 });
@@ -231,11 +269,25 @@ impl Archive {
             let mut cursor = String::new();
             loop {
                 let query_cursor = cursor.clone();
-                let edits = storage
-                    .read_snapshot(move |conn| self.limit_edits(conn, query_cursor))
+                let page = storage
+                    .read_snapshot(move |conn| read_limit_page(conn, &query_cursor))
                     .await?;
-                if edits.entries.is_empty() {
+                if page.rows.is_empty() {
                     break;
+                }
+                let page_rows = page.rows;
+                let edits = tokio::task::spawn_blocking(move || self.filter_limit_page(page_rows))
+                    .await
+                    .map_err(StorageError::from)??;
+                if edits.entries.is_empty() {
+                    if !page.has_more {
+                        break;
+                    }
+                    let Some(next) = page.last_cursor else {
+                        break;
+                    };
+                    cursor = next;
+                    continue;
                 }
                 let next = storage
                     .gc_work(edits.bytes, move |tx| self.apply(tx, cursor, edits))

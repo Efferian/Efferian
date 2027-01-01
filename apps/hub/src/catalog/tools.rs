@@ -13,9 +13,8 @@ use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Credential,
-    accounts::{check_account, check_upstream_account},
-    conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
+    Credential, check_account, conflict, decrypt_account, invalid_input, next_version,
+    read_sealed_account,
     schema::CandidateCompilePermit,
     targets::{Selection, validate_pinned_node_ids},
     upstreams::{DiscoveryProof, DiscoverySnapshot},
@@ -256,7 +255,7 @@ impl TargetProof {
         match (self, pins) {
             (Self::Nodes(selected), ToolPins::Managed { node_ids, account }) => {
                 if let Some(pin) = account {
-                    check_account(conn, pin)?;
+                    check_account(conn, AccountTarget::Managed, pin)?;
                 }
                 selected.current(conn, node_ids)
             }
@@ -269,7 +268,13 @@ impl TargetProof {
                 },
             ) => {
                 if let Some(pin) = account {
-                    check_upstream_account(conn, *upstream_id, pin)?;
+                    check_account(
+                        conn,
+                        AccountTarget::Upstream {
+                            upstream_id: *upstream_id,
+                        },
+                        pin,
+                    )?;
                 }
                 proof.confirm(conn)
             }
@@ -361,7 +366,7 @@ type ResolvedTargets = Result<(Vec<NodeId>, Selection), WriteTxError<ApiError>>;
 enum Source {
     Managed {
         example: serde_json::Map<String, serde_json::Value>,
-        pinned_node_ids: Option<Vec<NodeId>>,
+        pinned_valid: ApiResult<()>,
         targets: Option<ResolvedTargets>,
         sealed_account: Option<Result<Vec<u8>, WriteTxError<ApiError>>>,
     },
@@ -388,26 +393,29 @@ impl ToolSnapshot {
                 account,
             } => {
                 let spec = &definition.spec;
-                let pinned_valid = match &pinned_node_ids {
-                    None => Some(None),
-                    Some(ids) => validate_pinned_node_ids(ids).ok().map(Some),
+                let (pinned_valid, resolved_pinned) = match pinned_node_ids.as_deref() {
+                    None => (Ok(()), Some(None)),
+                    Some(ids) => match validate_pinned_node_ids(ids) {
+                        Ok(valid) => (Ok(()), Some(Some(valid))),
+                        Err(err) => (Err(err), None),
+                    },
                 };
                 let targets = spec
                     .target_selector()
                     .filter(|selector| selector.validate().is_ok())
-                    .zip(pinned_valid)
+                    .zip(resolved_pinned)
                     .map(|(selector, pinned)| Selection::resolve(conn, selector, pinned));
                 let sealed_account = account
                     .as_ref()
                     .filter(|pin| spec.account_id() == Some(pin.account_id))
                     .filter(|pin| spec.expected_account_kind() == Some(pin.kind))
-                    .map(|pin| read_sealed_account(conn, pin));
+                    .map(|pin| read_sealed_account(conn, AccountTarget::Managed, pin));
                 Ok(Self {
                     definition,
                     account,
                     source: Source::Managed {
                         example,
-                        pinned_node_ids,
+                        pinned_valid,
                         targets,
                         sealed_account,
                     },
@@ -450,8 +458,15 @@ impl ToolSnapshot {
                         .with_validation_error(ValidationError::InvalidAccount));
                 }
                 // Defer DB 500/409 checks until after authored-input 400 validation.
-                let account_check =
-                    account.map(|pin| check_upstream_account(conn, *upstream_id, &pin));
+                let account_check = account.map(|pin| {
+                    check_account(
+                        conn,
+                        AccountTarget::Upstream {
+                            upstream_id: *upstream_id,
+                        },
+                        &pin,
+                    )
+                });
                 let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy);
                 Ok(Self {
                     definition,
@@ -573,7 +588,7 @@ impl PreparedTool {
             account,
             source,
         } = snapshot;
-        let (example, pinned_node_ids, targets, sealed_account) = match source {
+        let (example, pinned_valid, targets, sealed_account) = match source {
             Source::Upstream {
                 account_check,
                 discovery,
@@ -645,10 +660,10 @@ impl PreparedTool {
             }
             Source::Managed {
                 example,
-                pinned_node_ids,
+                pinned_valid,
                 targets,
                 sealed_account,
-            } => (example, pinned_node_ids, targets, sealed_account),
+            } => (example, pinned_valid, targets, sealed_account),
         };
         let validator = super::SchemaCache::check_candidate_sync(&definition)?;
         let example = serde_json::Value::Object(example);
@@ -684,9 +699,7 @@ impl PreparedTool {
         definition
             .validate_managed_policy(&checked, account.is_some(), max_runtime_ms, egress_policy)
             .map_err(definition_issue)?;
-        if let Some(ids) = pinned_node_ids.as_deref() {
-            validate_pinned_node_ids(ids)?;
-        }
+        pinned_valid?;
 
         // Check database/Vault corruption (500) before any live 409 conflict.
         let current = current.transpose()?.flatten();
@@ -695,24 +708,18 @@ impl PreparedTool {
             Err(WriteTxError::Domain(_)) => None,
             Err(err) => return Err(err.into()),
         };
-        let mut account_conflict = false;
-        let payload = match account.as_ref().zip(sealed_account) {
-            None => None,
-            Some((pin, Ok(sealed))) => Some(decrypt_account(
+        let payload = match (account.as_ref(), sealed_account) {
+            (None, None) => None,
+            (Some(pin), Some(Ok(sealed))) => Some(decrypt_account(
                 vault,
                 AccountTarget::Managed,
                 pin,
                 &sealed,
             )?),
-            Some((_, Err(WriteTxError::Domain(_)))) => {
-                account_conflict = true;
-                None
-            }
-            Some((_, Err(err))) => return Err(err.into()),
+            (Some(_), Some(Err(WriteTxError::Domain(_)))) => return Err(conflict()),
+            (Some(_), Some(Err(err))) => return Err(err.into()),
+            _ => return Err(ApiError::internal()),
         };
-        if account_conflict {
-            return Err(conflict());
-        }
         let Some((node_ids, selection)) = resolved_targets else {
             return Err(conflict());
         };

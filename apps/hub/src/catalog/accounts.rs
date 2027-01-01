@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
     http::{ApiError, ApiResult, AppState, refresh_admin},
-    storage::{CatalogWrite, WriteTxError, id, opt_id, scalar, scalar_text},
+    storage::{CatalogWrite, MAX_WORK_BYTES, WriteTxError, id, opt_id, scalar, scalar_text},
     vault::{AccountAad, Vault},
 };
 
@@ -221,54 +221,62 @@ fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccoun
 
 pub(crate) fn check_account(
     conn: &Connection,
-    pin: &AccountPin,
-) -> Result<(), WriteTxError<ApiError>> {
-    let found = conn
-        .prepare_cached(
-            "SELECT kind, secret_version FROM accounts
-         WHERE account_id = ?1 AND visibility = 'shared'
-           AND upstream_id IS NULL AND disabled_at_ms IS NULL",
-        )?
-        .query_row([pin.account_id.to_string()], |row| {
-            Ok((scalar(row, 0)?, row.get(1)?))
-        })
-        .optional()?;
-    if found != Some((pin.kind, pin.secret_version.get())) {
-        return Err(WriteTxError::Domain(conflict()));
-    }
-    Ok(())
-}
-
-pub(super) fn check_upstream_account(
-    conn: &Connection,
-    upstream_id: UpstreamId,
+    target: AccountTarget,
     pin: &AccountPin,
 ) -> Result<(), WriteTxError<ApiError>> {
     let found = conn
         .prepare_cached(
             "SELECT a.kind, a.secret_version, a.upstream_id,
-                    a.disabled_at_ms IS NULL AND u.disabled_at_ms IS NULL
+                    a.disabled_at_ms IS NULL,
+                    u.upstream_id IS NOT NULL,
+                    u.disabled_at_ms IS NULL
              FROM accounts a LEFT JOIN upstreams u ON u.upstream_id = a.upstream_id
              WHERE a.account_id = ?1 AND a.visibility = 'shared'",
         )?
         .query_row([pin.account_id.to_string()], |row| {
             Ok((
                 scalar::<AccountKind>(row, 0)?,
-                row.get::<_, u64>(1)?,
-                crate::storage::opt_id::<UpstreamId>(row, 2)?,
+                NonZeroU64::new(row.get(1)?)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
+                opt_id::<UpstreamId>(row, 2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, bool>(5)?,
             ))
         })
         .optional()?;
-    if pin.kind != AccountKind::HttpAuth
-        || found
-            != Some((
-                AccountKind::HttpAuth,
-                pin.secret_version.get(),
-                Some(upstream_id),
-                true,
-            ))
-    {
+    let Some((
+        kind,
+        secret_version,
+        row_upstream,
+        account_active,
+        upstream_exists,
+        upstream_active,
+    )) = found
+    else {
+        return Err(WriteTxError::Domain(conflict()));
+    };
+    if row_upstream.is_some() && (!upstream_exists || kind != AccountKind::HttpAuth) {
+        return Err(WriteTxError::InvalidDatabase(
+            "corrupt upstream account reference",
+        ));
+    }
+    let matches = match target {
+        AccountTarget::Managed => {
+            account_active
+                && row_upstream.is_none()
+                && kind == pin.kind
+                && secret_version == pin.secret_version
+        }
+        AccountTarget::Upstream { upstream_id } => {
+            pin.kind == AccountKind::HttpAuth
+                && account_active
+                && upstream_active
+                && row_upstream == Some(upstream_id)
+                && secret_version == pin.secret_version
+        }
+    };
+    if !matches {
         return Err(WriteTxError::Domain(conflict()));
     }
     Ok(())
@@ -286,23 +294,19 @@ fn aad(pin: &AccountPin, target: AccountTarget) -> AccountAad {
 /// Only call in an authorized read snapshot, never on the database writer.
 pub(crate) fn read_sealed_account(
     conn: &Connection,
-    pin: &AccountPin,
-) -> Result<Vec<u8>, WriteTxError<ApiError>> {
-    read_sealed_for(conn, AccountTarget::Managed, pin)
-}
-
-pub(super) fn read_sealed_for(
-    conn: &Connection,
     target: AccountTarget,
     pin: &AccountPin,
 ) -> Result<Vec<u8>, WriteTxError<ApiError>> {
-    match target {
-        AccountTarget::Managed => check_account(conn, pin)?,
-        AccountTarget::Upstream { upstream_id } => check_upstream_account(conn, upstream_id, pin)?,
-    }
-    conn.prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
-        .query_row([pin.account_id.to_string()], |row| row.get(0))
-        .map_err(WriteTxError::Sqlite)
+    check_account(conn, target, pin)?;
+    let sealed: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT CASE WHEN length(sealed_secret_blob) <= ?2 THEN sealed_secret_blob END
+             FROM accounts WHERE account_id = ?1",
+        )?
+        .query_row(params![pin.account_id.to_string(), MAX_WORK_BYTES], |row| {
+            row.get(0)
+        })?;
+    sealed.ok_or(WriteTxError::InvalidDatabase("oversized sealed account"))
 }
 
 /// Decrypt and validate a sealed account outside any database connection.
@@ -340,28 +344,41 @@ impl PreparedAccount {
         target: AccountTarget,
         auth_header: Option<String>,
     ) -> ApiResult<AccountSnapshot> {
+        let mut upstream_conflict = false;
         if let AccountTarget::Upstream { upstream_id } = target {
-            let collision = conn
+            let row = conn
                 .prepare_cached(
-                    "SELECT CASE WHEN octet_length(headers_template_json) <= ?3
+                    "SELECT disabled_at_ms IS NULL,
+                            CASE WHEN octet_length(headers_template_json) <= ?3
+                                  AND json_valid(headers_template_json)
+                                  AND json_type(headers_template_json) = 'object'
                                  THEN EXISTS(SELECT 1 FROM json_each(headers_template_json)
                                              WHERE key = ?2 COLLATE NOCASE)
                             END
-                 FROM upstreams WHERE upstream_id = ?1 AND disabled_at_ms IS NULL",
+                     FROM upstreams WHERE upstream_id = ?1",
                 )?
                 .query_row(
                     params![upstream_id.to_string(), auth_header, MAX_API_BODY_BYTES],
-                    |row| row.get::<_, Option<bool>>(0),
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<bool>>(1)?)),
                 )
-                .optional()?
-                .ok_or_else(conflict)?
-                .ok_or_else(ApiError::internal)?;
-            if collision {
-                return Err(invalid_input("/secret")
-                    .with_validation_error(ValidationError::HeaderCollision));
+                .optional()?;
+            match row {
+                None => upstream_conflict = true,
+                Some((available, collision)) => {
+                    let collision = collision.ok_or_else(ApiError::internal)?;
+                    if !available {
+                        upstream_conflict = true;
+                    } else if collision {
+                        return Err(invalid_input("/secret")
+                            .with_validation_error(ValidationError::HeaderCollision));
+                    }
+                }
             }
         }
         let current = lookup(conn, slug)?;
+        if upstream_conflict {
+            return Err(conflict());
+        }
         let previous = current.as_ref().map(SharedAccount::pin);
         match (current, expected) {
             (None, AccountExpected::Absent) => Ok(AccountSnapshot {
@@ -380,7 +397,7 @@ impl PreparedAccount {
                 && account.target == target
                 && account.secret_version == secret_version =>
             {
-                let sealed = read_sealed_for(conn, target, &account.pin())?;
+                let sealed = read_sealed_account(conn, target, &account.pin())?;
                 Ok(AccountSnapshot {
                     previous,
                     current: Some((account, sealed)),

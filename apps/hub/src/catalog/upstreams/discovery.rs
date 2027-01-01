@@ -8,12 +8,9 @@ use efferian_protocol::{
 use http::StatusCode;
 use rusqlite::{Connection, params};
 
-use super::{
-    Credential, DiscoveryProof, RawRegistration, conflict, encode_detail_canonical, invalid_input,
-    lookup,
-};
+use super::{Credential, DiscoveryProof, conflict, encode_detail_canonical, invalid_input, lookup};
 use crate::{
-    catalog::accounts::{check_upstream_account, decrypt_account, read_sealed_for},
+    catalog::accounts::{check_account, decrypt_account, read_sealed_account},
     egress,
     http::{ApiError, ApiResult, AppState, refresh_admin},
     storage::{CatalogWrite, WriteTxError},
@@ -37,7 +34,13 @@ impl Discovery {
             return Err(WriteTxError::Domain(conflict()));
         }
         if let Some(pin) = &self.account {
-            check_upstream_account(conn, self.proof.upstream_id, pin)?;
+            check_account(
+                conn,
+                AccountTarget::Upstream {
+                    upstream_id: self.proof.upstream_id,
+                },
+                pin,
+            )?;
         }
         Ok(())
     }
@@ -114,18 +117,15 @@ pub(crate) async fn discover_upstream(
             if lookup(conn, &slug)? != Some(upstream_id) {
                 return Err(conflict());
             }
-            let raw_reg = RawRegistration::read_opt(conn, upstream_id)?.ok_or_else(conflict)?;
+            let raw_reg = super::raw_metadata(conn, upstream_id)?;
             let live_ok =
                 raw_reg.is_live(&policy)? && raw_reg.proof.config_version == request.config_version;
-            let sealed = if live_ok {
-                request.account.map(|pin| {
-                    read_sealed_for(conn, AccountTarget::Upstream { upstream_id }, &pin)
-                        .map(|bytes| (pin, bytes))
-                        .map_err(ApiError::from)
-                })
-            } else {
-                None
-            };
+            let sealed = request.account.map(|pin| {
+                (
+                    pin,
+                    read_sealed_account(conn, AccountTarget::Upstream { upstream_id }, &pin),
+                )
+            });
             Ok((raw_reg, live_ok, sealed))
         })
         .await?;
@@ -136,15 +136,27 @@ pub(crate) async fn discover_upstream(
     let (source, auth) = state
         .run_cpu(move || {
             let source = raw_reg.into_registration()?;
-            if !live_ok {
+            let mut account_conflict = false;
+            let payload = match sealed {
+                None => None,
+                Some((pin, Ok(sealed))) => {
+                    let AccountSecretPayload::HttpAuth { auth } =
+                        decrypt_account(&vault, target, &pin, &sealed)?
+                    else {
+                        return Err(ApiError::internal());
+                    };
+                    Some(auth)
+                }
+                Some((_, Err(WriteTxError::Domain(_)))) => {
+                    account_conflict = true;
+                    None
+                }
+                Some((_, Err(err))) => return Err(err.into()),
+            };
+            if !live_ok || account_conflict {
                 return Err(conflict());
             }
-            let auth = if let Some((pin, sealed)) = sealed.transpose()? {
-                let AccountSecretPayload::HttpAuth { auth } =
-                    decrypt_account(&vault, target, &pin, &sealed)?
-                else {
-                    return Err(ApiError::internal());
-                };
+            let auth = if let Some(auth) = payload {
                 validate_upstream_mcp_auth_header_name(auth.header_name())
                     .map_err(|_| conflict())?;
                 // A valid Basic credential may expand past the account request

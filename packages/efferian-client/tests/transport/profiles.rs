@@ -205,6 +205,62 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
         exchange(serve, client.plan_profile("reports", &ssh_req)).await?,
         Err(ClientError::ResponseMismatch("profile plan revisions"))
     ));
+
+    // Managed revision node_ids must be strictly ascending.
+    let mut nodes = [NodeId::new(), NodeId::new()];
+    nodes.sort();
+    let mut unsorted_nodes = response.clone();
+    unsorted_nodes["diff"]["revisions"][0]["node_ids"] = json!([nodes[1], nodes[0]]);
+    let serve = respond(&listener, "200 OK", PLAN, unsorted_nodes);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
+    ));
+
+    // UpstreamRef revision must reject query-bearing address and invalid tool_name.
+    let upstream_id = UpstreamId::new();
+    let contract_digest = "e".repeat(64);
+    let mut up_pub = publication;
+    up_pub.dependencies = serde_json::from_value(json!({
+        "static_accounts":[],
+        "selected_upstreams":[{"upstream_id":upstream_id,"contract_digest":contract_digest}]
+    }))?;
+    let up_req = composition_of(&up_pub);
+    let mut up_ok = response;
+    up_ok["publication"] = json!(up_pub);
+    up_ok["diff"]["revisions"][0]["max_output_bytes"] = Value::Null;
+    up_ok["diff"]["revisions"][0]["node_ids"] = json!([]);
+    up_ok["diff"]["revisions"][0]["details"] = json!({
+        "kind":"upstream_ref",
+        "upstream_id":upstream_id,
+        "address":"https://ci.example/mcp",
+        "destination_digest":"a".repeat(64),
+        "tool_name":"jobs",
+        "contract_digest":contract_digest,
+        "account_mode":"none",
+        "output_schema_sha256":null
+    });
+    up_ok["diff"]["revisions"][0]["field_digests"] = field_digests("upstream_ref")?;
+    let serve = respond(&listener, "200 OK", PLAN, up_ok.clone());
+    exchange(serve, client.plan_profile("reports", &up_req)).await??;
+    for (field, wrong) in [
+        (
+            "/diff/revisions/0/details/address",
+            json!("https://ci.example/mcp?secret=1"),
+        ),
+        ("/diff/revisions/0/details/tool_name", json!("..")),
+    ] {
+        let mut bad_up = up_ok.clone();
+        *bad_up.pointer_mut(field).ok_or("missing upstream field")? = wrong;
+        let serve = respond(&listener, "200 OK", PLAN, bad_up);
+        assert!(
+            matches!(
+                exchange(serve, client.plan_profile("reports", &up_req)).await?,
+                Err(ClientError::ResponseMismatch("profile plan revisions"))
+            ),
+            "{field}"
+        );
+    }
     Ok(())
 }
 

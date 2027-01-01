@@ -4,8 +4,7 @@
 use bytes::Bytes;
 use efferian_protocol::{
     DiscoveredUpstreamTool, MAX_DISCOVERED_BYTES, MAX_DISCOVERED_TOOLS, MAX_JSON_DEPTH,
-    canonical_json_bytes, deserialize_strict_json_with_depth, first_lossy_json_number_offset,
-    sha256_hex,
+    deserialize_strict_json_with_depth, first_lossy_json_number_offset, sha256_hex,
 };
 use rmcp::model::{DiscoverResult, ListToolsResult, RequestId, ServerJsonRpcMessage, ServerResult};
 use serde_json::Value;
@@ -174,8 +173,7 @@ fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
         if !catalog.seen.insert(contract.name.clone()) {
             return Err(invalid());
         }
-        let value = serde_json::to_value(&contract).map_err(|_| invalid())?;
-        let json = canonical_json_bytes(&value).map_err(|_| invalid())?;
+        let json = contract.canonical_json_bytes().map_err(|_| invalid())?;
         // Include the closing bracket even if the provider sends more pages.
         let additional = json.len() + usize::from(comma) + 1;
         if catalog.bytes.len() + additional > MAX_DISCOVERED_BYTES {

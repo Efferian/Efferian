@@ -426,3 +426,221 @@ async fn tampered_account_target_in_sqlite_fails_vault_open() -> TestResult {
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn corrupt_account_references_versions_kinds_and_upstream_headers_fail_closed() -> TestResult
+{
+    use std::num::NonZeroU64;
+
+    use efferian_protocol::{AccountId, AccountKind, AccountPin, AccountTarget, UpstreamId};
+
+    use crate::{catalog::check_account, storage::WriteTxError};
+
+    let (hub, _) = fixture(Config::default()).await?;
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": false,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id: UpstreamId = serde_json::from_value(up["upstream"]["upstream_id"].clone())?;
+
+    let (status, created) = hub
+        .request_admin(
+            Method::PUT,
+            ACCOUNT,
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": upstream_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "tok-1"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let up_acc_id: AccountId = serde_json::from_value(created["account"]["account_id"].clone())?;
+    let up_pin = AccountPin {
+        account_id: up_acc_id,
+        kind: AccountKind::HttpAuth,
+        secret_version: NonZeroU64::MIN,
+    };
+
+    // 1. Non-object headers_template_json on disabled upstream -> 500 (not 409).
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET disabled_at_ms = 1, headers_template_json = '[]'
+             WHERE upstream_id = ?1",
+            [upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/other-up?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": upstream_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "tok-2"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+
+    // 2. discover_upstream with !live_ok (disabled upstream) + corrupt sealed_secret_blob -> 500.
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET headers_template_json = '{}' WHERE upstream_id = ?1",
+            [upstream_id.to_string()],
+        )?;
+        conn.execute(
+            "UPDATE accounts SET sealed_secret_blob = X'0001' WHERE account_id = ?1",
+            [up_acc_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/upstreams/ci/discover",
+            Some(json!({
+                "upstream_id": upstream_id,
+                "config_version": 1,
+                "account": {
+                    "account_id": up_acc_id,
+                    "kind": "http_auth",
+                    "secret_version": 1,
+                },
+            })),
+        )
+        .await?;
+    // Upstream is disabled so account check returns 409; re-enabling upstream with stale
+    // config_version tests !live_ok + corrupt sealed_secret_blob -> 500.
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET disabled_at_ms = NULL WHERE upstream_id = ?1",
+            [upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/upstreams/ci/discover",
+            Some(json!({
+                "upstream_id": upstream_id,
+                "config_version": 99,
+                "account": {
+                    "account_id": up_acc_id,
+                    "kind": "http_auth",
+                    "secret_version": 1,
+                },
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+
+    // 3. Orphaned accounts.upstream_id (missing upstreams parent) -> 500 InvalidDatabase,
+    //    never Ok(()) and never 409.
+    let db_path = hub._dir.join("state").join("hub.sqlite3");
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    raw_conn.execute(
+        "DELETE FROM upstreams WHERE upstream_id = ?1",
+        [upstream_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let check_res = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            Ok::<_, crate::storage::StorageError>(check_account(
+                conn,
+                AccountTarget::Upstream { upstream_id },
+                &up_pin,
+            ))
+        })
+        .await?;
+    assert!(
+        matches!(check_res, Err(WriteTxError::InvalidDatabase(_))),
+        "{check_res:?}"
+    );
+
+    // 4. Managed account with secret_version = 0 -> 500; disabled managed account
+    //    with corrupt kind -> 500 (neither masked as 409).
+    let (status, managed) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/managed-acct?visibility=shared",
+            Some(secret("managed-secret", None)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{managed}");
+    let managed_id: AccountId = serde_json::from_value(managed["account"]["account_id"].clone())?;
+    let managed_pin = AccountPin {
+        account_id: managed_id,
+        kind: AccountKind::SecretKv,
+        secret_version: NonZeroU64::MIN,
+    };
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw_conn.execute(
+        "UPDATE accounts SET secret_version = 0 WHERE account_id = ?1",
+        [managed_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let zero_res = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            Ok::<_, crate::storage::StorageError>(check_account(
+                conn,
+                AccountTarget::Managed,
+                &managed_pin,
+            ))
+        })
+        .await?;
+    assert!(
+        matches!(zero_res, Err(WriteTxError::Sqlite(_))),
+        "{zero_res:?}"
+    );
+
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw_conn.execute(
+        "UPDATE accounts SET secret_version = 1, disabled_at_ms = 1, kind = 'corrupt'
+         WHERE account_id = ?1",
+        [managed_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let corrupt_kind_res = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            Ok::<_, crate::storage::StorageError>(check_account(
+                conn,
+                AccountTarget::Managed,
+                &managed_pin,
+            ))
+        })
+        .await?;
+    assert!(
+        matches!(corrupt_kind_res, Err(WriteTxError::Sqlite(_))),
+        "{corrupt_kind_res:?}"
+    );
+    hub.shutdown().await;
+    Ok(())
+}

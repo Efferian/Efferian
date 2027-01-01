@@ -28,18 +28,16 @@ fn optional_object<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
     object(d).map(Some)
 }
 
-// A Value already has unique keys. Walking it directly also covers schemas
-// projected from an RPC envelope without allocating a second set of keys.
-fn within_depth(value: &Value, remaining: usize) -> bool {
-    match value {
-        Value::Object(fields) => {
-            remaining > 0 && fields.values().all(|v| within_depth(v, remaining - 1))
-        }
-        Value::Array(items) => {
-            remaining > 0 && items.iter().all(|v| within_depth(v, remaining - 1))
-        }
-        _ => true,
-    }
+#[derive(Serialize)]
+struct CanonicalContract<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<SortedJson<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    input_schema: SortedJson<'a>,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<SortedJson<'a>>,
 }
 
 strict_struct! {
@@ -69,7 +67,7 @@ impl DiscoveredUpstreamTool {
             (self.annotations.as_ref(), "discovered annotations"),
         ] {
             if let Some(value) = value
-                && (!value.is_object() || !within_depth(value, MAX_JSON_DEPTH))
+                && (!value.is_object() || !crate::strict_json::within_depth(value, MAX_JSON_DEPTH))
             {
                 return Err(ValidationError::InvalidField(field));
             }
@@ -78,25 +76,30 @@ impl DiscoveredUpstreamTool {
         self.hints().map(drop)
     }
 
-    pub fn contract_digest(&self) -> Result<String, ValidationError> {
-        #[derive(Serialize)]
-        struct CanonicalContract<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            annotations: Option<SortedJson<'a>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            description: Option<&'a str>,
-            input_schema: SortedJson<'a>,
-            name: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            output_schema: Option<SortedJson<'a>>,
+    fn canonical_contract(&self) -> CanonicalContract<'_> {
+        let Self {
+            name,
+            description,
+            input_schema,
+            output_schema,
+            annotations,
+        } = self;
+        CanonicalContract {
+            annotations: annotations.as_ref().map(SortedJson),
+            description: description.as_deref(),
+            input_schema: SortedJson(input_schema),
+            name,
+            output_schema: output_schema.as_ref().map(SortedJson),
         }
-        let canonical = CanonicalContract {
-            annotations: self.annotations.as_ref().map(SortedJson),
-            description: self.description.as_deref(),
-            input_schema: SortedJson(&self.input_schema),
-            name: &self.name,
-            output_schema: self.output_schema.as_ref().map(SortedJson),
-        };
+    }
+
+    /// Encode the canonical JSON contract directly without cloning schema ASTs.
+    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, ValidationError> {
+        serde_json::to_vec(&self.canonical_contract()).map_err(|_| ValidationError::InvalidJson)
+    }
+
+    pub fn contract_digest(&self) -> Result<String, ValidationError> {
+        let canonical = self.canonical_contract();
         let mut hasher = CanonicalHasher::new();
         hasher
             .update_serialized(&canonical)
@@ -254,9 +257,16 @@ impl ToolDefinition {
 impl ToolRevisionDefinition {
     fn new(
         mut definition: ToolDefinition,
-        upstream: Option<(DiscoveredUpstreamTool, String)>,
+        mut upstream: Option<(DiscoveredUpstreamTool, String)>,
     ) -> Result<Self, ValidationError> {
-        if let Some((tool, _)) = &upstream {
+        if let Some((tool, _)) = &mut upstream {
+            crate::strict_json::normalize_zero_numbers(&mut tool.input_schema);
+            if let Some(output) = &mut tool.output_schema {
+                crate::strict_json::normalize_zero_numbers(output);
+            }
+            if let Some(annotations) = &mut tool.annotations {
+                crate::strict_json::normalize_zero_numbers(annotations);
+            }
             definition.input_schema = Some(tool.input_schema.clone());
             if definition.description.is_none() {
                 definition.description.clone_from(&tool.description);
@@ -264,6 +274,16 @@ impl ToolRevisionDefinition {
             if definition.annotations.is_none() {
                 definition.annotations = tool.hints()?;
             }
+        }
+        if let Some(schema) = &mut definition.input_schema {
+            crate::strict_json::normalize_zero_numbers(schema);
+        }
+        if let ToolSpec::Http {
+            body: Some(crate::HttpBodyBinding::LiteralJson { value }),
+            ..
+        } = &mut definition.spec
+        {
+            crate::strict_json::normalize_zero_numbers(value);
         }
         let schema = definition
             .input_schema

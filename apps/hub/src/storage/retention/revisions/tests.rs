@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use efferian_protocol::EditionId;
 use futures_util::poll;
 use tokio::sync::oneshot;
 
@@ -9,6 +10,23 @@ use crate::storage::{
     retention::tests::{check, edition, revisions},
     tests::{Fixture, TestResult, pause_writer},
 };
+
+fn referenced(conn: &Connection, keys: &[Revision]) -> Result<u32, StorageError> {
+    let mut after = 0;
+    let mut refs = HashSet::new();
+    let mut held = 0;
+    loop {
+        let page = pre_scan_page(conn, after)?;
+        if page.rows.is_empty() {
+            return Ok(held);
+        }
+        held |= scan_page_rows(page.rows, &mut refs, Some(keys))?;
+        after = page.last_rowid;
+        if !page.has_more {
+            return Ok(held);
+        }
+    }
+}
 
 type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
@@ -202,33 +220,192 @@ async fn incremental_prescan_protects_newly_published_edition_across_batches() -
     let db = f.open(OpenMode::Serve)?;
     let tx = db.conn.unchecked_transaction()?;
     revisions(&tx, &f, 4)?;
-    let (_, ed1) = edition(&tx, &f, "first", &[1], None)?;
+    let (_, _ed1) = edition(&tx, &f, "first", &[1], None)?;
     tx.commit()?;
+    let (storage, runtime) = db.start_runtime()?;
 
-    let (mut known_editions, mut known_refs) = pre_scan_referenced(&db.conn)?;
-    assert_eq!(known_editions.len(), 1);
-    assert!(known_editions.contains(&ed1));
+    let (last_rowid, known_refs, held0) = storage
+        .scan_editions_since(0, Arc::new(HashSet::new()), None)
+        .await?;
+    assert!(last_rowid > 0);
     assert_eq!(known_refs.len(), 1);
+    assert_eq!(held0, 0);
 
-    // Publish a second edition AFTER pre_scan_referenced: referenced_new must
-    // parse only the new edition and mark revision 3 held without touching ed1.
-    let tx = db.conn.unchecked_transaction()?;
-    let (_, ed2) = edition(&tx, &f, "second", &[3], None)?;
-    tx.commit()?;
-    let keys = [1, 2, 3].map(|offset| (f.tool, NonZeroU64::MIN.saturating_add(offset)));
-    let (held, new_editions, new_refs) = referenced_new(&db.conn, &keys, &known_editions)?;
+    // Publish a second edition AFTER the initial pre-scan: `scan_editions_since`
+    // must scan only `rowid > last_rowid` and mark revision 3 held.
+    let tool = f.tool;
+    let principal = f.principal;
+    let history = f.history_id;
+    storage
+        .execute_work(4096, move |tx| {
+            let pid = efferian_protocol::ProfileId::new();
+            let ed2 = EditionId::new();
+            let bindings = serde_json::to_string(&[serde_json::json!({
+                "public_name": "t3",
+                "execution_mode": "auto",
+                "tool_id": tool,
+                "tool_version": 3,
+                "definition_digest": "a".repeat(64),
+            })])
+            .map_err(|_| StorageError::InvalidDatabase("json"))?;
+            tx.conn().execute(
+                "INSERT INTO profiles(profile_id, slug, active_edition_id, last_edition_id, last_version, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'second', ?2, ?2, 1, 0, 0)",
+                params![pid.to_string(), ed2.to_string()],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO profile_editions(edition_id, profile_id, history_id, version, discovery_mode, published_by, published_at_ms, bindings_json, dependencies_json)
+                 VALUES (?1, ?2, ?3, 1, 'full', ?4, 0, ?5, '{\"static_accounts\":[],\"selected_upstreams\":[]}')",
+                params![
+                    ed2.to_string(),
+                    pid.to_string(),
+                    history.to_string(),
+                    principal.to_string(),
+                    bindings,
+                ],
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await?;
+
+    let keys = Arc::new(
+        [1, 2, 3]
+            .map(|offset| (f.tool, NonZeroU64::MIN.saturating_add(offset)))
+            .to_vec(),
+    );
+    let (next_rowid, known_refs, held) = storage
+        .scan_editions_since(last_rowid, known_refs, Some(Arc::clone(&keys)))
+        .await?;
+    assert!(next_rowid > last_rowid);
     assert_eq!(held, 1 << 1);
-    assert_eq!(new_editions, vec![ed2]);
-    assert_eq!(new_refs, vec![keys[1]]);
-
-    // Folding new_editions into known_editions means the next batch skips ed2 too.
-    known_editions.extend(new_editions);
-    known_refs.extend(new_refs);
-    let (held_again, extra_editions, extra_refs) =
-        referenced_new(&db.conn, &keys, &known_editions)?;
-    assert_eq!(held_again, 0);
-    assert!(extra_editions.is_empty());
-    assert!(extra_refs.is_empty());
     assert!(known_refs.contains(&keys[1]));
+
+    // Next batch with no new editions is an O(1) seek returning 0 rows and held = 0.
+    let (final_rowid, _, held_again) = storage
+        .scan_editions_since(next_rowid, known_refs, Some(keys))
+        .await?;
+    assert_eq!(final_rowid, next_rowid);
+    assert_eq!(held_again, 0);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn prescan_paginates_by_rows_and_bytes_checks_plans_and_fails_closed() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+
+    // Verify EXPLAIN QUERY PLAN for HAS_EXPIRED_CANDIDATES and PRE_SCAN_PAGE:
+    // uses target indexes/PK with zero TEMP B-TREE.
+    let plan_of = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<String, rusqlite::Error> {
+        let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let steps: Vec<String> = stmt
+            .query_map(params, |row| row.get(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(steps.join(" | "))
+    };
+    let fast_plan = plan_of(HAS_EXPIRED_CANDIDATES, &[&DAY_MS])?;
+    assert!(
+        fast_plan.contains("idx_tool_revisions_stage") && fast_plan.contains("idx_executions_tool"),
+        "{fast_plan}"
+    );
+    assert!(!fast_plan.contains("TEMP B-TREE"), "{fast_plan}");
+    let page_plan = plan_of(
+        PRE_SCAN_PAGE,
+        &[&0_i64, &(GC_ROWS as i64), &(MAX_API_BODY_BYTES as i64)],
+    )?;
+    assert!(
+        page_plan.contains("INTEGER PRIMARY KEY") || page_plan.contains("rowid"),
+        "{page_plan}"
+    );
+    assert!(!page_plan.contains("TEMP B-TREE"), "{page_plan}");
+
+    // `has_expired_candidates`: false when unexpired or execution-held, true when eligible.
+    revisions(&db.conn, &f, 5)?;
+    assert!(!has_expired_candidates(&db.conn, DAY_MS - 1)?);
+    assert!(has_expired_candidates(&db.conn, DAY_MS)?);
+
+    // Row-count pagination (> GC_ROWS = 32): 35 editions split into 32 + 3 with
+    // exact has_more flags (zero wasted trailing snapshot).
+    let tx = db.conn.unchecked_transaction()?;
+    for idx in 0..(GC_ROWS + 3) {
+        let slug = format!("row-page-{idx}");
+        let version = if idx == GC_ROWS + 2 { 2 } else { 1 };
+        edition(&tx, &f, &slug, &[version], None)?;
+    }
+    tx.commit()?;
+    let page1 = pre_scan_page(&db.conn, 0)?;
+    assert_eq!(page1.rows.len(), GC_ROWS);
+    assert!(page1.has_more);
+    let page2 = pre_scan_page(&db.conn, page1.last_rowid)?;
+    assert_eq!(page2.rows.len(), 3);
+    assert!(!page2.has_more);
+
+    // Byte-budget split (> PRE_SCAN_PAGE_BYTES = 512 KiB): 3 editions with ~210 KiB
+    // bindings_json split into 2 + 1 without skipping or duplicating any row, and
+    // `collect_revisions` keeps revision 3 referenced on page 2 while reclaiming 4 & 5.
+    let big_start = page2.last_rowid;
+    let pad_name = |v: u64, count: usize| -> Result<String, serde_json::Error> {
+        let items: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "public_name": format!("tool_{i:04}_{}", "a".repeat(48)),
+                    "execution_mode": "auto",
+                    "tool_id": f.tool,
+                    "tool_version": v,
+                    "definition_digest": "b".repeat(64),
+                })
+            })
+            .collect();
+        serde_json::to_string(&items)
+    };
+    let big_a = pad_name(1, 950)?;
+    let big_b = pad_name(2, 950)?;
+    let big_c = pad_name(3, 950)?;
+    assert!(big_a.len() > 180 * 1024 && big_a.len() < MAX_API_BODY_BYTES);
+    assert!(big_a.len() + big_b.len() <= PRE_SCAN_PAGE_BYTES);
+    assert!(big_a.len() + big_b.len() + big_c.len() > PRE_SCAN_PAGE_BYTES);
+    let tx = db.conn.unchecked_transaction()?;
+    for (slug, body) in [("big-a", &big_a), ("big-b", &big_b), ("big-c", &big_c)] {
+        let (_, ed) = edition(&tx, &f, slug, &[1], None)?;
+        tx.execute(
+            "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+            params![body, ed.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    let bp1 = pre_scan_page(&db.conn, big_start)?;
+    assert_eq!(bp1.rows.len(), 2);
+    assert!(bp1.has_more);
+    let bp2 = pre_scan_page(&db.conn, bp1.last_rowid)?;
+    assert_eq!(bp2.rows.len(), 1);
+    assert!(!bp2.has_more);
+
+    f.set_wall_ms(DAY_MS);
+    let (storage, runtime) = db.start_runtime()?;
+    storage.collect_catalog(DAY_MS).await?;
+    let remaining: Vec<u64> = storage
+        .read_snapshot(|conn| {
+            let mut stmt = conn.prepare("SELECT version FROM tool_revisions ORDER BY version")?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StorageError>(rows)
+        })
+        .await?;
+    assert_eq!(remaining, vec![1, 2, 3]);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    // Oversized bindings_json on a later page fails closed without deleting revisions.
+    let db = f.open(OpenMode::Serve)?;
+    let oversized = "x".repeat(MAX_API_BODY_BYTES + 1);
+    db.conn.execute(
+        "UPDATE profile_editions SET bindings_json = ?1 WHERE rowid = ?2",
+        params![oversized, bp2.last_rowid],
+    )?;
+    assert!(matches!(
+        pre_scan_page(&db.conn, bp1.last_rowid),
+        Err(StorageError::InvalidDatabase("oversized edition bindings"))
+    ));
     Ok(())
 }

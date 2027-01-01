@@ -10,6 +10,13 @@ use crate::storage::{
     tests::{Fixture, TestResult, seed_token},
 };
 
+impl Archive {
+    fn limit_edits(self, conn: &Connection, after: String) -> Result<Edits, StorageError> {
+        let page = read_limit_page(conn, &after)?;
+        self.filter_limit_page(page.rows)
+    }
+}
+
 fn filter(f: &Fixture, profile: ProfileId, edition: Option<EditionId>) -> Limit {
     Limit {
         profile_id: profile,
@@ -239,15 +246,18 @@ async fn apply_preserves_nonzero_cursor_on_first_token_cas_miss_and_uses_indexes
             4usize,
         ),
         (HAS_FILTERS, &["idx_auth_tokens_limits"][..], 0usize),
-        (LIMIT_EDITS, &["idx_auth_tokens_limits"][..], 1usize),
+        (LIMIT_EDITS, &["idx_auth_tokens_limits"][..], 3usize),
     ] {
         let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let steps: Vec<String> = match param_count {
             0 => stmt
                 .query_map([], |r| r.get(3))?
                 .collect::<rusqlite::Result<_>>()?,
-            1 => stmt
-                .query_map([""], |r| r.get(3))?
+            3 => stmt
+                .query_map(
+                    params!["", MAX_API_BODY_BYTES as i64, GC_ROWS as i64],
+                    |r| r.get(3),
+                )?
                 .collect::<rusqlite::Result<_>>()?,
             _ => stmt
                 .query_map(params![i64::MIN, "", 10i64, 32i64], |r| r.get(3))?
@@ -298,5 +308,66 @@ async fn apply_preserves_nonzero_cursor_on_first_token_cas_miss_and_uses_indexes
         })
         .await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn limit_edits_paginates_past_non_matching_tokens_and_rejects_oversized() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let (p, old) = edition(&db.conn, &f, "a", &[1], Some(1))?;
+    let expired = filter(&f, p, Some(old));
+    let follow = filter(&f, p, None);
+    let raw_follow = serde_json::to_string(&[follow])?;
+    let raw_expired = serde_json::to_string(&[follow, expired])?;
+
+    // Seed GC_ROWS + 4 tokens: all sorted tokens except the very last only have
+    // a follow filter, forcing Archive::collect past a full non-matching page.
+    let mut tokens: Vec<TokenId> = (0..(GC_ROWS + 4))
+        .map(|_| TokenId::new_user_or_agent())
+        .collect();
+    tokens.sort();
+    let tx = db.conn.unchecked_transaction()?;
+    for (idx, tok) in tokens.iter().enumerate() {
+        seed_token(&tx, *tok, f.principal, f.principal)?;
+        let raw = if idx + 1 == tokens.len() {
+            &raw_expired
+        } else {
+            &raw_follow
+        };
+        tx.execute(
+            "UPDATE auth_tokens SET limits_json = ?1 WHERE token_id = ?2",
+            params![raw, tok.to_string()],
+        )?;
+    }
+    tx.commit()?;
+
+    f.set_wall_ms(1);
+    let (storage, runtime) = db.start_runtime()?;
+    storage.collect_catalog(1).await?;
+    let last_token = tokens.last().ok_or("last token")?.to_string();
+    let updated: String = storage
+        .read_snapshot(move |conn| {
+            Ok::<_, StorageError>(conn.query_row(
+                "SELECT limits_json FROM auth_tokens WHERE token_id = ?1",
+                [last_token],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(serde_json::from_str::<Vec<Limit>>(&updated)?, [follow]);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+
+    // Oversized limits_json fails closed in read_limit_page via SQL guard.
+    let db = f.open(OpenMode::Serve)?;
+    let oversized = format!("[\"{}\"]", "x".repeat(MAX_API_BODY_BYTES));
+    db.conn.execute(
+        "UPDATE auth_tokens SET limits_json = ?1 WHERE token_id = ?2",
+        params![oversized, tokens[0].to_string()],
+    )?;
+    assert!(matches!(
+        read_limit_page(&db.conn, ""),
+        Err(StorageError::InvalidDatabase("oversized token limits"))
+    ));
     Ok(())
 }
