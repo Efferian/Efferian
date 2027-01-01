@@ -426,3 +426,43 @@ async fn a_new_revision_cannot_retarget_pending_work_and_a_revoked_token_cannot_
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn oversized_stored_composition_fails_closed_before_a_read_or_replacement() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let tool = staged(&hub, &script("v1")).await?;
+    let mut source = composition(&tool, &["first"]);
+    source["ordered_bindings"][0]["description_override"] = json!("private-marker");
+    let initial = review(&hub, &source).await?;
+    assert_eq!(publish(&hub, &initial).await?.0, StatusCode::CREATED);
+    let next = composition(&tool, &["replacement"]);
+    let replacement = review(&hub, &next).await?;
+
+    // Both columns still parse and each fits separately. Their combined size
+    // exceeds any accepted publication even before the enclosing metadata.
+    hub.state
+        .storage
+        .execute_work(0, |tx| {
+            tx.conn().execute(
+                "UPDATE profile_editions SET bindings_json = bindings_json ||
+                printf('%*s', ?1 - octet_length(bindings_json), '')",
+                [efferian_protocol::MAX_API_BODY_BYTES],
+            )?;
+            tx.reload_catalog_usage()?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let before = counts(&hub).await?;
+    for (status, error) in [
+        hub.request_admin(Method::GET, PROFILE, None).await?,
+        hub.request_admin(Method::POST, REVIEW, Some(next)).await?,
+        publish(&hub, &replacement).await?,
+    ] {
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error["code"], error_codes::INTERNAL_ERROR);
+        assert!(!error.to_string().contains("private-marker"));
+    }
+    assert_eq!(counts(&hub).await?, before);
+    hub.shutdown().await;
+    Ok(())
+}

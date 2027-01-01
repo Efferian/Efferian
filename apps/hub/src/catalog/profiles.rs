@@ -15,7 +15,7 @@ use efferian_protocol::{
     ProfileState, ProfileTarget, Publication, PublishResponse, canonical_json_bytes, error_codes,
     json_fits_byte_limit,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use super::{Credential, conflict, next_version};
@@ -57,42 +57,36 @@ fn read_edition(
     head: ProfileHead,
     edition_id: EditionId,
 ) -> ApiResult<(ProfileEdition, usize)> {
-    let (edition, bytes) = conn
-        .prepare_cached(
-            "SELECT history_id, version, discovery_mode, published_by, published_at_ms,
-                archive_expires_at_ms, bindings_json, dependencies_json
+    let mut stmt = conn.prepare_cached(
+        "SELECT history_id, version, discovery_mode, published_by, published_at_ms,
+                archive_expires_at_ms, octet_length(bindings_json) + octet_length(dependencies_json),
+                bindings_json, dependencies_json
          FROM profile_editions WHERE profile_id = ?1 AND edition_id = ?2",
-        )?
-        .query_row(
-            params![head.profile_id.to_string(), edition_id.to_string()],
-            |row| {
-                let bytes = row.get_ref(6)?.as_str()?.len() + row.get_ref(7)?.as_str()?.len();
-                Ok((
-                    ProfileEdition {
-                        profile_id: head.profile_id,
-                        edition_id,
-                        history_id: id(row, 0)?,
-                        version: NonZeroU64::new(row.get(1)?)
-                            .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
-                        discovery_mode: scalar(row, 2)?,
-                        published_by: id(row, 3)?,
-                        published_at_ms: row.get(4)?,
-                        archive_expires_at_ms: row.get(5)?,
-                        ordered_bindings: json(row, 6)?,
-                        dependencies: json(row, 7)?,
-                    },
-                    bytes,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| {
-            if head.active() == Some(edition_id) {
-                ApiError::internal()
-            } else {
-                ApiError::not_found()
-            }
-        })?;
+    )?;
+    let mut rows = stmt.query(params![head.profile_id.to_string(), edition_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Err(if head.active() == Some(edition_id) {
+            ApiError::internal()
+        } else {
+            ApiError::not_found()
+        });
+    };
+    let bytes = row.get(6)?;
+    if bytes > MAX_API_BODY_BYTES {
+        return Err(ApiError::internal());
+    }
+    let edition = ProfileEdition {
+        profile_id: head.profile_id,
+        edition_id,
+        history_id: id(row, 0)?,
+        version: NonZeroU64::new(row.get(1)?).ok_or_else(ApiError::internal)?,
+        discovery_mode: scalar(row, 2)?,
+        published_by: id(row, 3)?,
+        published_at_ms: row.get(4)?,
+        archive_expires_at_ms: row.get(5)?,
+        ordered_bindings: json(row, 7)?,
+        dependencies: json(row, 8)?,
+    };
     let mut normalized = edition.composition();
     normalized.normalize().map_err(|_| ApiError::internal())?;
     if normalized.ordered_bindings != edition.ordered_bindings
