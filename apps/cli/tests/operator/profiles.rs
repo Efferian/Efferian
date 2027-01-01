@@ -294,16 +294,10 @@ fn profile_review_checks_the_actual_command_http_and_ssh_destinations() -> TestR
     Ok(())
 }
 
-#[test]
-fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery() -> TestResult {
-    let (f, prepared) = mixed::staged()?;
+fn status_report(f: &Files, prepared: &Value) -> TestResult<Value> {
     let entry = &prepared["entries"][2];
     let pins = &entry["pins"];
-    fs::write(
-        f.path(PROFILE),
-        YAML.replace("tool: summary", "tool: status"),
-    )?;
-    let mut report = review(&f, entry)?;
+    let mut report = review(f, entry)?;
     report["publication"]["dependencies"]["selected_upstreams"] = json!([{
         "upstream_id":pins["upstream_id"], "contract_digest":pins["contract_digest"]
     }]);
@@ -320,6 +314,17 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
         "destination_digest":"1".repeat(64),
         "output_schema_sha256":canonical_json_sha256(&json!({"type":"object","title":"old"}))?
     });
+    Ok(report)
+}
+
+#[test]
+fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery() -> TestResult {
+    let (f, prepared) = mixed::staged()?;
+    fs::write(
+        f.path(PROFILE),
+        YAML.replace("tool: summary", "tool: status"),
+    )?;
+    let report = status_report(&f, &prepared)?;
     check_review(
         &f,
         &report,
@@ -334,6 +339,50 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
             ("/details/output_schema_sha256", json!("b".repeat(64))),
             ("/runtime_ms", json!(2000)),
         ],
+    )
+}
+
+#[test]
+fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
+    let (f, prepared) = mixed::staged()?;
+    fs::write(f.path(PROFILE), YAML)?;
+    let status = status_report(&f, &prepared)?;
+    let mut report = review(&f, &prepared["entries"][1])?;
+    report["outcome"] = json!("updated");
+    report["publication"]["profile"] = json!({"kind":"existing","profile_id":ProfileId::new()});
+    report["publication"]["base"] = json!({"kind":"edition","edition_id":EditionId::new()});
+    report["diff"]["previous_mode"] = json!("curated");
+    report["diff"]["bindings"][0]["before"] = status["diff"]["bindings"][0]["after"].clone();
+    report["diff"]["revisions"] = json!([
+        status["diff"]["revisions"][0],
+        report["diff"]["revisions"][0]
+    ]);
+
+    // Both references agree with each other, but not with the staged ID and version.
+    let mut wrong = report.clone();
+    wrong["diff"]["revisions"][0]["definition_digest"] = json!("a".repeat(64));
+    wrong["diff"]["bindings"][0]["before"]["binding"]["definition_digest"] = json!("a".repeat(64));
+    let (output, requests) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", &wrong)?],
+        Stdio::piped(),
+        "json",
+    )?;
+    check_preflight(&f.hub, &requests);
+    assert_eq!(
+        requests[1].json()?["dependencies"]["selected_upstreams"],
+        json!([])
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("prepared"), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert!(!Path::new(&f.path(RELEASE)).exists());
+    check_review(
+        &f,
+        &report,
+        &[(
+            "/details/address",
+            json!("https://build.example.test/other"),
+        )],
     )
 }
 

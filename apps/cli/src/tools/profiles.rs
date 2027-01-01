@@ -142,11 +142,16 @@ impl Selection {
                 definition_digest: tool.definition_digest.clone(),
             });
         }
-        // Aliases share a single verified entry and its dependencies.
+        // A removed binding can still have an exact local source. Retain all
+        // verified revisions for review, but send only selected dependencies.
+        let revisions: BTreeMap<_, _> = verified
+            .entries
+            .into_iter()
+            .map(|tool| ((tool.tool_id, tool.tool_version), tool))
+            .collect();
         let mut accounts = BTreeSet::new();
         let mut contracts = BTreeSet::new();
-        let mut revisions = BTreeMap::new();
-        for tool in verified.entries {
+        for tool in revisions.values() {
             if !selected.contains(&tool.tool_id) {
                 continue;
             }
@@ -167,7 +172,6 @@ impl Selection {
                     contract_digest: contract_digest.clone(),
                 });
             }
-            revisions.insert((tool.tool_id, tool.tool_version), tool);
         }
         let mut request = ProfilePlanRequest {
             discovery_mode: file.discovery_mode,
@@ -196,7 +200,7 @@ impl Selection {
                 .revisions
                 .get(&(revision.tool_id, revision.tool_version))
             else {
-                // Revisions only present in the previous edition have no local source.
+                // Earlier editions may also refer to revisions outside this deployment.
                 continue;
             };
             let matches_target = match &tool.pins {
@@ -211,7 +215,8 @@ impl Selection {
                         if id == upstream_id && digest == contract_digest
                 ),
             };
-            if !matches_target
+            if tool.definition_digest != revision.definition_digest
+                || !matches_target
                 || tool.pins.account().map(|pin| pin.account_id) != revision.account_id
                 || tool.review_digest
                     != review_digest(
