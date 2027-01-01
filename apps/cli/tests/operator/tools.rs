@@ -211,10 +211,10 @@ fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> 
     if let Some(account) = candidate.get("account") {
         pins["account"] = account.clone();
     }
-    let budget = if definition["spec"]["kind"] == "http" {
-        json!({"stdout_bytes":4096,"stderr_bytes":0})
-    } else {
-        json!({"stdout_bytes":3072,"stderr_bytes":1024})
+    let budget = match definition["spec"]["kind"].as_str() {
+        Some("http") => json!({"stdout_bytes":4096,"stderr_bytes":0}),
+        Some("ssh") => json!({"stdout_bytes":2048,"stderr_bytes":2048}),
+        _ => json!({"stdout_bytes":3072,"stderr_bytes":1024}),
     };
     Ok(json!({
         "slug":slug(request)?, "expected":expected, "pins":pins,

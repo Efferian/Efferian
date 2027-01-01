@@ -29,7 +29,9 @@ curl --noproxy '*' -fsS --retry 5 --retry-connrefused "$hub/v1/health"
 efferian auth login --context demo --hub "$hub" --token-file admin.token
 ```
 
-Register the destination. Approval allows a profile to include methods from this service. In production, review the exact URL, any literal headers and the service that receives a credential before proceeding. Keep secrets out of the URL and registration file.
+Review the exact URL, any literal headers and the service that receives a credential. Keep secrets out of the URL and registration file.
+
+Set `context_approved: true` only after confirming that calls do not depend on hidden state shared across callers. For example, a service that uses one browser's current tab for everyone would let one caller change what another caller sees. The Hub cannot verify this property. Leave the flag `false` if unsure. You can still discover and stage tools. This example uses a service with no shared caller context.
 
 ```bash
 cat >ci.yaml <<'YAML'
@@ -140,7 +142,7 @@ wait "$service_pid" || true
 - Supply `slug`, `discovery_mode` (`full`, `curated` or `search`) and 1–1,024 ordered `bindings`. You can select a subset or assign multiple names to one prepared tool. Omitting a previously published name removes it from the next edition.
 - Each `public_name` is unique and case sensitive. Use 1–128 ASCII letters, digits, dots, underscores or hyphens. Exclude `.`, `..`, `efferian_search`, `efferian_inspect`, `efferian_invoke`, `efferian_execution_get` and `efferian_execution_cancel`.
 - Optional `description_override` needs nonblank text. `curated_featured` defaults to false and marks featured entries in curated mode. YAML defaults `execution_mode` to `auto`, with `inline_wait_ms` from 0 to 25,000 (default 15,000). Omit the wait for `async`. The wire format always specifies the mode.
-- Each source file and request is limited to 256 KiB. The normalized publication, including expanded defaults, must also fit. Reports returned by the Hub are limited to 8 MiB. Local plan, prepared and release files are limited to 16 MiB each and written with mode `0600` to new paths. Keep them and the source files trusted. SHA-256 fingerprints detect edits but cannot authenticate authors.
+- Each source file and request is limited to 256 KiB. The normalized publication, including expanded defaults, must also fit. Reports returned by the Hub are limited to 8 MiB. Planning and publishing also check that the reply to an immediate retry would fit. A large change in grant coverage can exceed that limit even when the first reply fits. Local plan, prepared and release files are limited to 16 MiB each and written with mode `0600` to new paths. Keep them and the source files trusted. SHA-256 fingerprints detect edits but cannot authenticate authors.
 - Profile planning and publication recheck the complete prepared deployment locally. Only selected revisions and dependencies are checked for freshness by the Hub. Newer tool versions never replace the selected versions automatically. Changing the deployment, code or example requires new tool preparation. A profile-only edit needs a new profile plan.
 - **Lost publish response** — keep the original files. Retry with exactly the same prepared file and plan. A matching active composition can return `unchanged` even after its original base was replaced. The Hub checks authorization, access revision and dependencies again. It never returns a matching archived edition as success.
 - **Conflict** — inspect current state before reviewing a new plan. A different intervening publication or a change to access can invalidate the base. For a collected revision, a rotated static credential or a changed selected method, repeat tool planning and staging first. A rotation alone does not rewrite an active edition. An explicit new publication records the reviewed secret version.

@@ -14,8 +14,7 @@ bindings:
   - {tool: summary, public_name: jobs, execution_mode: async, description_override: ' All jobs '}
 ";
 
-fn review(f: &Files, prepared: &Value) -> TestResult<Value> {
-    let entry = &prepared["entries"][1];
+fn review(f: &Files, entry: &Value) -> TestResult<Value> {
     let daily = json!({
         "public_name":"daily","curated_featured":true,"execution_mode":"auto","inline_wait_ms":15000,
         "tool_id":entry["tool_id"],"tool_version":entry["tool_version"],
@@ -103,7 +102,7 @@ impl Files {
     fn reviewed(&self) -> TestResult<Value> {
         let prepared = self.prepare()?;
         fs::write(self.path(PROFILE), YAML)?;
-        let plan = review(self, &prepared)?;
+        let plan = review(self, &prepared["entries"][1])?;
         let (output, requests) = self.profile_plan(
             vec![self.hub.info()?, Reply::json("200 OK", &plan)?],
             Stdio::piped(),
@@ -141,6 +140,158 @@ impl Files {
         assert_eq!(output_json(&output)?, expected);
         Ok(release)
     }
+}
+
+// All substitutions are individually well-formed. The checked local source
+// is the only evidence that the Hub described a different revision.
+fn check_review(f: &Files, report: &Value, substitutions: &[(&str, Value)]) -> TestResult {
+    for (field, value) in substitutions {
+        let mut forged = report.clone();
+        *forged["diff"]["revisions"][0]
+            .pointer_mut(field)
+            .ok_or("missing field")? = value.clone();
+        let (output, requests) = f.profile_plan(
+            vec![f.hub.info()?, Reply::json("200 OK", &forged)?],
+            Stdio::piped(),
+            "json",
+        )?;
+        check_preflight(&f.hub, &requests);
+        assert!(
+            !output.status.success(),
+            "accepted a substitution in {field}"
+        );
+        assert!(stderr(&output).contains("prepared"), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+        assert!(!Path::new(&f.path(RELEASE)).exists());
+    }
+    let (output, requests) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", report)?],
+        Stdio::piped(),
+        "text",
+    )?;
+    require_success(&output)?;
+    check_preflight(&f.hub, &requests);
+    Ok(())
+}
+
+#[test]
+fn profile_review_checks_script_and_limits_even_when_pins_and_digests_match() -> TestResult {
+    let f = Files::new(&["other", "summary"])?;
+    let prepared = f.prepare()?;
+    fs::write(f.path(PROFILE), YAML)?;
+    let report = review(&f, &prepared["entries"][1])?;
+    check_review(
+        &f,
+        &report,
+        &[
+            ("/details/code_sha256", json!(sha256_hex(b"another script"))),
+            ("/details/interpreter", json!("/bin/python")),
+            ("/details/cwd", json!("/tmp")),
+            ("/details/io", json!("text")),
+            ("/runtime_ms", json!(2000)),
+            ("/max_output_bytes", json!(1024)),
+            ("/node_ids", json!([NodeId::new()])),
+            (
+                "/details",
+                json!({"kind":"command","program":"/bin/python3","cwd":"/srv/worker","io":"json"}),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn profile_review_checks_the_actual_command_http_and_ssh_destinations() -> TestResult {
+    for (kind, source, details, changes) in [
+        (
+            "command",
+            json!({"program":"python","io":"json","cwd":"work"}),
+            json!({"kind":"command","program":"/bin/python3","io":"json","cwd":"/srv/worker"}),
+            vec![
+                ("/details/program", json!("/bin/echo")),
+                ("/details/cwd", json!("/tmp")),
+                ("/details/io", json!("text")),
+            ],
+        ),
+        (
+            "http",
+            json!({"method":"GET","base_url":"api","path_segments":[]}),
+            json!({"kind":"http","method":"GET","base_url":"https://example.test/api","path_segments":[]}),
+            vec![
+                ("/details/base_url", json!("https://other.test/api")),
+                ("/details/method", json!("DELETE")),
+            ],
+        ),
+        (
+            "ssh",
+            json!({"host":"server","user":"login","port":22,"command":"echo","known_hosts_file":"known","identity_file":"key"}),
+            json!({"kind":"ssh","host":"server.test","user":"worker","port":22,"known_hosts_file":"/etc/known_hosts","identity_file":"/etc/id"}),
+            vec![
+                ("/details/host", json!("backup.test")),
+                ("/details/user", json!("another")),
+                ("/details/port", json!(2222)),
+                ("/details/known_hosts_file", json!("/etc/other")),
+                ("/details/identity_file", json!("/etc/id2")),
+                ("/field_digests/command", json!("0".repeat(64))),
+            ],
+        ),
+    ] {
+        let f = Files::new(&["summary"])?;
+        let mut deployment = f.read("inputs/deploy.yaml")?;
+        deployment["bindings"] = json!({
+            "python":"/bin/python3","work":"/srv/worker","api":"https://example.test/api",
+            "server":"server.test","login":"worker","known":"/etc/known_hosts","key":"/etc/id"
+        });
+        f.write("inputs/deploy.yaml", &deployment)?;
+        let mut operation = f.read("inputs/summary.yaml")?;
+        operation
+            .as_object_mut()
+            .ok_or("missing operation")?
+            .remove("script");
+        operation[kind] = source;
+        f.write("inputs/summary.yaml", &operation)?;
+        let prepared = f.prepare()?;
+        fs::write(f.path(PROFILE), YAML)?;
+        let mut report = review(&f, &prepared["entries"][0])?;
+        let revision = &mut report["diff"]["revisions"][0];
+        revision["details"] = details;
+        if kind == "ssh" {
+            revision["field_digests"]["command"] = json!(canonical_json_sha256(&json!("echo"))?);
+        }
+        check_review(&f, &report, &changes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery() -> TestResult {
+    let (f, prepared) = mixed::staged()?;
+    let entry = &prepared["entries"][2];
+    let pins = &entry["pins"];
+    fs::write(
+        f.path(PROFILE),
+        YAML.replace("tool: summary", "tool: status"),
+    )?;
+    let mut report = review(&f, entry)?;
+    report["publication"]["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id":pins["upstream_id"], "contract_digest":pins["contract_digest"]
+    }]);
+    let revision = &mut report["diff"]["revisions"][0];
+    revision["node_ids"] = json!([]);
+    revision["max_output_bytes"] = Value::Null;
+    revision["details"] = json!({
+        "kind":"upstream_ref","upstream_id":pins["upstream_id"],"contract_digest":pins["contract_digest"],
+        "account_mode":"caller_bound","tool_name":"status","address":"https://build.example.test/mcp",
+        "destination_digest":"1".repeat(64),"output_schema_sha256":"a".repeat(64)
+    });
+    check_review(
+        &f,
+        &report,
+        &[
+            ("/details/tool_name", json!("jobs")),
+            ("/details/account_mode", json!("none")),
+            ("/runtime_ms", json!(2000)),
+        ],
+    )
 }
 
 #[test]
@@ -294,17 +445,7 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
     assert!(stderr(&output).contains("262144"));
 
     fs::write(f.path(PROFILE), YAML)?;
-    let response = review(&f, &prepared)?;
-    let mut retargeted = response.clone();
-    retargeted["diff"]["revisions"][0]["node_ids"] = json!([efferian_protocol::NodeId::new()]);
-    let (output, _) = f.profile_plan(
-        vec![f.hub.info()?, Reply::json("200 OK", &retargeted)?],
-        Stdio::piped(),
-        "json",
-    )?;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(!Path::new(&f.path(RELEASE)).exists());
+    let response = review(&f, &prepared["entries"][1])?;
 
     let replies =
         || -> TestResult<_> { Ok(vec![f.hub.info()?, Reply::json("200 OK", &response)?]) };

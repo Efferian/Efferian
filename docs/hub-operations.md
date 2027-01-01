@@ -162,7 +162,9 @@ The Node reserves 30 MiB for pending raw output and 2 MiB for encoding one bridg
 
 Follow [the local discovery example](profile-editions.md) to register an endpoint. Its exact URL (including path and query), mode and literal headers identify the destination. Header names are case insensitive. Register a new destination and bind its own credentials for any change. Reads show the address without the query and a digest over the full destination. Never store credentials in the registration. Use a shared `http_auth` account bound to the exact upstream ID.
 
-To change only `context_approved`, repeat `upstream add` with the full file, `--upstream-id ID` and `--config-version N` from the last read. A change advances both configuration and access revisions. You can discover and stage while approval is false. Planning and publishing a profile require approval for every selected upstream.
+With `context_approved: true` the operator confirms that calls have no hidden shared context, such as a browser tab or a working directory selected by a previous caller. The Hub cannot infer this from discovery. Leave approval false until you have verified how the service isolates callers. You can still discover and stage tools. Planning and publishing a profile require approval for every selected upstream.
+
+To change only `context_approved`, repeat `upstream add` with the full file, `--upstream-id ID` and `--config-version N` from the last read. A change advances both configuration and access revisions.
 
 Explicit discovery uses stateless MCP 2026-07-28 over Streamable HTTP, with `server/discover` and paginated `tools/list`. The Hub checks the egress policy and credential, follows no redirects and never retries automatically. Allow only the required networks. The request sequence has 30 seconds, at most 512 pages and 512 methods. A JSON reply or SSE event is limited to 2 MiB. The stored catalog is limited to 1 MiB. A successful empty catalog removes all methods from discovery. Errors leave the previous complete catalog in place.
 

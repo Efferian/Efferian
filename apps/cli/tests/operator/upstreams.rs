@@ -5,6 +5,22 @@ use super::*;
 const URL: &str = "https://example.test/gateway?tenant=query-marker";
 const ADDRESS: &str = "https://example.test/gateway";
 
+#[test]
+fn upstream_add_explains_what_the_operator_must_verify() -> TestResult {
+    let hub = Harness::new()?;
+    let (output, requests) = hub.run(&["upstream", "add", "--help"], vec![])?;
+    require_success(&output)?;
+    assert!(requests.is_empty());
+    let help = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("context_approved"));
+    assert!(help.contains("no hidden shared context between calls"));
+    assert!(help.contains("false"));
+    Ok(())
+}
+
 fn metadata(id: UpstreamId, version: u64) -> TestResult<Value> {
     let identity = json!({
         "registration_mode":"streamable_http", "url": URL,

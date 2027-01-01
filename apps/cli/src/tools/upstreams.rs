@@ -13,9 +13,14 @@ use crate::{
     support::read_regular_file,
 };
 
+pub(super) const CONTEXT_APPROVAL: &str = "Set context_approved to true only after you verify that the upstream has no hidden shared \
+     context between calls, such as a browser's current page. The Hub cannot verify this. \
+     If unsure, keep it false.";
+
 #[derive(Subcommand)]
 pub(crate) enum UpstreamCommand {
     /// Register a destination or change its context approval at an exact version.
+    #[command(after_help = CONTEXT_APPROVAL)]
     Add {
         slug: String,
         /// Registration YAML with URL, literal headers, mode and explicit approval.

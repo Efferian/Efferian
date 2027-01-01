@@ -37,6 +37,21 @@ impl Service {
         }))?)
     }
 
+    fn plan(self, f: &Files) -> TestResult<(Output, Vec<Request>)> {
+        f.run(
+            &[
+                "plan",
+                "-f",
+                &f.path("inputs/deploy.yaml"),
+                "--out",
+                &f.path("review/plan.json"),
+                "-o",
+                "json",
+            ],
+            move |r| self.reply(r),
+        )
+    }
+
     fn reply(self, request: &Request) -> TestResult<Reply> {
         match request.url.path() {
             "/v1/upstreams/build-server" => {
@@ -149,19 +164,21 @@ fn mixed() -> TestResult<Files> {
     Ok(f)
 }
 
+pub(super) fn staged() -> TestResult<(Files, Value)> {
+    let f = mixed()?;
+    let service = Service::new(f.node);
+    let (output, _) = service.plan(&f)?;
+    require_success(&output)?;
+    let (output, _) = f.stage(move |r| service.reply(r))?;
+    require_success(&output)?;
+    let prepared = f.verify_report(&output, "staged/ready.json")?;
+    Ok((f, prepared))
+}
+
 #[test]
 fn mixed_snapshot_is_checked_once_per_service_and_staged_in_declaration_order() -> TestResult {
     let f = mixed()?;
     let service = Service::new(f.node);
-    let args = [
-        "plan",
-        "-f",
-        &f.path("inputs/deploy.yaml"),
-        "--out",
-        &f.path("review/plan.json"),
-        "-o",
-        "json",
-    ];
     for invalid in [
         Service {
             account_target: UpstreamId::new(),
@@ -172,11 +189,11 @@ fn mixed_snapshot_is_checked_once_per_service_and_staged_in_declaration_order() 
             ..service
         },
     ] {
-        let (output, _) = f.run(&args, move |r| invalid.reply(r))?;
+        let (output, _) = invalid.plan(&f)?;
         assert!(!output.status.success());
         assert!(!Path::new(&f.path("review/plan.json")).exists());
     }
-    let (output, requests) = f.run(&args, move |r| service.reply(r))?;
+    let (output, requests) = service.plan(&f)?;
     require_success(&output)?;
     assert_eq!(
         requests
@@ -189,6 +206,8 @@ fn mixed_snapshot_is_checked_once_per_service_and_staged_in_declaration_order() 
     assert_eq!(plan["entries"][0]["context_approved"], false);
     assert_eq!(plan["entries"][0]["summary"]["upstream"], "build-server");
     assert!(stderr(&output).contains("Publication is blocked"));
+    assert!(stderr(&output).contains("no hidden shared context between calls"));
+    assert!(stderr(&output).contains("false"));
     assert!(!plan.to_string().contains("-marker"));
     // A changed output schema at the end of the deployment invalidates the
     // whole preflight. The earlier, unrelated entries have not been staged.

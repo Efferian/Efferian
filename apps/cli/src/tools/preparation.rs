@@ -15,6 +15,7 @@ use super::{
     accounts::SharedAccounts,
     artifacts::{Destination, Document, Planned, Prepared},
     check_body,
+    upstreams::CONTEXT_APPROVAL,
 };
 use crate::{
     CliError, Result, Runtime,
@@ -132,7 +133,7 @@ async fn inspect_deployment<T>(
             if !detail.upstream.context_approved {
                 efferian_platform::stderr::write_stderr_bounded(
                     &format!(
-                        "Publication is blocked until context_approved is true for upstream {slug}.\n"
+                        "Publication is blocked for upstream {slug} (context_approved=false). {CONTEXT_APPROVAL}\n"
                     ),
                     std::time::Duration::from_millis(100),
                 );

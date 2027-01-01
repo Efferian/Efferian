@@ -97,7 +97,7 @@ struct Binding {
 struct Selection {
     slug: String,
     request: ProfilePlanRequest,
-    targets: BTreeMap<(ToolId, NonZeroU64), ToolPins>,
+    revisions: BTreeMap<(ToolId, NonZeroU64), Prepared>,
     prepared_digest: String,
     profile_digest: String,
 }
@@ -120,9 +120,7 @@ impl Selection {
             .iter()
             .map(|t| (t.slug.as_str(), t))
             .collect();
-        let mut accounts = BTreeSet::new();
-        let mut contracts = BTreeSet::new();
-        let mut targets = BTreeMap::new();
+        let mut selected = BTreeSet::new();
         let mut ordered_bindings = Vec::with_capacity(file.bindings.len());
         for (index, NamedBinding(binding)) in file.bindings.into_iter().enumerate() {
             let tool = tools.get(binding.tool.as_str()).ok_or_else(|| {
@@ -130,9 +128,26 @@ impl Selection {
                     "/bindings/{index}/tool is absent from the prepared deployment"
                 ))
             })?;
-            targets
-                .entry((tool.tool_id, tool.tool_version))
-                .or_insert_with(|| tool.pins.clone());
+            selected.insert(tool.tool_id);
+            ordered_bindings.push(PublicationBinding {
+                public_name: binding.public_name,
+                description_override: binding.description_override,
+                curated_featured: binding.curated_featured,
+                execution_mode: binding.execution_mode,
+                inline_wait_ms: binding.inline_wait_ms,
+                tool_id: tool.tool_id,
+                tool_version: tool.tool_version,
+                definition_digest: tool.definition_digest.clone(),
+            });
+        }
+        // Aliases share a single verified entry and its dependencies.
+        let mut accounts = BTreeSet::new();
+        let mut contracts = BTreeSet::new();
+        let mut revisions = BTreeMap::new();
+        for tool in verified.entries {
+            if !selected.contains(&tool.tool_id) {
+                continue;
+            }
             if let Some(pin) = tool.pins.account() {
                 accounts.insert(StaticAccountDependency {
                     account_id: pin.account_id,
@@ -150,16 +165,7 @@ impl Selection {
                     contract_digest: contract_digest.clone(),
                 });
             }
-            ordered_bindings.push(PublicationBinding {
-                public_name: binding.public_name,
-                description_override: binding.description_override,
-                curated_featured: binding.curated_featured,
-                execution_mode: binding.execution_mode,
-                inline_wait_ms: binding.inline_wait_ms,
-                tool_id: tool.tool_id,
-                tool_version: tool.tool_version,
-                definition_digest: tool.definition_digest.clone(),
-            });
+            revisions.insert((tool.tool_id, tool.tool_version), tool);
         }
         let mut request = ProfilePlanRequest {
             discovery_mode: file.discovery_mode,
@@ -176,7 +182,7 @@ impl Selection {
         Ok(Self {
             slug: file.slug,
             request,
-            targets,
+            revisions,
             prepared_digest: verified.prepared_digest,
             profile_digest: sha256_hex(&bytes),
         })
@@ -184,11 +190,14 @@ impl Selection {
 
     fn check_review(&self, plan: &ProfilePlan) -> Result<()> {
         for revision in &plan.diff.revisions {
-            let Some(pins) = self.targets.get(&(revision.tool_id, revision.tool_version)) else {
-                // Revisions only present in the previous edition have no local pins.
+            let Some(tool) = self
+                .revisions
+                .get(&(revision.tool_id, revision.tool_version))
+            else {
+                // Revisions only present in the previous edition have no local source.
                 continue;
             };
-            let matches_target = match pins {
+            let matches_target = match &tool.pins {
                 ToolPins::Managed { node_ids, .. } => node_ids == &revision.node_ids,
                 ToolPins::Upstream {
                     upstream_id,
@@ -200,10 +209,14 @@ impl Selection {
                         if id == upstream_id && digest == contract_digest
                 ),
             };
-            if !matches_target || pins.account().map(|pin| pin.account_id) != revision.account_id {
-                return Err(CliError::message(
-                    "profile review does not match prepared tool targets",
-                ));
+            if !matches_target
+                || tool.pins.account().map(|pin| pin.account_id) != revision.account_id
+                || !tool.summary.matches_review(revision)
+            {
+                return Err(CliError::message(format!(
+                    "profile review does not match prepared tool {} version {}",
+                    tool.slug, tool.tool_version
+                )));
             }
         }
         Ok(())
