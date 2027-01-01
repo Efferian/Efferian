@@ -349,10 +349,7 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
     Ok(())
 }
 
-#[tokio::test]
-async fn one_destination_can_change_its_methods_between_editions() -> TestResult {
-    let pins = Pins::new();
-    let (listener, client) = setup(pins).await?;
+fn changed_method(pins: Pins) -> TestResult<(Publication, Value)> {
     let mut publication = sample(pins, ProfileId::new(), EditionId::new())?;
     let upstream = UpstreamId::new();
     publication.ordered_bindings[1].tool_id = ToolId::new();
@@ -396,6 +393,117 @@ async fn one_destination_can_change_its_methods_between_editions() -> TestResult
             review(&previous,"reports","c")
         ]}
     });
+    Ok((publication, response))
+}
+
+#[tokio::test]
+async fn a_tool_keeps_its_kind_across_revisions() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, mut response) = changed_method(pins)?;
+    let request = publication.composition();
+    let old = &mut response["diff"]["revisions"][2];
+    old["details"] = json!({"kind":"command","program":"status","cwd":"/srv","io":"text"});
+    old["field_digests"] = field_digests("command")?;
+    old["node_ids"] = json!([NodeId::new()]);
+    old["max_output_bytes"] = json!(4096);
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let serve = respond(&listener, "200 OK", PLAN, response.clone());
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+
+    // Rebinding the same public name to a different tool is valid.
+    let other = ToolId::new();
+    response["diff"]["revisions"][2]["tool_id"] = json!(other);
+    response["diff"]["bindings"][0]["before"]["binding"]["tool_id"] = json!(other);
+    let serve = respond(&listener, "200 OK", PLAN, response);
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotation_cannot_move_an_account_to_another_upstream() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (mut publication, mut response) = changed_method(pins)?;
+    let id = AccountId::new();
+    let current = json!({"account_id":id,"secret_version":4});
+    publication.dependencies.static_accounts = serde_json::from_value(json!([current]))?;
+    let request = publication.composition();
+    response["publication"] = json!(publication);
+    let change = &mut response["diff"]["bindings"][0];
+    change["before"]["account"] = json!({"account_id":id,"secret_version":1});
+    change["after"]["account"] = current;
+    for i in [0, 2] {
+        let revision = &mut response["diff"]["revisions"][i];
+        revision["account_id"] = json!(id);
+        revision["details"]["account_mode"] = json!("shared_account");
+    }
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let serve = respond(&listener, "200 OK", PLAN, response.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+
+    let old = &mut response["diff"]["revisions"][2]["details"];
+    old["upstream_id"] = json!(UpstreamId::new());
+    old["address"] = json!("https://previous.example/mcp");
+    old["destination_digest"] = json!("9".repeat(64));
+    let serve = respond(&listener, "200 OK", PLAN, response.clone());
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    let other = AccountId::new();
+    response["diff"]["revisions"][2]["account_id"] = json!(other);
+    response["diff"]["bindings"][0]["before"]["account"]["account_id"] = json!(other);
+    let serve = respond(&listener, "200 OK", PLAN, response);
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_tools_can_share_an_account_only_of_the_same_kind() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (mut publication, mut response) = managed_plan(pins)?;
+    let account = AccountId::new();
+    publication.dependencies.static_accounts =
+        serde_json::from_value(json!([{"account_id":account,"secret_version":1}]))?;
+    let other = &mut publication.ordered_bindings[1];
+    other.tool_id = ToolId::new();
+    other.definition_digest = "d".repeat(64);
+    let mut command = response["diff"]["revisions"][0].clone();
+    command["account_id"] = json!(account);
+    let mut script = command.clone();
+    script["tool_id"] = json!(other.tool_id);
+    script["definition_digest"] = json!(other.definition_digest);
+    script["details"] = json!({"kind":"script","interpreter":"/bin/sh","cwd":"/srv","io":"text",
+        "code_sha256":"a".repeat(64)});
+    response["publication"] = json!(publication);
+    response["diff"]["revisions"] = json!([command, script]);
+    let request = publication.composition();
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let serve = respond(&listener, "200 OK", PLAN, response.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    let http = &mut response["diff"]["revisions"][1];
+    http["details"] = json!({"kind":"http","method":"GET","base_url":"https://provider.example",
+        "path_segments":[]});
+    http["field_digests"] = field_digests("http")?;
+    let serve = respond(&listener, "200 OK", PLAN, response);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_destination_can_change_its_methods_between_editions() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, response) = changed_method(pins)?;
+    let request = publication.composition();
     exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
     let mut removed = response.clone();
     removed["diff"]["revisions"][2]["details"]["tool_name"] = json!("retired");

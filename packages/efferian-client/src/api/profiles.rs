@@ -4,11 +4,11 @@ use std::{
 };
 
 use efferian_protocol::{
-    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector,
-    ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
-    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget, PublicationBinding,
-    RevisionDetails, RevisionReview, Target, TargetImpact, ToolId, UpstreamAccountMode,
-    ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
+    AccountKind, AccountTarget, ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase,
+    EditionId, EditionSelector, ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES,
+    MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget,
+    PublicationBinding, RevisionDetails, RevisionReview, Target, TargetImpact, ToolId,
+    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
     validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
     validate_public_tool_name, validate_publication_bindings, validate_script_interpreter,
     validate_ssh_host, validate_ssh_path, validate_ssh_port, validate_ssh_user,
@@ -297,6 +297,77 @@ fn valid_review(review: &RevisionReview) -> bool {
             .is_some_and(|n| n <= MAX_OUTPUT_BYTES)
 }
 
+type ReviewIndex<'a> = BTreeMap<(ToolId, NonZeroU64), &'a RevisionReview>;
+
+// Both sides describe the same catalog identities. Versions may change,
+// but a tool keeps its kind and an account keeps its kind and destination.
+fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
+    let mut reviews = BTreeMap::new();
+    let mut tools = BTreeMap::new();
+    let mut accounts = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    let mut contracts = BTreeMap::new();
+    for review in revisions {
+        let kind = std::mem::discriminant(&review.details);
+        if reviews
+            .insert((review.tool_id, review.tool_version), review)
+            .is_some()
+            || !valid_review(review)
+            || tools
+                .insert(review.tool_id, kind)
+                .is_some_and(|prior| prior != kind)
+        {
+            return None;
+        }
+        if let Some(id) = review.account_id {
+            let identity = match &review.details {
+                RevisionDetails::Command { .. } | RevisionDetails::Script { .. } => {
+                    (AccountKind::SecretKv, AccountTarget::Managed {})
+                }
+                RevisionDetails::Ssh { .. } => (AccountKind::SshKey, AccountTarget::Managed {}),
+                RevisionDetails::Http { .. } => (AccountKind::HttpAuth, AccountTarget::Managed {}),
+                RevisionDetails::UpstreamRef { upstream_id, .. } => (
+                    AccountKind::HttpAuth,
+                    AccountTarget::Upstream {
+                        upstream_id: *upstream_id,
+                    },
+                ),
+            };
+            if accounts
+                .insert(id, identity)
+                .is_some_and(|prior| prior != identity)
+            {
+                return None;
+            }
+        }
+        // A destination is immutable across editions. The contract binds
+        // the method and its schemas before any local overrides.
+        if let RevisionDetails::UpstreamRef {
+            upstream_id,
+            address,
+            destination_digest,
+            tool_name,
+            contract_digest,
+            output_schema_sha256,
+            ..
+        } = &review.details
+        {
+            let destination = (address, destination_digest);
+            let method = (tool_name, &review.input_schema_sha256, output_schema_sha256);
+            if destinations
+                .insert(upstream_id, destination)
+                .is_some_and(|prior| prior != destination)
+                || contracts
+                    .insert(contract_digest, method)
+                    .is_some_and(|prior| prior != method)
+            {
+                return None;
+            }
+        }
+    }
+    Some(reviews)
+}
+
 // Bind the information an operator sees to the exact references the client
 // would send. Only the Hub knows whether the previous snapshot was current.
 fn review_matches(plan: &ProfilePlan) -> bool {
@@ -327,42 +398,9 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         return false;
     }
 
-    let mut reviews = BTreeMap::new();
-    let mut destinations = BTreeMap::new();
-    let mut contracts = BTreeMap::new();
-    for review in &diff.revisions {
-        if reviews
-            .insert((review.tool_id, review.tool_version), review)
-            .is_some()
-            || !valid_review(review)
-        {
-            return false;
-        }
-        // A destination is immutable across editions. The contract binds
-        // the method and its schemas before any local overrides.
-        if let RevisionDetails::UpstreamRef {
-            upstream_id,
-            address,
-            destination_digest,
-            tool_name,
-            contract_digest,
-            output_schema_sha256,
-            ..
-        } = &review.details
-        {
-            let destination = (address, destination_digest);
-            let method = (tool_name, &review.input_schema_sha256, output_schema_sha256);
-            if destinations
-                .insert(upstream_id, destination)
-                .is_some_and(|prior| prior != destination)
-                || contracts
-                    .insert(contract_digest, method)
-                    .is_some_and(|prior| prior != method)
-            {
-                return false;
-            }
-        }
-    }
+    let Some(reviews) = index_reviews(&diff.revisions) else {
+        return false;
+    };
     let dependencies = &publication.dependencies;
     let current_account = |id| {
         dependencies
@@ -467,7 +505,12 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             return false;
         }
     }
-    if plan.impact.is_empty() && destinations.is_empty() {
+    if plan.impact.is_empty()
+        && !diff
+            .revisions
+            .iter()
+            .any(|r| matches!(r.details, RevisionDetails::UpstreamRef { .. }))
+    {
         return true;
     }
     side_matches(
@@ -496,7 +539,7 @@ fn side_matches<'a>(
     groups: &[TargetImpact],
     names: fn(&TargetImpact) -> &[String],
     bindings: impl Iterator<Item = &'a PublicationBinding>,
-    reviews: &BTreeMap<(ToolId, NonZeroU64), &RevisionReview>,
+    reviews: &ReviewIndex<'_>,
 ) -> bool {
     let has_grants = !groups.is_empty();
     let mut groups: BTreeMap<_, _> = groups.iter().map(|g| (g.target, names(g).iter())).collect();
