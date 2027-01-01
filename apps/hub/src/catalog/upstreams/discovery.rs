@@ -135,11 +135,9 @@ pub(crate) async fn discover_upstream(
     let target = AccountTarget::Upstream {
         upstream_id: request.upstream_id,
     };
-    let (held_prepared, header_bytes) = state
+    let held_prepared = state
         .run_cpu(move || {
-            let mut header_bytes = 0usize;
-            let held = held_snapshot.try_map(|(raw_reg, sealed)| {
-                header_bytes = raw_reg.headers_len();
+            held_snapshot.try_map(|(raw_reg, sealed)| {
                 let (live_ok, source) =
                     raw_reg.into_live_registration(&policy, request.config_version)?;
                 let mut account_conflict = false;
@@ -162,7 +160,6 @@ pub(crate) async fn discover_upstream(
                         if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
                             return Err(ApiError::internal());
                         }
-                        header_bytes = header_bytes.saturating_add(header.0.len());
                         Some(header)
                     }
                     Some((_, Err(WriteTxError::Domain(_)))) => {
@@ -177,11 +174,11 @@ pub(crate) async fn discover_upstream(
                 let headers = egress::DiscoveryHeaders::build(source.headers, auth)
                     .map_err(|_| ApiError::internal())?;
                 Ok::<_, ApiError>((source.public, source.url, source.proof, headers))
-            })?;
-            Ok::<_, ApiError>((held, header_bytes))
+            })
         })
         .await??;
 
+    let header_bytes = held_prepared.value.3.bytes();
     let egress = match state.egress_client().await {
         Ok(egress) => egress,
         Err(err) => {
@@ -212,16 +209,25 @@ pub(crate) async fn discover_upstream(
         }
     };
     let mut shutdown = state.shutdown_receiver();
-    let (catalog, cleanup) = tokio::select! {
+    let (result, cleanup) = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
-        result = egress::discover(
+        done = egress::discover(
             egress,
             held_headers,
             state.cpu_offload.clone(),
             url,
             check,
-        ) => result?,
+        ) => done,
+    };
+    let catalog = match result {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            if let Some(cleanup) = cleanup {
+                state.drop_cpu(cleanup, header_bytes).await;
+            }
+            return Err(err);
+        }
     };
     if catalog.bytes.len() > MAX_DISCOVERED_BYTES {
         let drop_bytes = header_bytes.saturating_add(catalog.bytes.len());
@@ -253,10 +259,11 @@ pub(crate) async fn discover_upstream(
             return Err(err);
         }
     };
+    let held_work = (public, raw, entries, cleanup);
     state
         .run_cpu(move || {
-            let encoded = encode_detail_canonical(&public, now, &raw, &entries);
-            drop((raw, entries, cleanup));
+            let encoded = encode_detail_canonical(&held_work.0, now, &held_work.1, &held_work.2);
+            drop(held_work);
             encoded
         })
         .await?

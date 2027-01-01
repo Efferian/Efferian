@@ -345,7 +345,7 @@ pub(super) fn parse_canonical_headers(raw: &str) -> ApiResult<BTreeMap<String, S
         validate_upstream_mcp_header_name(name).map_err(|_| ApiError::internal())?;
         validate_http_header_value(value).map_err(|_| ApiError::internal())?;
     }
-    if !efferian_protocol::canonical_serialized_matches(&headers, raw.as_bytes())
+    if !efferian_protocol::compact_json_matches(&headers, raw.as_bytes())
         .map_err(|_| ApiError::internal())?
     {
         return Err(ApiError::internal());
@@ -354,9 +354,6 @@ pub(super) fn parse_canonical_headers(raw: &str) -> ApiResult<BTreeMap<String, S
 }
 
 impl RawRegistration {
-    pub(super) fn headers_len(&self) -> usize {
-        self.raw_headers.len()
-    }
     fn into_registration_with_address(self, address: String) -> ApiResult<Registration> {
         let headers = parse_canonical_headers(&self.raw_headers)?;
         let destination_digest = efferian_protocol::upstream_destination_digest(

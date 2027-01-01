@@ -495,6 +495,13 @@ async fn disable_invalidates_only_this_profile_once_and_reopening_mints_a_new_id
     assert_eq!(status, StatusCode::CREATED, "{written}");
     assert_eq!(written["version"], 2);
     assert_ne!(written["edition_id"], active["edition_id"]);
+    // Retrying the reopen plan (whose base is the disabled v1 edition_id)
+    // resolves idempotently to 200 OK unchanged with v2.
+    let (status, reopened_retry) = publish(&hub, &reopened).await?;
+    assert_eq!(status, StatusCode::OK, "{reopened_retry}");
+    assert_eq!(reopened_retry["outcome"], "unchanged");
+    assert_eq!(reopened_retry["edition_id"], written["edition_id"]);
+    assert_eq!(reopened_retry["version"], 2);
     let archive = format!(
         "{PROFILE}?edition_id={}",
         active["edition_id"].as_str().ok_or("ID")?

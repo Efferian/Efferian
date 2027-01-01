@@ -20,11 +20,10 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
 }
 
 /// Checks whether the compact JSON encoding of `value` matches `expected`
-/// byte-for-byte without allocating an intermediate output buffer.
-pub fn canonical_serialized_matches(
-    value: &impl Serialize,
-    expected: &[u8],
-) -> Result<bool, DigestError> {
+/// byte-for-byte without allocating an intermediate output buffer. Callers are
+/// responsible for supplying a canonically ordered serializer (for example,
+/// `BTreeMap` or `SortedJson`).
+pub fn compact_json_matches(value: &impl Serialize, expected: &[u8]) -> Result<bool, DigestError> {
     struct ExactMatchWriter<'a> {
         remaining: &'a [u8],
         mismatch: bool,
@@ -59,7 +58,7 @@ pub fn canonical_serialized_matches(
 /// Checks whether the canonical JSON encoding of `value` matches `expected`
 /// byte-for-byte without allocating an intermediate output buffer.
 pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<bool, DigestError> {
-    canonical_serialized_matches(&SortedJson(value), expected)
+    compact_json_matches(&SortedJson(value), expected)
 }
 
 /// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.

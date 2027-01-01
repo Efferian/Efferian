@@ -831,6 +831,24 @@ fn read_and_disable_use_typed_ids_without_falling_back_to_current_or_numeric_ver
     );
     assert_eq!(output_json(&output)?, result);
 
+    // EPIPE while printing a confirmed disable must still report the profile
+    // slug, edition ID, and new access_revision on stderr.
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = hub.run_with_io(
+        &args,
+        vec![hub.info()?, Reply::json("200 OK", &result)?],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+    )?;
+    assert!(!output.status.success());
+    let disable_err = stderr(&output);
+    assert!(disable_err.contains("confirmed disable"), "{disable_err:?}");
+    assert!(disable_err.contains("reports"), "{disable_err:?}");
+    assert!(disable_err.contains(&edition_arg), "{disable_err:?}");
+    assert!(disable_err.contains("access_revision 8"), "{disable_err:?}");
+    check_preflight(&hub, &requests);
+
     let (output, requests) = hub.run(
         &[
             "profile",

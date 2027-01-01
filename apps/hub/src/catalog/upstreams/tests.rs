@@ -885,16 +885,38 @@ async fn discovery_slots_gate_before_offload_and_hold_through_save() -> TestResu
     let initial_slots = hub.state.discovery_slots.available_permits();
     let cpu_total = hub.state.cpu_offload.available_permits();
 
-    // 1. When all discovery_slots are occupied, discover fails fast with 503
-    //    overloaded before touching ReadPool or cpu_offload (even with zero
-    //    cpu_offload permits available).
+    // 1. When all discovery_slots are occupied, bad account kind still fails
+    //    fast with 400 invalid_input ahead of 503 overloaded, while a valid
+    //    request fails fast with 503 overloaded before touching ReadPool or
+    //    cpu_offload (even with zero cpu_offload permits available).
     let slots_held = std::sync::Arc::clone(&hub.state.discovery_slots)
         .acquire_many_owned(initial_slots as u32)
         .await?;
     let cpu_held = std::sync::Arc::clone(&hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
         .await?;
-    let overloaded = tokio::time::timeout(
+    let bad_account = json!({
+        "account_id": efferian_protocol::AccountId::new(),
+        "kind": "secret_kv",
+        "secret_version": 1,
+    });
+    let (bad_status, bad) = timeout(
+        Duration::from_secs(3),
+        hub.request_admin(
+            Method::POST,
+            DISCOVER,
+            Some(json!({
+                "upstream_id": source["upstream_id"],
+                "config_version": source["config_version"],
+                "account": bad_account,
+            })),
+        ),
+    )
+    .await??;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["code"], error_codes::INVALID_INPUT);
+    assert_eq!(bad["extensions"]["path"], "/account");
+    let overloaded = timeout(
         Duration::from_secs(3),
         finish(
             discover(&hub, source, None),

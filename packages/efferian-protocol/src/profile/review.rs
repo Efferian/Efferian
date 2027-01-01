@@ -49,7 +49,11 @@ fn digest_http_body(body: Option<&crate::HttpBodyBinding>) -> Result<String, Val
                 .map_err(|_| ValidationError::InvalidJson)?;
             hasher.update_raw(b"}");
         }
-        Some(other) => {
+        Some(
+            other @ (crate::HttpBodyBinding::LiteralText { .. }
+            | crate::HttpBodyBinding::ArgText { .. }
+            | crate::HttpBodyBinding::ArgJson { .. }),
+        ) => {
             // `kind` precedes `name`/`value` lexicographically in every variant.
             hasher
                 .update_serialized(other)

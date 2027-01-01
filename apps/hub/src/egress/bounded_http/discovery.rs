@@ -17,7 +17,7 @@ use rmcp::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 use super::{
     ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
@@ -26,12 +26,15 @@ use crate::http::Held;
 
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const FRAMING_HEADROOM: usize = 8;
 
 /// Validated, pre-hashed literal and authentication headers for a single
-/// upstream discovery run, constructed and dropped off Tokio workers.
+/// upstream discovery run, constructed on `cpu_offload` and dropped off
+/// Tokio workers on completed (`Ok` or `Err`) runs.
 pub(crate) struct DiscoveryHeaders {
     literals: HeaderMap,
     auth: Option<(HeaderName, SecretString)>,
+    bytes: usize,
 }
 
 impl DiscoveryHeaders {
@@ -43,24 +46,40 @@ impl DiscoveryHeaders {
         if headers.len() > MAX_UPSTREAM_HEADERS {
             return Err(ApiError::bad_input());
         }
+        let capacity = headers.len() + usize::from(auth.is_some()) + FRAMING_HEADROOM;
         let mut literals =
-            HeaderMap::try_with_capacity(headers.len()).map_err(|_| ApiError::bad_input())?;
+            HeaderMap::try_with_capacity(capacity).map_err(|_| ApiError::bad_input())?;
+        let mut bytes = 0usize;
         for (name, value) in headers {
             validate_upstream_mcp_header_name(&name).map_err(|_| ApiError::bad_input())?;
+            bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
             add_header(&mut literals, header_name(&name)?, header_value(&value)?)?;
         }
         let auth = match auth {
             Some((name, value)) => {
                 validate_upstream_mcp_auth_header_name(&name).map_err(|_| ApiError::bad_input())?;
+                validate_http_header_value(value.expose_secret())
+                    .map_err(|_| ApiError::bad_input())?;
                 let name = header_name(&name)?;
                 if literals.contains_key(&name) {
                     return Err(ApiError::bad_input());
                 }
+                bytes = bytes
+                    .saturating_add(name.as_str().len())
+                    .saturating_add(value.expose_secret().len());
                 Some((name, value))
             }
             None => None,
         };
-        Ok(Self { literals, auth })
+        Ok(Self {
+            literals,
+            auth,
+            bytes,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -79,14 +98,15 @@ pub(crate) async fn discover<F>(
     cpu: Arc<Semaphore>,
     url: String,
     check: impl Fn() -> F + Send + Sync + 'static,
-) -> ApiResult<(DiscoveredCatalog, Option<Held<DiscoveryHeaders>>)>
+) -> (ApiResult<DiscoveredCatalog>, Option<Held<DiscoveryHeaders>>)
 where
     F: Future<Output = ApiResult<()>> + Send + 'static,
 {
     let (client, _owner) = BoundedHttpClient::new(egress, held_headers, cpu, check);
-    tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url))
-        .await
-        .map_err(|_| timed_out())?
+    match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
+        Ok(done) => done,
+        Err(_) => (Err(timed_out()), None),
+    }
 }
 
 impl BoundedHttpClient {
@@ -100,14 +120,12 @@ impl BoundedHttpClient {
         F: Future<Output = ApiResult<()>> + Send + 'static,
     {
         let (owner, guard) = watch::channel(());
-        let (permit, headers) = held_headers.into_parts();
         let scan = Arc::new(Scan {
             owner,
             cpu,
-            headers,
             check: Box::new(move || Box::pin(check())),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
-            permit,
+            headers: held_headers,
         });
         (Self { egress, scan }, guard)
     }
@@ -115,7 +133,7 @@ impl BoundedHttpClient {
     pub(super) async fn run(
         self,
         url: String,
-    ) -> ApiResult<(DiscoveredCatalog, Option<Held<DiscoveryHeaders>>)> {
+    ) -> (ApiResult<DiscoveredCatalog>, Option<Held<DiscoveryHeaders>>) {
         let scan = self.scan.clone();
         let config = StreamableHttpClientTransportConfig::with_uri(url)
             .max_concurrent_requests(1)
@@ -123,7 +141,7 @@ impl BoundedHttpClient {
             .max_sse_event_size(MAX_RESPONSE_BYTES)
             .reinit_on_expired_session(false);
         let transport = StreamableHttpClientTransport::with_client(self, config);
-        let mut peer = ()
+        let result = match ()
             .serve_with_lifecycle(
                 transport,
                 ClientLifecycleMode::Discover {
@@ -131,16 +149,22 @@ impl BoundedHttpClient {
                 },
             )
             .await
-            .map_err(|_| scan.failure())?;
-        peer.set_response_cache_config(
-            ClientCacheConfig::disabled().with_serve_stale_on_error(false),
-        )
-        .await;
-        let tools = scan.collect(&peer).await;
-        peer.close().await.map_err(|_| ApiError::internal())?;
-        let catalog = tools?;
-        let cleanup = Arc::try_unwrap(scan).ok().map(Scan::into_cleanup);
-        Ok((catalog, cleanup))
+        {
+            Ok(mut peer) => {
+                peer.set_response_cache_config(
+                    ClientCacheConfig::disabled().with_serve_stale_on_error(false),
+                )
+                .await;
+                let tools = scan.collect(&peer).await;
+                match peer.close().await {
+                    Ok(_) => tools,
+                    Err(_) => Err(ApiError::internal()),
+                }
+            }
+            Err(_) => Err(scan.failure()),
+        };
+        let cleanup = Arc::try_unwrap(scan).ok().map(|scan| scan.headers);
+        (result, cleanup)
     }
 }
 
@@ -203,19 +227,15 @@ enum Exchange {
 pub(super) struct Scan {
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
-    headers: DiscoveryHeaders,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
     exchange: Mutex<Exchange>,
-    // Keep `permit` last so Rust's top-to-bottom drop order scrubs `headers.auth`
-    // and frees `headers.literals`/`exchange` strictly before releasing the slot.
-    permit: OwnedSemaphorePermit,
+    // Keep `headers: Held<DiscoveryHeaders>` last so Rust's top-to-bottom drop
+    // order frees `exchange` and scrubs `auth`/`literals` strictly before
+    // releasing the discovery slot on cancellation, timeout, or shutdown.
+    headers: Held<DiscoveryHeaders>,
 }
 
 impl Scan {
-    fn into_cleanup(self) -> Held<DiscoveryHeaders> {
-        Held::new(self.headers, self.permit)
-    }
-
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange
             .lock()
@@ -239,21 +259,22 @@ impl Scan {
 
     pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
         (self.check)().await?;
-        if self.headers.literals.is_empty() {
-            if let Some((name, secret)) = &self.headers.auth {
+        let configured = &self.headers.value;
+        if configured.literals.is_empty() {
+            if let Some((name, secret)) = &configured.auth {
                 headers.try_reserve(1).map_err(|_| ApiError::bad_input())?;
                 add_header(headers, name.clone(), header_value(secret.expose_secret())?)?;
             }
             return Ok(());
         }
-        let mut combined = self.headers.literals.clone();
+        let mut combined = configured.literals.clone();
         combined
-            .try_reserve(headers.len() + usize::from(self.headers.auth.is_some()))
+            .try_reserve(headers.len() + usize::from(configured.auth.is_some()))
             .map_err(|_| ApiError::bad_input())?;
         for (name, value) in headers.iter() {
             add_header(&mut combined, name.clone(), value.clone())?;
         }
-        if let Some((name, secret)) = &self.headers.auth {
+        if let Some((name, secret)) = &configured.auth {
             add_header(
                 &mut combined,
                 name.clone(),

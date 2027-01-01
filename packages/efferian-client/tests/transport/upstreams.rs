@@ -72,16 +72,21 @@ async fn upstream_updates_reject_mismatched_metadata_without_echoing_configurati
     // and never accepts version > 1 or Outcome::Updated.
     let mut absent_body = body;
     absent_body.expected = efferian_client::UpstreamExpected::Absent;
-    for outcome in ["unchanged", "updated"] {
+    for (status, outcome, version) in [
+        ("200 OK", "unchanged", 2u64),
+        ("200 OK", "updated", 1u64),
+        ("200 OK", "updated", 2u64),
+        ("201 Created", "created", 2u64),
+    ] {
         let mut bad = json!({"outcome": outcome, "upstream": upstream(id)?});
-        bad["upstream"]["config_version"] = json!(2);
-        let serve = respond(&listener, "200 OK", PUT, bad);
+        bad["upstream"]["config_version"] = json!(version);
+        let serve = respond(&listener, status, PUT, bad);
         assert!(
             matches!(
                 exchange(serve, client.put_upstream("reports", &absent_body)).await?,
                 Err(ClientError::ResponseMismatch("upstream write outcome"))
             ),
-            "{outcome}@v2"
+            "{outcome}@v{version}"
         );
     }
     Ok(())

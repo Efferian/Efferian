@@ -267,6 +267,41 @@ async fn exact_byte_quota_is_recovered_by_gc_but_names_and_numbers_stay_reserved
     assert_eq!(first["profile_id"], second["profile_id"]);
     assert_ne!(first["edition_id"], second["edition_id"]);
     assert_eq!(second["version"], 2);
+    // Retrying v2 succeeds as unchanged even though archived v1 (pointed to by
+    // `profiles.previous_edition_id`) was already collected by GC.
+    let second_retry = publish(&hub, &next, StatusCode::OK).await?;
+    assert_eq!(second_retry["outcome"], "unchanged");
+    assert_eq!(second_retry["edition_id"], second["edition_id"]);
+    // Publish v3 so v2 becomes archived while referenced by `previous_edition_id`,
+    // advance past 30d archive TTL, collect v2 cleanly under FK checks, and
+    // confirm retrying v3 (whose base is collected v2) still returns unchanged.
+    let mut plan_v3 = publication(&hub, "target", &second_tool).await?;
+    plan_v3["discovery_mode"] = json!("curated");
+    let third = publish(&hub, &plan_v3, StatusCode::CREATED).await?;
+    assert_eq!(third["version"], 3);
+    let v2_expiry = expiry + 30 * 86_400_000;
+    hub.clock.set(v2_expiry);
+    hub.state.storage.collect_catalog(v2_expiry).await?;
+    let v2_path = format!(
+        "/v1/profiles/target?edition_id={}",
+        second["edition_id"].as_str().ok_or("v2 edition_id")?
+    );
+    let (status, _) = hub.request_admin(Method::GET, &v2_path, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let fk_violations: usize = hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let rows = stmt.query_map([], |_| Ok(()))?;
+            Ok::<_, StorageError>(rows.count())
+        })
+        .await?;
+    assert_eq!(fk_violations, 0);
+    let third_retry = publish(&hub, &plan_v3, StatusCode::OK).await?;
+    assert_eq!(third_retry["outcome"], "unchanged");
+    assert_eq!(third_retry["edition_id"], third["edition_id"]);
+    assert_eq!(third_retry["version"], 3);
     hub.shutdown().await;
     Ok(())
 }

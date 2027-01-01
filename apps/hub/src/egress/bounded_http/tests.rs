@@ -259,6 +259,13 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
     for name in ["x-user", "host", "Mcp-Param-Id", "mcp-name"] {
         assert!(configured(name).is_err());
     }
+    assert!(
+        DiscoveryHeaders::build(
+            BTreeMap::new(),
+            Some(("Authorization".into(), SecretString::new("bad\r\nvalue"))),
+        )
+        .is_err()
+    );
     let (client, _owner) = configured("Authorization")?;
     let mut headers = HeaderMap::new();
     client.scan.authorize(&mut headers).await?;
@@ -268,10 +275,12 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
     let mut existing = HeaderMap::new();
     existing.insert("authorization", HeaderValue::from_static("other"));
     assert!(client.scan.authorize(&mut existing).await.is_err());
+    assert_eq!(existing.len(), 1);
     assert_eq!(existing["authorization"], "other");
     let mut colliding_literal = HeaderMap::new();
     colliding_literal.insert("x-user", HeaderValue::from_static("caller"));
     assert!(client.scan.authorize(&mut colliding_literal).await.is_err());
+    assert_eq!(colliding_literal.len(), 1);
     assert_eq!(colliding_literal["x-user"], "caller");
     Ok(())
 }

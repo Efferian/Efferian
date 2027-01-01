@@ -622,5 +622,57 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
         assert_eq!(tool.canonical_json_bytes()?, canonical_json_bytes(&value)?);
         assert_eq!(tool.contract_digest()?, canonical_json_sha256(&value)?);
     }
+
+    // `digest_http_body` in `RevisionFields::project_managed` matches
+    // `canonical_json_sha256(&to_value(&body))` across all 5 body variants.
+    for body in [
+        None,
+        Some(HttpBodyBinding::LiteralText {
+            value: "hello\n\"world\"".into(),
+        }),
+        Some(HttpBodyBinding::LiteralJson {
+            value: json!({"z": -0.0, "a": {"y": 0.0, "x": [1, "ok"]}}),
+        }),
+        Some(HttpBodyBinding::ArgText {
+            name: "payload".into(),
+        }),
+        Some(HttpBodyBinding::ArgJson {
+            name: "data".into(),
+        }),
+    ] {
+        let def = ToolDefinition {
+            description: Some("HTTP body digest parity".into()),
+            input_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "payload": {"type": "string"},
+                    "data": {"type": "object"},
+                },
+                "additionalProperties": false,
+            })),
+            annotations: None,
+            spec: ToolSpec::Http {
+                method: HttpMethod::Post,
+                base_url: "https://api.example.com".into(),
+                path_segments: vec![ArgBinding::Literal {
+                    value: "items".into(),
+                }],
+                query: Default::default(),
+                headers: Default::default(),
+                body: body.clone(),
+                account_id: None,
+                runtime_ms: 1000,
+                max_output_bytes: 1024,
+                target_selector: TargetSelector::Fixed {
+                    node_ids: vec![NodeId::new()],
+                },
+            },
+        };
+        let fields = RevisionFields::project_managed(&def)?;
+        assert_eq!(
+            fields.field_digests.get("body").map(String::as_str),
+            Some(canonical_json_sha256(&serde_json::to_value(&body)?)?.as_str()),
+        );
+    }
     Ok(())
 }

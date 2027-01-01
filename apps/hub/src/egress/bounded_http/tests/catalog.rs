@@ -63,7 +63,8 @@ async fn scan(
             },
         )
         .await
-        .map(|(catalog, _cleanup)| catalog.bytes)
+        .0
+        .map(|catalog| catalog.bytes)
     };
     let serve = async {
         for index in 0..count {
@@ -349,13 +350,13 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
             || async { Ok(()) },
         ));
         let (mut socket, _, _) = tokio::select! {
-            result = &mut task => return Err(format!("unexpected early result: {:?}", result.map(|(cat, _)| cat)).into()),
+            (result, _) = &mut task => return Err(format!("unexpected early result: {result:?}").into()),
             request = read_request(&listener) => request?,
         };
         socket.write_all(format!(
             "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nWWW-Authenticate: provider-marker\r\nLocation: /other\r\nContent-Length: 4096\r\n\r\n"
         ).as_bytes()).await?;
-        assert_failure(tokio::time::timeout(DEADLINE, task).await?, error)?;
+        assert_failure(tokio::time::timeout(DEADLINE, task).await?.0, error)?;
         assert!(
             matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
@@ -386,7 +387,7 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::time::resume();
-    assert_failure(tokio::time::timeout(DEADLINE, task).await??, timed_out())?;
+    assert_failure(tokio::time::timeout(DEADLINE, task).await??.0, timed_out())?;
     let read = tokio::time::timeout(DEADLINE, stalled.read_u8()).await?;
     assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
     Ok(())

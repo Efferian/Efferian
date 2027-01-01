@@ -1077,3 +1077,19 @@ impl std::io::Write for ByteCounter {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ZeroizingBytes;
+
+    #[test]
+    fn zeroizing_bytes_into_utf8_string_handles_valid_and_invalid_utf8() {
+        let mut ok = ZeroizingBytes::with_capacity(5);
+        ok.extend_from_slice(b"hello");
+        assert_eq!(ok.into_utf8_string().ok().as_deref(), Some("hello"));
+
+        let mut bad = ZeroizingBytes::with_capacity(4);
+        bad.extend_from_slice(&[0xff, 0xfe, b'a']);
+        assert!(bad.into_utf8_string().is_err());
+    }
+}
