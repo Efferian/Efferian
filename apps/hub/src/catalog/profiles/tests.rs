@@ -38,7 +38,7 @@ async fn prepare(
     let slug = publication.slug.clone();
     let publication = Arc::new(publication);
     let mut cached_previous = None;
-    let (write, response, _) = inspect_attempt(
+    let (write, response) = inspect_attempt(
         &hub.state,
         &proof,
         &slug,
@@ -268,14 +268,17 @@ async fn profile_reviews_and_catalog_reads_bulkheads_hold_permits_and_wake_on_sh
     assert_eq!(hub.state.catalog_reads.available_permits(), initial_reads);
 
     // 2. plan_profile retries cleanly when access_revision advances between
-    //    snapshot #1 and post-CPU node check #2, and fails closed with 409 if
-    //    the referenced node is revoked in that window.
+    //    Ready snapshot #1 and post-CPU node check #2, and fails closed with
+    //    409 if the referenced node is revoked in that window. Use an
+    //    unpublished slug so the first cpu_offload park is Ready::verify_inline
+    //    (never NeedsPrevious).
+    let fresh_slug = "fresh-retry".to_owned();
     let bumped_rev: u64;
     {
         let mut plan_fut = Box::pin(plan_profile(
             &hub.state,
             &proof,
-            plan.slug.clone(),
+            fresh_slug.clone(),
             req.clone(),
             0,
         ));
@@ -304,13 +307,7 @@ async fn profile_reviews_and_catalog_reads_bulkheads_hold_permits_and_wake_on_sh
         .acquire_many_owned(cpu_total as u32)
         .await?;
     {
-        let mut plan_fut = Box::pin(plan_profile(
-            &hub.state,
-            &proof,
-            plan.slug.clone(),
-            req.clone(),
-            0,
-        ));
+        let mut plan_fut = Box::pin(plan_profile(&hub.state, &proof, fresh_slug, req.clone(), 0));
         tokio::select! {
             res = &mut plan_fut => return Err(format!("plan finished with 0 cpu permits: {res:?}").into()),
             res = tokio::time::timeout(Duration::from_secs(3), async {
@@ -385,6 +382,415 @@ async fn profile_reviews_and_catalog_reads_bulkheads_hold_permits_and_wake_on_sh
         let problem: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(problem["code"], error_codes::OVERLOADED);
     }
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large() -> TestResult {
+    use std::time::Duration;
+
+    use efferian_protocol::{
+        DiscoveredUpstreamTool, ExecutionMode, PublicationBinding, PublicationDependencies,
+        UpstreamContractDependency, UpstreamId,
+    };
+
+    let (hub, plan) = planned_profile().await?;
+    let proof = admin(&hub).await?;
+    let initial_reviews = hub.state.profile_reviews.available_permits();
+    let cpu_total = hub.state.cpu_offload.available_permits();
+
+    // 1. NeedsPrevious active-edition race: while plan_profile is parked
+    //    decoding edition v1, another publish commits v2; plan_profile retries
+    //    cleanly against v2 and releases its permit.
+    let (_, v1_bytes) =
+        publish_profile(&hub.state, &proof, plan.slug.clone(), plan.clone(), 0).await?;
+    let v1: PublishResponse = serde_json::from_slice(&v1_bytes)?;
+    let mut v2_req = ProfilePlanRequest {
+        discovery_mode: plan.discovery_mode,
+        ordered_bindings: plan.ordered_bindings.clone(),
+        dependencies: plan.dependencies.clone(),
+    };
+    v2_req.ordered_bindings[0].public_name = "renamed".into();
+    let v2_plan_bytes =
+        plan_profile(&hub.state, &proof, plan.slug.clone(), v2_req.clone(), 0).await?;
+    let v2_plan: ProfilePlan = serde_json::from_slice(&v2_plan_bytes)?;
+    let (v2_write, v2) = prepare(&hub, v2_plan.publication.clone()).await?;
+    let _ = v1;
+
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut race_plan = Box::pin(plan_profile(
+        &hub.state,
+        &proof,
+        plan.slug.clone(),
+        v2_req.clone(),
+        0,
+    ));
+    tokio::select! {
+        res = &mut race_plan => return Err(format!("plan finished with 0 cpu permits: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews - 1
+    );
+    // Commit v2 directly through DbActor while `race_plan` is frozen inside
+    // NeedsPrevious (cpu_held stays acquired, so the race is 100% deterministic).
+    let writer_proof = proof.clone();
+    assert!(
+        hub.state
+            .storage
+            .execute_work(v2_write.work_bytes(&proof), move |tx| {
+                v2_write.commit(tx, &writer_proof)
+            })
+            .await?
+    );
+    drop(cpu_held);
+    assert_eq!(v2.outcome, Outcome::Updated);
+    let raced: ProfilePlan = serde_json::from_slice(&race_plan.await?)?;
+    assert_eq!(
+        raced.publication.expected,
+        ProfileExpected::Existing {
+            profile_id: v2.profile_id,
+            edition_id: v2.edition_id,
+        }
+    );
+    assert_eq!(raced.outcome, Outcome::Unchanged);
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
+    );
+
+    // 2. Upstream-profile RowsStep::Stream drift (discovery_revision &
+    //    access_revision) and permit release on drift/error/cancellation.
+    let (status, up_resp) = hub
+        .request_admin(
+            axum::http::Method::PUT,
+            "/v1/upstreams/stream-up",
+            Some(serde_json::json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://stream.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::CREATED, "{up_resp}");
+    let upstream_id: UpstreamId =
+        serde_json::from_value(up_resp["upstream"]["upstream_id"].clone())?;
+    let discovered = DiscoveredUpstreamTool {
+        name: "ping".into(),
+        description: Some("Ping upstream".into()),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        output_schema: None,
+        annotations: None,
+    };
+    let contract_digest = discovered.contract_digest()?;
+    let catalog_json = serde_json::to_string(&[&discovered])?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_tools_json = ?1, discovered_at_ms = 1000,
+                                  discovery_revision = 1 WHERE upstream_id = ?2",
+            params![catalog_json, upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let up_def = serde_json::json!({
+        "description": "Upstream ping",
+        "spec": {
+            "kind": "upstream_ref",
+            "upstream_id": upstream_id,
+            "upstream_tool_name": "ping",
+            "account_mode": "none",
+            "runtime_ms": 1000,
+        }
+    });
+    let (status, planned_up_tool) = hub
+        .request_admin(
+            axum::http::Method::POST,
+            "/v1/tools/up-ping/plan",
+            Some(serde_json::json!({
+                "candidate": {
+                    "kind": "upstream",
+                    "definition": up_def,
+                    "contract_digest": contract_digest,
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::OK, "{planned_up_tool}");
+    let (status, staged_up_tool) = hub
+        .request_admin(
+            axum::http::Method::PUT,
+            "/v1/tools/up-ping",
+            Some(serde_json::json!({
+                "candidate": {
+                    "kind": "upstream",
+                    "definition": up_def,
+                    "contract_digest": contract_digest,
+                },
+                "expected": planned_up_tool["expected"],
+                "pins": planned_up_tool["pins"],
+                "proposed_version": planned_up_tool["proposed_version"],
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::CREATED, "{staged_up_tool}");
+    let up_tool_id: efferian_protocol::ToolId =
+        serde_json::from_value(staged_up_tool["tool_id"].clone())?;
+    let up_tool_ver: NonZeroU64 = serde_json::from_value(staged_up_tool["tool_version"].clone())?;
+    let up_tool_digest: String =
+        serde_json::from_value(staged_up_tool["definition_digest"].clone())?;
+    let up_req = ProfilePlanRequest {
+        discovery_mode: DiscoveryMode::Full,
+        ordered_bindings: vec![PublicationBinding {
+            public_name: "ping".into(),
+            tool_id: up_tool_id,
+            tool_version: up_tool_ver,
+            definition_digest: up_tool_digest,
+            execution_mode: ExecutionMode::Auto,
+            inline_wait_ms: Some(15_000),
+            curated_featured: false,
+            description_override: None,
+        }],
+        dependencies: PublicationDependencies {
+            static_accounts: Vec::new(),
+            selected_upstreams: vec![UpstreamContractDependency {
+                upstream_id,
+                contract_digest,
+            }],
+        },
+    };
+
+    // 2a. discovery_revision drifts between Ready snapshot and DiscoverySnapshot stream:
+    //     plan_profile retries cleanly and releases its permit.
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut up_plan_fut = Box::pin(plan_profile(
+        &hub.state,
+        &proof,
+        "up-profile".into(),
+        up_req.clone(),
+        0,
+    ));
+    tokio::select! {
+        res = &mut up_plan_fut => return Err(format!("upstream plan finished early: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews - 1
+    );
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovery_revision = discovery_revision + 1
+             WHERE upstream_id = ?1",
+            [upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    drop(cpu_held);
+    let up_plan: ProfilePlan = serde_json::from_slice(&up_plan_fut.await?)?;
+    assert_eq!(up_plan.outcome, Outcome::Created);
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
+    );
+
+    // 2b. access_revision drifts during publish_profile RowsStep::Stream:
+    //     fails closed with 409 revision_conflict and releases permit cleanly.
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut up_pub_fut = Box::pin(publish_profile(
+        &hub.state,
+        &proof,
+        "up-profile".into(),
+        up_plan.publication.clone(),
+        0,
+    ));
+    tokio::select! {
+        res = &mut up_pub_fut => return Err(format!("upstream publish finished early: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews - 1
+    );
+    hub.state
+        .storage
+        .execute_work(64, |tx| {
+            tx.bump_access_revision()?;
+            Ok::<_, WriteTxError<ApiError>>(())
+        })
+        .await?;
+    drop(cpu_held);
+    let err = up_pub_fut
+        .await
+        .err()
+        .ok_or("expected 409 when access_revision drifts during stream")?;
+    let response = axum::response::IntoResponse::into_response(err);
+    assert_eq!(response.status(), http::StatusCode::CONFLICT);
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
+    );
+
+    // 3. Deferred revision-row chunking (> 1 MiB combined definition_json across
+    //    5 bound revisions) succeeds end-to-end on both plan and publish.
+    let mut big_bindings = Vec::new();
+    let pad = "a".repeat(220 * 1024);
+    for i in 0..5 {
+        let slug = format!("big-tool-{i}");
+        let def = serde_json::json!({
+            "description": pad,
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "spec": {
+                "kind": "command",
+                "program": "/bin/echo",
+                "cwd": "/tmp",
+                "args": [],
+                "env": {},
+                "io": "text",
+                "runtime_ms": 1000,
+                "max_output_bytes": 1024,
+                "target_selector": {"kind": "tag", "tag": "blue"}
+            }
+        });
+        let (status, tplan) = hub
+            .request_admin(
+                axum::http::Method::POST,
+                &format!("/v1/tools/{slug}/plan"),
+                Some(serde_json::json!({
+                    "candidate": {"kind": "managed", "definition": def, "example": {}}
+                })),
+            )
+            .await?;
+        assert_eq!(status, http::StatusCode::OK, "{tplan}");
+        let (status, tput) = hub
+            .request_admin(
+                axum::http::Method::PUT,
+                &format!("/v1/tools/{slug}"),
+                Some(serde_json::json!({
+                    "candidate": {"kind": "managed", "definition": def, "example": {}},
+                    "expected": tplan["expected"],
+                    "pins": tplan["pins"],
+                    "proposed_version": tplan["proposed_version"],
+                })),
+            )
+            .await?;
+        assert_eq!(status, http::StatusCode::CREATED, "{tput}");
+        big_bindings.push(PublicationBinding {
+            public_name: format!("big_{i}"),
+            tool_id: serde_json::from_value(tput["tool_id"].clone())?,
+            tool_version: serde_json::from_value(tput["tool_version"].clone())?,
+            definition_digest: serde_json::from_value(tput["definition_digest"].clone())?,
+            execution_mode: ExecutionMode::Auto,
+            inline_wait_ms: Some(15_000),
+            curated_featured: false,
+            description_override: None,
+        });
+    }
+    let big_req = ProfilePlanRequest {
+        discovery_mode: DiscoveryMode::Full,
+        ordered_bindings: big_bindings,
+        dependencies: PublicationDependencies {
+            static_accounts: Vec::new(),
+            selected_upstreams: Vec::new(),
+        },
+    };
+    let big_plan_bytes = plan_profile(&hub.state, &proof, "big-profile".into(), big_req, 0).await?;
+    let big_plan: ProfilePlan = serde_json::from_slice(&big_plan_bytes)?;
+    assert_eq!(big_plan.diff.revisions.len(), 5);
+    let (big_outcome, _) = publish_profile(
+        &hub.state,
+        &proof,
+        "big-profile".into(),
+        big_plan.publication,
+        0,
+    )
+    .await?;
+    assert_eq!(big_outcome, Outcome::Created);
+
+    // 4. 409 conflict (revoked node) beats 413 oversized normalized Publication
+    //    on BOTH plan_profile and publish_profile.
+    let mut oversized_req = ProfilePlanRequest {
+        discovery_mode: plan.discovery_mode,
+        ordered_bindings: plan.ordered_bindings.clone(),
+        dependencies: plan.dependencies.clone(),
+    };
+    oversized_req.ordered_bindings[0].description_override = Some("x".repeat(MAX_API_BODY_BYTES));
+    let mut oversized_pub = plan.clone();
+    oversized_pub.slug = "oversized-conflict".into();
+    oversized_pub.expected = ProfileExpected::Absent;
+    oversized_pub.access_revision = hub
+        .state
+        .storage
+        .read_snapshot(|conn| Ok::<_, ApiError>(access_revision(conn)?))
+        .await?;
+    oversized_pub.ordered_bindings[0].description_override = Some("x".repeat(MAX_API_BODY_BYTES));
+    // Revoke all nodes (and keep oversized_pub.access_revision aligned with the
+    // new revision so the ONLY conflict is the revoked node in check_nodes!).
+    let revoked_rev = hub
+        .state
+        .storage
+        .execute_work(128, |tx| {
+            tx.conn()
+                .execute("UPDATE nodes SET revoked_at_ms = ?1", [tx.now_ms()])?;
+            Ok::<_, WriteTxError<ApiError>>(tx.bump_access_revision()? as u64)
+        })
+        .await?;
+    oversized_pub.access_revision = revoked_rev;
+    for err in [
+        plan_profile(
+            &hub.state,
+            &proof,
+            "oversized-conflict".into(),
+            oversized_req,
+            0,
+        )
+        .await
+        .err()
+        .ok_or("expected 409 on oversized plan with revoked node")?,
+        publish_profile(
+            &hub.state,
+            &proof,
+            "oversized-conflict".into(),
+            oversized_pub,
+            0,
+        )
+        .await
+        .err()
+        .ok_or("expected 409 on oversized publish with revoked node")?,
+    ] {
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
+    }
+
     hub.shutdown().await;
     Ok(())
 }

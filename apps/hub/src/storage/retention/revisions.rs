@@ -39,8 +39,6 @@ struct Candidates {
     cursor: Cursor,
     keys: Vec<Revision>,
     costs: Vec<usize>,
-    #[cfg(test)]
-    bytes: usize,
 }
 
 // Advance past execution-held rows and full pages of edition-held revisions.
@@ -92,8 +90,6 @@ fn candidates(
         cursor,
         keys,
         costs,
-        #[cfg(test)]
-        bytes,
     }))
 }
 
@@ -162,7 +158,7 @@ fn scan_edition_bindings(
 
 const PRE_SCAN_PAGE_BYTES: usize = 512 * 1024;
 
-pub(super) const HAS_EXPIRED_CANDIDATES: &str = "SELECT EXISTS(
+const HAS_EXPIRED_CANDIDATES: &str = "SELECT EXISTS(
     SELECT 1 FROM tool_revisions INDEXED BY idx_tool_revisions_stage
     WHERE stage_expires_at_ms <= ?1
       AND NOT EXISTS (
@@ -172,7 +168,7 @@ pub(super) const HAS_EXPIRED_CANDIDATES: &str = "SELECT EXISTS(
       )
 )";
 
-pub(super) const PRE_SCAN_PAGE: &str = "SELECT rowid, octet_length(bindings_json),
+const PRE_SCAN_PAGE: &str = "SELECT rowid, octet_length(bindings_json),
         CASE WHEN octet_length(bindings_json) <= ?3 THEN bindings_json END
     FROM profile_editions
     WHERE rowid > ?1

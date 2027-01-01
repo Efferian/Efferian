@@ -217,6 +217,34 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
         Err(ClientError::ResponseMismatch("profile plan revisions"))
     ));
 
+    // Http and Command details must be validated by RevisionReview::validate
+    // (positive Http control passes; query-bearing base_url and relative cwd fail).
+    let mut http_ok = response.clone();
+    http_ok["diff"]["revisions"][0]["details"] = json!({
+        "kind": "http",
+        "method": "GET",
+        "base_url": "https://api.example/v1",
+        "path_segments": [],
+    });
+    http_ok["diff"]["revisions"][0]["field_digests"] = field_digests("http")?;
+    let serve = respond(&listener, "200 OK", PLAN, http_ok.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    let mut bad_http = http_ok;
+    bad_http["diff"]["revisions"][0]["details"]["base_url"] =
+        json!("https://api.example/v1?secret=1");
+    let serve = respond(&listener, "200 OK", PLAN, bad_http);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
+    ));
+    let mut bad_cmd = response.clone();
+    bad_cmd["diff"]["revisions"][0]["details"]["cwd"] = json!("relative/path");
+    let serve = respond(&listener, "200 OK", PLAN, bad_cmd);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
+    ));
+
     // UpstreamRef revision must reject query-bearing address and invalid tool_name.
     let upstream_id = UpstreamId::new();
     let contract_digest = "e".repeat(64);
@@ -241,6 +269,7 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
         "output_schema_sha256":null
     });
     up_ok["diff"]["revisions"][0]["field_digests"] = field_digests("upstream_ref")?;
+    up_ok["impact"][0]["target"] = json!({"kind":"upstream","upstream_id":upstream_id});
     let serve = respond(&listener, "200 OK", PLAN, up_ok.clone());
     exchange(serve, client.plan_profile("reports", &up_req)).await??;
     for (field, wrong) in [
@@ -343,7 +372,14 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
             json!("f".repeat(64)),
         ),
         ("/diff/bindings/0/before/account", Value::Null),
+        (
+            "/diff/bindings/0/before/binding/inline_wait_ms",
+            json!(25_001),
+        ),
         ("/impact/0/grants/0/stays_active", json!(true)),
+        ("/impact/0/after", json!(["one"])),
+        ("/impact/0/before", json!(["two"])),
+        ("/impact/0/changed", json!(["two"])),
     ] {
         let mut tampered = response.clone();
         *tampered.pointer_mut(field).ok_or("missing fixture field")? = wrong;
@@ -356,6 +392,29 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
             "{field}"
         );
     }
+
+    // Extra unused revision review entries must be rejected.
+    let mut extra_rev = response.clone();
+    extra_rev["diff"]["revisions"]
+        .as_array_mut()
+        .ok_or("revisions")?
+        .push(json!({
+            "tool_id": ToolId::new(),
+            "tool_version": 1,
+            "definition_digest": "d".repeat(64),
+            "input_schema_sha256": "e".repeat(64),
+            "runtime_ms": 1000,
+            "max_output_bytes": 1024,
+            "account_id": Value::Null,
+            "node_ids": [NodeId::new()],
+            "details": {"kind": "command", "program": "/bin/echo", "cwd": "/work", "io": "text"},
+            "field_digests": field_digests("command")?,
+        }));
+    let serve = respond(&listener, "200 OK", PLAN, extra_rev);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
+    ));
 
     // Created and disabled re-enable plans (previous_mode = None) MUST include
     // every binding from publication.ordered_bindings in diff.bindings.
@@ -501,6 +560,34 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
         let serve = respond(&listener, "200 OK", PUBLISH, response.clone());
         let retry = exchange(serve, client.publish_profile(&body)).await??;
         assert_eq!(retry.edition_id, edition);
+
+        // PublishResponse TargetImpact must respect after subsequence, changed
+        // subset of before/after, and Unchanged before == after invariants.
+        let mut unchanged_impact = with_grant.clone();
+        unchanged_impact["outcome"] = json!("unchanged");
+        unchanged_impact["impact"][0]["before"] = json!(["one", "two"]);
+        unchanged_impact["impact"][0]["after"] = json!(["one", "two"]);
+        unchanged_impact["impact"][0]["changed"] = json!([]);
+        unchanged_impact["impact"][0]["grants"][0]["selector"] = json!({"kind": "follow"});
+        unchanged_impact["impact"][0]["grants"][0]["stays_active"] = json!(true);
+        let serve = respond(&listener, "200 OK", PUBLISH, unchanged_impact.clone());
+        exchange(serve, client.publish_profile(&body)).await??;
+        for (field, wrong) in [
+            ("/impact/0/after", json!(["two", "one"])),
+            ("/impact/0/changed", json!(["one"])),
+            ("/impact/0/before", json!(["one"])),
+        ] {
+            let mut bad = unchanged_impact.clone();
+            *bad.pointer_mut(field).ok_or("missing field")? = wrong;
+            let serve = respond(&listener, "200 OK", PUBLISH, bad);
+            assert!(
+                matches!(
+                    exchange(serve, client.publish_profile(&body)).await?,
+                    Err(ClientError::ResponseMismatch(_))
+                ),
+                "{field}"
+            );
+        }
     }
     assert!(matches!(listener.into_std()?.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
     Ok(())

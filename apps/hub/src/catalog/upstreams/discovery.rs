@@ -65,6 +65,7 @@ impl Discovery {
                 .proof
                 .discovery_revision
                 .checked_add(1)
+                .filter(|next| i64::try_from(*next).is_ok())
                 .ok_or_else(|| WriteTxError::Domain(conflict()))?;
             let change = tx.conn().prepare_cached(
                 "SELECT octet_length(discovered_tools_json),
@@ -109,7 +110,7 @@ pub(crate) async fn discover_upstream(
     let policy = state.config.egress_policy();
     let clock = state.clock.clone();
     let caller = credential.clone();
-    let (raw_reg, live_ok, sealed) = state
+    let (raw_reg, sealed) = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &caller, clock.wall_now_ms())?;
@@ -118,15 +119,13 @@ pub(crate) async fn discover_upstream(
                 return Err(conflict());
             }
             let raw_reg = super::raw_metadata(conn, upstream_id)?;
-            let live_ok =
-                raw_reg.is_live(&policy)? && raw_reg.proof.config_version == request.config_version;
             let sealed = request.account.map(|pin| {
                 (
                     pin,
                     read_sealed_account(conn, AccountTarget::Upstream { upstream_id }, &pin),
                 )
             });
-            Ok((raw_reg, live_ok, sealed))
+            Ok((raw_reg, sealed))
         })
         .await?;
     let vault = state.vault.clone();
@@ -135,9 +134,10 @@ pub(crate) async fn discover_upstream(
     };
     let (source, auth) = state
         .run_cpu(move || {
-            let source = raw_reg.into_registration()?;
+            let (live_ok, source) =
+                raw_reg.into_live_registration(&policy, request.config_version)?;
             let mut account_conflict = false;
-            let payload = match sealed {
+            let auth = match sealed {
                 None => None,
                 Some((pin, Ok(sealed))) => {
                     let AccountSecretPayload::HttpAuth { auth } =
@@ -145,7 +145,18 @@ pub(crate) async fn discover_upstream(
                     else {
                         return Err(ApiError::internal());
                     };
-                    Some(auth)
+                    validate_upstream_mcp_auth_header_name(auth.header_name())
+                        .map_err(|_| ApiError::internal())?;
+                    // A valid Basic credential may expand past the account request
+                    // size when base64-encoded. Keep room for the name and prefix.
+                    let mut remaining = 2 * MAX_API_BODY_BYTES;
+                    let header = auth
+                        .resolve_header(&mut remaining)
+                        .map_err(|_| ApiError::internal())?;
+                    if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
+                        return Err(ApiError::internal());
+                    }
+                    Some(header)
                 }
                 Some((_, Err(WriteTxError::Domain(_)))) => {
                     account_conflict = true;
@@ -156,22 +167,6 @@ pub(crate) async fn discover_upstream(
             if !live_ok || account_conflict {
                 return Err(conflict());
             }
-            let auth = if let Some(auth) = payload {
-                validate_upstream_mcp_auth_header_name(auth.header_name())
-                    .map_err(|_| conflict())?;
-                // A valid Basic credential may expand past the account request
-                // size when base64-encoded. Keep room for the name and prefix.
-                let mut remaining = 2 * MAX_API_BODY_BYTES;
-                let header = auth
-                    .resolve_header(&mut remaining)
-                    .map_err(|_| conflict())?;
-                if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
-                    return Err(conflict());
-                }
-                Some(header)
-            } else {
-                None
-            };
             Ok::<_, ApiError>((source, auth))
         })
         .await??;

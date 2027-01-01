@@ -1,32 +1,48 @@
-//! Read raw revision rows and dependency snapshots in one consistent SQLite RO
-//! snapshot with zero JSON parsing or SHA-256 hashing on `ReadPool`, then run
-//! all cryptographic, structural, live-policy, upstream-catalog, and review
-//! work on `cpu_offload`. Never resolve a tag here.
+//! Read raw revision rows and dependency snapshots in bounded SQLite RO
+//! snapshots with zero JSON parsing, URL parsing, or SHA-256 hashing on
+//! `ReadPool`, then run all cryptographic, structural, live-policy,
+//! upstream-catalog, and review work on `cpu_offload`. Never resolve a tag
+//! here.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
 };
 
 use efferian_protocol::{
     AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
-    EgressPolicy, MAX_TOOL_DEFINITION_BYTES, NodeId, ProfileEdition, PublicationBinding,
-    PublicationDependencies, RevisionReview, SsrfError, TargetSelector, ToolId, ToolKind,
-    ToolRevisionDefinition, ToolSpec, Upstream, UpstreamContractDependency, UpstreamId,
-    ValidationError, sha256_hex,
+    EgressPolicy, MAX_API_BODY_BYTES, MAX_HTTP_URL_BYTES, MAX_TOOL_DEFINITION_BYTES, NodeId,
+    ProfileEdition, PublicationBinding, PublicationDependencies, RevisionReview, SsrfError,
+    TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec, Upstream,
+    UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
 };
 use rusqlite::{Connection, Statement, params};
 
-use super::{ApiError, ApiResult, conflict, review};
+use super::{ApiError, ApiResult, RESPONSE_BYTES, conflict, review};
 use crate::{
     catalog::{
         accounts::check_account,
-        upstreams::{self, DiscoveryProof, RawRegistration},
+        upstreams::{self, DiscoveryProof, RawMetadataRead, RawRegistration},
     },
     storage::{WriteTxError, opt_id, scalar},
 };
 
 type Key = (ToolId, NonZeroU64);
+
+/// Cap raw revision and upstream metadata bytes materialized in one snapshot
+/// or CPU step to <= 1 MiB per request while letting typical profiles finish
+/// in a single snapshot + CPU pass.
+const INLINE_REVIEW_BYTES: usize = 1024 * 1024;
+
+const ROW_SQL: &str = "SELECT t.kind, t.disabled_at_ms IS NULL AND t.deleted_at_ms IS NULL,
+        r.definition_digest, r.input_schema_sha256, r.upstream_id,
+        r.contract_digest, r.account_id,
+        octet_length(r.definition_json),
+        CASE WHEN octet_length(r.definition_json) <= ?3
+              AND octet_length(r.definition_json) <= ?4
+             THEN r.definition_json END
+ FROM tool_revisions r JOIN tools t USING(tool_id)
+ WHERE r.tool_id = ?1 AND r.version = ?2";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Account {
@@ -106,7 +122,6 @@ pub(super) struct Facts {
 pub(super) struct Checked {
     pub proofs: Proofs,
     pub facts: Facts,
-    pub current_nodes: Vec<NodeId>,
 }
 
 const fn expected_account_kind(kind: ToolKind) -> AccountKind {
@@ -117,10 +132,7 @@ const fn expected_account_kind(kind: ToolKind) -> AccountKind {
     }
 }
 
-struct RawRow {
-    key: Key,
-    current_digest: Option<String>,
-    previous_digest: Option<String>,
+struct RowPayload {
     kind: ToolKind,
     active: bool,
     definition_digest: String,
@@ -131,11 +143,33 @@ struct RawRow {
     definition_json: String,
 }
 
+pub(super) struct RawRow {
+    key: Key,
+    current_digest: Option<String>,
+    previous_digest: Option<String>,
+    payload: RowPayload,
+}
+
+pub(super) struct DeferredRow {
+    key: Key,
+    current_digest: Option<String>,
+    previous_digest: Option<String>,
+    was_active: bool,
+}
+
+pub(super) struct DeferredDestination {
+    pub upstream_id: UpstreamId,
+    pub is_current: bool,
+    pub proof: DiscoveryProof,
+}
+
 pub(super) struct RawRevisions {
-    rows: Vec<RawRow>,
+    inline_rows: Vec<RawRow>,
+    deferred_rows: VecDeque<DeferredRow>,
     plan_conflict: bool,
     account_proofs: Vec<Account>,
-    raw_destinations: BTreeMap<UpstreamId, RawRegistration>,
+    inline_destinations: Vec<(bool, RawRegistration)>,
+    deferred_destinations: VecDeque<DeferredDestination>,
     upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
     preview: bool,
 }
@@ -149,38 +183,271 @@ pub(super) struct PendingUpstream {
 pub(super) struct RowsChecked {
     proofs: Proofs,
     facts: Facts,
-    current_nodes: Vec<NodeId>,
-    upstreams: Vec<PendingUpstream>,
-    first_conflict: Option<ApiError>,
-    too_large: bool,
+    current_nodes: BTreeSet<NodeId>,
+    methods: BTreeMap<UpstreamId, Vec<(String, String)>>,
+    destinations: BTreeMap<UpstreamId, Upstream>,
+    destinations_bytes: usize,
+    deferred_destinations: VecDeque<DeferredDestination>,
+    deferred_rows: VecDeque<DeferredRow>,
+    upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
     selected: BTreeSet<UpstreamContractDependency>,
+    upstreams_prepared: bool,
+    preview: bool,
+    has_conflict: bool,
+    too_large: bool,
 }
 
 impl RowsChecked {
-    pub(super) fn has_upstreams(&self) -> bool {
-        !self.upstreams.is_empty()
+    pub(super) fn needs_streaming(&self) -> bool {
+        !self.deferred_destinations.is_empty()
+            || !self.deferred_rows.is_empty()
+            || !self.upstream_proofs.is_empty()
+            || !self.current_nodes.is_empty()
     }
 
-    pub(super) fn take_upstreams(&mut self) -> Vec<PendingUpstream> {
-        std::mem::take(&mut self.upstreams)
+    pub(super) fn has_deferred_destinations(&self) -> bool {
+        !self.deferred_destinations.is_empty()
+    }
+
+    pub(super) fn take_deferred_destinations(&mut self) -> VecDeque<DeferredDestination> {
+        std::mem::take(&mut self.deferred_destinations)
+    }
+
+    pub(super) fn restore_deferred_destinations(&mut self, pending: VecDeque<DeferredDestination>) {
+        self.deferred_destinations = pending;
+    }
+
+    pub(super) fn has_deferred_rows(&self) -> bool {
+        !self.deferred_rows.is_empty()
+    }
+
+    pub(super) fn take_deferred_rows(&mut self) -> VecDeque<DeferredRow> {
+        std::mem::take(&mut self.deferred_rows)
+    }
+
+    pub(super) fn restore_deferred_rows(&mut self, pending: VecDeque<DeferredRow>) {
+        self.deferred_rows = pending;
+    }
+
+    pub(super) fn current_nodes(&self) -> Vec<NodeId> {
+        self.current_nodes.iter().copied().collect()
     }
 
     pub(super) fn has_conflict(&self) -> bool {
-        self.first_conflict.is_some()
+        self.has_conflict
+    }
+
+    pub(super) fn record_conflict(&mut self) {
+        self.has_conflict = true;
     }
 
     pub(super) fn record_upstream(&mut self, proof: Option<DiscoveryProof>) {
         match proof {
             Some(proof) => self.proofs.discoveries.push(proof),
-            None => {
-                self.first_conflict.get_or_insert_with(conflict);
-            }
+            None => self.has_conflict = true,
         }
     }
 
-    pub(super) fn finish(self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
-        if let Some(err) = self.first_conflict {
-            return Err(err);
+    fn record_destination(&mut self, upstream: Upstream) {
+        // Every upstream in `destinations` is referenced by at least one
+        // preview revision, so its address + fixed review fields form a strict
+        // lower bound on the serialized response size.
+        self.destinations_bytes = self
+            .destinations_bytes
+            .saturating_add(upstream.address.len() + 250);
+        if self.destinations_bytes > RESPONSE_BYTES {
+            self.too_large = true;
+            self.destinations.clear();
+            self.facts.reviews.clear();
+            return;
+        }
+        self.destinations.insert(upstream.upstream_id, upstream);
+    }
+
+    pub(super) fn verify_destinations(
+        &mut self,
+        chunk: Vec<(bool, RawRegistration)>,
+        policy: &EgressPolicy,
+        clear_when_done: bool,
+    ) -> ApiResult<()> {
+        for (is_current, raw_reg) in chunk {
+            if is_current {
+                let need_public = self.preview && !self.has_conflict && !self.too_large;
+                let (live_ok, public) = raw_reg.verify_for_profile(policy, need_public)?;
+                if !live_ok {
+                    self.has_conflict = true;
+                    self.destinations.clear();
+                    self.facts.reviews.clear();
+                } else if let Some(upstream) = public {
+                    self.record_destination(upstream);
+                }
+            } else {
+                let upstream = raw_reg.into_public()?;
+                if self.preview && !self.has_conflict && !self.too_large {
+                    self.record_destination(upstream);
+                }
+            }
+        }
+        if clear_when_done && self.deferred_destinations.is_empty() && self.deferred_rows.is_empty()
+        {
+            self.destinations.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_row_chunk(
+        &mut self,
+        rows: Vec<RawRow>,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+        budget: &mut review::Budget,
+    ) -> ApiResult<()> {
+        for row in rows {
+            self.verify_row(row, max_runtime_ms, policy, budget)?;
+        }
+        if self.deferred_rows.is_empty() {
+            self.destinations.clear();
+        }
+        Ok(())
+    }
+
+    fn verify_row(
+        &mut self,
+        row: RawRow,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+        budget: &mut review::Budget,
+    ) -> ApiResult<()> {
+        let payload = row.payload;
+        let bytes = payload.definition_json.as_bytes();
+        let digest = sha256_hex(bytes);
+        let revision = ToolRevisionDefinition::decode(bytes, payload.kind)
+            .map_err(|_| ApiError::internal())?;
+        let spec = &revision.definition().spec;
+        let (nodes, upstream) = match spec {
+            ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
+            _ => {
+                let Some(TargetSelector::Fixed { node_ids }) = spec.target_selector() else {
+                    return Err(ApiError::internal());
+                };
+                (node_ids.clone(), None)
+            }
+        };
+        let account = spec.account_id();
+        if digest != payload.definition_digest
+            || revision.input_schema_sha256() != payload.input_schema_sha256
+            || upstream != payload.upstream_id
+            || revision.contract_digest() != payload.contract_digest.as_deref()
+            || account != payload.account_id
+        {
+            return Err(ApiError::internal());
+        }
+        if row.previous_digest.as_deref().is_some_and(|d| d != digest) {
+            return Err(ApiError::internal());
+        }
+        if row.current_digest.as_deref().is_some_and(|d| d != digest) {
+            self.has_conflict = true;
+            self.destinations.clear();
+            self.facts.reviews.clear();
+            return Ok(());
+        }
+        if row.current_digest.is_some() {
+            if !payload.active {
+                self.has_conflict = true;
+                self.destinations.clear();
+                self.facts.reviews.clear();
+            }
+            if let Err(error) = revision.definition().validate_live_policy(
+                max_runtime_ms,
+                DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+                policy,
+            ) {
+                match error {
+                    ValidationError::RuntimeLimit
+                    | ValidationError::Egress(
+                        SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden,
+                    ) => {
+                        self.has_conflict = true;
+                        self.destinations.clear();
+                        self.facts.reviews.clear();
+                    }
+                    _ => return Err(ApiError::internal()),
+                }
+            }
+            self.current_nodes.extend(&nodes);
+            if let ToolSpec::UpstreamRef {
+                upstream_id,
+                upstream_tool_name,
+                ..
+            } = spec
+            {
+                let contract_digest = revision
+                    .contract_digest()
+                    .ok_or_else(ApiError::internal)?
+                    .to_owned();
+                self.methods
+                    .entry(*upstream_id)
+                    .or_default()
+                    .push((upstream_tool_name.clone(), contract_digest));
+            }
+            self.proofs.revisions.push(row.key);
+        }
+        if self.preview && !self.has_conflict && !self.too_large {
+            let destination = upstream.and_then(|id| self.destinations.get(&id));
+            let projection =
+                review::revision(row.key.0, row.key.1, digest, revision, &nodes, destination)?;
+            if budget.charge(&projection).is_err() {
+                self.too_large = true;
+                self.destinations.clear();
+                self.facts.reviews.clear();
+            } else {
+                self.facts.reviews.push(projection);
+            }
+        }
+        self.facts.targets.insert(
+            row.key,
+            Targets {
+                nodes,
+                upstream,
+                account,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn take_upstreams(&mut self) -> ApiResult<Vec<PendingUpstream>> {
+        self.upstreams_prepared = true;
+        let proofs = std::mem::take(&mut self.upstream_proofs);
+        let mut methods = std::mem::take(&mut self.methods);
+        let mut upstreams = Vec::with_capacity(proofs.len());
+        for (upstream_id, proof) in proofs {
+            let list = methods.remove(&upstream_id).unwrap_or_default();
+            self.selected
+                .extend(
+                    list.iter()
+                        .map(|(_, contract_digest)| UpstreamContractDependency {
+                            upstream_id,
+                            contract_digest: contract_digest.clone(),
+                        }),
+                );
+            upstreams.push(PendingUpstream {
+                upstream_id,
+                proof,
+                methods: list,
+            });
+        }
+        if !methods.is_empty() {
+            return Err(ApiError::internal());
+        }
+        Ok(upstreams)
+    }
+
+    pub(super) fn finish(mut self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
+        if !self.upstreams_prepared {
+            let _ = self.take_upstreams()?;
+        }
+        if self.has_conflict {
+            return Err(conflict());
         }
         if self
             .selected
@@ -195,24 +462,30 @@ impl RowsChecked {
         Ok(Checked {
             proofs: self.proofs,
             facts: self.facts,
-            current_nodes: self.current_nodes,
         })
     }
 }
 
-fn read_row(
-    stmt: &mut Statement<'_>,
-    key: Key,
-    current_digest: Option<String>,
-    previous_digest: Option<String>,
-) -> ApiResult<Option<RawRow>> {
+enum RowProbe {
+    Missing,
+    Inline(RowPayload, usize),
+    Deferred {
+        kind: ToolKind,
+        active: bool,
+        upstream_id: Option<UpstreamId>,
+        account_id: Option<AccountId>,
+    },
+}
+
+fn probe_row(stmt: &mut Statement<'_>, key: Key, remaining_bytes: usize) -> ApiResult<RowProbe> {
     let mut query_rows = stmt.query(params![
         key.0.to_string(),
         key.1.get(),
         MAX_TOOL_DEFINITION_BYTES,
+        remaining_bytes,
     ])?;
     let Some(row) = query_rows.next()? else {
-        return Ok(None);
+        return Ok(RowProbe::Missing);
     };
     let kind: ToolKind = scalar(row, 0)?;
     let active: bool = row.get(1)?;
@@ -221,9 +494,8 @@ fn read_row(
     let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
     let contract_digest: Option<String> = row.get(5)?;
     let account_id: Option<AccountId> = opt_id(row, 6)?;
-    let definition_json: String = row
-        .get::<_, Option<String>>(7)?
-        .ok_or_else(ApiError::internal)?;
+    let def_len: usize = row.get(7)?;
+    let definition_json: Option<String> = row.get(8)?;
     drop(query_rows);
 
     match (
@@ -234,42 +506,46 @@ fn read_row(
         (true, true, true) | (false, false, false) => {}
         _ => return Err(ApiError::internal()),
     }
-    Ok(Some(RawRow {
-        key,
-        current_digest,
-        previous_digest,
-        kind,
-        active,
-        definition_digest,
-        input_schema_sha256,
-        upstream_id,
-        contract_digest,
-        account_id,
-        definition_json,
-    }))
+    if def_len > MAX_TOOL_DEFINITION_BYTES {
+        return Err(ApiError::internal());
+    }
+    if def_len > remaining_bytes {
+        return Ok(RowProbe::Deferred {
+            kind,
+            active,
+            upstream_id,
+            account_id,
+        });
+    }
+    let definition_json = definition_json.ok_or_else(ApiError::internal)?;
+    Ok(RowProbe::Inline(
+        RowPayload {
+            kind,
+            active,
+            definition_digest,
+            input_schema_sha256,
+            upstream_id,
+            contract_digest,
+            account_id,
+            definition_json,
+        },
+        def_len,
+    ))
 }
 
-/// Perform only indexed SQLite lookups on `ReadPool` (0 JSON parsing, 0
-/// SHA-256, 0 discovery catalog payloads). Track client-submitted (`current`)
-/// and retained historical (`previous`) expectations independently so stale
-/// client digests return `409` while corrupted or missing historical rows
-/// always return `500`.
+/// Perform only indexed SQLite lookups on `ReadPool` (0 JSON parsing, 0 URL
+/// parsing, 0 SHA-256, <= 1 MiB of inline revision/upstream payloads). Track
+/// client-submitted (`current`) and retained historical (`previous`)
+/// expectations independently so stale client digests return `409` while
+/// corrupted or missing historical rows always return `500`.
 pub(super) fn read_raw(
     conn: &Connection,
-    policy: &EgressPolicy,
     ordered_bindings: &[PublicationBinding],
     dependencies: &PublicationDependencies,
     previous: Option<&ProfileEdition>,
     preview: bool,
 ) -> ApiResult<RawRevisions> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT t.kind, t.disabled_at_ms IS NULL AND t.deleted_at_ms IS NULL,
-                r.definition_digest, r.input_schema_sha256, r.upstream_id,
-                r.contract_digest, r.account_id,
-                CASE WHEN octet_length(r.definition_json) <= ?3 THEN r.definition_json END
-         FROM tool_revisions r JOIN tools t USING(tool_id)
-         WHERE r.tool_id = ?1 AND r.version = ?2",
-    )?;
+    let mut stmt = conn.prepare_cached(ROW_SQL)?;
 
     // Index retained historical bindings first so internal conflicts or
     // missing historical rows always fail closed with 500 even when the client
@@ -289,7 +565,9 @@ pub(super) fn read_raw(
 
     let mut current_seen: BTreeMap<Key, &str> = BTreeMap::new();
     let mut plan_conflict = false;
-    let mut rows = Vec::new();
+    let mut inline_rows = Vec::new();
+    let mut deferred_rows = VecDeque::new();
+    let mut inline_bytes = 0usize;
     let mut accounts = BTreeMap::new();
     let mut current_upstreams = BTreeSet::new();
     let mut previous_upstreams = BTreeSet::new();
@@ -303,23 +581,45 @@ pub(super) fn read_raw(
             continue;
         }
         let previous_digest = before_digests.remove(&key).map(str::to_owned);
-        let Some(raw_row) = read_row(
-            &mut stmt,
-            key,
-            Some(binding.definition_digest.clone()),
-            previous_digest.clone(),
-        )?
-        else {
-            if previous_digest.is_some() {
-                return Err(ApiError::internal());
+        let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
+        let (kind, upstream_id, account_id) = match probe_row(&mut stmt, key, remaining)? {
+            RowProbe::Missing => {
+                if previous_digest.is_some() {
+                    return Err(ApiError::internal());
+                }
+                plan_conflict = true;
+                continue;
             }
-            plan_conflict = true;
-            continue;
+            RowProbe::Inline(payload, used) => {
+                inline_bytes += used;
+                let meta = (payload.kind, payload.upstream_id, payload.account_id);
+                inline_rows.push(RawRow {
+                    key,
+                    current_digest: Some(binding.definition_digest.clone()),
+                    previous_digest,
+                    payload,
+                });
+                meta
+            }
+            RowProbe::Deferred {
+                kind,
+                active,
+                upstream_id,
+                account_id,
+            } => {
+                deferred_rows.push_back(DeferredRow {
+                    key,
+                    current_digest: Some(binding.definition_digest.clone()),
+                    previous_digest,
+                    was_active: active,
+                });
+                (kind, upstream_id, account_id)
+            }
         };
-        if let Some(id) = raw_row.upstream_id {
+        if let Some(id) = upstream_id {
             current_upstreams.insert(id);
         }
-        if let Some(acc_id) = raw_row.account_id {
+        if let Some(acc_id) = account_id {
             let static_accounts = &dependencies.static_accounts;
             match static_accounts.binary_search_by_key(&acc_id, |a| a.account_id) {
                 Ok(index) => {
@@ -327,9 +627,9 @@ pub(super) fn read_raw(
                         pin: AccountPin {
                             account_id: acc_id,
                             secret_version: static_accounts[index].secret_version,
-                            kind: expected_account_kind(raw_row.kind),
+                            kind: expected_account_kind(kind),
                         },
-                        upstream: raw_row.upstream_id,
+                        upstream: upstream_id,
                     };
                     if accounts
                         .insert(acc_id, account)
@@ -343,18 +643,42 @@ pub(super) fn read_raw(
                 }
             }
         }
-        rows.push(raw_row);
     }
 
     // Load remaining historical-only revisions so corrupt/missing DB rows
     // fail closed with 500 ahead of any deferred 409 conflict.
     for (key, prev_digest) in before_digests {
-        let raw_row = read_row(&mut stmt, key, None, Some(prev_digest.to_owned()))?
-            .ok_or_else(ApiError::internal)?;
-        if preview && let Some(id) = raw_row.upstream_id {
+        let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
+        let upstream_id = match probe_row(&mut stmt, key, remaining)? {
+            RowProbe::Missing => return Err(ApiError::internal()),
+            RowProbe::Inline(payload, used) => {
+                inline_bytes += used;
+                let id = payload.upstream_id;
+                inline_rows.push(RawRow {
+                    key,
+                    current_digest: None,
+                    previous_digest: Some(prev_digest.to_owned()),
+                    payload,
+                });
+                id
+            }
+            RowProbe::Deferred {
+                active,
+                upstream_id,
+                ..
+            } => {
+                deferred_rows.push_back(DeferredRow {
+                    key,
+                    current_digest: None,
+                    previous_digest: Some(prev_digest.to_owned()),
+                    was_active: active,
+                });
+                upstream_id
+            }
+        };
+        if preview && let Some(id) = upstream_id {
             previous_upstreams.insert(id);
         }
-        rows.push(raw_row);
     }
 
     if accounts.len() != dependencies.static_accounts.len() {
@@ -371,186 +695,203 @@ pub(super) fn read_raw(
         }
     }
 
-    // Read compact registration metadata once per unique upstream without
-    // loading up to 1 MiB `discovered_tools_json` blobs here; each upstream
-    // catalog is streamed and verified one at a time after row verification.
-    let mut raw_destinations: BTreeMap<UpstreamId, RawRegistration> = BTreeMap::new();
+    // Read registration metadata within the shared 1 MiB inline budget without
+    // loading `discovered_tools_json` blobs or parsing URLs/headers on
+    // `ReadPool`. Overflowing registrations stream in <= 1 MiB chunks.
+    let mut inline_destinations = Vec::new();
+    let mut deferred_destinations = VecDeque::new();
     let mut upstream_proofs = Vec::with_capacity(current_upstreams.len());
     for id in &current_upstreams {
-        let raw_reg = upstreams::raw_metadata(conn, *id)?;
-        if !raw_reg.is_live_for_profile(policy)? {
-            plan_conflict = true;
+        let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
+        match upstreams::raw_metadata_bounded(conn, *id, remaining)? {
+            RawMetadataRead::Inline(raw_reg, used) => {
+                inline_bytes += used;
+                upstream_proofs.push((*id, raw_reg.proof));
+                inline_destinations.push((true, raw_reg));
+            }
+            RawMetadataRead::Deferred(proof) => {
+                upstream_proofs.push((*id, proof));
+                deferred_destinations.push_back(DeferredDestination {
+                    upstream_id: *id,
+                    is_current: true,
+                    proof,
+                });
+            }
         }
-        upstream_proofs.push((*id, raw_reg.proof));
-        raw_destinations.insert(*id, raw_reg);
     }
     if preview {
         for id in previous_upstreams {
             if !current_upstreams.contains(&id) {
-                raw_destinations.insert(id, upstreams::raw_metadata(conn, id)?);
+                let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
+                match upstreams::raw_metadata_bounded(conn, id, remaining)? {
+                    RawMetadataRead::Inline(raw_reg, used) => {
+                        inline_bytes += used;
+                        inline_destinations.push((false, raw_reg));
+                    }
+                    RawMetadataRead::Deferred(proof) => {
+                        deferred_destinations.push_back(DeferredDestination {
+                            upstream_id: id,
+                            is_current: false,
+                            proof,
+                        });
+                    }
+                }
             }
         }
     }
 
     Ok(RawRevisions {
-        rows,
+        inline_rows,
+        deferred_rows,
         plan_conflict,
         account_proofs,
-        raw_destinations,
+        inline_destinations,
+        deferred_destinations,
         upstream_proofs,
         preview,
     })
 }
 
+/// Read up to 1 MiB of deferred upstream registration metadata, returning
+/// `Ok(None)` when a concurrent update changed an upstream's `DiscoveryProof`.
+pub(super) fn read_destination_chunk(
+    conn: &Connection,
+    pending: &mut VecDeque<DeferredDestination>,
+) -> ApiResult<Option<Vec<(bool, RawRegistration)>>> {
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0usize;
+    while let Some(front) = pending.front() {
+        let remaining = if chunk.is_empty() {
+            MAX_HTTP_URL_BYTES + MAX_API_BODY_BYTES
+        } else {
+            INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
+        };
+        match upstreams::raw_metadata_bounded(conn, front.upstream_id, remaining)? {
+            RawMetadataRead::Deferred(_) => {
+                if chunk.is_empty() {
+                    return Err(ApiError::internal());
+                }
+                break;
+            }
+            RawMetadataRead::Inline(raw_reg, used) => {
+                if raw_reg.proof != front.proof {
+                    return Ok(None);
+                }
+                let item = pending.pop_front().ok_or_else(ApiError::internal)?;
+                chunk_bytes += used;
+                chunk.push((item.is_current, raw_reg));
+            }
+        }
+    }
+    Ok(Some(chunk))
+}
+
+/// Read up to 1 MiB of deferred revision `definition_json` rows, returning
+/// `Ok(None)` when concurrent unused-revision GC or tool disablement drifted
+/// a current row. Missing retained historical rows always fail closed with 500.
+pub(super) fn read_row_chunk(
+    conn: &Connection,
+    pending: &mut VecDeque<DeferredRow>,
+) -> ApiResult<Option<Vec<RawRow>>> {
+    let mut stmt = conn.prepare_cached(ROW_SQL)?;
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0usize;
+    while let Some(front) = pending.front() {
+        let remaining = if chunk.is_empty() {
+            MAX_TOOL_DEFINITION_BYTES
+        } else {
+            INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
+        };
+        match probe_row(&mut stmt, front.key, remaining)? {
+            RowProbe::Missing => {
+                if front.previous_digest.is_some() {
+                    return Err(ApiError::internal());
+                }
+                return Ok(None);
+            }
+            RowProbe::Deferred { .. } => {
+                if chunk.is_empty() {
+                    return Err(ApiError::internal());
+                }
+                break;
+            }
+            RowProbe::Inline(payload, used) => {
+                if front.current_digest.is_some() && payload.active != front.was_active {
+                    return Ok(None);
+                }
+                let item = pending.pop_front().ok_or_else(ApiError::internal)?;
+                chunk_bytes += used;
+                chunk.push(RawRow {
+                    key: item.key,
+                    current_digest: item.current_digest,
+                    previous_digest: item.previous_digest,
+                    payload,
+                });
+            }
+        }
+    }
+    Ok(Some(chunk))
+}
+
 impl RawRevisions {
-    /// Run all CPU-bound cryptographic, structural, policy, header-metadata,
-    /// and review-projection work for tool revisions outside `ReadPool`, then
-    /// return compact per-upstream verification tasks for one-at-a-time
-    /// catalog streaming.
-    pub(super) fn verify_rows(
+    /// Verify the inline batch of destinations and revision rows on
+    /// `cpu_offload`. Any inline preview row whose upstream metadata overflowed
+    /// into `deferred_destinations` is re-queued so it runs right after the
+    /// deferred destinations finish, keeping peak raw RAM <= 1 MiB.
+    pub(super) fn verify_inline(
         self,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
         budget: &mut review::Budget,
+        grants_too_large: bool,
     ) -> ApiResult<RowsChecked> {
-        let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
-        for (id, raw_reg) in self.raw_destinations {
-            if self.preview {
-                destinations.insert(id, raw_reg.into_public()?);
-            } else {
-                raw_reg.verify_stored()?;
-            }
-        }
-
-        let mut first_conflict: Option<ApiError> = self.plan_conflict.then(conflict);
-        let mut too_large = false;
-
-        let mut proofs = Proofs {
-            accounts: self.account_proofs,
-            ..Proofs::default()
+        let mut state = RowsChecked {
+            proofs: Proofs {
+                accounts: self.account_proofs,
+                ..Proofs::default()
+            },
+            facts: Facts::default(),
+            current_nodes: BTreeSet::new(),
+            methods: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+            destinations_bytes: 0,
+            deferred_destinations: self.deferred_destinations,
+            deferred_rows: self.deferred_rows,
+            upstream_proofs: self.upstream_proofs,
+            selected: BTreeSet::new(),
+            upstreams_prepared: false,
+            preview: self.preview,
+            has_conflict: self.plan_conflict,
+            too_large: grants_too_large,
         };
-        let mut facts = Facts::default();
-        let mut current_nodes = BTreeSet::new();
-        let mut methods: BTreeMap<UpstreamId, Vec<(String, String)>> = BTreeMap::new();
+        state.verify_destinations(self.inline_destinations, policy, false)?;
 
-        for row in self.rows {
-            let bytes = row.definition_json.as_bytes();
-            let digest = sha256_hex(bytes);
-            let revision = ToolRevisionDefinition::decode(bytes, row.kind)
-                .map_err(|_| ApiError::internal())?;
-            let spec = &revision.definition().spec;
-            let (nodes, upstream) = match spec {
-                ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
-                _ => {
-                    let Some(TargetSelector::Fixed { node_ids }) = spec.target_selector() else {
-                        return Err(ApiError::internal());
-                    };
-                    (node_ids.clone(), None)
-                }
-            };
-            let account = spec.account_id();
-            if digest != row.definition_digest
-                || revision.input_schema_sha256() != row.input_schema_sha256
-                || upstream != row.upstream_id
-                || revision.contract_digest() != row.contract_digest.as_deref()
-                || account != row.account_id
-            {
-                return Err(ApiError::internal());
+        let mut requeued = Vec::new();
+        for row in self.inline_rows {
+            let needs_deferred_dest = state.preview
+                && !state.has_conflict
+                && !state.too_large
+                && row
+                    .payload
+                    .upstream_id
+                    .is_some_and(|id| !state.destinations.contains_key(&id));
+            if needs_deferred_dest {
+                requeued.push(DeferredRow {
+                    key: row.key,
+                    current_digest: row.current_digest,
+                    previous_digest: row.previous_digest,
+                    was_active: row.payload.active,
+                });
+            } else {
+                state.verify_row(row, max_runtime_ms, policy, budget)?;
             }
-            if row.previous_digest.as_deref().is_some_and(|d| d != digest) {
-                return Err(ApiError::internal());
-            }
-            if row.current_digest.as_deref().is_some_and(|d| d != digest) {
-                first_conflict.get_or_insert_with(conflict);
-                continue;
-            }
-            if row.current_digest.is_some() {
-                if !row.active {
-                    first_conflict.get_or_insert_with(conflict);
-                }
-                if let Err(error) = revision.definition().validate_live_policy(
-                    max_runtime_ms,
-                    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
-                    policy,
-                ) {
-                    match error {
-                        ValidationError::RuntimeLimit
-                        | ValidationError::Egress(
-                            SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden,
-                        ) => {
-                            first_conflict.get_or_insert_with(conflict);
-                        }
-                        _ => return Err(ApiError::internal()),
-                    }
-                }
-                current_nodes.extend(&nodes);
-                if let ToolSpec::UpstreamRef {
-                    upstream_id,
-                    upstream_tool_name,
-                    ..
-                } = spec
-                {
-                    let contract_digest = revision
-                        .contract_digest()
-                        .ok_or_else(ApiError::internal)?
-                        .to_owned();
-                    methods
-                        .entry(*upstream_id)
-                        .or_default()
-                        .push((upstream_tool_name.clone(), contract_digest));
-                }
-                proofs.revisions.push(row.key);
-            }
-            if self.preview && first_conflict.is_none() && !too_large {
-                let destination = upstream.and_then(|id| destinations.get(&id));
-                let projection =
-                    review::revision(row.key.0, row.key.1, digest, revision, &nodes, destination)?;
-                if budget.charge(&projection).is_err() {
-                    too_large = true;
-                    facts.reviews.clear();
-                } else {
-                    facts.reviews.push(projection);
-                }
-            }
-            facts.targets.insert(
-                row.key,
-                Targets {
-                    nodes,
-                    upstream,
-                    account,
-                },
-            );
         }
-
-        let mut selected = BTreeSet::new();
-        let mut upstreams = Vec::with_capacity(self.upstream_proofs.len());
-        for (upstream_id, proof) in self.upstream_proofs {
-            let list = methods.remove(&upstream_id).unwrap_or_default();
-            selected.extend(
-                list.iter()
-                    .map(|(_, contract_digest)| UpstreamContractDependency {
-                        upstream_id,
-                        contract_digest: contract_digest.clone(),
-                    }),
-            );
-            upstreams.push(PendingUpstream {
-                upstream_id,
-                proof,
-                methods: list,
-            });
+        for item in requeued.into_iter().rev() {
+            state.deferred_rows.push_front(item);
         }
-        if !methods.is_empty() {
-            return Err(ApiError::internal());
+        if state.deferred_destinations.is_empty() && state.deferred_rows.is_empty() {
+            state.destinations.clear();
         }
-
-        Ok(RowsChecked {
-            proofs,
-            facts,
-            current_nodes: current_nodes.into_iter().collect(),
-            upstreams,
-            first_conflict,
-            too_large,
-            selected,
-        })
+        Ok(state)
     }
 }

@@ -576,6 +576,78 @@ async fn corrupt_account_references_versions_kinds_and_upstream_headers_fail_clo
         matches!(check_res, Err(WriteTxError::InvalidDatabase(_))),
         "{check_res:?}"
     );
+    // GET and PUT on the orphaned upstream account must also fail closed with 500
+    // (never silently misclassifying the row as a managed account or returning 409).
+    let (status, err) = hub.request_admin(Method::GET, ACCOUNT, None).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            ACCOUNT,
+            Some(secret("should-not-overwrite", None)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+
+    // 3b. Upstream-scoped account corrupted to a non-http_auth kind must also fail
+    //     closed with 500 on both GET and PUT.
+    let (status, live_up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci-live",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci-live.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{live_up}");
+    let live_up_id: UpstreamId =
+        serde_json::from_value(live_up["upstream"]["upstream_id"].clone())?;
+    let (status, bad_kind_acc) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/up-corrupt-kind?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": live_up_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "tok-live"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{bad_kind_acc}");
+    let bad_kind_acc_id: AccountId =
+        serde_json::from_value(bad_kind_acc["account"]["account_id"].clone())?;
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw_conn.execute(
+        "UPDATE accounts SET kind = 'secret_kv' WHERE account_id = ?1",
+        [bad_kind_acc_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let (status, err) = hub
+        .request_admin(
+            Method::GET,
+            "/v1/accounts/up-corrupt-kind?visibility=shared",
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/up-corrupt-kind?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "existing", "account_id": bad_kind_acc_id, "secret_version": 1},
+                "target": {"kind": "upstream", "upstream_id": live_up_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "tok-next"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
 
     // 4. Managed account with secret_version = 0 -> 500; disabled managed account
     //    with corrupt kind -> 500 (neither masked as 409).

@@ -2,7 +2,7 @@ mod resolve;
 mod revision;
 mod source;
 
-pub use resolve::CheckedExample;
+pub use resolve::{CheckedExample, PolicyCheckedExample};
 pub use revision::{DiscoveredUpstreamTool, ToolRevisionDefinition};
 
 use crate::wire::strict_enum;

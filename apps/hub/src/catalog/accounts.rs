@@ -194,29 +194,61 @@ pub(crate) async fn get_account(
 }
 
 /// Return only public metadata, including for a disabled shared account.
-fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccount>> {
-    conn.prepare_cached(
-        "SELECT a.account_id, a.kind, a.secret_version, a.disabled_at_ms IS NULL
-                    AND (a.upstream_id IS NULL OR (u.upstream_id IS NOT NULL AND u.disabled_at_ms IS NULL)),
-                a.upstream_id
-         FROM accounts a LEFT JOIN upstreams u ON u.upstream_id = a.upstream_id
-         WHERE a.visibility = 'shared' AND a.slug = ?1",
-    )?
-    .query_row([slug], |row| {
-        Ok(SharedAccount {
-            slug: slug.to_owned(),
-            account_id: id(row, 0)?,
-            kind: scalar(row, 1)?,
-            secret_version: NonZeroU64::new(row.get(2)?)
-                .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, 0))?,
-            available: row.get(3)?,
-            target: match opt_id(row, 4)? {
-                Some(upstream_id) => AccountTarget::Upstream { upstream_id },
-                None => AccountTarget::Managed,
-            },
+fn lookup(conn: &Connection, slug: &str) -> Result<Option<SharedAccount>, WriteTxError<ApiError>> {
+    let found = conn
+        .prepare_cached(
+            "SELECT a.account_id, a.kind, a.secret_version, a.upstream_id,
+                    a.disabled_at_ms IS NULL,
+                    u.upstream_id IS NOT NULL,
+                    u.disabled_at_ms IS NULL
+             FROM accounts a LEFT JOIN upstreams u ON u.upstream_id = a.upstream_id
+             WHERE a.visibility = 'shared' AND a.slug = ?1",
+        )?
+        .query_row([slug], |row| {
+            Ok((
+                id(row, 0)?,
+                scalar::<AccountKind>(row, 1)?,
+                NonZeroU64::new(row.get(2)?)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, 0))?,
+                opt_id::<UpstreamId>(row, 3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, bool>(6)?,
+            ))
         })
-    })
-    .optional()
+        .optional()?;
+    let Some((
+        account_id,
+        kind,
+        secret_version,
+        row_upstream,
+        account_active,
+        upstream_exists,
+        upstream_active,
+    )) = found
+    else {
+        return Ok(None);
+    };
+    if row_upstream.is_some() && (!upstream_exists || kind != AccountKind::HttpAuth) {
+        return Err(WriteTxError::InvalidDatabase(
+            "corrupt upstream account reference",
+        ));
+    }
+    let (available, target) = match row_upstream {
+        Some(upstream_id) => (
+            account_active && upstream_active,
+            AccountTarget::Upstream { upstream_id },
+        ),
+        None => (account_active, AccountTarget::Managed),
+    };
+    Ok(Some(SharedAccount {
+        slug: slug.to_owned(),
+        account_id,
+        kind,
+        secret_version,
+        available,
+        target,
+    }))
 }
 
 pub(crate) fn check_account(
@@ -300,7 +332,9 @@ pub(crate) fn read_sealed_account(
     check_account(conn, target, pin)?;
     let sealed: Option<Vec<u8>> = conn
         .prepare_cached(
-            "SELECT CASE WHEN length(sealed_secret_blob) <= ?2 THEN sealed_secret_blob END
+            "SELECT CASE WHEN typeof(sealed_secret_blob) = 'blob'
+                          AND octet_length(sealed_secret_blob) <= ?2
+                         THEN sealed_secret_blob END
              FROM accounts WHERE account_id = ?1",
         )?
         .query_row(params![pin.account_id.to_string(), MAX_WORK_BYTES], |row| {
@@ -330,9 +364,14 @@ struct PreparedAccount {
     sealed: Option<Vec<u8>>,
 }
 
+struct UpstreamHeaderCheck {
+    available: bool,
+    raw_headers: Option<String>,
+}
+
 struct AccountSnapshot {
-    previous: Option<AccountPin>,
-    current: Option<(SharedAccount, Vec<u8>)>,
+    upstream: Option<Option<UpstreamHeaderCheck>>,
+    current: ApiResult<Option<(SharedAccount, Option<Vec<u8>>)>>,
 }
 
 impl PreparedAccount {
@@ -342,51 +381,115 @@ impl PreparedAccount {
         expected: AccountExpected,
         kind: AccountKind,
         target: AccountTarget,
-        auth_header: Option<String>,
     ) -> ApiResult<AccountSnapshot> {
-        let mut upstream_conflict = false;
-        if let AccountTarget::Upstream { upstream_id } = target {
+        let upstream = if let AccountTarget::Upstream { upstream_id } = target {
             let row = conn
                 .prepare_cached(
                     "SELECT disabled_at_ms IS NULL,
-                            CASE WHEN octet_length(headers_template_json) <= ?3
-                                  AND json_valid(headers_template_json)
-                                  AND json_type(headers_template_json) = 'object'
-                                 THEN EXISTS(SELECT 1 FROM json_each(headers_template_json)
-                                             WHERE key = ?2 COLLATE NOCASE)
-                            END
+                            CASE WHEN octet_length(headers_template_json) <= ?2
+                                 THEN headers_template_json END
                      FROM upstreams WHERE upstream_id = ?1",
                 )?
                 .query_row(
-                    params![upstream_id.to_string(), auth_header, MAX_API_BODY_BYTES],
-                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<bool>>(1)?)),
+                    params![upstream_id.to_string(), MAX_API_BODY_BYTES],
+                    |row| {
+                        Ok(UpstreamHeaderCheck {
+                            available: row.get(0)?,
+                            raw_headers: row.get(1)?,
+                        })
+                    },
                 )
                 .optional()?;
-            match row {
+            Some(row)
+        } else {
+            None
+        };
+        let current = match lookup(conn, slug) {
+            Err(err) => Err(err.into()),
+            Ok(None) => Ok(None),
+            Ok(Some(account)) => {
+                let needs_sealed = matches!(
+                    expected,
+                    AccountExpected::Existing {
+                        account_id,
+                        secret_version,
+                    } if account.account_id == account_id
+                        && account.available
+                        && account.kind == kind
+                        && account.target == target
+                        && account.secret_version == secret_version
+                );
+                let sealed = if needs_sealed {
+                    match read_sealed_account(conn, target, &account.pin()) {
+                        Ok(bytes) => Some(bytes),
+                        Err(WriteTxError::Domain(_)) => None,
+                        Err(err) => {
+                            return Ok(AccountSnapshot {
+                                upstream,
+                                current: Err(err.into()),
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok(Some((account, sealed)))
+            }
+        };
+        Ok(AccountSnapshot { upstream, current })
+    }
+
+    fn finish(
+        vault: &Vault,
+        slug: String,
+        expected: AccountExpected,
+        target: AccountTarget,
+        auth_header: Option<&str>,
+        secret: AccountSecretPayload,
+        snapshot: AccountSnapshot,
+    ) -> ApiResult<Self> {
+        let mut upstream_conflict = false;
+        if let Some(upstream_row) = snapshot.upstream {
+            match upstream_row {
                 None => upstream_conflict = true,
-                Some((available, collision)) => {
-                    let collision = collision.ok_or_else(ApiError::internal)?;
+                Some(UpstreamHeaderCheck {
+                    available,
+                    raw_headers,
+                }) => {
+                    let raw = raw_headers.ok_or_else(ApiError::internal)?;
+                    let headers: BTreeMap<String, String> =
+                        serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
                     if !available {
                         upstream_conflict = true;
-                    } else if collision {
+                    } else if auth_header.is_some_and(|name| {
+                        headers.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    }) {
                         return Err(invalid_input("/secret")
                             .with_validation_error(ValidationError::HeaderCollision));
                     }
                 }
             }
         }
-        let current = lookup(conn, slug)?;
+        let current = snapshot.current?;
         if upstream_conflict {
             return Err(conflict());
         }
-        let previous = current.as_ref().map(SharedAccount::pin);
-        match (current, expected) {
-            (None, AccountExpected::Absent) => Ok(AccountSnapshot {
-                previous,
-                current: None,
-            }),
+        let kind = secret.kind();
+        let previous = current.as_ref().map(|(account, _)| account.pin());
+        let (account, outcome) = match (current, expected) {
+            (None, AccountExpected::Absent) => (
+                SharedAccount {
+                    slug,
+                    account_id: AccountId::new(),
+                    target,
+                    kind,
+                    secret_version: NonZeroU64::MIN,
+                    available: true,
+                },
+                Outcome::Created,
+            ),
             (
-                Some(account),
+                Some((mut account, Some(existing_sealed))),
                 AccountExpected::Existing {
                     account_id,
                     secret_version,
@@ -397,36 +500,6 @@ impl PreparedAccount {
                 && account.target == target
                 && account.secret_version == secret_version =>
             {
-                let sealed = read_sealed_account(conn, target, &account.pin())?;
-                Ok(AccountSnapshot {
-                    previous,
-                    current: Some((account, sealed)),
-                })
-            }
-            _ => Err(conflict()),
-        }
-    }
-
-    fn finish(
-        vault: &Vault,
-        slug: String,
-        target: AccountTarget,
-        secret: AccountSecretPayload,
-        snapshot: AccountSnapshot,
-    ) -> ApiResult<Self> {
-        let (account, outcome) = match snapshot.current {
-            None => (
-                SharedAccount {
-                    slug,
-                    account_id: AccountId::new(),
-                    target,
-                    kind: secret.kind(),
-                    secret_version: NonZeroU64::MIN,
-                    available: true,
-                },
-                Outcome::Created,
-            ),
-            Some((mut account, existing_sealed)) => {
                 let existing = decrypt_account(vault, target, &account.pin(), &existing_sealed)?;
                 if secret.ct_eq(&existing) {
                     (account, Outcome::Unchanged)
@@ -435,6 +508,7 @@ impl PreparedAccount {
                     (account, Outcome::Updated)
                 }
             }
+            _ => return Err(conflict()),
         };
         let sealed = if outcome == Outcome::Unchanged {
             None
@@ -443,7 +517,7 @@ impl PreparedAccount {
             Some(vault.seal_account(&aad(&account.pin(), target), &bytes)?)
         };
         Ok(Self {
-            previous: snapshot.previous,
+            previous,
             response: AccountPutResponse { account, outcome },
             sealed,
         })
@@ -488,14 +562,7 @@ pub(crate) async fn put_account(
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            Ok::<_, ApiError>(PreparedAccount::snapshot(
-                conn,
-                &lookup_slug,
-                expected,
-                kind,
-                target,
-                auth_header,
-            ))
+            PreparedAccount::snapshot(conn, &lookup_slug, expected, kind, target)
         })
         .await
     {
@@ -506,15 +573,22 @@ pub(crate) async fn put_account(
         }
     };
     // Keep input validation error precedence ahead of 409 revision_conflict
-    // while performing all Vault crypto outside the SQLite read pool.
+    // while performing all JSON parsing and Vault crypto outside ReadPool.
     let vault = state.vault.clone();
     let prepared = state
         .run_cpu(move || {
             secret
                 .validate()
                 .map_err(|error| invalid_input("/secret").with_validation_error(error))?;
-            let snapshot = snapshot?;
-            PreparedAccount::finish(&vault, slug, target, secret, snapshot)
+            PreparedAccount::finish(
+                &vault,
+                slug,
+                expected,
+                target,
+                auth_header.as_deref(),
+                secret,
+                snapshot,
+            )
         })
         .await??;
 

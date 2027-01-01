@@ -13,7 +13,7 @@ use http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Credential, check_account, conflict, decrypt_account, invalid_input, next_version,
+    Credential, Held, check_account, conflict, decrypt_account, invalid_input, next_version,
     read_sealed_account,
     schema::CandidateCompilePermit,
     targets::{Selection, validate_pinned_node_ids},
@@ -323,36 +323,30 @@ async fn refresh_target_proof(
             },
             ToolSummary::Upstream { tool_name, .. },
         ) => {
-            struct HeldUpstreamRefresh {
-                snapshot: DiscoverySnapshot,
-                _permit: tokio::sync::OwnedSemaphorePermit,
-            }
             let permit = state.acquire_permit(&state.catalog_reads).await?;
             let upstream_id = *upstream_id;
             let held = state
                 .storage
                 .read_snapshot(move |conn| {
                     refresh_admin(conn, &proof, clock.wall_now_ms())?;
-                    let snapshot = DiscoverySnapshot::read(conn, upstream_id, &policy)?
-                        .ok_or_else(conflict)?;
-                    Ok::<_, ApiError>(HeldUpstreamRefresh {
-                        snapshot,
-                        _permit: permit,
-                    })
+                    let snapshot =
+                        DiscoverySnapshot::read(conn, upstream_id)?.ok_or_else(conflict)?;
+                    Ok::<_, ApiError>(Held::new(snapshot, permit))
                 })
                 .await?;
             let tool_name = tool_name.clone();
             let contract_digest = contract_digest.clone();
             let next_proof = state
                 .run_cpu(move || {
-                    let held = held;
-                    let verified = held.snapshot.decode_verified()?;
-                    if !verified.proof().same_registration(prior_proof) {
-                        return Err(conflict());
-                    }
-                    verified
-                        .select(&tool_name, &contract_digest)
-                        .map(|(_, next_proof)| next_proof)
+                    held.finish(|snapshot| {
+                        let verified = snapshot.decode_verified(&policy)?;
+                        if !verified.proof().same_registration(prior_proof) {
+                            return Err(conflict());
+                        }
+                        verified
+                            .select(&tool_name, &contract_digest)
+                            .map(|(_, next_proof)| next_proof)
+                    })
                 })
                 .await??;
             Ok(TargetProof::Upstream(next_proof))
@@ -384,7 +378,7 @@ struct ToolSnapshot {
 }
 
 impl ToolSnapshot {
-    fn read(conn: &Connection, candidate: ToolCandidate, policy: &EgressPolicy) -> ApiResult<Self> {
+    fn read(conn: &Connection, candidate: ToolCandidate) -> ApiResult<Self> {
         match candidate {
             ToolCandidate::Managed {
                 definition,
@@ -467,7 +461,7 @@ impl ToolSnapshot {
                         &pin,
                     )
                 });
-                let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy);
+                let discovery = DiscoverySnapshot::read(conn, *upstream_id);
                 Ok(Self {
                     definition,
                     account,
@@ -492,12 +486,12 @@ async fn prepare_tool(
     let clock = state.clock.clone();
     let proof = credential.clone();
     let policy = state.config.egress_policy();
-    let (held, current, slug, policy) = state
+    let (held, current, slug) = state
         .storage
         .read_snapshot(move |conn| {
             let held = held;
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            let source = ToolSnapshot::read(conn, held.value, &policy)?;
+            let source = ToolSnapshot::read(conn, held.value)?;
             // Defer existing-row corruption until after 400 input validation.
             let current = load_current.then(|| load_current_revision(conn, &slug, None));
             Ok::<_, ApiError>((
@@ -507,7 +501,6 @@ async fn prepare_tool(
                 },
                 current,
                 slug,
-                policy,
             ))
         })
         .await?;
@@ -605,7 +598,7 @@ impl PreparedTool {
                     Some(Err(err)) => return Err(err.into()),
                 };
                 let verified = discovery?
-                    .map(DiscoverySnapshot::decode_verified)
+                    .map(|snapshot| snapshot.decode_verified(egress_policy))
                     .transpose()?;
                 if account_conflict {
                     return Err(conflict());
@@ -696,8 +689,8 @@ impl PreparedTool {
             return Err(invalid_input("/candidate/definition/spec/account_id")
                 .with_validation_error(ValidationError::InvalidAccount));
         }
-        definition
-            .validate_managed_policy(&checked, account.is_some(), max_runtime_ms, egress_policy)
+        let checked = definition
+            .validate_managed_policy(checked, max_runtime_ms, egress_policy)
             .map_err(definition_issue)?;
         pinned_valid?;
 

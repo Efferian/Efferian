@@ -693,5 +693,92 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
         exchange(serve, client.plan_tool("demo", &body)).await?,
         Err(ClientError::ResponseMismatch(_))
     ));
+
+    // Local pre-network validation rejects invalid put_tool and test_tool
+    // payloads before any socket connection is attempted.
+    use efferian_client::{ToolExpected, ToolPins, ToolPutRequest};
+    use efferian_protocol::{AccountKind, AccountPin, UpstreamId};
+
+    let (idle_listener, idle_client) = setup(pins).await?;
+    let over_i64 = NonZeroU64::new((i64::MAX as u64) + 1).ok_or("version")?;
+    let valid_pins = ToolPins::Managed {
+        node_ids: vec![node],
+        account: None,
+    };
+    let bad_puts = [
+        // proposed_version > i64::MAX
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: valid_pins.clone(),
+            proposed_version: over_i64,
+        },
+        // impossible expected/proposed_version pair
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: valid_pins.clone(),
+            proposed_version: NonZeroU64::new(2).ok_or("v2")?,
+        },
+        // candidate / pins variant mismatch
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Upstream {
+                upstream_id: UpstreamId::new(),
+                contract_digest: "a".repeat(64),
+                account: None,
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // account secret_version > i64::MAX
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Managed {
+                node_ids: vec![node],
+                account: Some(AccountPin {
+                    account_id: AccountId::new(),
+                    kind: AccountKind::SecretKv,
+                    secret_version: over_i64,
+                }),
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+    ];
+    for req in &bad_puts {
+        assert!(matches!(
+            idle_client.put_tool("demo", req).await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    let valid_test = sample_test(pins);
+    let bad_tests = [
+        ToolTestRequest {
+            tool_version: over_i64,
+            ..valid_test.clone()
+        },
+        ToolTestRequest {
+            definition_digest: "not-hex".into(),
+            ..valid_test.clone()
+        },
+        ToolTestRequest {
+            account: Some(AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            }),
+            ..valid_test
+        },
+    ];
+    for req in &bad_tests {
+        assert!(matches!(
+            idle_client.test_tool("demo", req).await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    assert!(
+        matches!(idle_listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
     Ok(())
 }

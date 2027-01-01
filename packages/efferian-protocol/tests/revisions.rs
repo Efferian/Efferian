@@ -367,12 +367,42 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     let bad_schema_bytes = canonical_json_bytes(&serde_json::to_value(&bad_schema)?)?;
     assert!(ToolRevisionDefinition::decode(&bad_schema_bytes, ToolKind::Command).is_err());
 
-    let mut bad_cwd = managed;
+    let mut bad_cwd = managed.clone();
     if let ToolSpec::Command { cwd, .. } = &mut bad_cwd.spec {
         *cwd = "relative/path".into();
     }
     let bad_cwd_bytes = canonical_json_bytes(&serde_json::to_value(&bad_cwd)?)?;
     assert!(ToolRevisionDefinition::decode(&bad_cwd_bytes, ToolKind::Command).is_err());
+
+    // Decode rejects lossy JSON numbers in raw revision bytes, and
+    // validate_managed_policy rejects ToolSpec::UpstreamRef.
+    let valid_text = String::from_utf8(valid_bytes)?;
+    let lossy_text = valid_text.replace(
+        r#""type":"object""#,
+        r#""minimum":1.0000000000000001e18,"type":"object""#,
+    );
+    assert_ne!(lossy_text, valid_text);
+    assert!(ToolRevisionDefinition::decode(lossy_text.as_bytes(), ToolKind::Command).is_err());
+
+    let checked_example = managed.check_example(&serde_json::Map::new())?;
+    let upstream_ref = ToolDefinition {
+        description: Some("up".into()),
+        annotations: None,
+        input_schema: None,
+        spec: ToolSpec::UpstreamRef {
+            upstream_id: UpstreamId::new(),
+            upstream_tool_name: "ping".into(),
+            account_mode: UpstreamAccountMode::None,
+            shared_account_id: None,
+            runtime_ms: 1000,
+        },
+    };
+    let Err(err) =
+        upstream_ref.validate_managed_policy(checked_example, 1000, &EgressPolicy::default())
+    else {
+        return Err("expected validate_managed_policy to reject UpstreamRef".into());
+    };
+    assert_eq!(err.path, "/spec/kind");
 
     // Http LiteralJson enforces MAX_JSON_DEPTH (64 allowed, 65 rejected) and
     // preserves exact PartialEq round-trip including 0.0/-0.0 normalization.

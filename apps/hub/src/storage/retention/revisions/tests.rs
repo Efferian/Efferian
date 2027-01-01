@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::storage::{
     DAY_MS, OpenMode, ShutdownReport, StorageConfig, WriteError, WriteTxError,
-    retention::tests::{check, edition, revisions},
+    retention::tests::{check, edition, execution, revisions},
     tests::{Fixture, TestResult, pause_writer},
 };
 
@@ -60,7 +60,8 @@ impl StorageHandle {
         assert_eq!(held, 0);
         ready.send(()).map_err(|()| "sweep caller stopped")?;
         release.await?;
-        self.gc_work(page.bytes, move |tx| tx.remove_revisions(ticket, held))
+        let page_bytes: usize = page.costs.iter().sum();
+        self.gc_work(page_bytes, move |tx| tx.remove_revisions(ticket, held))
             .await?;
         Ok(())
     }
@@ -159,7 +160,8 @@ async fn overflow_bodies_bound_the_page_and_new_execution_holds_its_exact_versio
         &HashSet::new(),
     )?
     .ok_or("missing first candidate page")?;
-    assert!(page.bytes <= MAX_WORK_BYTES && page.bytes + body.len() > MAX_WORK_BYTES);
+    let page_bytes: usize = page.costs.iter().sum();
+    assert!(page_bytes <= MAX_WORK_BYTES && page_bytes + body.len() > MAX_WORK_BYTES);
     assert!(page.keys.len() < 20);
     assert_eq!(page.cursor.2 as usize, page.keys.len());
     let last = candidates(&db.conn, DAY_MS, page.cursor, &HashSet::new())?
@@ -179,7 +181,7 @@ async fn overflow_bodies_bound_the_page_and_new_execution_holds_its_exact_versio
     request.deadline_at_ms += DAY_MS;
     storage.invoke(request).await?;
     storage
-        .gc_work(page.bytes, move |tx| tx.remove_revisions(ticket, held))
+        .gc_work(page_bytes, move |tx| tx.remove_revisions(ticket, held))
         .await?;
     let expected = [
         vec![1],
@@ -321,8 +323,18 @@ async fn prescan_paginates_by_rows_and_bytes_checks_plans_and_fails_closed() -> 
     assert!(!page_plan.contains("TEMP B-TREE"), "{page_plan}");
 
     // `has_expired_candidates`: false when unexpired or execution-held, true when eligible.
-    revisions(&db.conn, &f, 5)?;
+    db.conn.execute(
+        "UPDATE tool_revisions SET stage_expires_at_ms = ?1",
+        [DAY_MS],
+    )?;
     assert!(!has_expired_candidates(&db.conn, DAY_MS - 1)?);
+    let exec_id = execution(&db.conn, &f, 1, None)?;
+    assert!(!has_expired_candidates(&db.conn, DAY_MS)?);
+    db.conn.execute(
+        "DELETE FROM executions WHERE execution_id = ?1",
+        [exec_id.to_string()],
+    )?;
+    revisions(&db.conn, &f, 5)?;
     assert!(has_expired_candidates(&db.conn, DAY_MS)?);
 
     // Row-count pagination (> GC_ROWS = 32): 35 editions split into 32 + 3 with
@@ -396,8 +408,20 @@ async fn prescan_paginates_by_rows_and_bytes_checks_plans_and_fails_closed() -> 
     assert_eq!(remaining, vec![1, 2, 3]);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
 
-    // Oversized bindings_json on a later page fails closed without deleting revisions.
+    // Oversized bindings_json on a later page fails closed end-to-end in
+    // `collect_catalog` without deleting an eligible unreferenced revision.
     let db = f.open(OpenMode::Serve)?;
+    crate::storage::tests::seed_revision(
+        &db.conn,
+        f.tool,
+        6,
+        crate::storage::tests::command(vec![f.node], None),
+    )?;
+    db.conn.execute("UPDATE tools SET last_version = 6", [])?;
+    db.conn.execute(
+        "UPDATE tool_revisions SET stage_expires_at_ms = ?1 WHERE version = 6",
+        [DAY_MS],
+    )?;
     let oversized = "x".repeat(MAX_API_BODY_BYTES + 1);
     db.conn.execute(
         "UPDATE profile_editions SET bindings_json = ?1 WHERE rowid = ?2",
@@ -407,5 +431,23 @@ async fn prescan_paginates_by_rows_and_bytes_checks_plans_and_fails_closed() -> 
         pre_scan_page(&db.conn, bp1.last_rowid),
         Err(StorageError::InvalidDatabase("oversized edition bindings"))
     ));
+    let (storage, runtime) = db.start_runtime()?;
+    assert!(matches!(
+        storage.collect_catalog(DAY_MS).await,
+        Err(WriteError::Storage(StorageError::InvalidDatabase(
+            "oversized edition bindings"
+        )))
+    ));
+    let preserved: Vec<u64> = storage
+        .read_snapshot(|conn| {
+            let mut stmt = conn.prepare("SELECT version FROM tool_revisions ORDER BY version")?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StorageError>(rows)
+        })
+        .await?;
+    assert_eq!(preserved, vec![1, 2, 3, 6]);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

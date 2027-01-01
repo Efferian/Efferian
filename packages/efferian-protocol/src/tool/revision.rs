@@ -274,8 +274,7 @@ impl ToolRevisionDefinition {
             if definition.annotations.is_none() {
                 definition.annotations = tool.hints()?;
             }
-        }
-        if let Some(schema) = &mut definition.input_schema {
+        } else if let Some(schema) = &mut definition.input_schema {
             crate::strict_json::normalize_zero_numbers(schema);
         }
         if let ToolSpec::Http {
@@ -350,6 +349,9 @@ impl ToolRevisionDefinition {
             return Err(ValidationError::DefinitionLimit);
         }
         let invalid = ValidationError::InvalidJson;
+        if crate::first_lossy_json_number_offset(bytes).is_some() {
+            return Err(invalid);
+        }
         let revision = if kind == ToolKind::UpstreamRef {
             let stored: FrozenUpstream<'_> = serde_json::from_slice(bytes).map_err(|_| invalid)?;
             if !matches!(stored.spec.as_ref(), ToolSpec::UpstreamRef { upstream_tool_name, .. }

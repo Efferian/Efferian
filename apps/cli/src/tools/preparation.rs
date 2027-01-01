@@ -125,7 +125,11 @@ async fn inspect_deployment<T>(
     let mut upstreams = BTreeSet::new();
     for (upstream, members) in groups {
         let catalog = if let Some(slug) = upstream {
-            let detail = runtime.client.get_upstream(&slug).await?;
+            let detail = runtime
+                .client
+                .get_upstream(&slug)
+                .await
+                .map_err(|error| CliError::message(format!("upstream {slug}: {error}")))?;
             if !detail.upstream.available {
                 return Err(CliError::message(format!("upstream {slug} is unavailable")));
             }

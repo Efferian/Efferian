@@ -25,7 +25,7 @@ pub(crate) struct EgressClient {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum EgressError {
+pub(crate) enum EgressError {
     #[error("the TLS provider must be installed before starting Hub egress")]
     MissingTlsProvider,
     #[error("cannot initialize Hub egress: {0}")]

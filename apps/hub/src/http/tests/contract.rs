@@ -508,6 +508,57 @@ async fn recovery_admits_only_inspection_and_token_management() {
         );
         assert_eq!(polls.load(Ordering::Relaxed), 0);
     }
+    let member_id = PrincipalId::new_for_kind(PrincipalKind::Member);
+    let member_token_id = TokenId::new_for_kind(PrincipalKind::Member);
+    let member_issued = fixture.state.vault.issue_token(member_token_id).unwrap();
+    let narrowed_token_id = TokenId::new_for_kind(PrincipalKind::Admin);
+    let narrowed_issued = fixture.state.vault.issue_token(narrowed_token_id).unwrap();
+    let admin_id = fixture.admin_id;
+    let member_verifier = member_issued.verifier.clone();
+    let narrowed_verifier = narrowed_issued.verifier.clone();
+    fixture
+        .state
+        .storage
+        .execute_work(0, move |tx| {
+            let now = tx.now_ms();
+            tx.conn().execute(
+                "INSERT INTO principals(principal_id, name, kind, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'member', 'member', ?2, ?2)",
+                params![member_id.to_string(), now],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'member-tok', ?4, ?5)",
+                params![
+                    member_token_id.to_string(),
+                    member_id.to_string(),
+                    admin_id.to_string(),
+                    member_verifier.as_str(),
+                    now,
+                ],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO auth_tokens(token_id, principal_id, created_by, label, verifier_hmac, limits_json, created_at_ms)
+                 VALUES (?1, ?2, ?2, 'narrowed-admin', ?3, '[]', ?4)",
+                params![
+                    narrowed_token_id.to_string(),
+                    admin_id.to_string(),
+                    narrowed_verifier.as_str(),
+                    now,
+                ],
+            )?;
+            Ok::<_, crate::storage::WriteTxError<Infallible>>(())
+        })
+        .await
+        .unwrap();
+    let member_bearer =
+        HeaderValue::from_str(&format!("Bearer {}", member_issued.secret.expose_secret())).unwrap();
+    let narrowed_bearer = HeaderValue::from_str(&format!(
+        "Bearer {}",
+        narrowed_issued.secret.expose_secret()
+    ))
+    .unwrap();
+
     // Keep the sole application permit occupied through the response body.
     let held = send(
         hub.clone(),
@@ -541,8 +592,27 @@ async fn recovery_admits_only_inspection_and_token_management() {
     .into_iter()
     .chain(publication_routes())
     {
+        // Members are eligible at the route level for SubjectOperator routes
+        // (`/v1/principals/*`), so Recovery stops them with 503 admission_closed
+        // while rejecting all Admin and NodeOperator routes with 403 ahead of 503.
+        let (member_status, member_code) = if path.starts_with("/v1/principals/") {
+            (StatusCode::SERVICE_UNAVAILABLE, code::ADMISSION_CLOSED)
+        } else if path == "/v1/enrollment/tokens"
+            || path == "/v1/nodes/id/revoke"
+            || (method == Method::DELETE && path == "/v1/nodes/id")
+        {
+            (StatusCode::FORBIDDEN, code::FORBIDDEN)
+        } else {
+            (StatusCode::FORBIDDEN, code::ADMIN_HUMAN_REQUIRED)
+        };
         for (bearer, status, code) in [
             (None, StatusCode::UNAUTHORIZED, code::UNAUTHENTICATED),
+            (Some(&member_bearer), member_status, member_code),
+            (
+                Some(&narrowed_bearer),
+                StatusCode::FORBIDDEN,
+                code::TOKEN_NARROWED,
+            ),
             (
                 Some(&fixture.api),
                 StatusCode::SERVICE_UNAVAILABLE,

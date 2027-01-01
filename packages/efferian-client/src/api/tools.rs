@@ -108,6 +108,43 @@ impl HubClient {
         body: &ToolPutRequest,
     ) -> Result<ToolPutResponse, ClientError> {
         check_slug(slug)?;
+        let expected_version_ok = match body.expected {
+            ToolExpected::Absent => true,
+            ToolExpected::Existing { last_version, .. } => {
+                i64::try_from(last_version.get()).is_ok()
+            }
+        };
+        let candidate_account_ok = match &body.candidate {
+            ToolCandidate::Managed { account, .. } | ToolCandidate::Upstream { account, .. } => {
+                account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
+            }
+        };
+        let pins_account_ok = match &body.pins {
+            ToolPins::Managed { account, .. } | ToolPins::Upstream { account, .. } => {
+                account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
+            }
+        };
+        let predicts_any = body
+            .expected
+            .predicts(Outcome::Created, body.proposed_version)
+            || body
+                .expected
+                .predicts(Outcome::Updated, body.proposed_version)
+            || body
+                .expected
+                .predicts(Outcome::Unchanged, body.proposed_version);
+        if !expected_version_ok
+            || i64::try_from(body.proposed_version.get()).is_err()
+            || !candidate_account_ok
+            || !pins_account_ok
+            || matches!(body.candidate, ToolCandidate::Managed { .. })
+                != matches!(body.pins, ToolPins::Managed { .. })
+            || !predicts_any
+        {
+            return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
+                "tool write request",
+            )));
+        }
         let request = self
             .catalog_request(Method::PUT, &["tools", slug], body)
             .await?;
@@ -143,6 +180,16 @@ impl HubClient {
         check_slug(slug)?;
         check_wait(body.wait_ms.unwrap_or_default())?;
         self.check_identity(body.hub_id, body.history_id)?;
+        if i64::try_from(body.tool_version.get()).is_err()
+            || !is_sha256_hex(&body.definition_digest)
+            || body
+                .account
+                .is_some_and(|pin| i64::try_from(pin.secret_version.get()).is_err())
+        {
+            return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
+                "tool test request",
+            )));
+        }
         let request = self
             .catalog_request(Method::POST, &["tools", slug, "test"], body)
             .await?;

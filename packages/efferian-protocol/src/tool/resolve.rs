@@ -17,9 +17,17 @@ use crate::{
 /// Remaining resolved-action budget and HTTP URL captured by
 /// [`ToolDefinition::check_example`] so the Hub can apply account and egress
 /// checks without re-running field substitution.
+#[derive(Debug)]
 pub struct CheckedExample {
     remaining: usize,
     http_url: Option<String>,
+}
+
+/// Type-state proof that [`ToolDefinition::validate_managed_policy`] succeeded
+/// on a [`CheckedExample`] before account and action-budget checks run.
+#[derive(Debug)]
+pub struct PolicyCheckedExample {
+    remaining: usize,
 }
 
 /// An action can be fully checked during planning, before execution IDs exist.
@@ -59,14 +67,20 @@ impl ToolDefinition {
     }
 
     /// Check runtime and HTTP egress policy on a source- and example-checked
-    /// managed definition.
+    /// managed definition, returning a [`PolicyCheckedExample`] token for
+    /// [`ToolDefinition::validate_managed_example_after_source`].
     pub fn validate_managed_policy(
         &self,
-        checked: &CheckedExample,
-        has_account: bool,
+        checked: CheckedExample,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
-    ) -> Result<(), ToolValidationError> {
+    ) -> Result<PolicyCheckedExample, ToolValidationError> {
+        if matches!(self.spec, ToolSpec::UpstreamRef { .. }) {
+            return Err(ToolValidationError::new(
+                "/spec/kind",
+                ValidationError::InvalidField("managed tool kind"),
+            ));
+        }
         if self.spec.runtime_ms() > max_runtime_ms {
             return Err(ToolValidationError::new(
                 "/spec/runtime_ms",
@@ -80,11 +94,17 @@ impl ToolDefinition {
                     ValidationError::InvalidField("HTTP URL"),
                 )
             })?;
-            validate_egress_url(url, policy, http_egress_mode(has_account))
-                .map_err(ValidationError::from)
-                .map_err(at("/spec/base_url"))?;
+            validate_egress_url(
+                url,
+                policy,
+                http_egress_mode(self.spec.account_id().is_some()),
+            )
+            .map_err(ValidationError::from)
+            .map_err(at("/spec/base_url"))?;
         }
-        Ok(())
+        Ok(PolicyCheckedExample {
+            remaining: checked.remaining,
+        })
     }
 
     /// Apply selector, account-binding, auth-header collision and action-budget
@@ -92,7 +112,7 @@ impl ToolDefinition {
     /// [`ToolDefinition::validate_managed_policy`] have already run.
     pub fn validate_managed_example_after_source(
         &self,
-        checked: CheckedExample,
+        checked: PolicyCheckedExample,
         account: Option<ManagedAccount<'_>>,
     ) -> Result<(), ToolValidationError> {
         let selector = self.spec.target_selector().ok_or_else(|| {

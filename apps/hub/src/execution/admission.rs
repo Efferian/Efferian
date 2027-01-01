@@ -390,10 +390,6 @@ impl Test {
             state.drop_cpu(held, arg_bytes).await;
             return Err(ApiError::internal());
         };
-        if raw.len() > MAX_TOOL_DEFINITION_BYTES {
-            state.drop_cpu(held, arg_bytes).await;
-            return Err(revision_conflict());
-        }
         let policy = state.config.egress_policy();
         let maximum = state.config.max_runtime_ms;
 
@@ -595,20 +591,24 @@ impl Test {
         .query_row(
             params![self.slug, version, load_body, MAX_TOOL_DEFINITION_BYTES],
             |row| {
-                if id::<ToolId>(row, 0)? != self.tool_id || row.get::<_, bool>(2)? {
+                let tool_id = id::<ToolId>(row, 0)?;
+                let kind: ToolKind = scalar(row, 1)?;
+                let unavailable: bool = row.get(2)?;
+                let digest: Option<String> = row.get(3)?;
+                let account_id = opt_id(row, 5)?;
+                if tool_id != self.tool_id || unavailable {
                     return Ok(Err(WriteTxError::Domain(revision_conflict())));
                 }
-                let Some(digest) = row.get::<_, Option<String>>(3)? else {
+                let Some(digest) = digest else {
                     return Ok(Err(WriteTxError::Domain(ApiError::not_found())));
                 };
-                let kind: ToolKind = scalar(row, 1)?;
                 let definition_len: usize = row.get(7)?;
                 if definition_len > MAX_TOOL_DEFINITION_BYTES {
                     return Ok(Err(WriteTxError::Domain(revision_conflict())));
                 }
                 if digest != self.definition_digest
                     || kind == ToolKind::UpstreamRef
-                    || opt_id(row, 5)? != self.account.map(|pin| pin.account_id)
+                    || account_id != self.account.map(|pin| pin.account_id)
                     || row.get::<_, bool>(6)?
                 {
                     return Ok(Err(WriteTxError::Domain(revision_conflict())));

@@ -24,6 +24,10 @@ use crate::storage::{id, opt_id, scalar};
 pub(super) struct Budget(usize);
 
 impl Budget {
+    pub(super) fn used(&self) -> usize {
+        self.0
+    }
+
     pub fn charge(&mut self, value: &impl Serialize) -> ApiResult<()> {
         self.0 += json_byte_len(value, RESPONSE_BYTES - self.0).ok_or_else(ApiError::too_large)?;
         Ok(())
@@ -169,14 +173,28 @@ pub(in crate::catalog) const GRANTS_FOLLOW_SQL: &str =
      WHERE g.profile_id = ?1 AND g.edition_id IS NULL
        AND g.principal_id IS NOT h.gc_purging_principal_id";
 
+pub(super) struct GrantScan {
+    pub groups: BTreeMap<Target, TargetImpact>,
+    pub has_grants: bool,
+    pub too_large: bool,
+}
+
 pub(super) fn grants(
     conn: &Connection,
     head: Option<ProfileHead>,
     unchanged: bool,
     budget: &mut Budget,
-) -> ApiResult<BTreeMap<Target, TargetImpact>> {
-    let mut groups = BTreeMap::new();
-    let Some(head) = head else { return Ok(groups) };
+) -> ApiResult<GrantScan> {
+    let mut groups: BTreeMap<Target, TargetImpact> = BTreeMap::new();
+    let mut has_grants = false;
+    let mut too_large = false;
+    let Some(head) = head else {
+        return Ok(GrantScan {
+            groups,
+            has_grants,
+            too_large,
+        });
+    };
     // A pin that was already historical is outside this transition, and an
     // agent claimed for GC is logically deleted across all Hub read views.
     // Split into UNION ALL branches so SQLite seeks both columns of
@@ -198,7 +216,15 @@ pub(super) fn grants(
             }),
             stays_active: edition.is_none() || unchanged,
         };
-        budget.charge_grant(&grant)?;
+        has_grants = true;
+        if too_large {
+            return Ok(());
+        }
+        if budget.charge_grant(&grant).is_err() {
+            too_large = true;
+            groups.clear();
+            return Ok(());
+        }
         groups
             .entry(target)
             .or_insert_with(|| TargetImpact {
@@ -228,7 +254,11 @@ pub(super) fn grants(
     for group in groups.values_mut() {
         group.grants.sort_unstable_by_key(|g| g.grant_id);
     }
-    Ok(groups)
+    Ok(GrantScan {
+        groups,
+        has_grants,
+        too_large,
+    })
 }
 
 impl Targets {

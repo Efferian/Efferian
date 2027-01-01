@@ -172,7 +172,7 @@ fn diagnostics_locate_schema_and_examples_without_returning_values() -> Result {
     tool.validate_example(&object(json!({"value":"x"}))?)?;
     assert!(tool.validate_source(false).is_err());
     let checked = tool.check_example(&object(json!({"value":"x"}))?)?;
-    tool.validate_managed_policy(&checked, false, 100, &EgressPolicy::default())?;
+    let checked = tool.validate_managed_policy(checked, 100, &EgressPolicy::default())?;
     assert!(
         tool.validate_managed_example_after_source(checked, None)
             .is_err()
@@ -443,7 +443,7 @@ fn missing_or_foreign_account_material_never_satisfies_a_secret_reference() -> R
     };
     let policy = EgressPolicy::default();
     let checked = tool.check_example(&args)?;
-    tool.validate_managed_policy(&checked, true, 100, &policy)?;
+    let checked = tool.validate_managed_policy(checked, 100, &policy)?;
     let issue = tool
         .validate_managed_example_after_source(checked, Some(account))
         .err()
@@ -462,6 +462,7 @@ fn missing_or_foreign_account_material_never_satisfies_a_secret_reference() -> R
         },
     ] {
         let checked = tool.check_example(&args)?;
+        let checked = tool.validate_managed_policy(checked, 100, &policy)?;
         let issue = tool
             .validate_managed_example_after_source(checked, Some(account))
             .err()

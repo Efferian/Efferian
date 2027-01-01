@@ -7,8 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use efferian_protocol::{
-    ExecutionDetail, ExecutionId, ExecutionState, ExecutionSummary, InvokeKind, MAX_WAIT_MS,
-    PrincipalId, ResultAccess, ResultStatus, TokenId, ValidationError,
+    ExecutionDetail, ExecutionId, ExecutionState, ExecutionSummary, InvokeKind,
+    MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS, PrincipalId, ResultAccess, ResultStatus, TokenId,
+    ValidationError,
 };
 use http::{StatusCode, header::CONTENT_TYPE};
 use rusqlite::{OptionalExtension, Row, params};
@@ -231,13 +232,14 @@ async fn read(
             "SELECT e.origin_history_id, e.caller_principal_id, e.request_id, e.tool_id,
                     e.tool_version, r.definition_digest, e.public_name, e.node_id, e.account_id,
                     a.kind, e.credential_version, e.revision, e.state, e.cancel_requested_at_ms,
-                    e.summary_json, e.result_status, e.result_expires_at_ms, t.kind, r.definition_json
+                    e.summary_json, e.result_status, e.result_expires_at_ms, t.kind,
+                    CASE WHEN octet_length(r.definition_json) <= ?2 THEN r.definition_json END
              FROM executions e
              JOIN tools t USING(tool_id)
              JOIN tool_revisions r ON r.tool_id = e.tool_id AND r.version = e.tool_version
              LEFT JOIN accounts a ON a.account_id = e.account_id
              WHERE e.execution_id = ?1 AND e.invoke_kind = 'tool_test' AND e.executor_kind = 'node'"
-        )?.query_row([&key], |row| {
+        )?.query_row(params![&key, MAX_TOOL_DEFINITION_BYTES], |row| {
             let summary: ExecutionSummary = json(row, 14)?;
             let output = OutputSpec::read(row, 17)?;
             let account_id = opt_id(row, 8)?;

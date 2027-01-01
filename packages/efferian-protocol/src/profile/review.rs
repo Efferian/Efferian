@@ -6,8 +6,16 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{
-    RevisionDetails, ToolDefinition, ToolRevisionDefinition, ToolSpec, Upstream, ValidationError,
-    canonical_json_sha256, sha256_hex,
+    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, IoMode, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
+    MAX_RUNTIME_MS, RevisionDetails, RevisionReview, Target, ToolDefinition,
+    ToolRevisionDefinition, ToolSpec, Upstream, UpstreamAccountMode, ValidationError,
+    canonical_json_sha256, is_sha256_hex, sha256_hex,
+    validate::{
+        check_http_base_url, validate_absolute_path_syntax, validate_command_program,
+        validate_http_path_segment, validate_script_interpreter, validate_ssh_host,
+        validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
+    },
+    validate_egress_url_syntax, validate_upstream_address,
 };
 
 impl RevisionDetails {
@@ -163,6 +171,139 @@ impl RevisionFields {
             details,
             field_digests,
         })
+    }
+}
+
+impl RevisionReview {
+    /// Whether this reviewed revision targets `target`.
+    pub fn covers(&self, target: Target) -> bool {
+        match (&self.details, target) {
+            (
+                RevisionDetails::UpstreamRef { upstream_id, .. },
+                Target::Upstream { upstream_id: id },
+            ) => *upstream_id == id,
+            (RevisionDetails::UpstreamRef { .. }, Target::Node { .. }) => false,
+            (_, Target::Node { node_id }) => self.node_ids.binary_search(&node_id).is_ok(),
+            (_, Target::Upstream { .. }) => false,
+        }
+    }
+
+    /// Validate every projected review field against the protocol's invariants.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let invalid = ValidationError::InvalidField("revision review");
+        let expected_keys = self.details.field_digest_keys();
+        if i64::try_from(self.tool_version.get()).is_err()
+            || !(1..=MAX_RUNTIME_MS).contains(&self.runtime_ms)
+            || !is_sha256_hex(&self.definition_digest)
+            || !is_sha256_hex(&self.input_schema_sha256)
+            || self
+                .field_digests
+                .keys()
+                .map(String::as_str)
+                .ne(expected_keys.iter().copied())
+            || !self.field_digests.values().all(|d| is_sha256_hex(d))
+        {
+            return Err(invalid);
+        }
+        match &self.details {
+            RevisionDetails::UpstreamRef {
+                address,
+                destination_digest,
+                tool_name,
+                contract_digest,
+                account_mode,
+                output_schema_sha256,
+                ..
+            } => {
+                if self.runtime_ms > DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
+                    || (*account_mode == UpstreamAccountMode::SharedAccount)
+                        != self.account_id.is_some()
+                    || self.max_output_bytes.is_some()
+                    || !self.node_ids.is_empty()
+                    || !is_sha256_hex(destination_digest)
+                    || !is_sha256_hex(contract_digest)
+                    || !output_schema_sha256.as_deref().is_none_or(is_sha256_hex)
+                {
+                    return Err(invalid);
+                }
+                validate_upstream_address(address)?;
+                validate_upstream_tool_name(tool_name)?;
+                Ok(())
+            }
+            details => {
+                let Some(output_bytes) = self.max_output_bytes else {
+                    return Err(invalid);
+                };
+                if output_bytes > MAX_OUTPUT_BYTES
+                    || !(1..=MAX_FIXED_TARGET_NODES).contains(&self.node_ids.len())
+                    || !self.node_ids.windows(2).all(|pair| pair[0] < pair[1])
+                {
+                    return Err(invalid);
+                }
+                match details {
+                    RevisionDetails::Command { program, cwd, io } => {
+                        validate_command_program(program)?;
+                        validate_absolute_path_syntax(cwd)?;
+                        if *io == IoMode::Json && output_bytes == 0 {
+                            return Err(invalid);
+                        }
+                        Ok(())
+                    }
+                    RevisionDetails::Script {
+                        interpreter,
+                        cwd,
+                        io,
+                        code_sha256,
+                    } => {
+                        validate_script_interpreter(interpreter)?;
+                        validate_absolute_path_syntax(cwd)?;
+                        if (*io == IoMode::Json && output_bytes == 0) || !is_sha256_hex(code_sha256)
+                        {
+                            return Err(invalid);
+                        }
+                        Ok(())
+                    }
+                    RevisionDetails::Http {
+                        base_url,
+                        path_segments,
+                        ..
+                    } => {
+                        let parsed = validate_egress_url_syntax(base_url)?;
+                        check_http_base_url(parsed)?;
+                        for segment in path_segments {
+                            match segment {
+                                ArgBinding::Literal { value } => validate_http_path_segment(value)?,
+                                ArgBinding::Arg { name } if name.is_empty() => {
+                                    return Err(invalid);
+                                }
+                                ArgBinding::Arg { .. } => {}
+                            }
+                        }
+                        Ok(())
+                    }
+                    RevisionDetails::Ssh {
+                        host,
+                        port,
+                        user,
+                        known_hosts_file,
+                        identity_file,
+                    } => {
+                        validate_ssh_host(host)?;
+                        validate_ssh_port(*port)?;
+                        validate_ssh_user(user)?;
+                        validate_ssh_path(known_hosts_file)?;
+                        if let Some(identity) = identity_file {
+                            validate_ssh_path(identity)?;
+                        }
+                        if self.account_id.is_some() == identity_file.is_some() {
+                            return Err(ValidationError::InvalidAccount);
+                        }
+                        Ok(())
+                    }
+                    RevisionDetails::UpstreamRef { .. } => Err(invalid),
+                }
+            }
+        }
     }
 }
 

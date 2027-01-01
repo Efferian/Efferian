@@ -4,11 +4,9 @@ use std::{
 };
 
 use efferian_protocol::{
-    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId, EditionSelector, IoMode, MAX_API_BODY_BYTES,
-    MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
-    PrincipalKind, ProfileExpected, RevisionDetails, RevisionReview, TargetImpact,
-    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit,
-    validate_upstream_address, validate_upstream_tool_name,
+    EditionId, EditionSelector, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, Outcome, PrincipalKind,
+    ProfileExpected, PublicationBinding, RevisionDetails, RevisionReview, TargetImpact, ToolId,
+    ValidationError, json_fits_byte_limit, validate_public_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -49,8 +47,8 @@ impl HubClient {
             return Err(ClientError::ResponseMismatch("profile plan composition"));
         }
         let active_before = plan.diff.previous_mode.and(base_edition(publication));
-        check_grants(&plan.impact, plan.outcome, active_before)?;
-        check_plan_review(&plan)?;
+        let reviews = check_plan_review(&plan)?;
+        check_plan_impact(&plan, active_before, &reviews)?;
         Ok(plan)
     }
 
@@ -100,7 +98,12 @@ impl HubClient {
         {
             return Err(ClientError::ResponseMismatch("profile publish outcome"));
         }
-        check_grants(&result.impact, result.outcome, active_before)?;
+        check_publish_impact(
+            &result.impact,
+            result.outcome,
+            active_before,
+            &publication.ordered_bindings,
+        )?;
         Ok(result)
     }
 
@@ -185,71 +188,11 @@ fn base_edition(publication: &Publication) -> Option<EditionId> {
     }
 }
 
-fn valid_revision_review(review: &RevisionReview) -> bool {
-    let expected_keys = review.details.field_digest_keys();
-    if !(1..=MAX_RUNTIME_MS).contains(&review.runtime_ms)
-        || !is_sha256_hex(&review.definition_digest)
-        || !is_sha256_hex(&review.input_schema_sha256)
-        || review
-            .field_digests
-            .keys()
-            .map(String::as_str)
-            .ne(expected_keys.iter().copied())
-        || !review.field_digests.values().all(|d| is_sha256_hex(d))
-    {
-        return false;
-    }
-    match &review.details {
-        RevisionDetails::UpstreamRef {
-            address,
-            tool_name,
-            destination_digest,
-            contract_digest,
-            account_mode,
-            output_schema_sha256,
-            ..
-        } => {
-            review.runtime_ms <= DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
-                && (*account_mode == UpstreamAccountMode::SharedAccount)
-                    == review.account_id.is_some()
-                && review.max_output_bytes.is_none()
-                && review.node_ids.is_empty()
-                && validate_upstream_address(address).is_ok()
-                && validate_upstream_tool_name(tool_name).is_ok()
-                && is_sha256_hex(destination_digest)
-                && is_sha256_hex(contract_digest)
-                && output_schema_sha256.as_deref().is_none_or(is_sha256_hex)
-        }
-        details => {
-            let Some(output_bytes) = review.max_output_bytes else {
-                return false;
-            };
-            if output_bytes > MAX_OUTPUT_BYTES
-                || !(1..=MAX_FIXED_TARGET_NODES).contains(&review.node_ids.len())
-                || !review.node_ids.windows(2).all(|pair| pair[0] < pair[1])
-            {
-                return false;
-            }
-            match details {
-                RevisionDetails::Command { io, .. } => *io != IoMode::Json || output_bytes >= 1,
-                RevisionDetails::Script {
-                    io, code_sha256, ..
-                } => (*io != IoMode::Json || output_bytes >= 1) && is_sha256_hex(code_sha256),
-                RevisionDetails::Http { .. } => true,
-                RevisionDetails::Ssh {
-                    port,
-                    identity_file,
-                    ..
-                } => *port >= 1 && review.account_id.is_some() != identity_file.is_some(),
-                RevisionDetails::UpstreamRef { .. } => false,
-            }
-        }
-    }
-}
-
 /// Bind the reviewed plan's selected revisions, dependencies, and outcome to
 /// the exact publication the client would submit.
-fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
+fn check_plan_review(
+    plan: &ProfilePlan,
+) -> Result<BTreeMap<(ToolId, NonZeroU64), &RevisionReview>, ClientError> {
     let publication = &plan.publication;
     let diff = &plan.diff;
     let active = diff.previous_mode.is_some();
@@ -281,7 +224,7 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
 
     let mut reviews = BTreeMap::new();
     for review in &diff.revisions {
-        if !valid_revision_review(review)
+        if review.validate().is_err()
             || reviews
                 .insert((review.tool_id, review.tool_version), review)
                 .is_some()
@@ -299,14 +242,17 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
             .map(|i| dependencies.static_accounts[i])
     };
     let mut selected = BTreeMap::new();
+    let mut used_revisions = BTreeSet::new();
     let mut accounts = BTreeSet::new();
     let mut upstreams = BTreeSet::new();
     for (index, binding) in publication.ordered_bindings.iter().enumerate() {
-        let Some(review) = reviews.get(&(binding.tool_id, binding.tool_version)) else {
+        let key = (binding.tool_id, binding.tool_version);
+        let Some(review) = reviews.get(&key) else {
             return Err(ClientError::ResponseMismatch(
                 "missing selected revision review",
             ));
         };
+        used_revisions.insert(key);
         let account = review.account_id.and_then(|id| {
             accounts.insert(id);
             current_account(id)
@@ -351,15 +297,20 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
         }
         if let Some(before) = &change.before {
             let pos = before.position as usize;
-            let Some(review) = reviews.get(&(before.binding.tool_id, before.binding.tool_version))
-            else {
+            let key = (before.binding.tool_id, before.binding.tool_version);
+            let Some(review) = reviews.get(&key) else {
                 return Err(ClientError::ResponseMismatch("profile plan binding diff"));
             };
+            used_revisions.insert(key);
             if !(1..=MAX_PROFILE_BINDINGS).contains(&pos)
                 || !before_positions.insert(before.position)
+                || before.binding.validate_shape().is_err()
                 || before.binding.public_name != change.public_name
                 || review.definition_digest != before.binding.definition_digest
                 || review.account_id != before.account.map(|a| a.account_id)
+                || before
+                    .account
+                    .is_some_and(|a| i64::try_from(a.secret_version.get()).is_err())
             {
                 return Err(ClientError::ResponseMismatch("profile plan binding diff"));
             }
@@ -368,10 +319,13 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
     if !active && seen_names.len() != selected.len() {
         return Err(ClientError::ResponseMismatch("profile plan binding diff"));
     }
-    Ok(())
+    if used_revisions.len() != reviews.len() {
+        return Err(ClientError::ResponseMismatch("profile plan revisions"));
+    }
+    Ok(reviews)
 }
 
-fn check_grants(
+fn check_grant_entries(
     groups: &[TargetImpact],
     outcome: Outcome,
     active_before: Option<EditionId>,
@@ -404,6 +358,147 @@ fn check_grants(
             {
                 return Err(ClientError::ResponseMismatch("impact grants"));
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_names(names: &[String]) -> Result<BTreeSet<&str>, ClientError> {
+    if names.len() > MAX_PROFILE_BINDINGS {
+        return Err(ClientError::ResponseMismatch("impact bindings"));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if validate_public_tool_name(name).is_err() || !seen.insert(name.as_str()) {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
+    }
+    Ok(seen)
+}
+
+fn is_subsequence<'a>(
+    needle: impl IntoIterator<Item = &'a str>,
+    haystack: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut hay = haystack.into_iter();
+    for item in needle {
+        if !hay.any(|candidate| candidate == item) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_plan_impact(
+    plan: &ProfilePlan,
+    active_before: Option<EditionId>,
+    reviews: &BTreeMap<(ToolId, NonZeroU64), &RevisionReview>,
+) -> Result<(), ClientError> {
+    check_grant_entries(&plan.impact, plan.outcome, active_before)?;
+    let active = plan.diff.previous_mode.is_some();
+    let mode_changed = plan.diff.previous_mode != Some(plan.publication.discovery_mode);
+    let changes: BTreeMap<&str, _> = plan
+        .diff
+        .bindings
+        .iter()
+        .map(|change| (change.public_name.as_str(), change))
+        .collect();
+    for group in &plan.impact {
+        let before_set = validate_unique_names(&group.before)?;
+        let expected_after: Vec<&str> = plan
+            .publication
+            .ordered_bindings
+            .iter()
+            .filter(|binding| {
+                reviews
+                    .get(&(binding.tool_id, binding.tool_version))
+                    .is_some_and(|review| review.covers(group.target))
+            })
+            .map(|binding| binding.public_name.as_str())
+            .collect();
+        if group
+            .after
+            .iter()
+            .map(String::as_str)
+            .ne(expected_after.iter().copied())
+        {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
+        if !active {
+            if !group.before.is_empty() || !group.changed.is_empty() {
+                return Err(ClientError::ResponseMismatch("impact bindings"));
+            }
+            continue;
+        }
+        if plan.outcome == Outcome::Unchanged
+            && (group.before != group.after || !group.changed.is_empty())
+        {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
+        let mut expected_before = BTreeSet::new();
+        for binding in &plan.publication.ordered_bindings {
+            if !changes.contains_key(binding.public_name.as_str())
+                && reviews
+                    .get(&(binding.tool_id, binding.tool_version))
+                    .is_some_and(|review| review.covers(group.target))
+            {
+                expected_before.insert(binding.public_name.as_str());
+            }
+        }
+        for change in &plan.diff.bindings {
+            if let Some(before) = &change.before
+                && reviews
+                    .get(&(before.binding.tool_id, before.binding.tool_version))
+                    .is_some_and(|review| review.covers(group.target))
+            {
+                expected_before.insert(change.public_name.as_str());
+            }
+        }
+        if before_set != expected_before {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
+        let expected_changed: Vec<&str> = expected_after
+            .iter()
+            .copied()
+            .filter(|name| {
+                before_set.contains(name) && (mode_changed || changes.contains_key(name))
+            })
+            .collect();
+        if group
+            .changed
+            .iter()
+            .map(String::as_str)
+            .ne(expected_changed.iter().copied())
+        {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
+    }
+    Ok(())
+}
+
+fn check_publish_impact(
+    groups: &[TargetImpact],
+    outcome: Outcome,
+    active_before: Option<EditionId>,
+    ordered_bindings: &[PublicationBinding],
+) -> Result<(), ClientError> {
+    check_grant_entries(groups, outcome, active_before)?;
+    for group in groups {
+        let before_set = validate_unique_names(&group.before)?;
+        if !is_subsequence(
+            group.after.iter().map(String::as_str),
+            ordered_bindings.iter().map(|b| b.public_name.as_str()),
+        ) || !is_subsequence(
+            group.changed.iter().map(String::as_str),
+            group.after.iter().map(String::as_str),
+        ) || !group
+            .changed
+            .iter()
+            .all(|name| before_set.contains(name.as_str()))
+            || (outcome == Outcome::Unchanged
+                && (group.before != group.after || !group.changed.is_empty()))
+        {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
         }
     }
     Ok(())

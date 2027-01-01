@@ -18,7 +18,7 @@ struct Archive {
 
 type Cursor = (i64, String);
 
-pub(super) const ARCHIVES: &str = "SELECT archive_expires_at_ms, e.edition_id, e.profile_id,
+const ARCHIVES: &str = "SELECT archive_expires_at_ms, e.edition_id, e.profile_id,
                 octet_length(bindings_json) + octet_length(dependencies_json)
          FROM profile_editions e INDEXED BY idx_profile_editions_archive
          WHERE (archive_expires_at_ms, e.edition_id) > (?1, ?2)
@@ -27,11 +27,11 @@ pub(super) const ARCHIVES: &str = "SELECT archive_expires_at_ms, e.edition_id, e
                            WHERE x.profile_id = e.profile_id AND x.edition_id = e.edition_id)
          ORDER BY archive_expires_at_ms, e.edition_id LIMIT ?4";
 
-pub(super) const HAS_FILTERS: &str = "SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE limits_json IS NOT NULL AND limits_json != '[]')";
+const HAS_FILTERS: &str = "SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE limits_json IS NOT NULL AND limits_json != '[]')";
 
 const LIMIT_PAGE_BYTES: usize = 512 * 1024;
 
-pub(super) const LIMIT_EDITS: &str = "SELECT token_id, octet_length(limits_json),
+const LIMIT_EDITS: &str = "SELECT token_id, octet_length(limits_json),
             CASE WHEN octet_length(limits_json) <= ?2 THEN limits_json END
      FROM auth_tokens
      WHERE token_id > ?1 AND limits_json IS NOT NULL AND limits_json != '[]'

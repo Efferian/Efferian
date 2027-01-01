@@ -112,6 +112,48 @@ impl Publication {
     }
 }
 
+impl PublicationBinding {
+    /// Validate one binding's public name, description override, version
+    /// bounds, digest format and execution-mode wait invariants.
+    pub fn validate_shape(&self) -> Result<(), crate::ToolValidationError> {
+        use crate::ToolValidationError;
+        if let Err(error) = validate_public_tool_name(&self.public_name) {
+            return Err(ToolValidationError::new("/public_name", error));
+        }
+        if self
+            .description_override
+            .as_ref()
+            .is_some_and(|text| !crate::tool::has_description_text(text))
+        {
+            return Err(ToolValidationError::new(
+                "/description_override",
+                ValidationError::InvalidField("description override"),
+            ));
+        }
+        if i64::try_from(self.tool_version.get()).is_err() {
+            return Err(ToolValidationError::new(
+                "/tool_version",
+                ValidationError::InvalidField("tool version"),
+            ));
+        }
+        if !is_sha256_hex(&self.definition_digest) {
+            return Err(ToolValidationError::new(
+                "/definition_digest",
+                ValidationError::InvalidField("tool definition digest"),
+            ));
+        }
+        if let Some(wait) = self.inline_wait_ms
+            && (wait > MAX_WAIT_MS || self.execution_mode == ExecutionMode::Async)
+        {
+            return Err(ToolValidationError::new(
+                "/inline_wait_ms",
+                ValidationError::InvalidField("inline wait"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_publication_bindings(
     bindings: &[PublicationBinding],
 ) -> Result<(), crate::ToolValidationError> {
@@ -124,46 +166,16 @@ pub fn validate_publication_bindings(
     }
     let mut names = BTreeSet::new();
     for (index, binding) in bindings.iter().enumerate() {
-        if let Err(error) = validate_public_tool_name(&binding.public_name) {
-            return Err(ToolValidationError::new(
-                format!("/ordered_bindings/{index}/public_name"),
-                error,
-            ));
-        }
+        binding.validate_shape().map_err(|issue| {
+            ToolValidationError::new(
+                format!("/ordered_bindings/{index}{}", issue.path),
+                issue.error,
+            )
+        })?;
         if !names.insert(&binding.public_name) {
             return Err(ToolValidationError::new(
                 format!("/ordered_bindings/{index}/public_name"),
                 ValidationError::InvalidField("duplicate public tool name"),
-            ));
-        }
-        if binding
-            .description_override
-            .as_ref()
-            .is_some_and(|text| !crate::tool::has_description_text(text))
-        {
-            return Err(ToolValidationError::new(
-                format!("/ordered_bindings/{index}/description_override"),
-                ValidationError::InvalidField("description override"),
-            ));
-        }
-        if i64::try_from(binding.tool_version.get()).is_err() {
-            return Err(ToolValidationError::new(
-                format!("/ordered_bindings/{index}/tool_version"),
-                ValidationError::InvalidField("tool version"),
-            ));
-        }
-        if !is_sha256_hex(&binding.definition_digest) {
-            return Err(ToolValidationError::new(
-                format!("/ordered_bindings/{index}/definition_digest"),
-                ValidationError::InvalidField("tool definition digest"),
-            ));
-        }
-        if let Some(wait) = binding.inline_wait_ms
-            && (wait > MAX_WAIT_MS || binding.execution_mode == ExecutionMode::Async)
-        {
-            return Err(ToolValidationError::new(
-                format!("/ordered_bindings/{index}/inline_wait_ms"),
-                ValidationError::InvalidField("inline wait"),
             ));
         }
     }
