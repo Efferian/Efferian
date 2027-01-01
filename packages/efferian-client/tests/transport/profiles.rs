@@ -590,6 +590,61 @@ async fn one_destination_can_change_its_methods_between_editions() -> TestResult
 }
 
 #[tokio::test]
+async fn publish_cannot_update_an_entirely_retained_full_edition() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let profile = ProfileId::new();
+    let mut body = sample(pins, profile, EditionId::new())?;
+    let names: Vec<_> = (0..efferian_protocol::MAX_PROFILE_BINDINGS)
+        .map(|index| format!("n{index}"))
+        .collect();
+    let template = body.ordered_bindings[0].clone();
+    body.ordered_bindings = names
+        .iter()
+        .map(|name| PublicationBinding {
+            public_name: name.clone(),
+            execution_mode: efferian_protocol::ExecutionMode::Async,
+            inline_wait_ms: None,
+            ..template.clone()
+        })
+        .collect();
+    assert!(serde_json::to_vec(&body)?.len() <= MAX_API_BODY_BYTES);
+    let mut response = json!({
+        "hub_id":pins.hub,"history_id":pins.history,"slug":"reports","profile_id":profile,
+        "edition_id":EditionId::new(),"version":2,"access_revision":8,"outcome":"updated",
+        "impact":[{
+            "target":{"kind":"node","node_id":NodeId::new()},
+            "before":names,"after":names,"changed":[],
+            "grants":[{"grant_id":GrantId::new(),"principal_id":PrincipalId::new_user(),
+                "capability":"discover", "selector":{"kind":"follow"},"stays_active":true}]
+        }]
+    });
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    let mut retry = response.clone();
+    retry["outcome"] = json!("unchanged");
+    let serve = respond(&listener, "200 OK", PUBLISH, retry);
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+    let mut changed = response.clone();
+    changed["impact"][0]["changed"] = json!(["n0"]);
+    let serve = respond(&listener, "201 Created", PUBLISH, changed);
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+
+    // One more name may have disappeared from an unreported destination.
+    body.ordered_bindings.pop();
+    for field in ["before", "after"] {
+        response["impact"][0][field] = json!(&names[..names.len() - 1]);
+    }
+    let serve = respond(&listener, "201 Created", PUBLISH, response);
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestResult {
     let pins = Pins::new();
     let (listener, client) = setup(pins).await?;

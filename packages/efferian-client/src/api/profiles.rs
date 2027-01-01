@@ -722,6 +722,14 @@ fn published_names_match(
             }
         }
     }
+    // At capacity there is no room on either side for a hidden change
+    // if every position is known to have been retained unchanged.
+    if outcome == Outcome::Updated
+        && retained_positions.len() == MAX_PROFILE_BINDINGS
+        && retained_positions.values().all(Option::is_some)
+    {
+        return false;
+    }
     target_kinds_match(aliases, &current_targets, contracts.values().sum())
         && (outcome == Outcome::Unchanged || previous_order.fits(&retained_positions))
 }

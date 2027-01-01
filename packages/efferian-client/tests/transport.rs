@@ -66,7 +66,7 @@ async fn read_request<T: AsyncRead + Unpin>(stream: &mut T) -> TestResult<String
     }
     if let Ok(length) = request_header(&request, "Content-Length") {
         let length: usize = length.parse()?;
-        assert!(length <= 16 * 1024);
+        assert!(length <= efferian_protocol::MAX_API_BODY_BYTES);
         let mut body = vec![0; length];
         reader.read_exact(&mut body).await?;
         request.push_str(std::str::from_utf8(&body)?);
