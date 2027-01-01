@@ -7,7 +7,7 @@ use bytes::Bytes;
 use efferian_protocol::error_codes as code;
 use futures_util::StreamExt;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
+    HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
 };
 use rmcp::model::{ClientJsonRpcMessage, RequestId};
@@ -119,8 +119,8 @@ impl StreamableHttpClient for BoundedHttpClient {
         };
         match result {
             Ok(reply) => {
-                if let Some(names) = reply.names {
-                    self.scan.received(names);
+                if let Some(page) = reply.page {
+                    self.scan.received(page);
                 }
                 Ok(Post::Json(reply.message, None))
             }
@@ -163,15 +163,16 @@ impl BoundedHttpClient {
         headers: Headers,
         limits: StreamableHttpResponseLimits,
     ) -> ApiResult<Reply> {
-        let ClientJsonRpcMessage::Request(request) = &message else {
+        let ClientJsonRpcMessage::Request(req) = &message else {
             return Err(invalid());
         };
+        let id = req.id.clone();
         // Credentials and the target URL stay outside the cloneable,
         // Debug-printable SDK config. Reject any foreign URI or SDK auth.
         if session.is_some() || auth.is_some() || uri != discovery::SDK_PLACEHOLDER_URI {
             return Err(invalid());
         }
-        let expected = self.scan.begin(&request.request)?;
+        let expected = self.scan.begin(&req.request)?;
         let mut headers = HeaderMap::from_iter(headers);
         headers.insert(
             ACCEPT,
@@ -179,18 +180,16 @@ impl BoundedHttpClient {
         );
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
-        let body = serde_json::to_vec(&message).map_err(|_| ApiError::internal())?;
-        self.authorize(&mut headers).await?;
+        let request = self.prepare_post(headers, message).await?;
         let response = self
             .egress
-            .send(Method::POST, self.scan.url(), headers, Some(body.into()))
+            .execute(request)
             .await
             .map_err(|error| match error {
                 EgressError::Http(error) if error.is_timeout() => timed_out(),
                 _ => unavailable(),
             })?;
-        self.read_post(response, &request.id, expected, limits)
-            .await
+        self.read_post(response, &id, expected, limits).await
     }
 
     async fn read_post(

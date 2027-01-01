@@ -50,15 +50,16 @@ impl EgressClient {
         Ok(Self { client, policy })
     }
 
-    /// Send to an upstream selected by URL. The URL supplies the HTTP authority
-    /// and the TLS identity for the same connection.
-    async fn send(
+    /// Validate the target URL and assemble an outbound request without
+    /// rehashing `headers` or performing network I/O (safe to run on
+    /// `cpu_offload`).
+    fn prepare_request(
         &self,
         method: Method,
         raw_url: &str,
         headers: HeaderMap,
         body: Option<Body>,
-    ) -> Result<Response, EgressError> {
+    ) -> Result<reqwest::Request, EgressError> {
         let url = validate_egress_url(raw_url, &self.policy, EgressUrlMode::RequireHttpsByDefault)?;
         if headers.contains_key(HOST) {
             return Err(EgressError::HostOverride);
@@ -66,10 +67,28 @@ impl EgressClient {
         let mut request = reqwest::Request::new(method, url);
         *request.headers_mut() = headers;
         *request.body_mut() = body;
+        Ok(request)
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<Response, EgressError> {
         self.client
             .execute(request)
             .await
             .map_err(|error| EgressError::Http(error.without_url()))
+    }
+
+    /// Send to an upstream selected by URL. The URL supplies the HTTP authority
+    /// and the TLS identity for the same connection.
+    #[cfg(test)]
+    async fn send(
+        &self,
+        method: Method,
+        raw_url: &str,
+        headers: HeaderMap,
+        body: Option<Body>,
+    ) -> Result<Response, EgressError> {
+        let request = self.prepare_request(method, raw_url, headers, body)?;
+        self.execute(request).await
     }
 }
 

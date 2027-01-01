@@ -950,16 +950,43 @@ async fn discovery_slots_gate_before_offload_and_hold_through_save() -> TestResu
     assert_eq!(ok["tools"][0]["tool"]["name"], "jobs");
     assert_eq!(hub.state.discovery_slots.available_permits(), initial_slots);
 
-    // 3. Graceful shutdown (`state.stop()`) during an in-flight discovery
+    // 3. Graceful shutdown (`state.stop()`) during a multi-page discovery
     //    aborts inside `egress::discover`, joins the transport worker, and
-    //    releases `discovery_slots` via `DiscoveryCleanup` before returning 503.
+    //    offloads `DiscoveryCleanup` (`>= 8 KiB`) onto `cpu_offload` before
+    //    releasing `discovery_slots` and returning 503 overloaded.
     let handle = discover(&hub, source, None);
-    let _stalled = server.begin(None).await?;
+    server
+        .begin(None)
+        .await?
+        .send(json!({
+            "tools": [{
+                "name": "jobs",
+                "description": "x".repeat(8192),
+                "inputSchema": {"type": "object"}
+            }],
+            "nextCursor": "page-2"
+        }))
+        .map_err(|_| "request cancelled")?;
+    let _stalled = server.call("tools/list", None).await?;
     assert_eq!(
         hub.state.discovery_slots.available_permits(),
         initial_slots - 1
     );
+    let cpu_held = std::sync::Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
     hub.state.stop();
+    timeout(Duration::from_secs(3), async {
+        while hub.state.cpu_offload_waiters() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        hub.state.discovery_slots.available_permits(),
+        initial_slots - 1
+    );
+    drop(cpu_held);
     let stopped = timeout(
         Duration::from_secs(3),
         finish(handle, StatusCode::SERVICE_UNAVAILABLE),

@@ -8,14 +8,14 @@ use std::{
 };
 
 use efferian_protocol::{
-    MAX_UPSTREAM_HEADERS, SecretString, sha256_hex, validate_http_header_value,
+    MAX_UPSTREAM_HEADERS, SecretString, validate_http_header_value,
     validate_upstream_mcp_auth_header_name, validate_upstream_mcp_header_name,
 };
 use futures_util::future::BoxFuture;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use rmcp::{
     ClientCacheConfig, ClientLifecycleMode, ClientServiceExt, Peer, RoleClient,
-    model::{ClientRequest, PaginatedRequestParams, ProtocolVersion},
+    model::{ClientJsonRpcMessage, ClientRequest, PaginatedRequestParams, ProtocolVersion},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
@@ -23,7 +23,8 @@ use rmcp::{
 use tokio::sync::{Semaphore, watch};
 
 use super::{
-    ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
+    ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid,
+    reply::PageCheck, timed_out, unavailable,
 };
 use crate::http::{Held, JSON_OFFLOAD_BYTES};
 
@@ -231,12 +232,32 @@ impl BoundedHttpClient {
         }
     }
 
-    pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
+    pub(super) async fn prepare_post(
+        &self,
+        headers: HeaderMap,
+        message: ClientJsonRpcMessage,
+    ) -> ApiResult<reqwest::Request> {
         (self.scan.check)().await?;
-        if self.scan.headers.value.bytes() < JSON_OFFLOAD_BYTES {
-            let combined = self.scan.build_authorized_headers(headers.clone())?;
-            *headers = combined;
-            return Ok(());
+        let cursor_bytes = match &message {
+            ClientJsonRpcMessage::Request(req) => match &req.request {
+                ClientRequest::ListToolsRequest(list) => list
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.cursor.as_deref())
+                    .map_or(0, |cursor| cursor.len().saturating_mul(6)),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let work_bytes = self
+            .scan
+            .headers
+            .value
+            .bytes()
+            .saturating_add(self.scan.url().len())
+            .saturating_add(cursor_bytes);
+        if work_bytes < JSON_OFFLOAD_BYTES {
+            return build_post(&self.egress, &self.scan, headers, &message);
         }
         #[cfg(test)]
         let _waiter = self.scan.track_cpu_waiter();
@@ -249,23 +270,36 @@ impl BoundedHttpClient {
             .map_err(|_| ApiError::internal())?;
         #[cfg(test)]
         drop(_waiter);
+        let egress = self.egress.clone();
         let scan = Arc::clone(&self.scan);
         let worker_alive = self._worker_alive.clone();
-        let sdk = headers.clone();
-        let combined = tokio::task::spawn_blocking(move || {
-            // Reverse drop order frees `sdk`, then `scan` (under `_permit`),
-            // then `_permit`, and `_worker_alive` last.
+        tokio::task::spawn_blocking(move || {
+            // Reverse drop order frees `egress`/`headers`/`message`, then
+            // `scan` (under `_permit`), then `_permit`, and `_worker_alive` last.
             let _worker_alive = worker_alive;
             let _permit = permit;
             let scan = scan;
-            let sdk = sdk;
-            scan.build_authorized_headers(sdk)
+            let egress = egress;
+            let headers = headers;
+            let message = message;
+            build_post(&egress, &scan, headers, &message)
         })
         .await
-        .map_err(|_| ApiError::internal())??;
-        *headers = combined;
-        Ok(())
+        .map_err(|_| ApiError::internal())?
     }
+}
+
+fn build_post(
+    egress: &EgressClient,
+    scan: &Scan,
+    headers: HeaderMap,
+    message: &ClientJsonRpcMessage,
+) -> ApiResult<reqwest::Request> {
+    let combined = scan.build_authorized_headers(headers)?;
+    let body = serde_json::to_vec(message).map_err(|_| ApiError::internal())?;
+    egress
+        .prepare_request(Method::POST, scan.url(), combined, Some(body.into()))
+        .map_err(|_| unavailable())
 }
 
 fn header_name(name: &str) -> ApiResult<HeaderName> {
@@ -332,7 +366,7 @@ pub(super) enum Expected {
 enum Exchange {
     Ready(Expected),
     Sent,
-    Received(Vec<String>),
+    Received(PageCheck),
     Failed(ApiError),
 }
 
@@ -494,8 +528,8 @@ impl Scan {
         Ok(combined)
     }
 
-    pub(super) fn received(&self, names: Vec<String>) {
-        *self.exchange() = Exchange::Received(names);
+    pub(super) fn received(&self, page: PageCheck) {
+        *self.exchange() = Exchange::Received(page);
     }
 
     pub(super) fn failed(&self, error: ApiError) {
@@ -514,30 +548,32 @@ impl Scan {
         for _ in 0..MAX_PAGES {
             *self.exchange() = Exchange::Ready(Expected::List);
             let listed = peer.list_tools(params).await.map_err(|_| self.failure())?;
-            let Exchange::Received(names) =
-                std::mem::replace(&mut *self.exchange(), Exchange::Sent)
+            let Exchange::Received(page) = std::mem::replace(&mut *self.exchange(), Exchange::Sent)
             else {
                 return Err(invalid());
             };
 
             // rmcp can silently omit tools with invalid header annotations.
             // Compare the exact page before retaining the unfiltered projection.
-            if listed.tools.len() != names.len() {
+            if listed.tools.len() != page.names.len() {
                 return Err(invalid());
             }
-            for (name, sdk) in names.into_iter().zip(listed.tools) {
+            for (name, sdk) in page.names.into_iter().zip(listed.tools) {
                 if name != sdk.name {
                     return Err(invalid());
                 }
             }
             let Some(cursor) = listed.next_cursor else {
-                return if self.is_catalog_closed() {
+                return if page.cursor_digest.is_none() && self.is_catalog_closed() {
                     Ok(())
                 } else {
                     Err(invalid())
                 };
             };
-            if !self.cursors().insert(sha256_hex(cursor.as_bytes())) {
+            let Some(cursor_digest) = page.cursor_digest else {
+                return Err(invalid());
+            };
+            if !self.cursors().insert(cursor_digest) {
                 return Err(invalid());
             }
             params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));

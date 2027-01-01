@@ -18,9 +18,14 @@ use crate::http::JSON_OFFLOAD_BYTES;
 
 const MAX_CURSOR_BYTES: usize = 4 * 1024;
 
+pub(super) struct PageCheck {
+    pub names: Vec<String>,
+    pub cursor_digest: Option<String>,
+}
+
 pub(super) struct Reply {
     pub message: ServerJsonRpcMessage,
-    pub names: Option<Vec<String>>,
+    pub page: Option<PageCheck>,
 }
 
 pub(super) enum Frame {
@@ -131,7 +136,7 @@ fn decode(raw: &[u8], id: &RequestId, catalog: Option<&mut Catalog>) -> ApiResul
         .remove("result")
         .filter(Value::is_object)
         .ok_or_else(invalid)?;
-    let (typed, names) = match catalog {
+    let (typed, page) = match catalog {
         None => {
             if !result.get("capabilities").is_some_and(Value::is_object) {
                 return Err(invalid());
@@ -162,7 +167,11 @@ fn decode(raw: &[u8], id: &RequestId, catalog: Option<&mut Catalog>) -> ApiResul
             let names = project(&mut result, catalog)?;
             let mut list: ListToolsResult =
                 serde_json::from_value(result).map_err(|_| invalid())?;
-            if list.next_cursor.is_none() {
+            let cursor_digest = list
+                .next_cursor
+                .as_deref()
+                .map(|cursor| sha256_hex(cursor.as_bytes()));
+            if cursor_digest.is_none() {
                 // Finalize the JSON array and free deduplication keys off Tokio.
                 catalog.json.push(']');
                 catalog.seen.clear();
@@ -175,12 +184,18 @@ fn decode(raw: &[u8], id: &RequestId, catalog: Option<&mut Catalog>) -> ApiResul
                 *tool = Default::default();
                 tool.name = name;
             }
-            (ServerResult::ListToolsResult(list), Some(names))
+            (
+                ServerResult::ListToolsResult(list),
+                Some(PageCheck {
+                    names,
+                    cursor_digest,
+                }),
+            )
         }
     };
     Ok(Frame::Response(Box::new(Reply {
         message: ServerJsonRpcMessage::response(typed, id.clone()),
-        names,
+        page,
     })))
 }
 
@@ -292,7 +307,12 @@ mod tests {
             return Err("missing reply".into());
         };
         assert!(serde_json::to_vec(&reply.message)?.len() < 256);
-        assert_eq!(reply.names.as_deref(), Some(&["sample".to_owned()][..]));
+        let page = reply.page.as_ref().ok_or("missing page metadata")?;
+        assert_eq!(page.names, ["sample"]);
+        assert_eq!(
+            page.cursor_digest.as_deref(),
+            Some(sha256_hex(b"next").as_str())
+        );
         assert!(!catalog.closed);
         assert!(catalog.json.capacity() <= MAX_DISCOVERED_BYTES);
         let tool: DiscoveredUpstreamTool = serde_json::from_str(&catalog.json[1..])?;
@@ -308,7 +328,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 4,
             "result": { "tools": [] }
         });
-        let Frame::Response(_) = decode(
+        let Frame::Response(final_reply) = decode(
             &serde_json::to_vec(&final_page)?,
             &RequestId::Number(4),
             Some(&mut catalog),
@@ -316,6 +336,14 @@ mod tests {
         else {
             return Err("missing final reply".into());
         };
+        assert!(
+            final_reply
+                .page
+                .as_ref()
+                .ok_or("missing final page metadata")?
+                .cursor_digest
+                .is_none()
+        );
         assert!(catalog.closed);
         assert!(catalog.seen.is_empty());
         assert!(catalog.json.ends_with(']'));

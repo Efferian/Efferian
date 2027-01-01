@@ -1,7 +1,11 @@
 use std::{collections::BTreeMap, io, time::Duration};
 
 use efferian_protocol::{EgressPolicy, SecretString};
-use rmcp::model::{ClientRequest, DiscoverRequest, DiscoverRequestParams, ServerJsonRpcMessage};
+use http::Method;
+use rmcp::model::{
+    ClientRequest, DiscoverRequest, DiscoverRequestParams, ListToolsRequest,
+    PaginatedRequestParams, ServerJsonRpcMessage,
+};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -275,7 +279,7 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
                 egress.clone(),
                 crate::http::Held::new(headers, permit),
                 Arc::new(Semaphore::new(1)),
-                discovery::SDK_PLACEHOLDER_URI.to_owned(),
+                "http://127.0.0.1/mcp".to_owned(),
                 || async { Ok(()) },
             ))
         };
@@ -317,31 +321,26 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
     );
 
     let (client, _owner, _worker_done) = configured("Authorization")?;
-    let mut headers = HeaderMap::new();
-    client.authorize(&mut headers).await?;
-    assert_eq!(headers["authorization"], "auth-marker");
-    assert_eq!(headers["x-user"], "configuration");
-    assert!(!format!("{headers:?}").contains("auth-marker"));
+    let prepared = client.prepare_post(HeaderMap::new(), request()).await?;
+    assert_eq!(prepared.headers()["authorization"], "auth-marker");
+    assert_eq!(prepared.headers()["x-user"], "configuration");
+    assert!(!format!("{:?}", prepared.headers()).contains("auth-marker"));
     let mut existing = HeaderMap::new();
     existing.insert("authorization", HeaderValue::from_static("other"));
     let err = client
-        .authorize(&mut existing)
+        .prepare_post(existing, request())
         .await
         .err()
         .ok_or("auth header collision must fail")?;
     assert_eq!(err.to_string(), ApiError::internal().to_string());
-    assert_eq!(existing.len(), 1);
-    assert_eq!(existing["authorization"], "other");
     let mut colliding_literal = HeaderMap::new();
     colliding_literal.insert("x-user", HeaderValue::from_static("caller"));
     let err = client
-        .authorize(&mut colliding_literal)
+        .prepare_post(colliding_literal, request())
         .await
         .err()
         .ok_or("literal header collision must fail")?;
     assert_eq!(err.to_string(), ApiError::internal().to_string());
-    assert_eq!(colliding_literal.len(), 1);
-    assert_eq!(colliding_literal["x-user"], "caller");
     Ok(())
 }
 
@@ -365,16 +364,52 @@ async fn literal_header_limit_reserves_space_for_request_framing() -> TestResult
                 egress.clone(),
                 crate::http::Held::new(headers?, permit),
                 Arc::new(Semaphore::new(1)),
-                discovery::SDK_PLACEHOLDER_URI.to_owned(),
+                "http://127.0.0.1/mcp".to_owned(),
                 || async { Ok(()) },
             );
             let mut headers = HeaderMap::new();
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-            client.authorize(&mut headers).await?;
-            assert_eq!(headers.len(), count + 2);
+            let prepared = client.prepare_post(headers, request()).await?;
+            assert_eq!(prepared.headers().len(), count + 2);
         } else {
             assert!(headers.is_err());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_post_offloads_large_urls_and_escaped_cursors_onto_cpu_pool() -> TestResult {
+    let egress = EgressClient::new(policy()?)?;
+    let slots = Arc::new(Semaphore::new(2));
+    let long_url = format!("http://127.0.0.1/mcp?q={}", "a".repeat(8192));
+    let escaped_cursor = ClientJsonRpcMessage::request(
+        ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
+            PaginatedRequestParams::default().with_cursor(Some("\u{0001}".repeat(4096))),
+        )),
+        RequestId::Number(2),
+    );
+    for (url, message) in [
+        (long_url, request()),
+        ("http://127.0.0.1/mcp".to_owned(), escaped_cursor),
+    ] {
+        let cpu = Arc::new(Semaphore::new(1));
+        let cpu_held = Arc::clone(&cpu).acquire_owned().await?;
+        let permit = Arc::clone(&slots).try_acquire_owned()?;
+        let (client, _owner, _worker_done) = BoundedHttpClient::new(
+            egress.clone(),
+            crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit),
+            Arc::clone(&cpu),
+            url,
+            || async { Ok(()) },
+        );
+        let mut fut = Box::pin(client.prepare_post(HeaderMap::new(), message));
+        assert!(futures_util::poll!(fut.as_mut()).is_pending());
+        assert_eq!(client.scan.cpu_waiters(), 1);
+        drop(cpu_held);
+        let prepared = tokio::time::timeout(DEADLINE, fut).await??;
+        assert_eq!(client.scan.cpu_waiters(), 0);
+        assert!(prepared.body().is_some());
     }
     Ok(())
 }

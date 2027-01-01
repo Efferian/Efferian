@@ -1934,3 +1934,79 @@ async fn reclamation_request_latches_scheduled_gc_and_slug_only_overflow_does_no
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+#[test]
+fn purge_lane_reclaiming_grants_clears_pressure_latch_and_wakes_catalog_gc() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let conn = &db.conn;
+    let agent = PrincipalId::new_agent();
+    let principal = agent.to_string();
+    let profile = ProfileId::new().to_string();
+    let upstream = UpstreamId::new().to_string();
+    conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'agent', '~purging:agent', ?2, -1, 0, 0)",
+        params![principal, f.principal.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO profiles(profile_id, slug, last_edition_id, last_version, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'archived-purge', ?2, 1, 0, 0, 0)",
+        params![profile, EditionId::new().to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+         VALUES (?1, 'purge-up', 'https://example.test', 'streamable_http', 0, 0)",
+        [&upstream],
+    )?;
+    conn.execute(
+        "INSERT INTO grants(grant_id, principal_id, profile_id, follow, upstream_id, capability, created_by, created_at_ms)
+         VALUES (?1, ?2, ?3, 1, ?4, 'invoke', ?2, 0)",
+        params![GrantId::new().to_string(), principal, profile, upstream],
+    )?;
+    conn.execute(
+        "UPDATE hub_meta SET gc_purging_principal_id = ?1 WHERE id = 1",
+        [&principal],
+    )?;
+
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    let mut wake = maintenance.catalog_wake.subscribe();
+    let bytes_before = maintenance.catalog.bytes;
+
+    // Latch `catalog_pressure_seen` and clear pending flags so only GcLane::Purge
+    // reclaiming the grant can clear the latch and wake catalog GC.
+    maintenance.request_reclamation();
+    maintenance.scheduled_steps.clear();
+    maintenance.catalog_pending = false;
+    let _ = wake.borrow_and_update();
+    maintenance.request_reclamation();
+    assert!(
+        maintenance.scheduled_steps.is_empty(),
+        "pressure latch must remain active before Purge reclaims bytes"
+    );
+    assert!(!wake.has_changed()?);
+
+    maintenance.tick(&db, Duration::ZERO, false)?;
+    assert!(
+        maintenance.catalog.bytes < bytes_before,
+        "GcLane::Purge must reduce catalog bytes when deleting grants"
+    );
+    assert!(
+        !maintenance.catalog_pressure_seen,
+        "GcLane::Purge must clear catalog_pressure_seen after reclaiming grant bytes"
+    );
+    assert!(
+        wake.has_changed()?,
+        "GcLane::Purge must wake catalog GC when grant bytes are reclaimed"
+    );
+    maintenance.request_reclamation();
+    assert!(
+        !maintenance.scheduled_steps.is_empty(),
+        "cleared pressure latch must allow subsequent reclamation requests"
+    );
+    Ok(())
+}
