@@ -136,6 +136,11 @@ impl StorageHandle {
         self.mailbox.state().work.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_priority_count(&self) -> usize {
+        self.mailbox.state().priority.len()
+    }
+
     pub(super) fn max_page_count(&self) -> u32 {
         self.max_page_count
     }

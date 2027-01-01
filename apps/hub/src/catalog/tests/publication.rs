@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use efferian_protocol::{ActorId, EditionId, Event, GrantId, ProfileId, ToolId};
 use rusqlite::params;
 use tokio::sync::broadcast::error::TryRecvError;
+use tower_service::Service;
 
 use super::*;
 use crate::storage::{RevocationReason, WriteTxError};
@@ -11,6 +12,21 @@ const REVIEW: &str = "/v1/profiles/reports/plan";
 const PUBLISH: &str = "/v1/profiles/reports/publish";
 const DISABLE: &str = "/v1/profiles/reports/disable";
 const PROFILE: &str = "/v1/profiles/reports";
+
+pub(super) async fn staged_slug(hub: &TestHub, slug: &str, source: &Value) -> TestResult<Value> {
+    let plan_path = format!("/v1/tools/{slug}/plan");
+    let put_path = format!("/v1/tools/{slug}");
+    let (status, plan) = hub
+        .request_admin(Method::POST, &plan_path, Some(json!({"candidate": source})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let candidate = stage_request(source, &plan);
+    let (status, tool) = hub
+        .request_admin(Method::PUT, &put_path, Some(candidate))
+        .await?;
+    assert!(status.is_success(), "{tool}");
+    Ok(tool)
+}
 
 pub(super) async fn staged(hub: &TestHub, source: &Value) -> TestResult<Value> {
     let candidate = stage_request(source, &plan(hub, source).await?);
@@ -156,7 +172,7 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
     let before = counts(&hub).await?;
 
     for (field, wrong) in [
-        ("/profile/profile_id", json!(ProfileId::new())),
+        ("/expected/profile_id", json!(ProfileId::new())),
         ("/ordered_bindings/0/tool_id", json!(ToolId::new())),
         ("/ordered_bindings/0/tool_version", json!(2)),
         (
@@ -178,7 +194,7 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
         assert_conflict(publish(&hub, &bad).await?);
     }
     let mut stale_base = existing.clone();
-    stale_base["publication"]["base"]["edition_id"] = json!(EditionId::new());
+    stale_base["publication"]["expected"]["edition_id"] = json!(EditionId::new());
     let (status, same) = publish(&hub, &stale_base).await?;
     assert_eq!(status, StatusCode::OK, "{same}");
     assert_eq!(same["edition_id"], written["edition_id"]);
@@ -342,7 +358,7 @@ async fn disable_invalidates_only_this_profile_once_and_reopening_mints_a_new_id
     assert_eq!(&after[..8], &before[..8]);
     let reopened = review(&hub, &source).await?;
     assert_eq!(
-        reopened["publication"]["base"]["edition_id"],
+        reopened["publication"]["expected"]["edition_id"],
         active["edition_id"]
     );
     assert_eq!(reopened["diff"]["disabled_at_ms"], 2500);
@@ -526,6 +542,590 @@ async fn replacement_must_fit_the_response_to_an_equal_retry_too() -> TestResult
         Some(496)
     );
     assert_eq!(replay["impact"][0]["before"], replay["impact"][0]["after"]);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tombstone_blocks_publish()
+-> TestResult {
+    use std::num::NonZeroU64;
+
+    use crate::storage::{InvokeResource, InvokeWrite};
+    use efferian_protocol::{RequestId, RequestKey, Target};
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let tool = staged(&hub, &script("v1")).await?;
+    let initial = review(&hub, &composition(&tool, &["first"])).await?;
+    let (status, active) = publish(&hub, &initial).await?;
+    assert_eq!(status, StatusCode::CREATED, "{active}");
+
+    // Mark the enrolled node active (session_epoch = 1) and admit an active tool_test
+    // execution through DbActor so a real live waiter exists, plus a live admin event stream.
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE nodes SET session_epoch = 1, last_connected_at_ms = 1000 WHERE node_id = ?1",
+            [node.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let tool_id: ToolId = serde_json::from_value(tool["tool_id"].clone())?;
+    let admin = hub.admin_id;
+    let token_id = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            conn.query_row(
+                "SELECT token_id FROM auth_tokens WHERE principal_id = ?1 LIMIT 1",
+                [admin.to_string()],
+                |row| crate::storage::id::<efferian_protocol::TokenId>(row, 0),
+            )
+            .map_err(StorageError::from)
+        })
+        .await?;
+    let invoked = hub
+        .state
+        .storage
+        .invoke(InvokeWrite {
+            key: RequestKey {
+                origin_history_id: *hub.state.storage.history_id(),
+                caller_principal_id: admin,
+                request_id: RequestId::new(),
+            },
+            token: token_id,
+            resource: InvokeResource::ToolTest {
+                tool_id,
+                tool_version: NonZeroU64::MIN,
+            },
+            public_name: "summary".to_owned(),
+            target: Target::Node { node_id: node },
+            node_epoch: Some(1),
+            binding_ref: None,
+            arguments: Default::default(),
+            credential: None,
+            deadline_at_ms: 60_000,
+        })
+        .await?;
+    let waiter = invoked.waiter.ok_or("missing active tool_test waiter")?;
+    let req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/v1/events/stream")
+        .header("host", "localhost:8080")
+        .header("authorization", format!("Bearer {}", hub.admin_token))
+        .header(
+            efferian_protocol::HEADER_CONTRACT_VERSION,
+            efferian_protocol::API_CONTRACT_VERSION.to_string(),
+        )
+        .header(
+            efferian_protocol::HEADER_HUB_ID,
+            hub.state.storage.hub_id().to_string(),
+        )
+        .body(axum::body::Body::empty())?;
+    let stream_resp = hub.router.clone().call(req).await?;
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let mut body_stream = stream_resp.into_body();
+
+    // Disable the profile: neither the live tool_test waiter nor the live admin
+    // event stream may terminate because of ProfileDisabled.
+    let disable_req = json!({
+        "profile_id": active["profile_id"],
+        "edition_id": active["edition_id"],
+        "access_revision": active["access_revision"],
+    });
+    let (status, _) = hub
+        .request_admin(Method::POST, DISABLE, Some(disable_req.clone()))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !waiter.has_changed()?,
+        "tool_test waiter must stay open and unchanged after profile disable"
+    );
+    assert!(
+        matches!(
+            futures_util::poll!(std::pin::pin!(http_body_util::BodyExt::frame(
+                &mut body_stream
+            ))),
+            std::task::Poll::Pending
+        ),
+        "admin event stream must stay open after profile disable"
+    );
+    drop(body_stream);
+
+    // Tombstoned profile (deleted_at_ms IS NOT NULL): GET -> 404, disable -> 404,
+    // publish -> 409 even when matching bytes.
+    let reopened = review(&hub, &composition(&tool, &["first"])).await?;
+    hub.write(|conn| {
+        conn.execute("UPDATE profiles SET deleted_at_ms = 5000", [])?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.request_admin(Method::GET, PROFILE, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        hub.request_admin(Method::POST, DISABLE, Some(disable_req))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_conflict(publish(&hub, &reopened).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn purging_principal_excluded_upstream_grants_disabled_reenable_and_diff_redaction()
+-> TestResult {
+    use efferian_protocol::{
+        DiscoveredUpstreamTool, PrincipalId, UpstreamId, canonical_json_bytes,
+    };
+
+    let (hub, node) = fixture(Config::default()).await?;
+
+    // Register an approved upstream and seed a discovered tool.
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp?secret=hide-query",
+                "headers": {"X-Secret": "hide-header"},
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id: UpstreamId = serde_json::from_value(up["upstream"]["upstream_id"].clone())?;
+    let method = DiscoveredUpstreamTool {
+        name: "jobs".into(),
+        description: Some("List jobs".into()),
+        input_schema: json!({"type": "object"}),
+        output_schema: Some(json!({"type": "object"})),
+        annotations: None,
+    };
+    let raw_catalog = String::from_utf8(canonical_json_bytes(&json!([method]))?)?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_at_ms = 1000, discovery_revision = 1,
+             discovered_tools_json = ?1 WHERE slug = 'ci'",
+            [raw_catalog],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let up_candidate = json!({
+        "kind": "upstream",
+        "contract_digest": method.contract_digest()?,
+        "definition": {
+            "spec": {
+                "kind": "upstream_ref",
+                "upstream_id": upstream_id,
+                "upstream_tool_name": "jobs",
+                "account_mode": "none",
+                "runtime_ms": 1000,
+            }
+        }
+    });
+    let up_tool = staged_slug(&hub, "up", &up_candidate).await?;
+
+    // Stage Command, HTTP, and SSH tools with private args/body/headers/command to test diff redaction.
+    let cmd_tool = staged_slug(
+        &hub,
+        "cmd",
+        &json!({
+            "kind": "managed",
+            "definition": {
+                "description": "Cmd",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "command", "program": "/bin/echo", "cwd": "/work", "io": "text",
+                    "args": [{"kind": "literal", "value": "secret-cmd-arg"}],
+                    "env": {"K": {"kind": "literal", "value": "secret-env-val"}},
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                    "runtime_ms": 1000, "max_output_bytes": 1024,
+                }
+            },
+            "example": {},
+        }),
+    )
+    .await?;
+    let http_tool = staged_slug(
+        &hub,
+        "http",
+        &json!({
+            "kind": "managed",
+            "definition": {
+                "description": "Http",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "http", "method": "POST", "base_url": "https://api.example/v1",
+                    "path_segments": [{"kind": "literal", "value": "items"}],
+                    "query": {"q": {"kind": "literal", "value": "secret-http-query"}},
+                    "headers": {"X-H": {"kind": "literal", "value": "secret-http-header"}},
+                    "body": {"kind": "literal_text", "value": "secret-http-body"},
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                    "runtime_ms": 1000, "max_output_bytes": 1024,
+                }
+            },
+            "example": {},
+        }),
+    )
+    .await?;
+    let ssh_tool = staged_slug(
+        &hub,
+        "ssh",
+        &json!({
+            "kind": "managed",
+            "definition": {
+                "description": "Ssh",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "ssh", "host": "box.example", "port": 22, "user": "ops",
+                    "command": "secret-ssh-cmd",
+                    "args": [{"kind": "literal", "value": "secret-ssh-arg"}],
+                    "known_hosts_file": "/etc/known_hosts",
+                    "identity_file": "/etc/id",
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                    "runtime_ms": 1000, "max_output_bytes": 1024,
+                }
+            },
+            "example": {},
+        }),
+    )
+    .await?;
+
+    // Publish edition 1 containing upstream + command + http + ssh tools.
+    let mut comp = json!({
+        "discovery_mode": "full",
+        "ordered_bindings": [
+            {"public_name": "up", "execution_mode": "auto", "tool_id": up_tool["tool_id"], "tool_version": up_tool["tool_version"], "definition_digest": up_tool["definition_digest"]},
+            {"public_name": "cmd", "execution_mode": "auto", "tool_id": cmd_tool["tool_id"], "tool_version": cmd_tool["tool_version"], "definition_digest": cmd_tool["definition_digest"]},
+            {"public_name": "http", "execution_mode": "auto", "tool_id": http_tool["tool_id"], "tool_version": http_tool["tool_version"], "definition_digest": http_tool["definition_digest"]},
+            {"public_name": "ssh", "execution_mode": "auto", "tool_id": ssh_tool["tool_id"], "tool_version": ssh_tool["tool_version"], "definition_digest": ssh_tool["definition_digest"]},
+        ],
+        "dependencies": {
+            "static_accounts": [],
+            "selected_upstreams": [{"upstream_id": upstream_id, "contract_digest": method.contract_digest()?}],
+        }
+    });
+    let plan1 = review(&hub, &comp).await?;
+    let plan1_text = plan1.to_string();
+    for secret in [
+        "hide-query",
+        "hide-header",
+        "secret-cmd-arg",
+        "secret-env-val",
+        "secret-http-query",
+        "secret-http-header",
+        "secret-http-body",
+        "secret-ssh-cmd",
+        "secret-ssh-arg",
+    ] {
+        assert!(!plan1_text.contains(secret), "leaked {secret} in diff");
+    }
+    let (status, ed1) = publish(&hub, &plan1).await?;
+    assert_eq!(status, StatusCode::CREATED, "{ed1}");
+
+    // Seed: (a) Target::Upstream follow grant, (b) Target::Node pin grant,
+    // (c) grant belonging to gc_purging_principal_id (must be EXCLUDED!).
+    let purging = PrincipalId::new_agent();
+    let up_follow = GrantId::new();
+    let node_pin = GrantId::new();
+    let purging_grant = GrantId::new();
+    let profile_str = ed1["profile_id"].as_str().ok_or("profile_id")?.to_owned();
+    let ed1_str = ed1["edition_id"].as_str().ok_or("edition_id")?.to_owned();
+    let admin = hub.admin_id;
+    hub.state
+        .storage
+        .execute_work(1024, move |tx| {
+            tx.conn().execute(
+                "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id,
+                    disabled_at_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'agent', '~purging:agent', ?2, 1, 0, 0)",
+                params![purging.to_string(), admin.to_string()],
+            )?;
+            tx.conn().execute(
+                "UPDATE hub_meta SET gc_purging_principal_id = ?1 WHERE id = 1",
+                [purging.to_string()],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO grants(grant_id, principal_id, profile_id, edition_id, follow,
+                    upstream_id, capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, ?3, NULL, 1, ?4, 'invoke', ?2, 0)",
+                params![
+                    up_follow.to_string(),
+                    admin.to_string(),
+                    profile_str,
+                    upstream_id.to_string()
+                ],
+            )?;
+            tx.conn().execute(
+                "INSERT INTO grants(grant_id, principal_id, profile_id, edition_id, follow,
+                    node_id, capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, 'invoke', ?2, 0),
+                        (?6, ?7, ?3, NULL, 1, ?5, 'discover', ?2, 0)",
+                params![
+                    node_pin.to_string(),
+                    admin.to_string(),
+                    profile_str,
+                    ed1_str,
+                    node.to_string(),
+                    purging_grant.to_string(),
+                    purging.to_string(),
+                ],
+            )?;
+            tx.bump_access_revision()?;
+            tx.reload_catalog_usage()?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+
+    // Verify EXPLAIN QUERY PLAN for review::grants UNION ALL uses idx_grants_edition on both arms.
+    let plan_lines = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            let sql = "EXPLAIN QUERY PLAN
+                SELECT g.grant_id FROM grants g JOIN hub_meta h ON h.id = 1
+                 WHERE g.profile_id = ?1 AND g.edition_id IS NULL
+                   AND g.principal_id IS NOT h.gc_purging_principal_id
+                UNION ALL
+                SELECT g.grant_id FROM grants g JOIN hub_meta h ON h.id = 1
+                 WHERE g.profile_id = ?1 AND g.edition_id = ?2
+                   AND g.principal_id IS NOT h.gc_purging_principal_id";
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        ed1["profile_id"].as_str().unwrap_or(""),
+                        ed1["edition_id"].as_str().unwrap_or("")
+                    ],
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StorageError>(rows)
+        })
+        .await?;
+    let joined = plan_lines.join(" | ");
+    assert!(
+        joined.matches("idx_grants_edition").count() >= 2,
+        "UNION ALL must use idx_grants_edition on both branches: {joined}"
+    );
+
+    // Check Target::Upstream grant impact AND exclusion of gc_purging_principal_id.
+    let next_plan = review(&hub, &comp).await?;
+    let impact_str = next_plan["impact"].to_string();
+    assert!(
+        !impact_str.contains(&purging_grant.to_string()),
+        "purging principal grant must be excluded from impact: {impact_str}"
+    );
+    let up_group = next_plan["impact"]
+        .as_array()
+        .ok_or("impact")?
+        .iter()
+        .find(|g| g["target"]["kind"] == "upstream")
+        .ok_or("missing upstream impact group")?;
+    assert_eq!(up_group["after"], json!(["up"]));
+    assert_eq!(up_group["grants"][0]["grant_id"], json!(up_follow));
+    assert_eq!(up_group["grants"][0]["stays_active"], true);
+
+    // Revoke upstream context_approved, disable the profile, then re-enable with
+    // ONLY managed tools (removing the unapproved upstream must succeed!).
+    let (status, _) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "existing", "upstream_id": upstream_id, "config_version": 1},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp?secret=hide-query",
+                "headers": {"X-Secret": "hide-header"},
+                "context_approved": false,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, cur_state) = hub.request_admin(Method::GET, PROFILE, None).await?;
+    let (status, _) = hub
+        .request_admin(
+            Method::POST,
+            DISABLE,
+            Some(json!({
+                "profile_id": cur_state["profile_id"],
+                "edition_id": cur_state["active_edition_id"],
+                "access_revision": cur_state["access_revision"],
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Re-enabling a disabled profile excludes historical pin (`node_pin`), keeps
+    // `follow` (`up_follow` with before=[], after=[]), and allows removing the unapproved upstream!
+    comp["ordered_bindings"] = json!([comp["ordered_bindings"][1]]);
+    comp["dependencies"]["selected_upstreams"] = json!([]);
+    let reenable_plan = review(&hub, &comp).await?;
+    let reenable_impact = reenable_plan["impact"].to_string();
+    assert!(!reenable_impact.contains(&node_pin.to_string()));
+    assert!(!reenable_impact.contains(&purging_grant.to_string()));
+    assert!(reenable_impact.contains(&up_follow.to_string()));
+    assert_eq!(publish(&hub, &reenable_plan).await?.0, StatusCode::CREATED);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_ro_to_writer_matrix_and_retry_exhaustion_overloaded() -> TestResult {
+    use efferian_protocol::{DiscoveredUpstreamTool, UpstreamId, canonical_json_bytes};
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let tool = staged(&hub, &script("v1")).await?;
+
+    // Harmless mutations between RO and writer (neighbor profile publish + node heartbeat update)
+    // must NOT prevent commit.
+    let plan1 = review(&hub, &composition(&tool, &["first"])).await?;
+    let neighbor_comp = composition(&tool, &["neighbor"]);
+    let neighbor_plan = hub
+        .request_admin(Method::POST, "/v1/profiles/other/plan", Some(neighbor_comp))
+        .await?
+        .1;
+    let (status, _) = after_mutation(
+        &hub,
+        publish(&hub, &plan1),
+        hub.request_admin(
+            Method::POST,
+            "/v1/profiles/other/publish",
+            Some(neighbor_plan["publication"].clone()),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let plan2 = review(&hub, &composition(&tool, &["second"])).await?;
+    let heartbeat = hub.write(move |conn| {
+        conn.execute(
+            "UPDATE nodes SET last_connected_at_ms = 9999 WHERE node_id = ?1",
+            [node.to_string()],
+        )?;
+        Ok(())
+    });
+    assert_eq!(
+        after_mutation(&hub, publish(&hub, &plan2), heartbeat)
+            .await?
+            .0,
+        StatusCode::CREATED
+    );
+
+    // Harmful mutation between RO and writer: priority-lane node revoke -> 409.
+    // Pause the writer, wait for publish to enqueue on the work lane (after its RO read),
+    // then submit the priority-lane revoke so the actor executes revoke ahead of publish.
+    let plan3 = review(&hub, &composition(&tool, &["third"])).await?;
+    let revoke_path = format!("/v1/nodes/{node}/revoke");
+    let (release, blocker) = pause_writer(&hub.state.storage).await?;
+    let mut pub3 = Box::pin(publish(&hub, &plan3));
+    tokio::select! {
+        res = &mut pub3 => return Err(format!("publish finished while paused: {res:?}").into()),
+        res = wait_for_queue(&hub.state.storage, 1) => res?,
+    }
+    let mut revoke = Box::pin(hub.request_admin(Method::POST, &revoke_path, None));
+    tokio::select! {
+        res = &mut revoke => return Err(format!("revoke finished while paused: {res:?}").into()),
+        res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while hub.state.storage.queued_priority_count() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    release.send(()).map_err(|_| "paused writer stopped")?;
+    blocker.await?;
+    let (revoke_status, _) = revoke.await?;
+    assert_eq!(revoke_status, StatusCode::NO_CONTENT);
+    assert_conflict(pub3.await?);
+
+    // 3x consecutive discovery_revision drift between RO and writer -> 503 overloaded.
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id: UpstreamId = serde_json::from_value(up["upstream"]["upstream_id"].clone())?;
+    let jobs = DiscoveredUpstreamTool {
+        name: "jobs".into(),
+        description: None,
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        annotations: None,
+    };
+    let raw = String::from_utf8(canonical_json_bytes(&json!([jobs]))?)?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_at_ms = 1000, discovery_revision = 1,
+             discovered_tools_json = ?1 WHERE slug = 'ci'",
+            [raw],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let up_tool = staged_slug(
+        &hub,
+        "up_retry",
+        &json!({
+            "kind": "upstream",
+            "contract_digest": jobs.contract_digest()?,
+            "definition": {
+                "spec": {
+                    "kind": "upstream_ref",
+                    "upstream_id": upstream_id,
+                    "upstream_tool_name": "jobs",
+                    "account_mode": "none",
+                    "runtime_ms": 1000,
+                }
+            }
+        }),
+    )
+    .await?;
+    let mut up_comp = composition(&up_tool, &["up"]);
+    up_comp["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id": upstream_id,
+        "contract_digest": jobs.contract_digest()?,
+    }]);
+    let up_plan = review(&hub, &up_comp).await?;
+    // Hold the writer 3 consecutive times and bump discovery_revision ahead of each commit attempt.
+    let storage = &hub.state.storage;
+    let mut pub_fut = Box::pin(publish(&hub, &up_plan));
+    for _ in 0..3 {
+        let (release, anchor) = pause_writer(storage).await?;
+        let mut bump = std::pin::pin!(storage.execute_work(64, |tx| {
+            tx.conn().execute(
+                "UPDATE upstreams SET discovery_revision = discovery_revision + 1 WHERE slug = 'ci'",
+                [],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        }));
+        assert!(futures_util::poll!(bump.as_mut()).is_pending());
+        tokio::select! {
+            res = &mut pub_fut => return Err(format!("finished early: {res:?}").into()),
+            res = wait_for_queue(storage, 2) => res?,
+        }
+        release.send(()).map_err(|_| "actor stopped")?;
+        anchor.await?;
+        bump.await?;
+    }
+    let (status, problem) = pub_fut.await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+    assert_eq!(problem["code"], error_codes::OVERLOADED);
     hub.shutdown().await;
     Ok(())
 }

@@ -8,7 +8,7 @@ fn admin_requires_a_human_global_grant_and_an_unrestricted_token() {
         PrincipalKind::Agent,
         PrincipalKind::Service,
     ] {
-        let caller = context(principal(kind), vec![GrantEntry::Admin {}]);
+        let caller = context(principal(kind), vec![GrantEntry::Admin]);
         denied(
             authorize_admin(&caller),
             AuthzError::AdminHumanRequired,

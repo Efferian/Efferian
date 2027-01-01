@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use efferian_protocol::UpstreamId;
+
 use super::*;
 
 const UUID_HEX: &str = "01890f23eab170008000000000000001";
@@ -17,6 +19,7 @@ fn account_aad() -> AccountAad {
         account_id: AccountId::parse(&format!("acc_{UUID_HEX}")).unwrap(),
         secret_version: NonZeroU64::new(7).unwrap(),
         kind: AccountKind::HttpAuth,
+        target: AccountTarget::Managed,
     }
 }
 
@@ -88,9 +91,9 @@ fn fixed_envelope(ciphertext_and_tag: &str) -> Vec<u8> {
 
 #[test]
 fn interoperable_account_and_execution_envelopes() {
-    // Verified against libsodium's XChaCha20-Poly1305-IETF implementation.
+    // Verified against an independent RFC 8439 + draft-irtf-cfrg-xchacha implementation.
     let vault = fixed_vault();
-    let account = fixed_envelope("c4c89d02cb59c833a82091b2672c67b7ea32");
+    let account = fixed_envelope("c4c8f3198257de15072099eed5e4a0e47f5b");
     let execution = fixed_envelope("c4c8103ed92bc39ca4cc9905a2147aab7885");
     assert_eq!(
         &*vault.open_account(&account_aad(), &account).unwrap(),
@@ -141,8 +144,36 @@ fn envelope_authenticates_header_payload_and_row_identity() {
             kind: AccountKind::SecretKv,
             ..aad
         },
+        AccountAad {
+            target: AccountTarget::Upstream {
+                upstream_id: UpstreamId::new(),
+            },
+            ..aad
+        },
     ] {
         assert!(vault.open_account(&wrong, &first).is_err());
+    }
+    let upstream_aad = AccountAad {
+        target: AccountTarget::Upstream {
+            upstream_id: UpstreamId::new(),
+        },
+        ..aad
+    };
+    let upstream_sealed = vault.seal_account(&upstream_aad, b"up").unwrap();
+    assert_eq!(
+        &*vault.open_account(&upstream_aad, &upstream_sealed).unwrap(),
+        b"up"
+    );
+    for wrong in [
+        aad,
+        AccountAad {
+            target: AccountTarget::Upstream {
+                upstream_id: UpstreamId::new(),
+            },
+            ..upstream_aad
+        },
+    ] {
+        assert!(vault.open_account(&wrong, &upstream_sealed).is_err());
     }
     assert!(
         fixed_keys()

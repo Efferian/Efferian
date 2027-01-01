@@ -245,7 +245,7 @@ fn api_auth_reads_only_and_checks_mac_before_disabled_or_expired_status() {
         refresh_api(&conn, &accepted.credential, NOW)
             .unwrap()
             .caller_grants,
-        [GrantEntry::Admin {}]
+        [GrantEntry::Admin]
     );
     assert_eq!(conn.total_changes(), changes);
     assert!(!format!("{:?}", accepted.credential).contains(issued.verifier.as_str()));
@@ -649,7 +649,7 @@ fn token_limits_are_checked_before_admission_and_on_refresh() {
 
     let limit = Limit {
         profile_id: ProfileId::new(),
-        edition: EditionSelector::Follow {},
+        edition: EditionSelector::Follow,
         target: Target::Node {
             node_id: NodeId::new(),
         },
@@ -756,7 +756,7 @@ fn exact_grants_keep_their_edition_and_target_pairs() {
         },
         Limit {
             profile_id,
-            edition: EditionSelector::Follow {},
+            edition: EditionSelector::Follow,
             target: Target::Upstream { upstream_id },
             capability: AccessCapability::Discover,
         },

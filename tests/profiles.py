@@ -419,8 +419,7 @@ def check_races(hub, server, token, principal):
     original = Review(hub, "first", ["summary", "jobs", "stock"])
     second = Review(hub, "second", ["jobs", "stock", "summary"], config="reviewer", prepared="second")
     for review in (original, second):
-        assert review.body["profile"] == {"kind": "create_if_absent"}
-        assert review.body["base"] == {"kind": "absent"}
+        assert review.body["expected"] == {"kind": "absent"}
         assert len(review.body["dependencies"]["selected_upstreams"]) == 1
         assert len(review.body["dependencies"]["static_accounts"]) == 2
         assert sorted(len(item["node_ids"]) for item in review.plan["diff"]["revisions"]) == [0, 2, 2]
@@ -451,8 +450,10 @@ def check_races(hub, server, token, principal):
     assert hub.snapshot() == before
     one = Review(hub, "replace-a", ["jobs", "summary"])
     two = Review(hub, "replace-b", ["stock", "jobs"], config="reviewer", prepared="second")
-    assert one.body["base"] == two.body["base"] == {
-        "kind": "edition", "edition_id": first["active_edition_id"],
+    assert one.body["expected"] == two.body["expected"] == {
+        "kind": "existing",
+        "profile_id": first["profile_id"],
+        "edition_id": first["active_edition_id"],
     }
     current, winner = race(hub, [(two, principal, token), (one, hub.admin, None)], 2)
     assert current["profile_id"] == first["profile_id"]
@@ -500,7 +501,11 @@ def check_replays(hub, first, current, winner):
     assert publications(hub) == events
     reopen = Review(hub, "reopen", tools)
     assert reopen.plan["diff"]["disabled_at_ms"] == disabled["disabled_at_ms"]
-    assert reopen.body["base"] == {"kind": "edition", "edition_id": third["edition_id"]}
+    assert reopen.body["expected"] == {
+        "kind": "existing",
+        "profile_id": third["profile_id"],
+        "edition_id": third["edition_id"],
+    }
     fourth = reopen.publish(hub)
     assert fourth["version"] == 4 and fourth["edition_id"] != third["edition_id"]
     return reopen

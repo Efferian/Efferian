@@ -71,8 +71,13 @@ pub(super) fn admin_routes() -> RouteGroups {
     }
 }
 
-pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
-    super::catalog_schemas::complete(doc);
+pub(super) fn complete_operations(
+    doc: &mut utoipa::openapi::OpenApi,
+    include_catalog: bool,
+) -> Result<(), &'static str> {
+    if include_catalog {
+        super::catalog_schemas::complete(doc)?;
+    }
     for (template, path) in &mut doc.paths.paths {
         for (method, operation) in [
             (Method::GET, &mut path.get),
@@ -91,6 +96,7 @@ pub(super) fn complete_operations(doc: &mut utoipa::openapi::OpenApi) {
             }
         }
     }
+    Ok(())
 }
 
 fn contract_schema() -> RefOr<Schema> {

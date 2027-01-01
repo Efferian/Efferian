@@ -28,19 +28,12 @@ strict_enum! {
     tag = "kind",
     decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ProfileTarget {
-        CreateIfAbsent {},
-        Existing { profile_id: ProfileId },
-    }
-}
-
-strict_enum! {
-    tag = "kind",
-    decode = object,
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum EditionBase {
-        Absent {},
-        Edition { edition_id: EditionId },
+    pub enum ProfileExpected {
+        Absent,
+        Existing {
+            profile_id: ProfileId,
+            edition_id: EditionId,
+        },
     }
 }
 
@@ -93,8 +86,8 @@ strict_struct! {
         pub hub_id: HubId,
         pub history_id: HistoryId,
         pub slug: String,
-        pub profile: ProfileTarget,
-        pub base: EditionBase,
+        pub expected: ProfileExpected,
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub access_revision: u64,
         pub discovery_mode: DiscoveryMode,
         pub ordered_bindings: Vec<PublicationBinding> => (min_items = 1, max_items = 1024),
@@ -106,13 +99,6 @@ impl Publication {
     /// Check the plan's shape before looking up its base and dependencies.
     pub fn validate_shape(&self) -> Result<(), ValidationError> {
         validate_slug(&self.slug)?;
-        if !matches!(
-            (self.profile, self.base),
-            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {})
-                | (ProfileTarget::Existing { .. }, EditionBase::Edition { .. })
-        ) {
-            return Err(ValidationError::InvalidField("publication base"));
-        }
         validate_publication_bindings(&self.ordered_bindings)?;
         if i64::try_from(self.access_revision).is_err() {
             return Err(ValidationError::InvalidField("access revision"));
@@ -196,6 +182,27 @@ fn normalize(bindings: &mut [PublicationBinding], dependencies: &mut Publication
     dependencies.selected_upstreams.sort_unstable();
 }
 
+/// Check whether bindings and dependencies are already valid and normalized
+/// without cloning either collection.
+pub fn is_normalized_composition(
+    bindings: &[PublicationBinding],
+    dependencies: &PublicationDependencies,
+) -> bool {
+    validate_publication_bindings(bindings).is_ok()
+        && dependencies.validate().is_ok()
+        && bindings
+            .iter()
+            .all(|b| b.execution_mode != ExecutionMode::Auto || b.inline_wait_ms.is_some())
+        && dependencies
+            .static_accounts
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        && dependencies
+            .selected_upstreams
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+}
+
 impl ProfilePlanRequest {
     /// Expand defaults and order sets. Binding order is part of the reviewed content.
     pub fn normalize(&mut self) -> Result<(), ValidationError> {
@@ -213,6 +220,12 @@ impl Publication {
             ordered_bindings: self.ordered_bindings.clone(),
             dependencies: self.dependencies.clone(),
         }
+    }
+
+    pub fn matches_composition(&self, expected: &ProfilePlanRequest) -> bool {
+        self.discovery_mode == expected.discovery_mode
+            && self.ordered_bindings == expected.ordered_bindings
+            && self.dependencies == expected.dependencies
     }
 
     pub fn normalize(&mut self) -> Result<(), ValidationError> {
@@ -241,7 +254,7 @@ strict_enum! {
         UpstreamRef {
             upstream_id: UpstreamId, address: String,
             destination_digest: String => (pattern = "^[0-9a-f]{64}$"),
-            tool_name: String => (min_length = 1, max_length = 128, pattern = "^[a-zA-Z0-9._-]+$"),
+            tool_name: String => (min_length = 1, max_length = 128, pattern = "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"),
             contract_digest: String => (pattern = "^[0-9a-f]{64}$"),
             account_mode: UpstreamAccountMode,
             #[serde(deserialize_with = "Option::deserialize")]
@@ -346,6 +359,7 @@ strict_struct! {
         pub edition_id: EditionId,
         #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub version: NonZeroU64 => (value_type = u64, minimum = 1),
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub access_revision: u64,
         pub outcome: Outcome,
         pub impact: Vec<TargetImpact>,
@@ -384,6 +398,7 @@ strict_struct! {
         pub last_version: NonZeroU64 => (value_type = u64, minimum = 1),
         #[serde(deserialize_with = "Option::deserialize")]
         pub disabled_at_ms: Option<i64> => (required = true),
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub access_revision: u64,
         #[serde(deserialize_with = "Option::deserialize")]
         pub edition: Option<ProfileEdition> => (required = true),
@@ -395,6 +410,7 @@ strict_struct! {
     pub struct DisableProfileRequest {
         pub profile_id: ProfileId,
         pub edition_id: EditionId,
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub access_revision: u64,
     }
 }
@@ -407,6 +423,7 @@ strict_struct! {
         pub slug: String,
         pub profile_id: ProfileId,
         pub edition_id: EditionId,
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub access_revision: u64,
         pub disabled_at_ms: i64,
     }
@@ -419,5 +436,15 @@ impl ProfileEdition {
             ordered_bindings: self.ordered_bindings.clone(),
             dependencies: self.dependencies.clone(),
         }
+    }
+
+    pub fn is_normalized(&self) -> bool {
+        is_normalized_composition(&self.ordered_bindings, &self.dependencies)
+    }
+
+    pub fn matches_composition(&self, other: &Publication) -> bool {
+        self.discovery_mode == other.discovery_mode
+            && self.ordered_bindings == other.ordered_bindings
+            && self.dependencies == other.dependencies
     }
 }

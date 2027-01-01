@@ -380,7 +380,7 @@ pub(super) async fn exchange(
             let now = tx.now_ms();
             let record = recheck_enrollment(tx.conn(), &caller.credential, now)?;
             let target = match &record {
-                EnrollmentRecord::New { .. } => ExchangeEnrollment::New {},
+                EnrollmentRecord::New { .. } => ExchangeEnrollment::New,
                 EnrollmentRecord::Reenroll { node_id } => ExchangeEnrollment::Rotate {
                     expected_node_id: *node_id,
                 },

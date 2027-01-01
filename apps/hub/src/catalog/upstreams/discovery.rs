@@ -9,13 +9,16 @@ use http::StatusCode;
 use rusqlite::{Connection, params};
 
 use super::{
-    Credential, DiscoveryProof, conflict, encode_detail, invalid_input, lookup, registration,
+    Credential, DiscoveryProof, conflict, encode_detail_canonical, invalid_input, lookup,
+    registration,
 };
 use crate::{
-    catalog::accounts::{check_upstream_account, decrypt_account, read_sealed_for},
+    catalog::accounts::{
+        check_upstream_account, check_upstream_account_tx, decrypt_account, read_sealed_for,
+    },
     egress,
-    http::{ApiError, ApiResult, AppState, refresh_admin},
-    storage::{CatalogWrite, WriteTxError},
+    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
+    storage::{CatalogWrite, WriteTx, WriteTxError},
 };
 
 #[derive(Clone, Copy)]
@@ -36,6 +39,21 @@ impl Discovery {
         Ok(())
     }
 
+    fn check_tx(
+        &self,
+        tx: &WriteTx<'_>,
+        credential: &Credential,
+    ) -> Result<(), WriteTxError<ApiError>> {
+        refresh_admin_tx(tx, credential)?;
+        if !self.proof.confirm_tx(tx.conn())? {
+            return Err(conflict().into());
+        }
+        if let Some(pin) = &self.account {
+            check_upstream_account_tx(tx.conn(), self.proof.upstream_id, pin)?;
+        }
+        Ok(())
+    }
+
     async fn save(
         self,
         state: &AppState,
@@ -50,7 +68,7 @@ impl Discovery {
             + raw.capacity();
         state.storage.execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
             let now = tx.now_ms();
-            self.check(tx.conn(), &credential, now)?;
+            self.check_tx(tx, &credential)?;
             let id = self.proof.upstream_id.to_string();
             let next_revision = self.proof.discovery_revision.checked_add(1).ok_or_else(conflict)?;
             let change = tx.conn().prepare_cached(
@@ -122,10 +140,13 @@ pub(crate) async fn discover_upstream(
         .await?;
     let auth = if let Some((pin, sealed)) = sealed {
         let vault = state.vault.clone();
+        let target = AccountTarget::Upstream {
+            upstream_id: request.upstream_id,
+        };
         let header = state
             .run_cpu(move || {
                 let AccountSecretPayload::HttpAuth { auth } =
-                    decrypt_account(&vault, &pin, &sealed)?
+                    decrypt_account(&vault, target, &pin, &sealed)?
                 else {
                     return Err(ApiError::internal());
                 };
@@ -162,23 +183,31 @@ pub(crate) async fn discover_upstream(
                 .await
         }
     };
+    let egress = state.egress_client().await?;
     let mut shutdown = state.shutdown_receiver();
-    let bytes = tokio::select! {
+    let catalog = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
         result = egress::discover(
-            state.config.egress_policy(), state.cpu_offload.clone(), source.url, source.headers, auth, check
+            egress,
+            state.discovery_slots.clone(),
+            state.cpu_offload.clone(),
+            source.url,
+            source.headers,
+            auth,
+            check,
         ) => result?,
     };
-    if bytes.len() > MAX_DISCOVERED_BYTES {
+    if catalog.bytes.len() > MAX_DISCOVERED_BYTES {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             error_codes::UPSTREAM_INVALID_RESPONSE,
         ));
     }
-    let raw = String::from_utf8(bytes).map_err(|_| ApiError::internal())?;
+    let raw = String::from_utf8(catalog.bytes).map_err(|_| ApiError::internal())?;
     let (now, raw) = discovery.save(state, credential, raw).await?;
+    let entries = catalog.entries;
     state
-        .run_cpu(move || encode_detail(source.public, Some(now), &raw))
+        .run_cpu(move || encode_detail_canonical(&source.public, now, &raw, &entries))
         .await?
 }

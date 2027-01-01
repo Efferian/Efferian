@@ -29,6 +29,8 @@ use reply::{Frame, Reply};
 use sse::SseStream;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE_RESPONSE_BYTES: usize = 2 * MAX_RESPONSE_BYTES;
+const MAX_SSE_NON_FINAL_FRAMES: usize = 64;
 const JSON: &str = "application/json";
 const EVENTS: &str = "text/event-stream";
 
@@ -228,17 +230,40 @@ impl BoundedHttpClient {
 
         // One POST owns this response. Read one frame at a time and stop
         // immediately at its reply, without reconnecting or accepting a later ID.
+        // Bound total SSE bytes and non-final frames so an upstream cannot stall
+        // the Hub's shared CPU-offload pool with endless notifications/keepalives.
         let mut expected = expected;
+        let mut ignored = 0usize;
         let mut frames = sse::bounded(response, limits.max_sse_event_size);
         while let Some(frame) = frames.next().await {
-            let frame = frame.map_err(|_| invalid())?;
-            if !matches!(frame.event.as_deref(), None | Some("" | "message")) {
+            let frame = frame.map_err(|error| {
+                if sse::is_timeout(&error) {
+                    timed_out()
+                } else {
+                    invalid()
+                }
+            })?;
+            let is_message = matches!(frame.event.as_deref(), None | Some("" | "message"));
+            let data = if is_message {
+                frame.data.filter(|data| !data.trim().is_empty())
+            } else {
+                None
+            };
+            let Some(data) = data else {
+                ignored += 1;
+                if ignored > MAX_SSE_NON_FINAL_FRAMES {
+                    return Err(invalid());
+                }
                 continue;
-            }
-            if let Some(data) = frame.data.filter(|data| !data.trim().is_empty()) {
-                match self.decode(data.into(), id, expected).await? {
-                    Frame::Response(reply) => return Ok(*reply),
-                    Frame::Notification(waiting) => expected = waiting,
+            };
+            match self.decode(data.into(), id, expected).await? {
+                Frame::Response(reply) => return Ok(*reply),
+                Frame::Notification(waiting) => {
+                    ignored += 1;
+                    if ignored > MAX_SSE_NON_FINAL_FRAMES {
+                        return Err(invalid());
+                    }
+                    expected = waiting;
                 }
             }
         }

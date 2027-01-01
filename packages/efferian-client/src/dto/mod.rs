@@ -4,14 +4,22 @@ mod identity;
 mod system;
 
 pub use efferian_protocol::{
-    AccountExpected, AccountPin, AccountPutRequest, AccountPutResponse, AccountTarget,
-    DisableProfileRequest, DisableProfileResponse, EditionBase, ExecutionDetail, Outcome,
-    ProfileEdition, ProfilePlan, ProfilePlanRequest, ProfileState, ProfileTarget, Publication,
-    PublicationBinding, PublicationDependencies, PublishResponse, RegistrationMode, SharedAccount,
-    StaticAccountDependency, ToolCandidate, ToolExpected, ToolPins, ToolPlan, ToolPlanRequest,
-    ToolPutRequest, ToolPutResponse, ToolSummary, ToolTestRequest, Upstream, UpstreamContract,
-    UpstreamContractDependency, UpstreamDetail, UpstreamDiscoverRequest, UpstreamExpected,
-    UpstreamPutRequest, UpstreamPutResponse,
+    AccessCapability, AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest,
+    AccountPutResponse, AccountSecretPayload, AccountTarget, ArgBinding, BindingChange,
+    BindingReview, Capability, DisableProfileRequest, DisableProfileResponse,
+    DiscoveredUpstreamTool, DiscoveryMode, EditionId, EditionSelector, EnrollmentId, EventEnvelope,
+    EventKind, EventStreamFrame, ExchangeEnrollment, ExecutionDetail, ExecutionId, ExecutionMode,
+    ExecutionState, ExecutionSummary, GrantId, GrantImpact, HistoryId, HttpAuthSecret, HubId,
+    HubMode, InvokeKind, IoMode, Limit, NodeId, Outcome, PlatformOs, PrincipalId, PrincipalKind,
+    ProfileDiff, ProfileEdition, ProfileExpected, ProfileId, ProfilePlan, ProfilePlanRequest,
+    ProfileState, Publication, PublicationBinding, PublicationDependencies, PublishResponse,
+    RegistrationMode, RequestId, ResultAccess, RevisionDetails, RevisionReview, SharedAccount,
+    StaticAccountDependency, StoredResult, Target, TargetImpact, TargetSelector, TokenId,
+    ToolAnnotations, ToolCandidate, ToolDefinition, ToolExpected, ToolId, ToolKind, ToolPins,
+    ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec, ToolSummary,
+    ToolTestRequest, Upstream, UpstreamAccountMode, UpstreamContract, UpstreamContractDependency,
+    UpstreamDetail, UpstreamDiscoverRequest, UpstreamExpected, UpstreamId, UpstreamPutRequest,
+    UpstreamPutResponse, ValueBinding,
 };
 pub use identity::*;
 pub use system::*;

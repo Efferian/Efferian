@@ -185,8 +185,12 @@ impl WriteTx<'_> {
             {
                 next = CatalogUsage { bytes, slugs };
             }
-            _ => {
-                self.note_catalog_pressure();
+            (bytes, _) => {
+                // Catalog registry slugs are retained permanently; only byte
+                // quota exhaustion can be relieved by waking retention GC.
+                if bytes.is_none_or(|b| b > self.config.max_catalog_bytes) {
+                    self.note_catalog_pressure();
+                }
                 return Err(StorageError::StoragePressure);
             }
         }

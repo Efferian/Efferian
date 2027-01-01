@@ -11,8 +11,8 @@ use crate::{
     ResultAccess, StoredResult, ToolAnnotations, ToolDefinition, ToolId, ToolSpec,
     UpstreamAccountMode, UpstreamId, ValidationError, ZeroizingBytes,
     wire::{
-        BoundedJsonError, deserialize_object_forbidding_tag, encode_json, strict_enum,
-        strict_struct,
+        BoundedJsonError, deserialize_object_forbidding_tag, deserialize_object_requiring_tag,
+        encode_json, strict_enum, strict_struct,
     },
 };
 
@@ -72,22 +72,45 @@ fn managed<'de, D: Deserializer<'de>>(d: D) -> Result<ToolDefinition, D::Error> 
     })
 }
 
+fn deserialize_upstream_spec<'de, D: Deserializer<'de>>(d: D) -> Result<ToolSpec, D::Error> {
+    deserialize_object_requiring_tag(
+        d,
+        "kind",
+        "upstream_ref",
+        "expected an upstream reference tool",
+    )
+}
+
 fn upstream<'de, D: Deserializer<'de>>(d: D) -> Result<ToolDefinition, D::Error> {
-    let definition = ToolDefinition::deserialize(d)?;
-    if !matches!(definition.spec, ToolSpec::UpstreamRef { .. }) || definition.input_schema.is_some()
-    {
-        return Err(serde::de::Error::custom(
-            "expected an authored upstream reference",
-        ));
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct UpstreamDefinition {
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present")]
+        description: Option<String>,
+        #[serde(default, deserialize_with = "crate::wire::deserialize_present")]
+        annotations: Option<ToolAnnotations>,
+        #[serde(deserialize_with = "deserialize_upstream_spec")]
+        spec: ToolSpec,
     }
-    Ok(definition)
+
+    let UpstreamDefinition {
+        description,
+        annotations,
+        spec,
+    } = crate::wire::deserialize_object(d)?;
+    Ok(ToolDefinition {
+        description,
+        input_schema: None,
+        annotations,
+        spec,
+    })
 }
 
 strict_enum! {
     tag = "kind", decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum AccountTarget {
-        Managed {},
+        Managed,
         Upstream { upstream_id: UpstreamId },
     }
 }
@@ -96,7 +119,7 @@ strict_enum! {
     tag = "kind", decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum AccountExpected {
-        Absent {},
+        Absent,
         Existing {
             account_id: AccountId,
             #[serde(deserialize_with = "crate::wire::deserialize_version")]
@@ -111,6 +134,24 @@ strict_struct! {
         pub expected: AccountExpected,
         pub target: AccountTarget,
         pub secret: AccountSecretPayload,
+    }
+}
+
+impl AccountPutRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let AccountExpected::Existing { secret_version, .. } = self.expected
+            && i64::try_from(secret_version.get()).is_err()
+        {
+            return Err(ValidationError::InvalidField("account secret version"));
+        }
+        self.secret.validate()?;
+        if matches!(self.target, AccountTarget::Upstream { .. }) {
+            let AccountSecretPayload::HttpAuth { auth } = &self.secret else {
+                return Err(ValidationError::InvalidAccount);
+            };
+            crate::validate_upstream_mcp_auth_header_name(auth.header_name())?;
+        }
+        Ok(())
     }
 }
 
@@ -173,7 +214,7 @@ strict_enum! {
     tag = "kind", decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ToolExpected {
-        Absent {},
+        Absent,
         Existing {
             tool_id: ToolId,
             #[serde(deserialize_with = "crate::wire::deserialize_version")]
@@ -209,7 +250,7 @@ strict_enum! {
             output_budget: OutputBudget,
         },
         Upstream {
-            tool_name: String,
+            tool_name: String => (min_length = 1, max_length = 128, pattern = "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"),
             account_mode: UpstreamAccountMode,
             context_approved: bool,
         },
@@ -371,7 +412,7 @@ impl ToolExpected {
             return false;
         }
         match (self, change) {
-            (Self::Absent {}, Outcome::Created) => version == NonZeroU64::MIN,
+            (Self::Absent, Outcome::Created) => version == NonZeroU64::MIN,
             (Self::Existing { last_version, .. }, Outcome::Unchanged) => last_version == version,
             (Self::Existing { last_version, .. }, Outcome::Updated) => {
                 last_version.checked_add(1) == Some(version)
@@ -436,6 +477,7 @@ strict_struct! {
         pub runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
         pub max_output_bytes: u32 => (maximum = 1_048_576),
         pub output_budget: OutputBudget,
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub revision: u64,
         pub state: ExecutionState,
         #[serde(skip_serializing_if = "Option::is_none")]

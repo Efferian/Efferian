@@ -116,18 +116,21 @@ fn profile_bases_dependencies_and_binding_modes_are_closed() -> TestResult {
     creation["history_id"] = json!(HistoryId::new());
     creation["slug"] = json!("p");
     creation["access_revision"] = json!(0);
-    creation["profile"] = json!({"kind":"create_if_absent"});
-    creation["base"] = json!({"kind":"absent"});
+    creation["expected"] = json!({"kind":"absent"});
     assert!(publication.is_valid(&creation));
     assert!(!publication.is_valid(&request));
     assert!(!plan.is_valid(&creation));
 
     let mut update = creation.clone();
-    update["profile"] = json!({"kind":"existing","profile_id":ProfileId::new()});
+    update["expected"] = json!({"kind":"existing","profile_id":ProfileId::new()});
     assert!(!publication.is_valid(&update));
-    update["base"] = json!({"kind":"edition","edition_id":EditionId::new()});
+    update["expected"] = json!({"kind":"existing","edition_id":EditionId::new()});
+    assert!(!publication.is_valid(&update));
+    update["expected"] = json!({
+        "kind":"existing","profile_id":ProfileId::new(),"edition_id":EditionId::new()
+    });
     assert!(publication.is_valid(&update));
-    creation["base"] = update["base"].clone();
+    creation["expected"] = json!({"kind":"absent","edition_id":EditionId::new()});
     assert!(!publication.is_valid(&creation));
 
     for (key, value) in [

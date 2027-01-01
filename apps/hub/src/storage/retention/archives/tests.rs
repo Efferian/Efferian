@@ -15,7 +15,7 @@ fn filter(f: &Fixture, profile: ProfileId, edition: Option<EditionId>) -> Limit 
         profile_id: profile,
         edition: match edition {
             Some(edition_id) => EditionSelector::Edition { edition_id },
-            None => EditionSelector::Follow {},
+            None => EditionSelector::Follow,
         },
         target: Target::Node { node_id: f.node },
         capability: AccessCapability::Invoke,
@@ -24,7 +24,7 @@ fn filter(f: &Fixture, profile: ProfileId, edition: Option<EditionId>) -> Limit 
 
 fn grant(conn: &Connection, f: &Fixture, principal: PrincipalId, limit: Limit) -> TestResult {
     let edition = match limit.edition {
-        EditionSelector::Follow {} => None,
+        EditionSelector::Follow => None,
         EditionSelector::Edition { edition_id } => Some(edition_id.to_string()),
     };
     conn.execute(
@@ -86,7 +86,7 @@ async fn restart_after_partial_reduction_keeps_follow_other_editions_and_deny_al
     f.set_wall_ms(30 * DAY_MS);
     let rolled_back = storage
         .execute_work(first.bytes, move |tx| {
-            assert!(candidate.apply(tx, first)?.is_some());
+            assert!(candidate.apply(tx, String::new(), first)?.is_some());
             Err::<(), _>(WriteTxError::Domain("rollback"))
         })
         .await;
@@ -101,7 +101,7 @@ async fn restart_after_partial_reduction_keeps_follow_other_editions_and_deny_al
     storage
         .gc_work(batch.bytes, move |tx| {
             let before = tx.conn().total_changes();
-            assert!(candidate.apply(tx, batch)?.is_some());
+            assert!(candidate.apply(tx, String::new(), batch)?.is_some());
             assert_eq!(tx.conn().total_changes() - before, GC_ROWS as u64);
             Ok(())
         })
@@ -172,7 +172,7 @@ async fn execution_or_changed_filter_after_the_read_never_loses_other_limits() -
     let (storage, runtime) = db.start_runtime()?;
     storage
         .gc_work(0, move |tx| {
-            assert!(candidate.apply(tx, edits)?.is_none());
+            assert!(candidate.apply(tx, String::new(), edits)?.is_none());
             assert!(!candidate.remove(tx)?);
             assert_eq!(
                 tx.conn()
@@ -195,7 +195,10 @@ async fn execution_or_changed_filter_after_the_read_never_loses_other_limits() -
             )?;
             tx.conn()
                 .execute("UPDATE auth_tokens SET limits_json = ?1", [&updated])?;
-            assert_eq!(candidate.apply(tx, stale)?.as_deref(), Some(""));
+            assert_eq!(
+                candidate.apply(tx, String::new(), stale)?.as_deref(),
+                Some("")
+            );
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;
@@ -213,6 +216,89 @@ async fn execution_or_changed_filter_after_the_read_never_loses_other_limits() -
         })
         .await?;
     assert_eq!(serde_json::from_str::<Vec<Limit>>(&limits)?, [follow]);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_preserves_nonzero_cursor_on_first_token_cas_miss_and_uses_indexes() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let (p, old) = edition(&db.conn, &f, "a", &[1], Some(1))?;
+    let expired = filter(&f, p, Some(old));
+    let follow = filter(&f, p, None);
+    let raw_expired = serde_json::to_string(&[expired])?;
+    let raw_updated = serde_json::to_string(&[follow, expired])?;
+
+    // Verify EXPLAIN QUERY PLAN uses idx_profile_editions_archive and idx_auth_tokens_limits.
+    let mut plan_archive = db.conn.prepare(
+        "EXPLAIN QUERY PLAN
+         SELECT profile_id, edition_id, archive_expires_at_ms
+         FROM profile_editions
+         WHERE archive_expires_at_ms IS NOT NULL AND archive_expires_at_ms <= ?1
+           AND (archive_expires_at_ms > ?2 OR (archive_expires_at_ms = ?2 AND edition_id > ?3))
+         ORDER BY archive_expires_at_ms, edition_id LIMIT 32",
+    )?;
+    let archive_steps: Vec<String> = plan_archive
+        .query_map(params![10, i64::MIN, ""], |r| r.get(3))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(
+        archive_steps
+            .join(" | ")
+            .contains("idx_profile_editions_archive"),
+        "{archive_steps:?}"
+    );
+    drop(plan_archive);
+
+    let mut plan_limits = db.conn.prepare(
+        "EXPLAIN QUERY PLAN
+         SELECT token_id, limits_json FROM auth_tokens
+         WHERE limits_json IS NOT NULL AND limits_json != '[]' AND token_id > ?1
+         ORDER BY token_id LIMIT 32",
+    )?;
+    let limits_steps: Vec<String> = plan_limits
+        .query_map([""], |r| r.get(3))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(
+        limits_steps.join(" | ").contains("idx_auth_tokens_limits"),
+        "{limits_steps:?}"
+    );
+    drop(plan_limits);
+
+    // Seed two tokens; start a second-batch cursor right after token 1, then
+    // mutate token 2's limits_json before apply() so CAS misses on entry 0.
+    let t1 = TokenId::new_user_or_agent();
+    let t2 = TokenId::new_user_or_agent();
+    let (first_tok, second_tok) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
+    seed_token(&db.conn, first_tok, f.principal, f.principal)?;
+    seed_token(&db.conn, second_tok, f.principal, f.principal)?;
+    for tok in [first_tok, second_tok] {
+        db.conn.execute(
+            "UPDATE auth_tokens SET limits_json = ?1 WHERE token_id = ?2",
+            params![raw_expired, tok.to_string()],
+        )?;
+    }
+    let (_, candidate) = archives(&db.conn, 1, (i64::MIN, String::new()))?.remove(0);
+    let cursor = first_tok.to_string();
+    let stale_second_batch = candidate.limit_edits(&db.conn, cursor.clone())?;
+    assert_eq!(stale_second_batch.entries.len(), 1);
+    f.set_wall_ms(1);
+    let (storage, runtime) = db.start_runtime()?;
+    let expected_cursor = cursor.clone();
+    storage
+        .execute_work(stale_second_batch.bytes, move |tx| {
+            tx.conn().execute(
+                "UPDATE auth_tokens SET limits_json = ?1 WHERE token_id = ?2",
+                params![raw_updated, second_tok.to_string()],
+            )?;
+            // Must preserve `cursor` (not reset to `""`) on first-entry CAS miss!
+            assert_eq!(
+                candidate.apply(tx, cursor, stale_second_batch)?.as_deref(),
+                Some(expected_cursor.as_str())
+            );
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

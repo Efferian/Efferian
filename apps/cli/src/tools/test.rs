@@ -43,7 +43,7 @@ impl TestArgs {
                     runtime,
                     name,
                     spec.expected_account_kind(),
-                    AccountTarget::Managed {},
+                    AccountTarget::Managed,
                 )
                 .await?;
             if account != Some(pin) {

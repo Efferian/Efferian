@@ -1877,3 +1877,60 @@ async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged()
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+#[tokio::test]
+async fn reclamation_request_latches_scheduled_gc_and_slug_only_overflow_does_not_wake_gc()
+-> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_catalog_slugs: 1, // Fixture already has 1 tool slug ('example').
+        ..StorageConfig::default()
+    })?;
+    let db = f.open(OpenMode::Offline)?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    // First request_reclamation enqueues scheduled GC; a repeat while latched must NOT
+    // re-enqueue another 7 IMMEDIATE transactions until pressure clears or hard-escalates.
+    maintenance.request_reclamation();
+    let queued_first = maintenance.scheduled_steps.len();
+    assert!(queued_first > 0);
+    maintenance.scheduled_steps.clear();
+    maintenance.request_reclamation();
+    assert_eq!(
+        maintenance.scheduled_steps.len(),
+        0,
+        "repeated request_reclamation must stay latched until reclamation progresses"
+    );
+    // Escalating via request_hard_reclamation DOES enqueue scheduled reclamation even when latched.
+    maintenance.request_hard_reclamation();
+    assert!(!maintenance.scheduled_steps.is_empty());
+    drop(db);
+
+    // Slug-only overflow must NOT trigger catalog_wake (reclamation cannot free slugs).
+    let (handle, runtime) = f.start()?;
+    assert!(!handle.catalog_wake.has_changed()?);
+    let denied = handle
+        .execute_work(64, |tx| {
+            tx.write_catalog(
+                CatalogWrite::Revision {
+                    definition_bytes: 10,
+                    new_tool: true,
+                },
+                |_| Ok(()),
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        denied,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    assert!(
+        !handle.catalog_wake.has_changed()?,
+        "slug-only overflow must not wake catalog GC"
+    );
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

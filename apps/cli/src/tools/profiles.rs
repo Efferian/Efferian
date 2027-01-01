@@ -5,11 +5,11 @@ use std::{
 
 use clap::{Args, Subcommand};
 use efferian_protocol::{
-    API_CONTRACT_VERSION, AccountTarget, DisableProfileRequest, DiscoveryMode, EditionId,
-    ExecutionMode, MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
-    PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, Target,
-    TargetImpact, ToolId, ToolPins, UpstreamContractDependency, canonical_json_sha256,
-    deserialize_object, error_codes, sha256_hex, validate_slug,
+    API_CONTRACT_VERSION, DisableProfileRequest, DiscoveryMode, EditionId, ExecutionMode,
+    MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
+    PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, ToolId,
+    ToolPins, UpstreamContractDependency, canonical_json_sha256, deserialize_object, error_codes,
+    sha256_hex, validate_slug,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     CliError, Context, Output, Result, Runtime,
-    source::{MAX_FILE_BYTES, SourceSummary, resolve_relative, yaml},
+    source::{MAX_FILE_BYTES, resolve_relative, yaml},
     support::{present, read_regular_file},
 };
 
@@ -193,54 +193,30 @@ impl Selection {
         })
     }
 
+    /// Verify that every selected revision in the Hub's review matches the
+    /// exact locally staged pins and sealed review digest.
     fn check_review(&self, plan: &ProfilePlan) -> Result<()> {
-        let mut definitions = BTreeMap::new();
-        let mut accounts = BTreeMap::new();
-        let mut methods = BTreeMap::new();
-        for tool in self.revisions.values() {
-            definitions.insert(&tool.definition_digest, tool);
-            let target = match &tool.pins {
-                ToolPins::Managed { .. } => AccountTarget::Managed {},
-                ToolPins::Upstream {
-                    upstream_id,
-                    contract_digest,
-                    ..
-                } => {
-                    if let SourceSummary::Upstream { tool_name, .. } = &tool.summary {
-                        methods.insert(contract_digest, tool_name);
-                    }
-                    AccountTarget::Upstream {
-                        upstream_id: *upstream_id,
-                    }
-                }
-            };
-            if let Some(pin) = tool.pins.account() {
-                accounts.insert(pin.account_id, (pin.kind, target));
-            }
-        }
-        for revision in &plan.diff.revisions {
-            // These facts survive changes to the definition and secret rotation.
-            let known = self.revisions.get(&revision.tool_id);
-            if known.is_some_and(|tool| tool.summary.kind() != revision.details.kind())
-                || revision
-                    .account_id
-                    .and_then(|id| accounts.get(&id))
-                    .is_some_and(|&account| account != revision.details.account_requirement())
-                || matches!(&revision.details, RevisionDetails::UpstreamRef { contract_digest, tool_name, .. }
-                    if methods.get(contract_digest).is_some_and(|&name| name != tool_name))
-            {
-                return Err(CliError::message(
-                    "profile review conflicts with the prepared deployment",
-                ));
-            }
-            // The same frozen definition may be present under a different
-            // tool or version. An exact reference must also agree on the digest.
-            let Some(tool) = known
-                .filter(|tool| tool.tool_version == revision.tool_version)
-                .or_else(|| definitions.get(&revision.definition_digest).copied())
-            else {
-                // This deployment has no local copy of that old definition.
+        let revisions: BTreeMap<_, _> = plan
+            .diff
+            .revisions
+            .iter()
+            .map(|r| ((r.tool_id, r.tool_version), r))
+            .collect();
+        let mut checked = BTreeSet::new();
+        for binding in &self.request.ordered_bindings {
+            if !checked.insert((binding.tool_id, binding.tool_version)) {
                 continue;
+            }
+            let Some(tool) = self.revisions.get(&binding.tool_id) else {
+                return Err(CliError::message(
+                    "selected binding is absent from the prepared deployment",
+                ));
+            };
+            let Some(revision) = revisions.get(&(tool.tool_id, tool.tool_version)) else {
+                return Err(CliError::message(format!(
+                    "profile review omitted prepared tool {} version {}",
+                    tool.slug, tool.tool_version
+                )));
             };
             let matches_target = match &tool.pins {
                 ToolPins::Managed { node_ids, .. } => node_ids == &revision.node_ids,
@@ -250,8 +226,11 @@ impl Selection {
                     ..
                 } => matches!(
                     &revision.details,
-                    RevisionDetails::UpstreamRef { upstream_id: id, contract_digest: digest, .. }
-                        if id == upstream_id && digest == contract_digest
+                    RevisionDetails::UpstreamRef {
+                        upstream_id: id,
+                        contract_digest: digest,
+                        ..
+                    } if id == upstream_id && digest == contract_digest
                 ),
             };
             if tool.definition_digest != revision.definition_digest
@@ -273,40 +252,6 @@ impl Selection {
             }
         }
         Ok(())
-    }
-
-    // The publication itself carries no Node IDs. Compare only targets in
-    // the reply, since a destination without grants has no impact group.
-    fn matches_impact(&self, impact: &[TargetImpact]) -> bool {
-        if impact.is_empty() {
-            return true;
-        }
-        let mut after: BTreeMap<_, _> = impact
-            .iter()
-            .map(|group| (group.target, group.after.iter()))
-            .collect();
-        for binding in &self.request.ordered_bindings {
-            let Some(entry) = self.revisions.get(&binding.tool_id) else {
-                return false;
-            };
-            let mut covered = |target| {
-                after
-                    .get_mut(&target)
-                    .is_none_or(|names| names.next() == Some(&binding.public_name))
-            };
-            let matches = match &entry.pins {
-                ToolPins::Managed { node_ids, .. } => node_ids
-                    .iter()
-                    .all(|&node_id| covered(Target::Node { node_id })),
-                ToolPins::Upstream { upstream_id, .. } => covered(Target::Upstream {
-                    upstream_id: *upstream_id,
-                }),
-            };
-            if !matches {
-                return false;
-            }
-        }
-        after.values().all(|names| names.len() == 0)
     }
 }
 
@@ -359,7 +304,7 @@ impl Release {
         if release.prepared_digest != selected.prepared_digest
             || release.profile_digest != selected.profile_digest
             || publication.slug != selected.slug
-            || publication.composition() != selected.request
+            || !publication.matches_composition(&selected.request)
         {
             return Err(CliError::message(
                 "publication inputs changed. Review a new profile plan",
@@ -380,8 +325,9 @@ impl Release {
             }
         };
         let p = &self.publication;
+        let detail = crate::support::format_client_error(&error);
         CliError::message(format!(
-            "publish {} on {} history {} ({}): {error}.{advice}",
+            "publish {} on {} history {} ({}): {detail}.{advice}",
             p.slug, p.hub_id, p.history_id, self.publication_digest,
         ))
     }
@@ -397,7 +343,7 @@ fn print_report(output: Output, publication_digest: &str, result: &impl Serializ
         result: &'a T,
     }
 
-    output.print_catalog(&Report {
+    output.print(&Report {
         publication_digest,
         impact_scope: matches!(output, Output::Text).then_some(
             "Grant coverage by target. Token and caller restrictions still apply. No grants are issued.",
@@ -415,9 +361,13 @@ impl ProfileCommand {
                 let out = Destination::reserve(&out)?;
                 let prepared = out.relative_path(&file)?;
                 let profile = out.relative_path(&profile)?;
+                client.verify_identity().await?;
                 let plan = client
                     .plan_profile(&selection.slug, &selection.request)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        CliError::message(crate::support::format_client_error(&error))
+                    })?;
                 selection.check_review(&plan)?;
                 let publication_digest = digest(&plan.publication)?;
                 // A failed review output must not leave a usable plan on disk.
@@ -435,7 +385,7 @@ impl ProfileCommand {
             }
             Self::Get { slug, edition_id } => runtime
                 .output
-                .print_catalog(&client.get_profile(&slug, edition_id).await?),
+                .print(&client.get_profile(&slug, edition_id).await?),
             Self::Disable {
                 slug,
                 profile_id,
@@ -447,9 +397,14 @@ impl ProfileCommand {
                     edition_id,
                     access_revision,
                 };
-                runtime
-                    .output
-                    .print_catalog(&client.disable_profile(&slug, &request).await?)
+                client.verify_identity().await?;
+                let response = client
+                    .disable_profile(&slug, &request)
+                    .await
+                    .map_err(|error| {
+                        CliError::message(crate::support::format_client_error(&error))
+                    })?;
+                runtime.output.print(&response)
             }
         }
     }
@@ -457,18 +412,15 @@ impl ProfileCommand {
 
 impl PublishArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (release, selected) = Release::verify(&self.plan, &self.file, &runtime.context)?;
+        let (release, _) = Release::verify(&self.plan, &self.file, &runtime.context)?;
         let publication = &release.publication;
         let digest = &release.publication_digest;
         runtime.client.verify_identity().await?;
         let response = runtime
             .client
-            .publish_profile(&publication.slug, publication)
+            .publish_profile(publication)
             .await
             .map_err(|error| release.publish_error(error))?;
-        if !selected.matches_impact(&response.impact) {
-            return Err(release.publish_error(efferian_client::ClientError::ResponseMismatch));
-        }
         print_report(runtime.output, digest, &response).map_err(|error| {
             CliError::message(format!(
                 "could not print confirmed edition {} ({digest}). {error}",

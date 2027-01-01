@@ -1472,7 +1472,7 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
 
 #[tokio::test]
 async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
-    let doc_value: serde_json::Value = serde_json::to_value(openapi_doc()).unwrap();
+    let doc_value: serde_json::Value = serde_json::to_value(openapi_doc().unwrap()).unwrap();
     for (path, path_item) in doc_value["paths"].as_object().unwrap() {
         for method in ["get", "post", "put", "delete", "patch"] {
             if let Some(op) = path_item.get(method) {
@@ -2206,7 +2206,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
 fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
     use admission::RouteAuth;
 
-    let doc = openapi_doc();
+    let doc = openapi_doc().unwrap();
     let public_or_other = [
         "/v1/health",
         "/v1/info",

@@ -5,7 +5,7 @@ use std::{
 };
 
 use efferian_protocol::{
-    EgressPolicy, MAX_UPSTREAM_HEADERS, SecretString, sha256_hex, validate_http_header_value,
+    MAX_UPSTREAM_HEADERS, SecretString, sha256_hex, validate_http_header_value,
     validate_upstream_mcp_auth_header_name, validate_upstream_mcp_header_name,
 };
 use futures_util::future::BoxFuture;
@@ -17,7 +17,7 @@ use rmcp::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{
     ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
@@ -25,21 +25,29 @@ use super::{
 
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-static CLIENT_SLOTS: Semaphore = Semaphore::const_new(512);
+
+/// Complete canonical JSON array of discovered tools plus each element's byte
+/// span and pre-computed SHA-256 contract digest so callers can build
+/// `UpstreamDetail` without re-parsing or re-hashing the 1 MiB catalog.
+#[derive(Debug)]
+pub(crate) struct DiscoveredCatalog {
+    pub bytes: Vec<u8>,
+    pub entries: Vec<((usize, usize), String)>,
+}
 
 pub(crate) async fn discover<F>(
-    policy: EgressPolicy,
+    egress: EgressClient,
+    slots: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     url: String,
     headers: BTreeMap<String, String>,
     auth: Option<(String, SecretString)>,
     check: impl Fn() -> F + Send + Sync + 'static,
-) -> ApiResult<Vec<u8>>
+) -> ApiResult<DiscoveredCatalog>
 where
     F: Future<Output = ApiResult<()>> + Send + 'static,
 {
-    let (client, _owner) =
-        BoundedHttpClient::new(policy, cpu, headers, auth, check, &CLIENT_SLOTS)?;
+    let (client, _owner) = BoundedHttpClient::new(egress, slots, cpu, headers, auth, check)?;
     tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url))
         .await
         .map_err(|_| timed_out())?
@@ -47,17 +55,19 @@ where
 
 impl BoundedHttpClient {
     pub(super) fn new<F>(
-        policy: EgressPolicy,
+        egress: EgressClient,
+        slots: Arc<Semaphore>,
         cpu: Arc<Semaphore>,
         headers: BTreeMap<String, String>,
         auth: Option<(String, SecretString)>,
         check: impl Fn() -> F + Send + Sync + 'static,
-        slots: &'static Semaphore,
     ) -> ApiResult<(Self, watch::Receiver<()>)>
     where
         F: Future<Output = ApiResult<()>> + Send + 'static,
     {
-        let permit = slots.try_acquire().map_err(|_| ApiError::overloaded())?;
+        let permit = slots
+            .try_acquire_owned()
+            .map_err(|_| ApiError::overloaded())?;
         // Leave room for the SDK, authentication and HTTP framing headers.
         if headers.len() > MAX_UPSTREAM_HEADERS {
             return Err(ApiError::bad_input());
@@ -88,11 +98,10 @@ impl BoundedHttpClient {
             check: Box::new(move || Box::pin(check())),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
         });
-        let egress = EgressClient::new(policy).map_err(|_| ApiError::internal())?;
         Ok((Self { egress, scan }, guard))
     }
 
-    pub(super) async fn run(self, url: String) -> ApiResult<Vec<u8>> {
+    pub(super) async fn run(self, url: String) -> ApiResult<DiscoveredCatalog> {
         let scan = self.scan.clone();
         let config = StreamableHttpClientTransportConfig::with_uri(url)
             .max_concurrent_requests(1)
@@ -143,6 +152,7 @@ fn add_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> 
 pub(super) struct Catalog {
     pub seen: BTreeSet<String>,
     pub bytes: Vec<u8>,
+    pub entries: Vec<((usize, usize), String)>,
 }
 
 impl Default for Catalog {
@@ -150,6 +160,7 @@ impl Default for Catalog {
         Self {
             seen: BTreeSet::new(),
             bytes: vec![b'['],
+            entries: Vec::new(),
         }
     }
 }
@@ -174,7 +185,7 @@ enum Exchange {
 }
 
 pub(super) struct Scan {
-    _permit: SemaphorePermit<'static>,
+    _permit: OwnedSemaphorePermit,
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
     literals: HeaderMap,
@@ -231,7 +242,7 @@ impl Scan {
         }
     }
 
-    async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<Vec<u8>> {
+    async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<DiscoveredCatalog> {
         let mut catalog = Catalog::default();
         let mut cursors = BTreeSet::new();
         let mut params = None;
@@ -257,7 +268,10 @@ impl Scan {
             let Some(cursor) = listed.next_cursor else {
                 catalog.bytes.push(b']');
                 catalog.bytes.shrink_to_fit();
-                return Ok(catalog.bytes);
+                return Ok(DiscoveredCatalog {
+                    bytes: catalog.bytes,
+                    entries: catalog.entries,
+                });
             };
             if !cursors.insert(sha256_hex(cursor.as_bytes())) {
                 return Err(invalid());

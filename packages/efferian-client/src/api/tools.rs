@@ -1,11 +1,10 @@
 use std::num::NonZeroU64;
 
 use efferian_protocol::{
-    AccountKind, AccountSecretPayload, AccountTarget, ExecutionId, ExecutionState,
-    ExecutionSummary, InvokeKind, MAX_OUTPUT_BYTES, MAX_RUNTIME_MS, MAX_WAIT_MS, Outcome,
-    ResultAccess, StoredResult, TerminalExecutionState, ToolCandidate, ToolPins, ToolSpec,
-    ToolSummary, ValidationError, is_sha256_hex, validate_terminal_summary,
-    validate_upstream_mcp_auth_header_name,
+    AccountKind, AccountTarget, ExecutionId, ExecutionState, ExecutionSummary, InvokeKind,
+    MAX_OUTPUT_BYTES, MAX_RUNTIME_MS, MAX_WAIT_MS, Outcome, ResultAccess, StoredResult,
+    TerminalExecutionState, ToolCandidate, ToolPins, ToolSpec, ToolSummary, ValidationError,
+    is_sha256_hex, validate_terminal_summary,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -28,7 +27,7 @@ impl HubClient {
             .query(SHARED);
         let account: SharedAccount = self.json(request, OK).await?;
         if account.slug != slug || !compatible_account(account.target, account.kind) {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("account metadata"));
         }
         Ok(account)
     }
@@ -41,14 +40,7 @@ impl HubClient {
         body: &AccountPutRequest,
     ) -> Result<AccountPutResponse, ClientError> {
         check_slug(slug)?;
-        if matches!(body.target, AccountTarget::Upstream { .. }) {
-            let AccountSecretPayload::HttpAuth { auth } = &body.secret else {
-                return Err(ClientError::InvalidRequest(ValidationError::InvalidAccount));
-            };
-            auth.validate().map_err(ClientError::InvalidRequest)?;
-            validate_upstream_mcp_auth_header_name(auth.header_name())
-                .map_err(ClientError::InvalidRequest)?;
-        }
+        body.validate().map_err(ClientError::InvalidRequest)?;
         let request = self
             .catalog_request(Method::PUT, &["accounts", slug], body)
             .await?
@@ -56,7 +48,7 @@ impl HubClient {
         let (status, result): (_, AccountPutResponse) =
             self.json_with_status(request, UPSERT).await?;
         let expected_matches = match body.expected {
-            AccountExpected::Absent {} => {
+            AccountExpected::Absent => {
                 result.outcome == Outcome::Created
                     && result.account.secret_version == NonZeroU64::MIN
             }
@@ -81,7 +73,7 @@ impl HubClient {
             || (status == Status::CREATED) != (result.outcome == Outcome::Created)
             || !expected_matches
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("account write outcome"));
         }
         Ok(result)
     }
@@ -104,7 +96,7 @@ impl HubClient {
             || plan.runtime_ms != spec.runtime_ms()
             || !summary_matches(spec, &plan.summary)
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("tool plan"));
         }
         Ok(plan)
     }
@@ -133,7 +125,7 @@ impl HubClient {
             || !(predicts(result.outcome) || retry)
             || !revision_matches(&body.candidate, &result.pins, &result.definition_digest)
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("tool write outcome"));
         }
         Ok(result)
     }
@@ -172,7 +164,7 @@ impl HubClient {
             || detail.account_kind != body.account.map(|pin| pin.kind)
             || detail.credential_version != body.account.map(|pin| pin.secret_version)
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("tool test identity"));
         }
         Ok(detail)
     }
@@ -195,7 +187,7 @@ impl HubClient {
         let detail: ExecutionDetail = self.json(request, OK).await?;
         self.check_execution(&detail, query.sensitive)?;
         if detail.execution_id != id {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("execution id"));
         }
         Ok(detail)
     }
@@ -229,7 +221,7 @@ impl HubClient {
             || detail.error_code != detail.summary.error_code
             || detail.effect_may_have_occurred != detail.summary.effect_may_have_occurred
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("execution metadata"));
         }
         let terminal_state = match detail.state {
             ExecutionState::Accepted | ExecutionState::Running => None,
@@ -245,7 +237,7 @@ impl HubClient {
                 ResultAccess::Available | ResultAccess::Withheld
             );
             if validate_terminal_summary(terminal_state, &detail.summary, has_result).is_err() {
-                return Err(ClientError::ResponseMismatch);
+                return Err(ClientError::ResponseMismatch("execution summary"));
             }
             // A succeeded tool test must carry an explicit process exit code 0
             // or HTTP 2xx confirmation (`validate_terminal_summary` already
@@ -254,25 +246,25 @@ impl HubClient {
                 && detail.summary.exit_code.is_none()
                 && detail.summary.http_status.is_none()
             {
-                return Err(ClientError::ResponseMismatch);
+                return Err(ClientError::ResponseMismatch("execution success status"));
             }
         } else if detail.access != ResultAccess::None
             || detail.summary != ExecutionSummary::default()
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("active execution result"));
         }
         match &detail.payload {
             Some(StoredResult::Http { .. })
                 if detail.summary.http_status.is_none() || detail.summary.exit_code.is_some() =>
             {
-                return Err(ClientError::ResponseMismatch);
+                return Err(ClientError::ResponseMismatch("http payload summary"));
             }
             Some(StoredResult::TextStreams { .. })
                 if detail.summary.http_status.is_some()
                     || (detail.state == ExecutionState::Succeeded
                         && detail.summary.exit_code != Some(0)) =>
             {
-                return Err(ClientError::ResponseMismatch);
+                return Err(ClientError::ResponseMismatch("text payload summary"));
             }
             Some(StoredResult::JsonValueAndStderr { value, .. })
                 if detail.summary.http_status.is_some()
@@ -281,7 +273,7 @@ impl HubClient {
                     || value.is_some() != (detail.state == ExecutionState::Succeeded)
                     || (value.is_some() && detail.summary.stdout_truncated) =>
             {
-                return Err(ClientError::ResponseMismatch);
+                return Err(ClientError::ResponseMismatch("json payload summary"));
             }
             _ => {}
         }
@@ -290,7 +282,7 @@ impl HubClient {
 }
 
 fn compatible_account(target: AccountTarget, kind: AccountKind) -> bool {
-    matches!(target, AccountTarget::Managed {}) || kind == AccountKind::HttpAuth
+    matches!(target, AccountTarget::Managed) || kind == AccountKind::HttpAuth
 }
 
 fn summary_matches(spec: &ToolSpec, summary: &ToolSummary) -> bool {

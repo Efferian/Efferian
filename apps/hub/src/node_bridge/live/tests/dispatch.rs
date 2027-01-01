@@ -388,3 +388,47 @@ async fn losing_the_http_observer_after_commit_cannot_drop_or_duplicate_the_fram
     assert!(receiver.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn dispatch_rejects_account_bound_to_an_upstream_with_revision_conflict() -> TestResult {
+    let fixture = Fixture::start().await?;
+    let (tool, receiver) = fixture.queued(true).await?;
+    let storage = &fixture.hub.state.storage;
+    let (release, writer) = pause_writer(storage).await?;
+
+    // Queue a sibling mutation turning the managed account into an upstream-bound
+    // account right after admission commits but before dispatch reads the account.
+    let key = fixture.key();
+    let post = fixture.post(&tool, key);
+    wait_for_queue(storage, 1).await?;
+    let upstream_id = efferian_protocol::UpstreamId::new().to_string();
+    let mut retarget = std::pin::pin!(storage.execute_work(256, move |tx| {
+        tx.conn().execute(
+            "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+             VALUES (?1, 'ci', 'https://ci.example/mcp', 'streamable_http', 0, 0)",
+            [&upstream_id],
+        )?;
+        tx.conn().execute(
+            "UPDATE accounts SET kind = 'http_auth', upstream_id = ?1 WHERE slug = 'reader'",
+            [&upstream_id],
+        )?;
+        Ok::<_, WriteTxError<Infallible>>(())
+    }));
+    assert!(poll!(retarget.as_mut()).is_pending());
+    let mut barrier = std::pin::pin!(storage.work_barrier());
+    assert!(poll!(barrier.as_mut()).is_pending());
+    release.send(()).map_err(|_| "writer stopped")?;
+    writer.await?;
+    retarget.await?;
+    barrier.await?;
+    assert!(receiver.is_empty());
+    let job = fixture
+        .recorded(key)
+        .await?
+        .ok_or("execution was not recorded")?;
+    fixture.non_delivery(job, code::REVISION_CONFLICT).await?;
+    let (status, body) = post.await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "failed");
+    Ok(())
+}

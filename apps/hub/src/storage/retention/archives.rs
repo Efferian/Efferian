@@ -149,12 +149,17 @@ impl Archive {
         Ok(())
     }
 
-    fn apply(self, tx: &mut WriteTx<'_>, edits: Edits) -> Result<Option<String>, StorageError> {
+    fn apply(
+        self,
+        tx: &mut WriteTx<'_>,
+        cursor: String,
+        edits: Edits,
+    ) -> Result<Option<String>, StorageError> {
         if !self.eligible(tx)? {
             return Ok(None);
         }
         let mut changed = false;
-        let mut after = String::new();
+        let mut after = cursor;
         {
             let mut update = tx.conn().prepare_cached(
                 "UPDATE auth_tokens SET limits_json = ?1 WHERE token_id = ?2 AND limits_json = ?3",
@@ -222,18 +227,19 @@ impl Archive {
         Ok(false)
     }
 
-    async fn collect(self, storage: &StorageHandle, filters: bool) -> SweepResult<()> {
-        if filters {
+    async fn collect(self, storage: &StorageHandle) -> SweepResult<()> {
+        if storage.read_snapshot(has_filters).await? {
             let mut cursor = String::new();
             loop {
+                let query_cursor = cursor.clone();
                 let edits = storage
-                    .read_snapshot(move |conn| self.limit_edits(conn, cursor))
+                    .read_snapshot(move |conn| self.limit_edits(conn, query_cursor))
                     .await?;
                 if edits.entries.is_empty() {
                     break;
                 }
                 let next = storage
-                    .gc_work(edits.bytes, move |tx| self.apply(tx, edits))
+                    .gc_work(edits.bytes, move |tx| self.apply(tx, cursor, edits))
                     .await?;
                 let Some(next) = next else { return Ok(()) };
                 cursor = next;
@@ -249,7 +255,6 @@ impl Archive {
 impl StorageHandle {
     pub(super) async fn collect_archives(&self, cutoff: i64) -> SweepResult<()> {
         let mut cursor = (i64::MIN, String::new());
-        let mut filters = None;
         loop {
             let page = self
                 .read_snapshot(move |conn| archives(conn, cutoff, cursor))
@@ -258,12 +263,8 @@ impl StorageHandle {
                 return Ok(());
             };
             cursor = last.clone();
-            let has = match filters {
-                Some(has) => has,
-                None => *filters.insert(self.read_snapshot(has_filters).await?),
-            };
             for (_, entry) in page {
-                entry.collect(self, has).await?;
+                entry.collect(self).await?;
             }
         }
     }

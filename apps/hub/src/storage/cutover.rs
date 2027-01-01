@@ -1,6 +1,6 @@
 use efferian_protocol::{
-    EditionBase, EditionId, HistoryId, HubId, HubMode, InvokeRequest, PrincipalId, ProfileId,
-    ProfileTarget, Publication, RequestKey, ValidationError,
+    EditionId, HistoryId, HubId, HubMode, InvokeRequest, PrincipalId, ProfileExpected, ProfileId,
+    Publication, RequestKey, ValidationError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::num::NonZeroU64;
@@ -77,8 +77,7 @@ pub(crate) struct PublicationGuard {
     hub_id: HubId,
     history_id: HistoryId,
     access_revision: u64,
-    profile: ProfileTarget,
-    base: EditionBase,
+    expected: ProfileExpected,
 }
 
 impl PublicationGuard {
@@ -88,8 +87,7 @@ impl PublicationGuard {
             hub_id: plan.hub_id,
             history_id: plan.history_id,
             access_revision: plan.access_revision,
-            profile: plan.profile,
-            base: plan.base,
+            expected: plan.expected,
         })
     }
 
@@ -122,14 +120,16 @@ impl PublicationGuard {
         head: Option<ProfileHead>,
         unchanged: bool,
     ) -> Result<(), PlanValidationError> {
-        let valid = match (self.profile, self.base, head) {
-            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {}, None) => !unchanged,
-            (ProfileTarget::CreateIfAbsent {}, EditionBase::Absent {}, Some(row)) => {
+        let valid = match (self.expected, head) {
+            (ProfileExpected::Absent, None) => !unchanged,
+            (ProfileExpected::Absent, Some(row)) => {
                 unchanged && !row.deleted && row.active().is_some()
             }
             (
-                ProfileTarget::Existing { profile_id },
-                EditionBase::Edition { edition_id },
+                ProfileExpected::Existing {
+                    profile_id,
+                    edition_id,
+                },
                 Some(row),
             ) => {
                 !row.deleted

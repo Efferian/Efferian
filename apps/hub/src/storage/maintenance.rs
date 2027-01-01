@@ -388,12 +388,13 @@ impl Maintenance {
     /// rejections cannot force full-index soft scans on every writer turn.
     pub(super) fn request_reclamation(&mut self) {
         // A succession of rejected writes must not continually rescan every
-        // binding. A periodic tick or an actual release rearms this signal.
+        // binding or re-queue all scheduled GC steps. A periodic tick or an
+        // actual release rearms this signal.
         if !self.catalog_pressure_seen {
             self.catalog_pending = true;
             self.catalog_pressure_seen = true;
+            self.enqueue_scheduled();
         }
-        self.enqueue_scheduled();
     }
 
     pub(super) fn catalog_reclaimed(&mut self) {
@@ -411,6 +412,7 @@ impl Maintenance {
         match self.soft {
             SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
                 self.request_reclamation();
+                self.enqueue_scheduled();
                 self.soft = SoftState::Active {
                     defer_next_work: true,
                     force_hard: true,
@@ -419,6 +421,7 @@ impl Maintenance {
             SoftState::Active { force_hard, .. } => {
                 if !force_hard {
                     self.request_reclamation();
+                    self.enqueue_scheduled();
                 }
                 self.soft = SoftState::Active {
                     defer_next_work: true,
@@ -790,7 +793,11 @@ impl Maintenance {
         }
         if changed != 0 {
             // Even after a pressure pass found nothing, physical removal of
-            // terminal metadata can make an archive or stage eligible.
+            // terminal metadata or result blobs can free capacity or make an
+            // archive/stage eligible.
+            if matches!(step, GcStep::Results | GcStep::Executions) {
+                self.catalog_pressure_seen = false;
+            }
             if step == GcStep::Executions {
                 self.catalog_pending = true;
             }

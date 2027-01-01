@@ -28,14 +28,14 @@ fn policy() -> TestResult<EgressPolicy> {
 }
 
 fn loopback_client() -> TestResult<(BoundedHttpClient, watch::Receiver<()>)> {
-    static SLOTS: Semaphore = Semaphore::const_new(32);
+    let egress = EgressClient::new(policy()?)?;
     Ok(BoundedHttpClient::new(
-        policy()?,
+        egress,
+        Arc::new(Semaphore::new(32)),
         Arc::new(Semaphore::new(1)),
         BTreeMap::new(),
         None,
         || async { Ok(()) },
-        &SLOTS,
     )?)
 }
 
@@ -239,16 +239,16 @@ async fn standalone_stream_resume_delete_and_replay_do_not_connect() -> TestResu
 
 #[tokio::test]
 async fn credential_header_is_private_and_never_overrides_registered_headers() -> TestResult {
-    static SLOTS: Semaphore = Semaphore::const_new(1);
-    let policy = policy()?;
+    let egress = EgressClient::new(policy()?)?;
+    let slots = Arc::new(Semaphore::new(1));
     let configured = |name: &str| {
         BoundedHttpClient::new(
-            policy.clone(),
+            egress.clone(),
+            Arc::clone(&slots),
             Arc::new(Semaphore::new(1)),
             BTreeMap::from([("X-User".into(), "configuration".into())]),
             Some((name.into(), SecretString::new("auth-marker"))),
             || async { Ok(()) },
-            &SLOTS,
         )
     };
     for name in ["x-user", "host", "Mcp-Param-Id", "mcp-name"] {
@@ -270,18 +270,19 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
 async fn literal_header_limit_reserves_space_for_request_framing() -> TestResult {
     use efferian_protocol::MAX_UPSTREAM_HEADERS;
 
-    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let egress = EgressClient::new(policy()?)?;
+    let slots = Arc::new(Semaphore::new(1));
     for count in [MAX_UPSTREAM_HEADERS, MAX_UPSTREAM_HEADERS + 1] {
         let literals = (0..count)
             .map(|index| (format!("x-{index}"), String::new()))
             .collect();
         let client = BoundedHttpClient::new(
-            policy()?,
+            egress.clone(),
+            Arc::clone(&slots),
             Arc::new(Semaphore::new(1)),
             literals,
             Some(("Authorization".into(), SecretString::new("auth-marker"))),
             || async { Ok(()) },
-            &SLOTS,
         );
         if count == MAX_UPSTREAM_HEADERS {
             let (client, _owner) = client?;

@@ -7,21 +7,24 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, NodeId, ProfileEdition,
-    Publication, PublicationBinding, RevisionReview, TargetSelector, ToolId, ToolKind,
-    ToolRevisionDefinition, ToolSpec, UpstreamContractDependency, UpstreamId, sha256_hex,
+    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy, NodeId,
+    ProfileEdition, Publication, PublicationBinding, RevisionReview, TargetSelector, ToolId,
+    ToolKind, ToolRevisionDefinition, ToolSpec, Upstream, UpstreamContractDependency, UpstreamId,
+    sha256_hex,
 };
 use rusqlite::{Connection, params};
 
 use super::{ApiError, ApiResult, conflict, review};
 use crate::{
     catalog::{
-        accounts::{check_account, check_upstream_account},
+        accounts::{
+            check_account, check_account_tx, check_upstream_account, check_upstream_account_tx,
+        },
         targets::check_nodes,
-        upstreams::{self, DiscoveryProof},
+        upstreams::{self, DiscoveryProof, DiscoverySnapshot},
     },
     config::Config,
-    storage::{opt_id, scalar},
+    storage::{WriteTxError, opt_id, scalar},
 };
 
 type Key = (ToolId, NonZeroU64);
@@ -39,60 +42,78 @@ impl Account {
             None => check_account(conn, &self.pin),
         }
     }
-}
 
-struct RevisionProof {
-    key: Key,
-    digest: String,
+    fn check_tx(&self, conn: &Connection) -> Result<(), WriteTxError<ApiError>> {
+        match self.upstream {
+            Some(id) => check_upstream_account_tx(conn, id, &self.pin),
+            None => check_account_tx(conn, &self.pin),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Proofs {
-    revisions: Vec<RevisionProof>,
+    revisions: Vec<Key>,
     accounts: Vec<Account>,
     discoveries: Vec<DiscoveryProof>,
 }
 
 impl Proofs {
     pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
-        self.revisions.iter().map(|proof| proof.key)
+        self.revisions.iter().copied()
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.revisions.capacity() * size_of::<RevisionProof>()
-            + self
-                .revisions
-                .iter()
-                .map(|proof| proof.digest.capacity())
-                .sum::<usize>()
+        self.revisions.capacity() * size_of::<Key>()
             + self.accounts.capacity() * size_of::<Account>()
             + self.discoveries.capacity() * size_of::<DiscoveryProof>()
+    }
+
+    pub fn push_discovery(&mut self, proof: DiscoveryProof) {
+        self.discoveries.push(proof);
     }
 
     /// The caller verifies access_revision in this savepoint. This covers
     /// Node registration, revocation and deletion. Secret rotation, GC of
     /// an unused revision and discovery have separate checks.
-    pub fn confirm(&self, conn: &Connection) -> ApiResult<bool> {
+    /// Immutable `(tool_id, version)` rows are never overwritten; confirming
+    /// row existence + active parent tool is sufficient without duplicating
+    /// 64-byte digests in the writer queue.
+    pub fn confirm_tx(&self, conn: &Connection) -> Result<bool, WriteTxError<ApiError>> {
         let mut query = conn.prepare_cached(
             "SELECT 1 FROM tool_revisions r JOIN tools t USING(tool_id)
-             WHERE r.tool_id = ?1 AND r.version = ?2 AND r.definition_digest = ?3
+             WHERE r.tool_id = ?1 AND r.version = ?2
                AND t.deleted_at_ms IS NULL AND t.disabled_at_ms IS NULL",
         )?;
-        for proof in &self.revisions {
-            let (id, version) = proof.key;
-            if !query.exists(params![id.to_string(), version.get(), proof.digest])? {
-                return Err(conflict());
+        for &(id, version) in &self.revisions {
+            if !query.exists(params![id.to_string(), version.get()])? {
+                return Err(conflict().into());
             }
         }
         for account in &self.accounts {
-            account.check(conn)?;
+            account.check_tx(conn)?;
         }
         for discovery in &self.discoveries {
-            if !discovery.confirm(conn)? {
+            if !discovery.confirm_tx(conn)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+}
+
+pub(super) struct PendingDiscovery {
+    snapshot: DiscoverySnapshot,
+    methods: Vec<(String, String)>,
+}
+
+impl PendingDiscovery {
+    pub fn verify(self) -> ApiResult<DiscoveryProof> {
+        let pairs = self
+            .methods
+            .iter()
+            .map(|(name, digest)| (name.as_str(), digest.as_str()));
+        self.snapshot.check_contracts(pairs)
     }
 }
 
@@ -110,6 +131,7 @@ pub(super) struct Facts {
 
 pub(super) struct Checked {
     pub proofs: Proofs,
+    pub pending_discoveries: Vec<PendingDiscovery>,
     pub facts: Facts,
 }
 
@@ -121,7 +143,7 @@ struct Stored {
     active: bool,
 }
 
-fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
+fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Option<Stored>> {
     let mut statement = conn.prepare_cached(
         "SELECT t.kind, t.disabled_at_ms IS NULL AND t.deleted_at_ms IS NULL,
                 r.definition_digest, r.input_schema_sha256, r.upstream_id,
@@ -130,7 +152,9 @@ fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
          WHERE r.tool_id = ?1 AND r.version = ?2",
     )?;
     let mut rows = statement.query(params![tool_id.to_string(), version.get()])?;
-    let row = rows.next()?.ok_or_else(conflict)?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
     let kind: ToolKind = scalar(row, 0)?;
     let bytes = row
         .get_ref(7)?
@@ -138,7 +162,8 @@ fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
         .map_err(|_| ApiError::internal())?
         .as_bytes();
     let digest = sha256_hex(bytes);
-    let revision = ToolRevisionDefinition::decode(bytes, kind).map_err(|_| ApiError::internal())?;
+    let (revision, contract) = ToolRevisionDefinition::decode_with_contract_digest(bytes, kind)
+        .map_err(|_| ApiError::internal())?;
     let spec = &revision.definition.spec;
     let (nodes, upstream) = match spec {
         ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
@@ -150,12 +175,6 @@ fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
         }
     };
     let account = spec.account_id();
-    let contract = revision
-        .upstream
-        .as_ref()
-        .map(|t| t.contract_digest())
-        .transpose()
-        .map_err(|_| ApiError::internal())?;
     if digest != row.get::<_, String>(2)?
         || revision.input_schema_sha256 != row.get::<_, String>(3)?
         || upstream != opt_id(row, 4)?
@@ -164,7 +183,7 @@ fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
     {
         return Err(ApiError::internal());
     }
-    Ok(Stored {
+    Ok(Some(Stored {
         revision,
         digest,
         targets: Targets {
@@ -174,7 +193,7 @@ fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Stored> {
         },
         contract,
         active: row.get(1)?,
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -185,35 +204,33 @@ struct Dependencies {
 }
 
 impl Dependencies {
-    fn include(&mut self, stored: &Stored, plan: &Publication, config: &Config) -> ApiResult<()> {
+    fn include(
+        &mut self,
+        stored: &Stored,
+        plan: &Publication,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+    ) -> ApiResult<()> {
         if !stored.active {
             return Err(conflict());
         }
         let spec = &stored.revision.definition.spec;
+        stored
+            .revision
+            .definition
+            .validate_live_policy(max_runtime_ms, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, policy)
+            .map_err(|_| conflict())?;
         if let ToolSpec::UpstreamRef {
             upstream_id,
             upstream_tool_name,
-            runtime_ms,
             ..
         } = spec
         {
-            if *runtime_ms > config.max_runtime_ms.min(DEFAULT_UPSTREAM_HARD_TIMEOUT_MS) {
-                return Err(conflict());
-            }
             self.methods.entry(*upstream_id).or_default().push((
                 upstream_tool_name.clone(),
                 stored.contract.clone().ok_or_else(ApiError::internal)?,
             ));
         } else {
-            stored
-                .revision
-                .definition
-                .validate(
-                    config.max_runtime_ms,
-                    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
-                    &config.egress_policy(),
-                )
-                .map_err(|_| conflict())?;
             self.nodes.extend(&stored.targets.nodes);
         }
         if let Some(account_id) = stored.targets.account {
@@ -245,10 +262,11 @@ impl Dependencies {
     fn verify(
         self,
         conn: &Connection,
-        config: &Config,
+        policy: &EgressPolicy,
         plan: &Publication,
         proofs: &mut Proofs,
-    ) -> ApiResult<()> {
+        snapshots: &mut BTreeMap<UpstreamId, DiscoverySnapshot>,
+    ) -> ApiResult<Vec<PendingDiscovery>> {
         if self.accounts.len() != plan.dependencies.static_accounts.len() {
             return Err(conflict());
         }
@@ -259,23 +277,23 @@ impl Dependencies {
         }
 
         let mut selected = BTreeSet::new();
-        let policy = config.egress_policy();
+        let mut pending = Vec::with_capacity(self.methods.len());
         for (upstream_id, methods) in self.methods {
-            let pairs = methods
-                .iter()
-                .map(|(name, digest)| (name.as_str(), digest.as_str()));
-            proofs.discoveries.push(upstreams::check_contracts(
-                conn,
-                upstream_id,
-                pairs,
-                &policy,
-            )?);
-            selected.extend(methods.into_iter().map(|(_, contract_digest)| {
+            let snapshot = match snapshots.remove(&upstream_id) {
+                Some(snapshot) => snapshot,
+                None => {
+                    let (_, snapshot) =
+                        DiscoverySnapshot::read_with_metadata(conn, upstream_id, policy, true)?;
+                    snapshot
+                }
+            };
+            selected.extend(methods.iter().map(|(_, contract_digest)| {
                 UpstreamContractDependency {
                     upstream_id,
-                    contract_digest,
+                    contract_digest: contract_digest.clone(),
                 }
             }));
+            pending.push(PendingDiscovery { snapshot, methods });
         }
         if selected
             .into_iter()
@@ -283,7 +301,7 @@ impl Dependencies {
         {
             return Err(conflict());
         }
-        Ok(())
+        Ok(pending)
     }
 }
 
@@ -298,7 +316,9 @@ pub(super) fn inspect(
     let mut proofs = Proofs::default();
     let mut facts = Facts::default();
     let mut dependencies = Dependencies::default();
-    let mut destinations = BTreeMap::new();
+    let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
+    let mut snapshots: BTreeMap<UpstreamId, DiscoverySnapshot> = BTreeMap::new();
+    let policy = config.egress_policy();
 
     // Proposed references go first, so an alias also used on the old side
     // receives the full current-policy check once. Historical-only references
@@ -319,7 +339,13 @@ pub(super) fn inspect(
                 continue;
             }
 
-            let stored = load(conn, key)?;
+            let Some(stored) = load(conn, key)? else {
+                return Err(if current {
+                    conflict()
+                } else {
+                    ApiError::internal()
+                });
+            };
             if stored.digest != binding.definition_digest {
                 return Err(if current {
                     conflict()
@@ -328,17 +354,21 @@ pub(super) fn inspect(
                 });
             }
             if current {
-                dependencies.include(&stored, plan, config)?;
-                proofs.revisions.push(RevisionProof {
-                    key,
-                    digest: stored.digest,
-                });
+                dependencies.include(&stored, plan, config.max_runtime_ms, &policy)?;
+                proofs.revisions.push(key);
             }
             if preview {
                 let destination = if let Some(id) = stored.targets.upstream {
                     if let std::collections::btree_map::Entry::Vacant(slot) = destinations.entry(id)
                     {
-                        slot.insert(upstreams::metadata(conn, id)?);
+                        if current {
+                            let (public, snapshot) =
+                                DiscoverySnapshot::read_with_metadata(conn, id, &policy, true)?;
+                            snapshots.insert(id, snapshot);
+                            slot.insert(public);
+                        } else {
+                            slot.insert(upstreams::metadata(conn, id)?);
+                        }
                     }
                     destinations.get(&id)
                 } else {
@@ -357,6 +387,11 @@ pub(super) fn inspect(
             facts.targets.insert(key, stored.targets);
         }
     }
-    dependencies.verify(conn, config, plan, &mut proofs)?;
-    Ok(Checked { proofs, facts })
+    let pending_discoveries =
+        dependencies.verify(conn, &policy, plan, &mut proofs, &mut snapshots)?;
+    Ok(Checked {
+        proofs,
+        pending_discoveries,
+        facts,
+    })
 }

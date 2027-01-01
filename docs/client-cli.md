@@ -123,7 +123,7 @@ pub async fn register(
     client: &HubClient,
     ticket: &EnrollmentToken,
 ) -> Result<EnrollmentExchanged, ClientError> {
-    client.exchange_enrollment(ticket, &ExchangeEnrollment::New {}).await
+    client.exchange_enrollment(ticket, &ExchangeEnrollment::New).await
 }
 ```
 
@@ -163,7 +163,7 @@ pub async fn publish_reviewed(
     hub: &HubClient,
     reviewed: &Publication,
 ) -> Result<PublishResponse, ClientError> {
-    hub.publish_profile(&reviewed.slug, reviewed).await
+    hub.publish_profile(reviewed).await
 }
 ```
 

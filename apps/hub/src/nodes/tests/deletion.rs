@@ -418,18 +418,41 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
     let other = enroll(&hub, "other").await?;
     let admin = hub.hub.admin_id;
     let upstream_tool = ToolId::new().to_string();
-    let upstream_id = efferian_protocol::UpstreamId::new().to_string();
-    let upstream_def = json!({
-        "description": "External upstream tool",
-        "spec": {
-            "kind": "upstream_ref",
-            "upstream_tool_name": "ping"
-        }
-    });
+    let upstream_id_typed = efferian_protocol::UpstreamId::new();
+    let upstream_id = upstream_id_typed.to_string();
+    let discovered = efferian_protocol::DiscoveredUpstreamTool {
+        name: "ping".into(),
+        description: Some("External upstream tool".into()),
+        input_schema: json!({"type": "object"}),
+        output_schema: Some(json!({"type": "object"})),
+        annotations: None,
+    };
+    let frozen_upstream = efferian_protocol::ToolDefinition {
+        description: Some("Local description".into()),
+        input_schema: None,
+        annotations: None,
+        spec: efferian_protocol::ToolSpec::UpstreamRef {
+            upstream_id: upstream_id_typed,
+            upstream_tool_name: "ping".into(),
+            account_mode: efferian_protocol::UpstreamAccountMode::None,
+            shared_account_id: None,
+            runtime_ms: 1_000,
+        },
+    }
+    .freeze_revision(
+        Some((upstream_id_typed, &discovered)),
+        300_000,
+        300_000,
+        &efferian_protocol::EgressPolicy::default(),
+    )
+    .map_err(|issue| issue.error)?;
+    let frozen_json = String::from_utf8(frozen_upstream.canonical_bytes()?)?;
+    let frozen_digest = frozen_upstream.definition_digest()?;
+    let contract_digest = discovered.contract_digest()?;
     hub.write(move |conn| {
         conn.execute(
             "INSERT INTO upstreams (upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'ext', 'https://example.com/mcp', 'static', 1, 1)",
+             VALUES (?1, 'ext', 'https://example.com/mcp', 'streamable_http', 1, 1)",
             params![upstream_id],
         )?;
         conn.execute(
@@ -440,8 +463,15 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
         conn.execute(
             "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
                                          upstream_id, contract_digest, created_at_ms, stage_expires_at_ms, definition_json)
-             VALUES (?1, 1, 'digest', 'schema', ?2, 'contract', 1, 50000, ?3)",
-            params![upstream_tool, upstream_id, upstream_def.to_string()],
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, 1, 50000, ?6)",
+            params![
+                upstream_tool,
+                frozen_digest,
+                frozen_upstream.input_schema_sha256,
+                upstream_id,
+                contract_digest,
+                frozen_json
+            ],
         )?;
         Ok(())
     })

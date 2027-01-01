@@ -307,3 +307,293 @@ fn mixed_snapshot_is_checked_once_per_service_and_staged_in_declaration_order() 
     }
     Ok(())
 }
+
+#[test]
+fn pure_upstream_deployment_without_node_ids_and_two_upstreams_mixed_work_end_to_end() -> TestResult
+{
+    use efferian_protocol::{EditionId, GrantId, ProfileId};
+
+    // 1. Pure-upstream deployment with NO `node_ids`: check -> plan -> stage ->
+    //    test (rejected locally) -> profile plan -> publish with Target::Upstream impact.
+    let f = Files::new(&[])?;
+    let service = Service::new(f.node);
+    f.write(
+        "inputs/deploy.yaml",
+        &json!({
+            "operations": ["status.yaml"],
+            "bindings": {"ci": "build-server"},
+        }),
+    )?;
+    f.write(
+        "inputs/status.yaml",
+        &json!({
+            "name": "status",
+            "runtime_ms": 1000,
+            "upstream_ref": {"upstream": "ci", "tool_name": "status", "account_mode": "none"},
+        }),
+    )?;
+    let (check_out, check_reqs) = f.hub.run(
+        &["check", "-f", &f.path("inputs/deploy.yaml"), "-o", "json"],
+        vec![],
+    )?;
+    require_success(&check_out)?;
+    assert!(check_reqs.is_empty());
+    let (plan_out, _) = service.plan(&f)?;
+    require_success(&plan_out)?;
+    let (stage_out, _) = f.stage(move |r| service.reply(r))?;
+    require_success(&stage_out)?;
+    let prepared = f.verify_report(&stage_out, "staged/ready.json")?;
+    let (test_out, test_reqs) = f.run(
+        &[
+            "test",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--tool",
+            "status",
+            "--node",
+            &f.node.to_string(),
+        ],
+        |_| Err("unexpected request".into()),
+    )?;
+    assert!(!test_out.status.success());
+    assert!(test_reqs.is_empty());
+
+    let entry = &prepared["entries"][0];
+    let pins = &entry["pins"];
+    fs::write(
+        f.path("inputs/profile.yaml"),
+        "slug: ci-only\ndiscovery_mode: full\nbindings:\n  - {tool: status, public_name: check_status}\n",
+    )?;
+    let binding = json!({
+        "public_name": "check_status", "curated_featured": false, "execution_mode": "auto",
+        "inline_wait_ms": 15000, "tool_id": entry["tool_id"], "tool_version": 1,
+        "definition_digest": entry["definition_digest"],
+    });
+    let profile_id = ProfileId::new();
+    let old_edition = EditionId::new();
+    let upstream_impact = json!([{
+        "target": {"kind": "upstream", "upstream_id": service.id},
+        "before": [], "after": ["check_status"], "changed": [],
+        "grants": [{
+            "grant_id": GrantId::new(),
+            "principal_id": f.hub.principal_id,
+            "capability": "invoke",
+            "selector": {"kind": "follow"},
+            "stays_active": true,
+        }],
+    }]);
+    let profile_plan = json!({
+        "publication": {
+            "slug": "ci-only", "hub_id": f.hub.hub_id, "history_id": f.hub.history_id,
+            "expected": {"kind": "existing", "profile_id": profile_id, "edition_id": old_edition},
+            "access_revision": 3, "discovery_mode": "full", "ordered_bindings": [binding],
+            "dependencies": {
+                "static_accounts": [],
+                "selected_upstreams": [{"upstream_id": service.id, "contract_digest": pins["contract_digest"]}],
+            },
+        },
+        "outcome": "updated",
+        "diff": {
+            "previous_mode": null, "disabled_at_ms": 100,
+            "bindings": [{"public_name": "check_status", "before": null,
+                "after": {"position": 1, "binding": binding, "account": null}}],
+            "revisions": [{
+                "tool_id": entry["tool_id"], "tool_version": 1,
+                "definition_digest": entry["definition_digest"],
+                "input_schema_sha256": canonical_json_sha256(&json!({"type":"object"}))?,
+                "node_ids": [], "runtime_ms": 1000, "max_output_bytes": null, "account_id": null,
+                "field_digests": {
+                    "description": canonical_json_sha256(&json!("provider-marker"))?,
+                    "annotations": canonical_json_sha256(&json!({"read_only_hint": true}))?,
+                },
+                "details": {
+                    "kind": "upstream_ref", "upstream_id": service.id,
+                    "address": "https://build.example.test/mcp",
+                    "destination_digest": "1".repeat(64), "tool_name": "status",
+                    "contract_digest": pins["contract_digest"], "account_mode": "none",
+                    "output_schema_sha256": canonical_json_sha256(&json!({"type":"object","title":"old"}))?,
+                },
+            }],
+        },
+        "impact": upstream_impact,
+    });
+    let (plan_prof, _) = f.hub.run(
+        &[
+            "profile",
+            "plan",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--profile",
+            &f.path("inputs/profile.yaml"),
+            "--out",
+            &f.path("review/ci-only.json"),
+            "-o",
+            "json",
+        ],
+        vec![f.hub.info()?, Reply::json("200 OK", &profile_plan)?],
+    )?;
+    require_success(&plan_prof)?;
+    let pub_resp = json!({
+        "hub_id": f.hub.hub_id, "history_id": f.hub.history_id, "slug": "ci-only",
+        "profile_id": profile_id, "edition_id": EditionId::new(), "version": 2,
+        "access_revision": 3, "outcome": "updated", "impact": upstream_impact,
+    });
+    let (pub_out, _) = f.hub.run(
+        &[
+            "publish",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--plan",
+            &f.path("review/ci-only.json"),
+            "-o",
+            "json",
+        ],
+        vec![f.hub.info()?, Reply::json("201 Created", &pub_resp)?],
+    )?;
+    require_success(&pub_out)?;
+    assert_eq!(
+        output_json(&pub_out)?["impact"][0]["target"]["kind"],
+        "upstream"
+    );
+
+    // 2. Mixed deployment with TWO distinct upstreams (alpha + beta) + managed summary.
+    let f2 = Files::new(&["summary"])?;
+    let alpha = Service::new(f2.node);
+    let beta = Service::new(f2.node);
+    let mut dep = f2.read("inputs/deploy.yaml")?;
+    dep["operations"] = json!(["alpha.yaml", "summary.yaml", "beta.yaml"]);
+    dep["bindings"]["up_a"] = json!("svc-alpha");
+    dep["bindings"]["up_b"] = json!("svc-beta");
+    f2.write("inputs/deploy.yaml", &dep)?;
+    f2.write(
+        "inputs/alpha.yaml",
+        &json!({
+            "name": "alpha", "runtime_ms": 1000,
+            "upstream_ref": {"upstream": "up_a", "tool_name": "status", "account_mode": "none"},
+        }),
+    )?;
+    f2.write(
+        "inputs/beta.yaml",
+        &json!({
+            "name": "beta", "runtime_ms": 1000,
+            "upstream_ref": {"upstream": "up_b", "tool_name": "status", "account_mode": "none"},
+        }),
+    )?;
+    let two_handler = move |r: &Request| -> TestResult<Reply> {
+        match r.url.path() {
+            "/v1/upstreams/svc-alpha" => {
+                let tool = alpha.tool("status")?;
+                Reply::json(
+                    "200 OK",
+                    &json!({
+                        "upstream": {
+                            "slug": "svc-alpha", "upstream_id": alpha.id, "config_version": 1,
+                            "registration_mode": "streamable_http", "context_approved": false,
+                            "available": true, "address": "https://alpha.example.test/mcp",
+                            "destination_digest": "1".repeat(64)
+                        },
+                        "discovered_at_ms": 42,
+                        "tools": [{"tool": tool, "contract_digest": tool.contract_digest()?}]
+                    }),
+                )
+            }
+            "/v1/upstreams/svc-beta" => {
+                let tool = beta.tool("status")?;
+                Reply::json(
+                    "200 OK",
+                    &json!({
+                        "upstream": {
+                            "slug": "svc-beta", "upstream_id": beta.id, "config_version": 1,
+                            "registration_mode": "streamable_http", "context_approved": true,
+                            "available": true, "address": "https://beta.example.test/mcp",
+                            "destination_digest": "2".repeat(64)
+                        },
+                        "discovered_at_ms": 42,
+                        "tools": [{"tool": tool, "contract_digest": tool.contract_digest()?}]
+                    }),
+                )
+            }
+            "/v1/tools/alpha/plan" | "/v1/tools/alpha" => {
+                let tool = alpha.tool("status")?;
+                let body = r.json()?;
+                let def: ToolDefinition =
+                    serde_json::from_value(body["candidate"]["definition"].clone())?;
+                let frozen = def
+                    .freeze_revision(
+                        Some((alpha.id, &tool)),
+                        300_000,
+                        300_000,
+                        &EgressPolicy::default(),
+                    )
+                    .map_err(|issue| issue.error)?;
+                let digest = sha256_hex(&frozen.canonical_bytes()?);
+                let pins = json!({"kind":"upstream","upstream_id":alpha.id,"contract_digest":tool.contract_digest()?});
+                if r.method == "PUT" {
+                    Reply::json(
+                        "201 Created",
+                        &json!({"slug":"alpha","outcome":"created","tool_id":ToolId::new(),"tool_version":1,"pins":pins,"definition_digest":digest}),
+                    )
+                } else {
+                    Reply::json(
+                        "200 OK",
+                        &json!({"slug":"alpha","expected":{"kind":"absent"},"change":"created","proposed_version":1,"pins":pins,"definition_digest":digest,"runtime_ms":1000,"summary":{"kind":"upstream","tool_name":"status","context_approved":false,"account_mode":"none"}}),
+                    )
+                }
+            }
+            "/v1/tools/beta/plan" | "/v1/tools/beta" => {
+                let tool = beta.tool("status")?;
+                let body = r.json()?;
+                let def: ToolDefinition =
+                    serde_json::from_value(body["candidate"]["definition"].clone())?;
+                let frozen = def
+                    .freeze_revision(
+                        Some((beta.id, &tool)),
+                        300_000,
+                        300_000,
+                        &EgressPolicy::default(),
+                    )
+                    .map_err(|issue| issue.error)?;
+                let digest = sha256_hex(&frozen.canonical_bytes()?);
+                let pins = json!({"kind":"upstream","upstream_id":beta.id,"contract_digest":tool.contract_digest()?});
+                if r.method == "PUT" {
+                    Reply::json(
+                        "201 Created",
+                        &json!({"slug":"beta","outcome":"created","tool_id":ToolId::new(),"tool_version":1,"pins":pins,"definition_digest":digest}),
+                    )
+                } else {
+                    Reply::json(
+                        "200 OK",
+                        &json!({"slug":"beta","expected":{"kind":"absent"},"change":"created","proposed_version":1,"pins":pins,"definition_digest":digest,"runtime_ms":1000,"summary":{"kind":"upstream","tool_name":"status","context_approved":true,"account_mode":"none"}}),
+                    )
+                }
+            }
+            _ => alpha.reply(r),
+        }
+    };
+    let (p2, reqs) = f2.run(
+        &[
+            "plan",
+            "-f",
+            &f2.path("inputs/deploy.yaml"),
+            "--out",
+            &f2.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        two_handler,
+    )?;
+    require_success(&p2)?;
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| r.url.path().starts_with("/v1/upstreams/"))
+            .count(),
+        2
+    );
+    let (s2, _) = f2.stage(two_handler)?;
+    require_success(&s2)?;
+    let prep2 = f2.verify_report(&s2, "staged/ready.json")?;
+    assert_eq!(prep2["entries"][0]["pins"]["upstream_id"], json!(alpha.id));
+    assert_eq!(prep2["entries"][1]["pins"]["kind"], "managed");
+    assert_eq!(prep2["entries"][2]["pins"]["upstream_id"], json!(beta.id));
+    Ok(())
+}

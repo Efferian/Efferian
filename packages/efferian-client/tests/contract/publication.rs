@@ -53,8 +53,7 @@ fn publication() -> Value {
     body["hub_id"] = json!(HUB);
     body["history_id"] = json!(HISTORY);
     body["slug"] = json!(SLUG);
-    body["profile"] = json!({"kind":"create_if_absent"});
-    body["base"] = json!({"kind":"absent"});
+    body["expected"] = json!({"kind":"absent"});
     body["access_revision"] = json!(5);
     body
 }
@@ -171,7 +170,7 @@ pub(super) async fn exercise(contract: &mut Contract, client: &HubClient) -> Tes
         "post_v1_profiles_by_slug_publish",
         201,
         slug().body(publication()),
-        client.publish_profile(SLUG, &plan.publication)
+        client.publish_profile(&plan.publication)
     );
     assert_eq!(published.outcome, Outcome::Created);
     let state = check!(
@@ -211,7 +210,7 @@ async fn validated_create_retries_and_current_profile_match_the_contract() -> Te
         "post_v1_profiles_by_slug_publish",
         200,
         slug().body(publication()),
-        client.publish_profile(SLUG, &dto(&publication())?)
+        client.publish_profile(&dto(&publication())?)
     );
     assert_eq!(retry.outcome, Outcome::Unchanged);
     let state = check!(

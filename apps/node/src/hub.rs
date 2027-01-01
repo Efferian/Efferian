@@ -114,7 +114,7 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
         Some(identity) => ExchangeEnrollment::Rotate {
             expected_node_id: identity.node_id,
         },
-        None => ExchangeEnrollment::New {},
+        None => ExchangeEnrollment::New,
     };
     let request = checked_request(
         &client,

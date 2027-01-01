@@ -256,7 +256,7 @@ strict_enum! {
             event: EventEnvelope,
             next_cursor: String => (pattern = "^cur2_[A-Za-z0-9_-]{1,507}$", max_length = 512),
         },
-        Ping {},
+        Ping,
         ResyncRequired {
             oldest_available_seq: i64,
             latest_seq: i64,

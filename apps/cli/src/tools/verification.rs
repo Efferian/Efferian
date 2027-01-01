@@ -56,7 +56,7 @@ impl Document<Prepared> {
         let mut links = Links::default();
         let mut matches = true;
         let mut count = 0;
-        let current = source::visit_operations(&deployment, |operation| {
+        let current = source::verify_operations(&deployment, |operation| {
             let index = count;
             count += 1;
             matches &= verified
@@ -130,7 +130,7 @@ impl<'a> Links<'a> {
                 {
                     return false;
                 }
-                AccountTarget::Managed {}
+                AccountTarget::Managed
             }
             (
                 OperationBody::Upstream(_),

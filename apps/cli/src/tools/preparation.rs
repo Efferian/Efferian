@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
     path::PathBuf,
 };
@@ -7,9 +7,8 @@ use std::{
 use clap::Args;
 use efferian_protocol::{
     AccountTarget, DEFAULT_INLINE_WAIT_MS, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
-    MAX_RUNTIME_MS, Outcome, PrincipalId, RequestId, RevisionFields, ToolCandidate, ToolExpected,
-    ToolId, ToolPins, ToolPlanRequest, ToolPutRequest, ToolSummary, ToolTestRequest,
-    UpstreamDetail, sha256_hex,
+    MAX_RUNTIME_MS, Outcome, PrincipalId, RequestId, ToolCandidate, ToolExpected, ToolId, ToolPins,
+    ToolPlanRequest, ToolPutRequest, ToolSummary, ToolTestRequest, Upstream, UpstreamContract,
 };
 
 use super::{
@@ -56,8 +55,10 @@ impl PlanArgs {
             entries,
             &out,
         )?;
-        out.publish(&plan)?;
-        runtime.output.print_catalog(&plan)
+        plan.check_size()?;
+        // A failed review output (such as EPIPE) must not leave a plan file on disk.
+        runtime.output.print(&plan)?;
+        out.publish(&plan)
     }
 }
 
@@ -143,10 +144,19 @@ async fn inspect_deployment<T>(
         } else {
             None
         };
+        let indexed: Option<(Upstream, HashMap<String, UpstreamContract>)> =
+            catalog.map(|detail| {
+                let map = detail
+                    .tools
+                    .into_iter()
+                    .map(|entry| (entry.tool.name.clone(), entry))
+                    .collect();
+                (detail.upstream, map)
+            });
         for (index, frozen) in members {
             let operation = frozen.decode()?;
             let slug = operation.slug.clone();
-            let (entry, candidate) = inspect(runtime, &mut accounts, operation, catalog.as_ref())
+            let (entry, candidate) = inspect(runtime, &mut accounts, operation, indexed.as_ref())
                 .await
                 .map_err(|error| format_inspect_error(&slug, error, staging))?;
             if let ToolExpected::Existing { tool_id, .. } = entry.expected
@@ -167,7 +177,7 @@ async fn inspect(
     runtime: &Runtime,
     accounts: &mut SharedAccounts,
     operation: Operation,
-    catalog: Option<&UpstreamDetail>,
+    catalog: Option<&(Upstream, HashMap<String, UpstreamContract>)>,
 ) -> Result<(Planned, ToolCandidate)> {
     let Operation {
         slug,
@@ -177,10 +187,10 @@ async fn inspect(
     } = operation;
     let pin = if let Some(name) = &account {
         let target = match catalog {
-            Some(detail) => AccountTarget::Upstream {
-                upstream_id: detail.upstream.upstream_id,
+            Some((upstream, _)) => AccountTarget::Upstream {
+                upstream_id: upstream.upstream_id,
             },
-            None => AccountTarget::Managed {},
+            None => AccountTarget::Managed,
         };
         Some(
             accounts
@@ -208,19 +218,15 @@ async fn inspect(
                 None,
             )
         }
-        (OperationBody::Upstream(source), Some(detail)) => {
-            let upstream_id = detail.upstream.upstream_id;
-            let selected = detail
-                .tools
-                .iter()
-                .find(|entry| entry.tool.name == source.tool_name)
-                .ok_or_else(|| {
-                    CliError::message("selected method is absent from the upstream catalog")
-                })?;
+        (OperationBody::Upstream(source), Some((upstream, tools))) => {
+            let upstream_id = upstream.upstream_id;
+            let selected = tools.get(&source.tool_name).ok_or_else(|| {
+                CliError::message("selected method is absent from the upstream catalog")
+            })?;
             (
                 source.candidate(upstream_id, selected.contract_digest.clone(), pin),
                 None,
-                Some((&detail.upstream, selected)),
+                Some((upstream, selected)),
             )
         }
         _ => return Err(CliError::message("inconsistent operation source")),
@@ -250,12 +256,11 @@ async fn inspect(
                     &EgressPolicy::default(),
                 )
                 .map_err(|_| inconsistent())?;
-            if sha256_hex(&frozen.canonical_bytes().map_err(|_| inconsistent())?)
-                != plan.definition_digest
-            {
+            if frozen.definition_digest().map_err(|_| inconsistent())? != plan.definition_digest {
                 return Err(inconsistent());
             }
-            let fields = RevisionFields::project(&frozen.definition, Some((service, selected)))
+            let fields = frozen
+                .review_fields(Some(service))
                 .map_err(|_| inconsistent())?;
             let digest = review_digest(
                 &frozen.input_schema_sha256,
@@ -294,7 +299,7 @@ impl Planned {
         let same_base = self.expected == current.expected && self.change == current.change;
         let reached = current.change == Outcome::Unchanged
             && match (self.expected, current.expected) {
-                (ToolExpected::Absent {}, ToolExpected::Existing { .. }) => true,
+                (ToolExpected::Absent, ToolExpected::Existing { .. }) => true,
                 (
                     ToolExpected::Existing {
                         tool_id: original, ..
@@ -490,7 +495,13 @@ impl StageArgs {
                 "could not publish prepared file. Retry with the original plan and a new --out path. {error}"
             )));
         }
-        runtime.output.print_catalog(&prepared)
+        let digest = prepared.prepared_digest().unwrap_or("unknown");
+        runtime.output.print(&prepared).map_err(|error| {
+            CliError::message(format!(
+                "staged revisions were saved to {:?} ({digest}), but output failed: {error}",
+                self.input.out
+            ))
+        })
     }
 }
 

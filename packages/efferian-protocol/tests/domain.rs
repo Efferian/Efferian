@@ -15,7 +15,7 @@ fn enrollment_exchange_requires_an_explicit_unambiguous_intent() -> Result {
     #[cfg(feature = "openapi")]
     let validator = support::schema_validator::<ExchangeEnrollment>()?;
     for (exchange, wire) in [
-        (ExchangeEnrollment::New {}, json!({"kind":"new"})),
+        (ExchangeEnrollment::New, json!({"kind":"new"})),
         (
             ExchangeEnrollment::Rotate {
                 expected_node_id: node_id,
@@ -75,11 +75,11 @@ fn grants_bind_whole_limits_and_tokens_bound_their_count() -> Result {
         capability: AccessCapability::Invoke,
     };
     for entry in [
-        GrantEntry::Admin {},
+        GrantEntry::Admin,
         GrantEntry::Limit { limit },
         GrantEntry::Limit {
             limit: Limit {
-                edition: EditionSelector::Follow {},
+                edition: EditionSelector::Follow,
                 target: Target::Upstream {
                     upstream_id: UpstreamId::new(),
                 },
@@ -152,8 +152,7 @@ fn publication_shape_validation() -> Result {
         hub_id: HubId::new(),
         history_id: HistoryId::new(),
         slug: "demo".into(),
-        profile: ProfileTarget::CreateIfAbsent {},
-        base: EditionBase::Absent {},
+        expected: ProfileExpected::Absent,
         access_revision: 0,
         discovery_mode: DiscoveryMode::Full,
         ordered_bindings: vec![],
@@ -162,17 +161,32 @@ fn publication_shape_validation() -> Result {
     assert!(plan.validate_shape().is_err());
     plan.ordered_bindings.push(binding());
     plan.validate_shape()?;
-    plan.base = EditionBase::Edition {
+    plan.expected = ProfileExpected::Existing {
+        profile_id: ProfileId::new(),
         edition_id: EditionId::new(),
     };
-    assert!(plan.validate_shape().is_err());
-    plan.profile = ProfileTarget::Existing {
-        profile_id: ProfileId::new(),
-    };
     plan.validate_shape()?;
-    plan.base = EditionBase::Absent {};
-    assert!(plan.validate_shape().is_err());
-    plan.profile = ProfileTarget::CreateIfAbsent {};
+    let existing_wire = json!(plan);
+    assert_eq!(
+        serde_json::from_value::<Publication>(existing_wire.clone())?,
+        plan
+    );
+    #[cfg(feature = "openapi")]
+    assert!(support::schema_validator::<Publication>()?.is_valid(&existing_wire));
+    for invalid_expected in [
+        json!({"kind":"absent","profile_id":ProfileId::new()}),
+        json!({"kind":"existing","profile_id":ProfileId::new()}),
+        json!({"kind":"existing","edition_id":EditionId::new()}),
+        json!({"kind":"create_if_absent"}),
+    ] {
+        let mut wire = existing_wire.clone();
+        wire["expected"] = invalid_expected;
+        assert!(serde_json::from_value::<Publication>(wire).is_err());
+    }
+    let mut huge_rev = existing_wire.clone();
+    huge_rev["access_revision"] = json!(u64::MAX);
+    assert!(serde_json::from_value::<Publication>(huge_rev).is_err());
+    plan.expected = ProfileExpected::Absent;
     plan.slug = "Invalid".into();
     assert!(plan.validate_shape().is_err());
     plan.slug = "demo".into();

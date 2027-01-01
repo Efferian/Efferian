@@ -326,3 +326,48 @@ async fn startup_pressure_and_periodic_wakes_advance_beyond_a_full_protected_pag
     worker.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn corrupt_token_limits_json_is_isolated_from_revision_gc_and_candidates_uses_index()
+-> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let tx = db.conn.unchecked_transaction()?;
+    revisions(&tx, &f, 3)?;
+    let (_, active) = edition(&tx, &f, "active", &[1], None)?;
+    let (_, archived) = edition(&tx, &f, "archived", &[2], Some(DAY_MS))?;
+    tx.commit()?;
+
+    // Verify CANDIDATES query uses idx_tool_revisions_stage.
+    let mut stmt = db.conn.prepare(
+        "EXPLAIN QUERY PLAN
+         SELECT tool_id, version, stage_expires_at_ms, octet_length(definition_json)
+         FROM tool_revisions
+         WHERE stage_expires_at_ms <= ?1
+           AND (stage_expires_at_ms > ?2
+                OR (stage_expires_at_ms = ?2 AND (tool_id > ?3 OR (tool_id = ?3 AND version > ?4))))
+         ORDER BY stage_expires_at_ms, tool_id, version LIMIT 32",
+    )?;
+    let steps: Vec<String> = stmt
+        .query_map(params![DAY_MS, i64::MIN, "", 0i64], |r| r.get(3))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(
+        steps.join(" | ").contains("idx_tool_revisions_stage"),
+        "{steps:?}"
+    );
+    drop(stmt);
+
+    // Corrupt auth_tokens.limits_json (valid JSON array passing SQLite CHECK, invalid
+    // TokenLimit schema) so archive limit reduction fails, and confirm unreferenced
+    // revision 3 is still collected cleanly while archived edition 2 stays held.
+    db.conn
+        .execute("UPDATE auth_tokens SET limits_json = '[123]'", [])?;
+    f.set_wall_ms(DAY_MS);
+    let (storage, runtime) = db.start_runtime()?;
+    let gc_err = storage.collect_catalog(DAY_MS).await;
+    assert!(gc_err.is_err());
+    // Revision 3 had no edition or execution reference and MUST still be reclaimed.
+    check(&storage, &[1, 2], &[active, archived]).await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

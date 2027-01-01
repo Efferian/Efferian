@@ -12,7 +12,7 @@ impl<'a> ActiveContext<'a> {
 
     pub(crate) fn global_admin(self) -> bool {
         let ctx = self.context();
-        ctx.caller.kind == PrincipalKind::Admin && ctx.caller_grants.contains(&GrantEntry::Admin {})
+        ctx.caller.kind == PrincipalKind::Admin && ctx.caller_grants.contains(&GrantEntry::Admin)
     }
 
     pub(crate) fn unrestricted_admin(self) -> bool {

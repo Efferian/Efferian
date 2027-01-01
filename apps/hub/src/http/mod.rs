@@ -101,6 +101,14 @@ impl DecodeBulkhead {
     }
 }
 
+/// Maximum concurrent heavy profile plan/publish inspections so bursts cannot
+/// saturate all 6 `GENERAL_READERS` and starve execution/event/GC reads.
+pub(crate) const MAX_CONCURRENT_PROFILE_REVIEWS: usize = 4;
+
+/// Maximum concurrent active upstream discoveries per Hub instance (within the
+/// v0 physical-client cap of 512, bounded to keep resident buffers predictable).
+pub(crate) const MAX_CONCURRENT_DISCOVERIES: usize = 64;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub storage: StorageHandle,
@@ -111,6 +119,9 @@ pub(crate) struct AppState {
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
+    pub profile_reviews: Arc<Semaphore>,
+    pub discovery_slots: Arc<Semaphore>,
+    egress: Arc<std::sync::OnceLock<crate::egress::EgressClient>>,
     pub large_json_decodes: DecodeBulkhead,
     pub admin_large_json_decodes: DecodeBulkhead,
     shutdown: watch::Sender<bool>,
@@ -128,6 +139,9 @@ impl AppState {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
+            profile_reviews: Arc::new(Semaphore::new(MAX_CONCURRENT_PROFILE_REVIEWS)),
+            discovery_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERIES)),
+            egress: Arc::new(std::sync::OnceLock::new()),
             large_json_decodes: DecodeBulkhead::new(
                 MAX_LARGE_JSON_DECODES,
                 MAX_PENDING_LARGE_JSON_DECODES,
@@ -143,6 +157,25 @@ impl AppState {
             bridge,
             shutdown: watch::channel(false).0,
         }
+    }
+
+    /// Return the shared per-Hub `EgressClient`, building it once on the CPU
+    /// offload pool so TLS trust-store construction never runs on async workers.
+    pub(crate) async fn egress_client(&self) -> ApiResult<crate::egress::EgressClient> {
+        if let Some(client) = self.egress.get() {
+            return Ok(client.clone());
+        }
+        let policy = self.config.egress_policy();
+        let slot = Arc::clone(&self.egress);
+        self.run_cpu(move || {
+            if let Some(client) = slot.get() {
+                return Ok(client.clone());
+            }
+            let built =
+                crate::egress::EgressClient::new(policy).map_err(|_| ApiError::internal())?;
+            Ok(slot.get_or_init(|| built).clone())
+        })
+        .await?
     }
 
     /// Runs Application-lane CPU work on Tokio's blocking pool behind a bounded
@@ -278,6 +311,19 @@ pub(crate) fn refresh_admin(
     Ok(ctx)
 }
 
+/// Same as [`refresh_admin`], preserving non-local SQLite failures as fatal
+/// `WriteTxError::Sqlite` so the actor aborts the enclosing batch on I/O or
+/// corruption errors instead of treating them as savepoint-local domain errors.
+pub(crate) fn refresh_admin_tx(
+    tx: &WriteTx<'_>,
+    credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
+) -> Result<AuthContext, WriteTxError<ApiError>> {
+    require_live(tx)?;
+    let ctx = crate::vault::auth::refresh_api(tx.conn(), credential, tx.now_ms())?;
+    authorize_admin(&ctx).map_err(|error| WriteTxError::Domain(error.into()))?;
+    Ok(ctx)
+}
+
 pub(crate) fn point_missing(ctx: &AuthContext, mutating: bool) -> ApiError {
     match authorize_admin(ctx) {
         Ok(()) => ApiError::not_found(),
@@ -367,10 +413,10 @@ fn production_routes() -> RouteGroups {
         .merge(super::node_bridge::routes())
 }
 
-fn openapi_doc() -> utoipa::openapi::OpenApi {
+fn openapi_doc() -> Result<utoipa::openapi::OpenApi, &'static str> {
     let (_, mut doc) = production_routes().into_router().split_for_parts();
-    system::complete_operations(&mut doc);
-    doc
+    system::complete_operations(&mut doc, true)?;
+    Ok(doc)
 }
 
 pub fn openapi_bytes() -> Result<Bytes, serde_json::Error> {
@@ -381,7 +427,8 @@ fn production_openapi() -> Result<Arc<system::OpenApiArtifact>, serde_json::Erro
     static ARTIFACT: OnceLock<Result<Arc<system::OpenApiArtifact>, String>> = OnceLock::new();
     ARTIFACT
         .get_or_init(|| {
-            system::OpenApiArtifact::build(&openapi_doc())
+            let doc = openapi_doc().map_err(str::to_owned)?;
+            system::OpenApiArtifact::build(&doc)
                 .map(Arc::new)
                 .map_err(|error| error.to_string())
         })
@@ -459,7 +506,8 @@ fn assemble_routes(
     let artifact = match artifact {
         Some(artifact) => artifact,
         None => {
-            system::complete_operations(&mut doc);
+            system::complete_operations(&mut doc, false)
+                .map_err(|message| serde_json::Error::io(std::io::Error::other(message)))?;
             Arc::new(system::OpenApiArtifact::build(&doc)?)
         }
     };

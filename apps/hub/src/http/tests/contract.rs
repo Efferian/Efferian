@@ -623,7 +623,7 @@ async fn recovery_admits_only_inspection_and_token_management() {
     assert_eq!(frame["event"]["kind"], "auth.revoked");
     assert_eq!(frame["event"]["history_id"], status["history_id"]);
     assert!(frame["next_cursor"].as_str().unwrap().starts_with("cur2_"));
-    let doc = serde_json::to_value(openapi_doc()).unwrap();
+    let doc = serde_json::to_value(openapi_doc().unwrap()).unwrap();
     let validator = jsonschema::validator_for(&json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$ref": "#/components/schemas/EventStreamFrame",

@@ -207,7 +207,7 @@ async fn selected_contract_is_rechecked_after_discovery_in_the_same_batch() -> T
         assert_eq!(response["tool_version"], expected);
         assert_ne!(response["definition_digest"], created["definition_digest"]);
         jobs.description = Some("New provider description".to_owned());
-        observe(&hub, &[jobs.clone()]).await?;
+        observe(&hub, std::slice::from_ref(&jobs)).await?;
     }
 
     let latest = candidate(id, &jobs)?;
@@ -524,6 +524,160 @@ async fn publication_rechecks_only_the_selected_method_after_a_concurrent_refres
     let refresh = [changed, other];
     assert_conflict(after_mutation(&hub, publish(&hub, &first), observe(&hub, &refresh)).await?);
     assert_eq!(counts(&hub).await?, before);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fences_refresh_and_approval()
+-> TestResult {
+    use super::publication::{composition, publish, review, staged};
+
+    let (hub, _) = fixture(Config::default()).await?;
+    let missing_id = UpstreamId::new();
+
+    // 1. Structural authoring errors on ToolCandidate::Upstream must return 400
+    //    with exact JSON pointers BEFORE checking DB existence (409).
+    for (bad_candidate, expected_path) in [
+        (
+            json!({
+                "kind": "upstream",
+                "contract_digest": "a".repeat(64),
+                "definition": {
+                    "description": "   ",
+                    "spec": {
+                        "kind": "upstream_ref",
+                        "upstream_id": missing_id,
+                        "upstream_tool_name": "jobs",
+                        "account_mode": "none",
+                        "runtime_ms": 1000,
+                    }
+                }
+            }),
+            "/candidate/definition/description",
+        ),
+        (
+            json!({
+                "kind": "upstream",
+                "contract_digest": "a".repeat(64),
+                "definition": {
+                    "spec": {
+                        "kind": "upstream_ref",
+                        "upstream_id": missing_id,
+                        "upstream_tool_name": "jobs",
+                        "account_mode": "none",
+                        "runtime_ms": 0,
+                    }
+                }
+            }),
+            "/candidate/definition/spec/runtime_ms",
+        ),
+    ] {
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                PLAN,
+                Some(json!({"candidate": bad_candidate})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], error_codes::INVALID_INPUT);
+        assert_eq!(problem["extensions"]["path"], expected_path, "{problem}");
+    }
+
+    // 2. TargetProof::refresh must reject config_version/context_approved drift
+    //    on retry when discovery_revision also changes concurrently.
+    let id = register(&hub).await?;
+    let jobs = method("jobs");
+    let other = method("other");
+    observe(&hub, std::slice::from_ref(&jobs)).await?;
+    let source = candidate(id, &jobs)?;
+    let planned = plan(&hub, &source).await?;
+    let stage = stage_request(&source, &planned);
+    let drift_both = async {
+        observe(&hub, &[jobs.clone(), other.clone()]).await?;
+        let (status, resp) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/upstreams/ci",
+                Some(json!({
+                    "expected": {"kind": "existing", "upstream_id": id, "config_version": 1},
+                    "registration_mode": "streamable_http",
+                    "url": "https://provider.invalid/mcp",
+                    "context_approved": true,
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        TestResult::Ok(())
+    };
+    assert_conflict(after_mutation(&hub, put(&hub, &stage), drift_both).await?);
+
+    // 3. context_approved=false blocks BOTH profile plan AND direct publish with 409.
+    let (status, resp) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "existing", "upstream_id": id, "config_version": 2},
+                "registration_mode": "streamable_http",
+                "url": "https://provider.invalid/mcp",
+                "context_approved": false,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let tool = staged(&hub, &source).await?;
+    let mut comp = composition(&tool, &["jobs"]);
+    comp["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id": id,
+        "contract_digest": jobs.contract_digest()?,
+    }]);
+    assert_conflict(
+        hub.request_admin(
+            Method::POST,
+            "/v1/profiles/reports/plan",
+            Some(comp.clone()),
+        )
+        .await?,
+    );
+    // Approve long enough to obtain a valid Publication, then revoke approval and direct-publish.
+    let (status, _) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "existing", "upstream_id": id, "config_version": 3},
+                "registration_mode": "streamable_http",
+                "url": "https://provider.invalid/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let approved_plan = review(&hub, &comp).await?;
+    let (status, _) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "existing", "upstream_id": id, "config_version": 4},
+                "registration_mode": "streamable_http",
+                "url": "https://provider.invalid/mcp",
+                "context_approved": false,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // Bump access_revision in the publication to isolate the context_approved check itself.
+    let mut unapproved_pub = approved_plan.clone();
+    unapproved_pub["publication"]["access_revision"] = json!(
+        unapproved_pub["publication"]["access_revision"]
+            .as_u64()
+            .ok_or("access_revision")?
+            + 1
+    );
+    assert_conflict(publish(&hub, &unapproved_pub).await?);
     hub.shutdown().await;
     Ok(())
 }

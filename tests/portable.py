@@ -660,6 +660,19 @@ def scenario(inventory):
         with worker("a", a, work_a):
             prepare(hub, port, a, b, account)
             assert inventory.calls == [] and rows(HUB_DB, "SELECT * FROM executions") == []
+            # Exercise the committed docs/examples/portable/reports.yaml verbatim against a.json.
+            before_example_plan = snapshot()
+            example_plan = cli(
+                "profile", "plan", "-f", "a.json", "--profile", "source/reports.yaml",
+                "--out", "example-reports.release.json",
+            )
+            assert example_plan["outcome"] == "created"
+            assert example_plan["publication"]["slug"] == "reports"
+            assert example_plan["publication"]["expected"] == {"kind": "absent"}
+            assert [b["public_name"] for b in example_plan["publication"]["ordered_bindings"]] == [
+                "daily", "stock"
+            ]
+            assert snapshot() == before_example_plan
             for label in ("a", "b"):
                 assert rows(f"node-{label}/node.sqlite3", "SELECT * FROM execution_receipts") == []
             check_disk()

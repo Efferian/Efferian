@@ -143,7 +143,7 @@ pub(super) fn managed_review_digest(definition: &ToolDefinition) -> Result<Strin
     let invalid = || CliError::message("invalid managed review fields");
     let schema = definition.input_schema.as_ref().ok_or_else(invalid)?;
     let inputs = compute_input_schema_sha256(schema).map_err(|_| invalid())?;
-    let fields = RevisionFields::project(definition, None).map_err(|_| invalid())?;
+    let fields = RevisionFields::project_managed(definition).map_err(|_| invalid())?;
     review_digest(
         &inputs,
         definition.spec.runtime_ms(),
@@ -244,6 +244,10 @@ impl Document<Prepared> {
     pub fn seal(&mut self) -> Result<()> {
         self.prepared_digest = Some(self.compute_digest()?);
         Ok(())
+    }
+
+    pub fn prepared_digest(&self) -> Option<&str> {
+        self.prepared_digest.as_deref()
     }
 
     pub fn checked(self) -> Result<Verified> {

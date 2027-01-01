@@ -619,23 +619,19 @@ async fn publication_proof_respects_current_policy_and_selected_contracts() -> T
                     current.tools[1].tool.name.as_str(),
                     current.tools[1].contract_digest.as_str(),
                 );
-                let proof = super::check_contracts(conn, id, [jobs, jobs, other], &policy)?;
+                let check = |pairs: &[(&str, &str)], pol: &efferian_protocol::EgressPolicy| {
+                    super::DiscoverySnapshot::read_with_metadata(conn, id, pol, true)
+                        .and_then(|(_, snap)| snap.check_contracts(pairs.iter().copied()))
+                };
+                let proof = check(&[jobs, jobs, other], &policy)?;
                 assert!(proof.confirm(conn)?);
-                assert!(
-                    super::check_contracts(conn, id, [jobs], &Config::default().egress_policy())
-                        .is_err()
-                );
-                assert!(
-                    super::check_contracts(conn, id, [jobs, ("jobs", other.1)], &policy).is_err()
-                );
-                assert!(
-                    super::check_contracts(conn, id, [jobs, ("missing", other.1)], &policy)
-                        .is_err()
-                );
+                assert!(check(&[jobs], &Config::default().egress_policy()).is_err());
+                assert!(check(&[jobs, ("jobs", other.1)], &policy).is_err());
+                assert!(check(&[jobs, ("missing", other.1)], &policy).is_err());
                 if let Some((old, digest)) = previous {
                     assert!(!old.confirm(conn)?);
                     assert_eq!(digest, jobs.1);
-                    assert_eq!(super::check_contracts(conn, id, [jobs], &policy)?, proof);
+                    assert_eq!(check(&[jobs], &policy)?, proof);
                 }
                 Ok::<_, crate::http::ApiError>((proof, jobs.1.to_owned()))
             })
@@ -686,6 +682,122 @@ async fn cache_accounting_charges_exact_utf8_bytes_and_rolls_back_excess_growth(
     assert_eq!(retry["outcome"], "unchanged");
     assert_eq!(cached(&hub).await?["tools"][0]["tool"], exact[0]);
     assert_eq!(revisions(&hub).await?, (1, 3));
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_context_approved_succeeds_under_catalog_pressure_while_granting_fails()
+-> TestResult {
+    let mut server = Provider::start().await?;
+    let mut request = registration(&server.url);
+    request["context_approved"] = json!(true);
+    // Tight physical page budget so growth hits 75% pressure.
+    let config: Config =
+        toml::from_str("allowed_egress_cidrs=['127.0.0.1/32']\nmax_page_count=300")?;
+    let hub = TestHub::start("upstream-revoke-pressure", config, 1000).await?;
+    let source = &put(&hub, ENDPOINT, request.clone(), StatusCode::CREATED).await?["upstream"];
+
+    // Populate a multi-page cached catalog (overflow pages) on the upstream.
+    let run = discover(&hub, source, None);
+    let mut big = page("jobs");
+    big["tools"][0]["description"] = json!("x".repeat(16 * 1024));
+    server
+        .begin(None)
+        .await?
+        .send(big)
+        .map_err(|_| "request cancelled")?;
+    let discovered = finish(run, StatusCode::OK).await?;
+
+    // Push DB physical usage past the 75% catalog growth barrier.
+    hub.write(|conn| {
+        let count: u32 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: u32 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let used = count - free;
+        let fill_pages = 235u32.saturating_sub(used);
+        if fill_pages > 0 {
+            let admin: String = conn.query_row(
+                "SELECT principal_id FROM principals WHERE kind = 'admin' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                      sealed_secret_blob, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'filler', ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
+                rusqlite::params![
+                    efferian_protocol::AccountId::new().to_string(),
+                    admin,
+                    fill_pages * 4096
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+
+    // Revoking trust (`true -> false`) MUST succeed under 75% pressure and keep the cached tools.
+    let mut revoke = request.clone();
+    revoke["expected"] = json!({
+        "kind": "existing",
+        "upstream_id": source["upstream_id"],
+        "config_version": 1,
+    });
+    revoke["context_approved"] = json!(false);
+    let revoked = put(&hub, ENDPOINT, revoke, StatusCode::OK).await?;
+    assert_eq!(revoked["outcome"], "updated");
+    assert_eq!(revoked["upstream"]["context_approved"], false);
+    assert_eq!(revoked["upstream"]["config_version"], 2);
+    assert_eq!(cached(&hub).await?["tools"], discovered["tools"]);
+
+    // Re-granting trust (`false -> true`) stays gated by catalog growth pressure (503).
+    let mut grant_back = request;
+    grant_back["expected"] = json!({
+        "kind": "existing",
+        "upstream_id": source["upstream_id"],
+        "config_version": 2,
+    });
+    grant_back["context_approved"] = json!(true);
+    let blocked = put(&hub, ENDPOINT, grant_back, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(blocked["code"], error_codes::STORAGE_PRESSURE);
+    assert_eq!(cached(&hub).await?["upstream"]["context_approved"], false);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tightened_egress_policy_blocks_discovery_before_outbound_request() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-tight-egress", loopback()?, 1000).await?;
+    let source = &put(
+        &hub,
+        ENDPOINT,
+        registration(&server.url),
+        StatusCode::CREATED,
+    )
+    .await?["upstream"];
+    // Build a second AppState on the same DB with default egress policy (127.0.0.1/32 disallowed)
+    // by inserting the loopback URL into a fresh Hub with default policy.
+    let strict = TestHub::start("discovery-strict-egress", Config::default(), 1000).await?;
+    let url = server.url.clone();
+    let id = UpstreamId::new();
+    strict
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, config_version,
+                                       context_approved, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'ci', ?2, 'streamable_http', 1, 1, 1000, 1000)",
+                rusqlite::params![id.to_string(), url],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let mut req_source = source.clone();
+    req_source["upstream_id"] = json!(id);
+    req_source["config_version"] = json!(1);
+    finish(discover(&strict, &req_source, None), StatusCode::CONFLICT).await?;
+    assert!(server.requests.try_recv().is_err());
+    strict.shutdown().await;
     hub.shutdown().await;
     Ok(())
 }

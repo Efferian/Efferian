@@ -697,7 +697,7 @@ async fn event_errors_preserve_rejection_status_and_use_an_idle_timeout() -> Tes
         matches!(client.stream_events(None, &[]).await, Err(ClientError::UnexpectedHttpStatus(status)) if status.as_u16() == 429)
     );
     let mut stream = client.stream_events(None, &[]).await?;
-    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping {}));
+    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping));
     assert!(matches!(
         stream.next_frame().await,
         Err(ClientError::Timeout(_))
@@ -869,7 +869,7 @@ async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestRe
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
     let mut stream = client.stream_events(Some(&after), &[]).await?;
-    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping {}));
+    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping));
     assert_eq!(stream.next_frame().await?, Some(event));
     assert_eq!(
         stream.next_frame().await?,

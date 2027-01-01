@@ -7740,7 +7740,7 @@
           },
           "public_name": {
             "type": "string",
-            "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+            "pattern": "^(?!(?:\\.{1,2}|efferian_search|efferian_inspect|efferian_invoke|efferian_execution_get|efferian_execution_cancel)$)[a-zA-Z0-9._-]{1,128}$"
           }
         },
         "additionalProperties": false
@@ -7942,7 +7942,7 @@
             "type": "string",
             "maxLength": 128,
             "minLength": 1,
-            "pattern": "^[a-zA-Z0-9._-]+$"
+            "pattern": "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"
           },
           "output_schema": {
             "type": "object"
@@ -9220,6 +9220,7 @@
           "revision": {
             "type": "integer",
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 0
           },
           "runtime_ms": {
@@ -9263,6 +9264,7 @@
               "null"
             ],
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 0
           },
           "edition_id": {
@@ -9377,6 +9379,7 @@
               "null"
             ],
             "format": "int64",
+            "maximum": 9223372036854775807,
             "minimum": 0
           },
           "effect_may_have_occurred": {
@@ -9765,6 +9768,7 @@
             ],
             "format": "int64",
             "description": "Time to live in milliseconds. Defaults to 900,000 for administrators. For orchestrators the\ndefault is the smaller of 900,000 and the configured `orchestrator_enrollment_ttl_ms` limit.",
+            "maximum": 9223372036854775807,
             "minimum": 1
           }
         },
@@ -9780,6 +9784,7 @@
             ],
             "format": "int64",
             "default": 900000,
+            "maximum": 9223372036854775807,
             "minimum": 1
           }
         },
@@ -10422,6 +10427,48 @@
         },
         "additionalProperties": false
       },
+      "ProfileExpected": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "absent"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "profile_id",
+              "edition_id",
+              "kind"
+            ],
+            "properties": {
+              "edition_id": {
+                "$ref": "#/components/schemas/EditionId"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "existing"
+                ]
+              },
+              "profile_id": {
+                "$ref": "#/components/schemas/ProfileId"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
       "ProfileId": {
         "type": "string",
         "pattern": "^prof_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
@@ -10552,170 +10599,53 @@
         "additionalProperties": false
       },
       "Publication": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "hub_id",
-              "history_id",
-              "slug",
-              "profile",
-              "base",
-              "access_revision",
-              "discovery_mode",
-              "ordered_bindings",
-              "dependencies"
-            ],
-            "properties": {
-              "access_revision": {
-                "type": "integer",
-                "format": "int64",
-                "maximum": 9223372036854775807,
-                "minimum": 0
-              },
-              "base": {
-                "type": "object",
-                "required": [
-                  "kind"
-                ],
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "absent"
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              },
-              "dependencies": {
-                "$ref": "#/components/schemas/PublicationDependencies"
-              },
-              "discovery_mode": {
-                "$ref": "#/components/schemas/DiscoveryMode"
-              },
-              "history_id": {
-                "$ref": "#/components/schemas/HistoryId"
-              },
-              "hub_id": {
-                "$ref": "#/components/schemas/HubId"
-              },
-              "ordered_bindings": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/PublicationBinding"
-                },
-                "maxItems": 1024,
-                "minItems": 1
-              },
-              "profile": {
-                "type": "object",
-                "required": [
-                  "kind"
-                ],
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "create_if_absent"
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              },
-              "slug": {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-              }
-            },
-            "additionalProperties": false
+        "type": "object",
+        "required": [
+          "hub_id",
+          "history_id",
+          "slug",
+          "expected",
+          "access_revision",
+          "discovery_mode",
+          "ordered_bindings",
+          "dependencies"
+        ],
+        "properties": {
+          "access_revision": {
+            "type": "integer",
+            "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": 0
           },
-          {
-            "type": "object",
-            "required": [
-              "hub_id",
-              "history_id",
-              "slug",
-              "profile",
-              "base",
-              "access_revision",
-              "discovery_mode",
-              "ordered_bindings",
-              "dependencies"
-            ],
-            "properties": {
-              "access_revision": {
-                "type": "integer",
-                "format": "int64",
-                "maximum": 9223372036854775807,
-                "minimum": 0
-              },
-              "base": {
-                "type": "object",
-                "required": [
-                  "edition_id",
-                  "kind"
-                ],
-                "properties": {
-                  "edition_id": {
-                    "$ref": "#/components/schemas/EditionId"
-                  },
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "edition"
-                    ]
-                  }
-                },
-                "additionalProperties": false
-              },
-              "dependencies": {
-                "$ref": "#/components/schemas/PublicationDependencies"
-              },
-              "discovery_mode": {
-                "$ref": "#/components/schemas/DiscoveryMode"
-              },
-              "history_id": {
-                "$ref": "#/components/schemas/HistoryId"
-              },
-              "hub_id": {
-                "$ref": "#/components/schemas/HubId"
-              },
-              "ordered_bindings": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/PublicationBinding"
-                },
-                "maxItems": 1024,
-                "minItems": 1
-              },
-              "profile": {
-                "type": "object",
-                "required": [
-                  "profile_id",
-                  "kind"
-                ],
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "existing"
-                    ]
-                  },
-                  "profile_id": {
-                    "$ref": "#/components/schemas/ProfileId"
-                  }
-                },
-                "additionalProperties": false
-              },
-              "slug": {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-              }
+          "dependencies": {
+            "$ref": "#/components/schemas/PublicationDependencies"
+          },
+          "discovery_mode": {
+            "$ref": "#/components/schemas/DiscoveryMode"
+          },
+          "expected": {
+            "$ref": "#/components/schemas/ProfileExpected"
+          },
+          "history_id": {
+            "$ref": "#/components/schemas/HistoryId"
+          },
+          "hub_id": {
+            "$ref": "#/components/schemas/HubId"
+          },
+          "ordered_bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationBinding"
             },
-            "additionalProperties": false
+            "maxItems": 1024,
+            "minItems": 1
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           }
-        ]
+        },
+        "additionalProperties": false
       },
       "PublicationBinding": {
         "oneOf": [
@@ -11110,7 +11040,7 @@
                 "type": "string",
                 "maxLength": 128,
                 "minLength": 1,
-                "pattern": "^[a-zA-Z0-9._-]+$"
+                "pattern": "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"
               },
               "upstream_id": {
                 "$ref": "#/components/schemas/UpstreamId"
@@ -11156,7 +11086,8 @@
           "field_digests": {
             "type": "object",
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
             },
             "propertyNames": {
               "type": "string"
@@ -12534,7 +12465,10 @@
                 ]
               },
               "tool_name": {
-                "type": "string"
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"
               }
             },
             "additionalProperties": false

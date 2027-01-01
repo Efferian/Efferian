@@ -365,3 +365,64 @@ async fn rotation_ahead_of_publication_fences_an_equal_retry_but_preserves_the_a
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn tampered_account_target_in_sqlite_fails_vault_open() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": false,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id = up["upstream"]["upstream_id"]
+        .as_str()
+        .ok_or("upstream_id")?
+        .to_owned();
+
+    // Create a managed http_auth account, then tamper its upstream_id column in SQLite
+    // to point at the upstream. Vault AAD binds AccountTarget, so opening it as an
+    // upstream account must fail closed with 500 internal_error (never decrypt).
+    let (status, created) = hub
+        .request_admin(
+            Method::PUT,
+            ACCOUNT,
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "target-bound-secret"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let account_id = created["account"]["account_id"].clone();
+    let up_col = upstream_id.clone();
+    hub.write(move |conn| {
+        conn.execute("UPDATE accounts SET upstream_id = ?1", [up_col])?;
+        Ok(())
+    })
+    .await?;
+
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            ACCOUNT,
+            Some(json!({
+                "expected": {"kind": "existing", "account_id": account_id, "secret_version": 1},
+                "target": {"kind": "upstream", "upstream_id": upstream_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "target-bound-secret"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    assert!(!err.to_string().contains("target-bound-secret"));
+    hub.shutdown().await;
+    Ok(())
+}

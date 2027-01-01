@@ -39,7 +39,7 @@ strict_enum! {
     decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ExchangeEnrollment {
-        New {},
+        New,
         Rotate { expected_node_id: NodeId },
     }
 }
@@ -86,7 +86,7 @@ strict_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum EditionSelector {
         Edition { edition_id: EditionId },
-        Follow {},
+        Follow,
     }
 }
 
@@ -113,7 +113,7 @@ strict_enum! {
     decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum GrantEntry {
-        Admin {},
+        Admin,
         Limit { limit: Limit },
     }
 }

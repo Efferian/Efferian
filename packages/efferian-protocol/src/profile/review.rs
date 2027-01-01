@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{
-    AccountKind, AccountTarget, RevisionDetails, ToolDefinition, ToolKind, ToolSpec, Upstream,
-    UpstreamContract, ValidationError, canonical_json_sha256, sha256_hex,
+    AccountKind, AccountTarget, RevisionDetails, ToolDefinition, ToolKind, ToolRevisionDefinition,
+    ToolSpec, Upstream, ValidationError, canonical_json_sha256, sha256_hex,
 };
 
 impl RevisionDetails {
@@ -25,10 +25,10 @@ impl RevisionDetails {
     pub const fn account_requirement(&self) -> (AccountKind, AccountTarget) {
         match self {
             Self::Command { .. } | Self::Script { .. } => {
-                (AccountKind::SecretKv, AccountTarget::Managed {})
+                (AccountKind::SecretKv, AccountTarget::Managed)
             }
-            Self::Ssh { .. } => (AccountKind::SshKey, AccountTarget::Managed {}),
-            Self::Http { .. } => (AccountKind::HttpAuth, AccountTarget::Managed {}),
+            Self::Ssh { .. } => (AccountKind::SshKey, AccountTarget::Managed),
+            Self::Http { .. } => (AccountKind::HttpAuth, AccountTarget::Managed),
             Self::UpstreamRef { upstream_id, .. } => (
                 AccountKind::HttpAuth,
                 AccountTarget::Upstream {
@@ -57,18 +57,26 @@ fn digest(value: &impl Serialize) -> Result<String, ValidationError> {
 }
 
 /// Fields an operator can compare independently of the assigned revision ID.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionFields {
     pub details: RevisionDetails,
     pub field_digests: BTreeMap<String, String>,
 }
 
 impl RevisionFields {
-    /// Use a validated definition. For an external reference, pass the
-    /// checked original contract even under local description overrides.
-    pub fn project(
+    /// Project a validated managed tool definition without exposing private
+    /// arguments, bodies, credentials or code. Rejects `UpstreamRef`, which
+    /// must be projected from a frozen [`ToolRevisionDefinition`].
+    pub fn project_managed(definition: &ToolDefinition) -> Result<Self, ValidationError> {
+        if matches!(definition.spec, ToolSpec::UpstreamRef { .. }) {
+            return Err(ValidationError::MissingUpstreamTool);
+        }
+        Self::project_inner(definition, None)
+    }
+
+    fn project_inner(
         definition: &ToolDefinition,
-        upstream: Option<(&Upstream, &UpstreamContract)>,
+        upstream: Option<(&Upstream, &crate::DiscoveredUpstreamTool, &str)>,
     ) -> Result<Self, ValidationError> {
         if upstream.is_some() != matches!(definition.spec, ToolSpec::UpstreamRef { .. }) {
             return Err(ValidationError::MissingUpstreamTool);
@@ -156,9 +164,9 @@ impl RevisionFields {
                 account_mode,
                 ..
             } => {
-                let (service, selected) = upstream
-                    .filter(|(s, c)| {
-                        s.upstream_id == *upstream_id && &c.tool.name == upstream_tool_name
+                let (service, tool, contract_digest) = upstream
+                    .filter(|(s, t, _)| {
+                        s.upstream_id == *upstream_id && &t.name == upstream_tool_name
                     })
                     .ok_or(ValidationError::MissingUpstreamTool)?;
                 RevisionDetails::UpstreamRef {
@@ -166,14 +174,9 @@ impl RevisionFields {
                     address: service.address.clone(),
                     destination_digest: service.destination_digest.clone(),
                     tool_name: upstream_tool_name.clone(),
-                    contract_digest: selected.contract_digest.clone(),
+                    contract_digest: contract_digest.to_owned(),
                     account_mode: *account_mode,
-                    output_schema_sha256: selected
-                        .tool
-                        .output_schema
-                        .as_ref()
-                        .map(digest)
-                        .transpose()?,
+                    output_schema_sha256: tool.output_schema.as_ref().map(digest).transpose()?,
                 }
             }
         };
@@ -187,5 +190,36 @@ impl RevisionFields {
             details,
             field_digests,
         })
+    }
+}
+
+impl ToolRevisionDefinition {
+    /// Project redacted review fields from this frozen revision, inheriting
+    /// upstream descriptions/annotations accurately even under local overrides.
+    pub fn review_fields(
+        &self,
+        upstream: Option<&Upstream>,
+    ) -> Result<RevisionFields, ValidationError> {
+        let digest = self
+            .upstream
+            .as_ref()
+            .map(|tool| tool.contract_digest())
+            .transpose()?;
+        self.review_fields_with_contract_digest(upstream, digest.as_deref())
+    }
+
+    /// Same as [`Self::review_fields`], reusing an already verified upstream
+    /// contract digest to avoid re-hashing the raw contract.
+    pub fn review_fields_with_contract_digest(
+        &self,
+        upstream: Option<&Upstream>,
+        contract_digest: Option<&str>,
+    ) -> Result<RevisionFields, ValidationError> {
+        let external = match (upstream, self.upstream.as_ref(), contract_digest) {
+            (Some(service), Some(tool), Some(digest)) => Some((service, tool, digest)),
+            (None, None, None) => None,
+            _ => return Err(ValidationError::MissingUpstreamTool),
+        };
+        RevisionFields::project_inner(&self.definition, external)
     }
 }

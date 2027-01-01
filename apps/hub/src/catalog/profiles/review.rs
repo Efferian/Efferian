@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use efferian_protocol::{
-    BindingChange, BindingReview, EditionSelector, GrantImpact, NodeId, Outcome, ProfileDiff,
-    ProfileEdition, Publication, PublicationBinding, PublicationDependencies, PublishResponse,
-    RevisionFields, RevisionReview, Target, TargetImpact, ToolRevisionDefinition, Upstream,
-    UpstreamContract, json_byte_len,
+    AccessCapability, BindingChange, BindingReview, EditionSelector, GrantImpact, NodeId, Outcome,
+    ProfileDiff, ProfileEdition, Publication, PublicationBinding, PublicationDependencies,
+    PublishResponse, RevisionFields, RevisionReview, StaticAccountDependency, Target, TargetImpact,
+    ToolRevisionDefinition, Upstream, json_byte_len,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -27,6 +27,10 @@ impl Budget {
     pub fn charge(&mut self, value: &impl Serialize) -> ApiResult<()> {
         self.0 += json_byte_len(value, RESPONSE_BYTES - self.0).ok_or_else(ApiError::too_large)?;
         Ok(())
+    }
+
+    fn charge_grant(&mut self, grant: &GrantImpact) -> ApiResult<()> {
+        self.add(grant_impact_bytes(grant))
     }
 
     fn add(&mut self, bytes: usize) -> ApiResult<()> {
@@ -49,6 +53,30 @@ fn name_bytes(name: &str) -> usize {
     name.len() + 2
 }
 
+// Exact compact JSON length of `GrantImpact`. All IDs and enum tags are fixed
+// ASCII lengths, avoiding tens of thousands of `serde_json` calls when
+// rejecting oversized grant tables with 413.
+fn grant_impact_bytes(grant: &GrantImpact) -> usize {
+    // {"grant_id":"grnt_<32>","principal_id":"<pre>_<32>","capability":"<cap>","selector":<sel>,"stays_active":<bool>}
+    const FIXED: usize =
+        r#"{"grant_id":"","principal_id":"","capability":"","selector":,"stays_active":}"#.len();
+    const GRANT_ID_LEN: usize = "grnt_".len() + 32;
+    let principal_len = match grant.principal_id.prefix() {
+        efferian_protocol::PrincipalPrefix::Sp => "sp_".len() + 32,
+        _ => "usr_".len() + 32,
+    };
+    let capability_len = match grant.capability {
+        AccessCapability::Discover => "discover".len(),
+        AccessCapability::Invoke => "invoke".len(),
+    };
+    let selector_len = match grant.selector {
+        EditionSelector::Follow => r#"{"kind":"follow"}"#.len(),
+        EditionSelector::Edition { .. } => r#"{"kind":"edition","edition_id":""}"#.len() + 35,
+    };
+    let active_len = if grant.stays_active { 4 } else { 5 };
+    FIXED + GRANT_ID_LEN + principal_len + capability_len + selector_len + active_len
+}
+
 /// A lost reply must be recoverable even if the new edition covers many
 /// more names than the old one. Only follow grants survive the transition.
 fn check_retry(head: ProfileHead, plan: &Publication, groups: &[TargetImpact]) -> ApiResult<()> {
@@ -67,27 +95,29 @@ fn check_retry(head: ProfileHead, plan: &Publication, groups: &[TargetImpact]) -
     })?;
     let mut separator = 0;
     for group in groups {
-        let grants: Vec<_> = group
-            .grants
-            .iter()
-            .filter(|g| g.stays_active)
-            .cloned()
-            .collect();
-        if grants.is_empty() {
+        let mut active_grants = 0usize;
+        let mut grant_bytes = 0usize;
+        for grant in &group.grants {
+            if grant.stays_active {
+                grant_bytes += grant_impact_bytes(grant);
+                active_grants += 1;
+            }
+        }
+        if active_grants == 0 {
             continue;
         }
-        // Count the exact envelope, then fill both empty arrays without
-        // allocating a second copy of all the names.
+        // Count the empty TargetImpact envelope once, then add grants + both
+        // name arrays without cloning grants or duplicating names.
         budget.charge(&TargetImpact {
             target: group.target,
             before: Vec::new(),
             after: Vec::new(),
             changed: Vec::new(),
-            grants,
+            grants: Vec::new(),
         })?;
         let names = group.after.iter().map(|n| name_bytes(n)).sum::<usize>()
             + group.after.len().saturating_sub(1);
-        budget.add(separator + 2 * names)?;
+        budget.add(separator + grant_bytes + active_grants.saturating_sub(1) + 2 * names)?;
         separator = 1;
     }
     Ok(())
@@ -100,19 +130,13 @@ pub(super) fn revision(
     upstream: Option<&Upstream>,
     contract: Option<String>,
 ) -> ApiResult<RevisionReview> {
-    let definition = &revision.definition;
-    let selected = revision
-        .upstream
-        .zip(contract)
-        .map(|(tool, contract_digest)| UpstreamContract {
-            tool,
-            contract_digest,
-        });
     let RevisionFields {
         details,
         field_digests,
-    } = RevisionFields::project(definition, upstream.zip(selected.as_ref()))
+    } = revision
+        .review_fields_with_contract_digest(upstream, contract.as_deref())
         .map_err(|_| ApiError::internal())?;
+    let definition = &revision.definition;
     Ok(RevisionReview {
         tool_id: binding.tool_id,
         tool_version: binding.tool_version,
@@ -135,16 +159,12 @@ fn grants(
 ) -> ApiResult<BTreeMap<Target, TargetImpact>> {
     let mut groups = BTreeMap::new();
     let Some(head) = head else { return Ok(groups) };
-    // A pin that was already historical is outside this transition.
-    let mut sql = conn.prepare_cached(
-        "SELECT grant_id, principal_id, capability, edition_id, node_id, upstream_id
-         FROM grants WHERE profile_id = ?1 AND (edition_id IS NULL OR edition_id = ?2)",
-    )?;
-    let mut rows = sql.query(params![
-        head.profile_id.to_string(),
-        head.active().map(|id| id.to_string())
-    ])?;
-    while let Some(row) = rows.next()? {
+    // A pin that was already historical is outside this transition, and an
+    // agent claimed for GC is logically deleted across all Hub read views.
+    // Split into UNION ALL branches so SQLite seeks both columns of
+    // idx_grants_edition(profile_id, edition_id) without ANALYZE.
+    let profile = head.profile_id.to_string();
+    let mut push_row = |row: &rusqlite::Row<'_>| -> ApiResult<()> {
         let target = match (opt_id(row, 4)?, opt_id(row, 5)?) {
             (Some(node_id), None) => Target::Node { node_id },
             (None, Some(upstream_id)) => Target::Upstream { upstream_id },
@@ -155,12 +175,12 @@ fn grants(
             grant_id: id(row, 0)?,
             principal_id: id(row, 1)?,
             capability: scalar(row, 2)?,
-            selector: edition.map_or(EditionSelector::Follow {}, |edition_id| {
+            selector: edition.map_or(EditionSelector::Follow, |edition_id| {
                 EditionSelector::Edition { edition_id }
             }),
             stays_active: edition.is_none() || unchanged,
         };
-        budget.charge(&grant)?;
+        budget.charge_grant(&grant)?;
         groups
             .entry(target)
             .or_insert_with(|| TargetImpact {
@@ -172,6 +192,35 @@ fn grants(
             })
             .grants
             .push(grant);
+        Ok(())
+    };
+    if let Some(active) = head.active() {
+        let mut sql = conn.prepare_cached(
+            "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+             FROM grants g JOIN hub_meta h ON h.id = 1
+             WHERE g.profile_id = ?1 AND g.edition_id IS NULL
+               AND g.principal_id IS NOT h.gc_purging_principal_id
+             UNION ALL
+             SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+             FROM grants g JOIN hub_meta h ON h.id = 1
+             WHERE g.profile_id = ?1 AND g.edition_id = ?2
+               AND g.principal_id IS NOT h.gc_purging_principal_id",
+        )?;
+        let mut rows = sql.query(params![profile, active.to_string()])?;
+        while let Some(row) = rows.next()? {
+            push_row(row)?;
+        }
+    } else {
+        let mut sql = conn.prepare_cached(
+            "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+             FROM grants g JOIN hub_meta h ON h.id = 1
+             WHERE g.profile_id = ?1 AND g.edition_id IS NULL
+               AND g.principal_id IS NOT h.gc_purging_principal_id",
+        )?;
+        let mut rows = sql.query([profile])?;
+        while let Some(row) = rows.next()? {
+            push_row(row)?;
+        }
     }
     for group in groups.values_mut() {
         group.grants.sort_unstable_by_key(|g| g.grant_id);
@@ -182,14 +231,32 @@ fn grants(
 impl Targets {
     fn covers(&self, target: Target) -> bool {
         match target {
-            Target::Node { node_id } => self.nodes.contains(&node_id),
+            // Fixed target node_ids are validated in strictly ascending order.
+            Target::Node { node_id } => self.nodes.binary_search(&node_id).is_ok(),
             Target::Upstream { upstream_id } => self.upstream == Some(upstream_id),
         }
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct BindingRef<'a> {
+    position: u32,
+    binding: &'a PublicationBinding,
+    account: Option<StaticAccountDependency>,
+}
+
+impl BindingRef<'_> {
+    fn to_review(&self) -> BindingReview {
+        BindingReview {
+            position: self.position,
+            binding: self.binding.clone(),
+            account: self.account,
+        }
+    }
+}
+
 struct Before<'a> {
-    by_name: &'a BTreeMap<&'a str, BindingReview>,
+    by_name: &'a BTreeMap<&'a str, BindingRef<'a>>,
     mode_changed: bool,
 }
 
@@ -200,7 +267,7 @@ fn side<'a>(
     groups: &mut BTreeMap<Target, TargetImpact>,
     previous: Option<Before<'_>>,
     budget: &mut Budget,
-) -> ApiResult<BTreeMap<&'a str, BindingReview>> {
+) -> ApiResult<BTreeMap<&'a str, BindingRef<'a>>> {
     let mut by_name = BTreeMap::new();
     for (index, binding) in bindings.iter().enumerate() {
         let targets = facts
@@ -217,9 +284,9 @@ fn side<'a>(
                 Ok::<_, ApiError>(accounts[position])
             })
             .transpose()?;
-        let entry = BindingReview {
+        let entry = BindingRef {
             position: index as u32 + 1,
-            binding: binding.clone(),
+            binding,
             account,
         };
         let name = binding.public_name.as_str();
@@ -229,7 +296,7 @@ fn side<'a>(
                 .as_ref()
                 .and_then(|old| {
                     let prior = old.by_name.get(name)?;
-                    (old.mode_changed || prior != &entry).then_some(&prior.binding)
+                    (old.mode_changed || prior != &entry).then_some(prior.binding)
                 })
                 .map(|prior| {
                     facts
@@ -283,7 +350,7 @@ pub(super) fn project(
     if groups.is_empty() && facts.reviews.is_empty() {
         return Ok((diff, Vec::new()));
     }
-    let mut old = match previous {
+    let old = match previous {
         Some(edition) => side(
             &edition.ordered_bindings,
             &edition.dependencies,
@@ -294,7 +361,7 @@ pub(super) fn project(
         )?,
         None => BTreeMap::new(),
     };
-    let mut new = side(
+    let new = side(
         &plan.ordered_bindings,
         &plan.dependencies,
         &facts,
@@ -310,13 +377,13 @@ pub(super) fn project(
         diff.revisions = facts.reviews;
         let names: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
         for name in names {
-            let before = old.remove(name);
-            let after = new.remove(name);
+            let before = old.get(name);
+            let after = new.get(name);
             if before != after {
                 let change = BindingChange {
                     public_name: name.to_owned(),
-                    before,
-                    after,
+                    before: before.map(BindingRef::to_review),
+                    after: after.map(BindingRef::to_review),
                 };
                 budget.charge(&change)?;
                 diff.bindings.push(change);
@@ -331,4 +398,43 @@ pub(super) fn project(
         check_retry(head, plan, &impact)?;
     }
     Ok((diff, impact))
+}
+
+#[cfg(test)]
+mod tests {
+    use efferian_protocol::{EditionId, GrantId, PrincipalId};
+
+    use super::*;
+
+    #[test]
+    fn grant_impact_byte_formula_matches_serde_json_for_all_variants()
+    -> crate::test_support::TestResult {
+        for principal_id in [
+            PrincipalId::new_user(),
+            PrincipalId::new_agent(),
+            PrincipalId::new_service(),
+        ] {
+            for capability in [AccessCapability::Discover, AccessCapability::Invoke] {
+                for selector in [
+                    EditionSelector::Follow,
+                    EditionSelector::Edition {
+                        edition_id: EditionId::new(),
+                    },
+                ] {
+                    for stays_active in [false, true] {
+                        let grant = GrantImpact {
+                            grant_id: GrantId::new(),
+                            principal_id,
+                            capability,
+                            selector,
+                            stays_active,
+                        };
+                        let actual = serde_json::to_vec(&grant)?.len();
+                        assert_eq!(grant_impact_bytes(&grant), actual);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

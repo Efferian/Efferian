@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     AccountPin, DiscoveredUpstreamTool, MAX_HTTP_URL_BYTES, Outcome, SsrfError, UpstreamId,
-    ValidationError, is_sha256_hex, json_fits_byte_limit, sha256_hex, validate_egress_url_syntax,
+    ValidationError, is_sha256_hex, json_fits_byte_limit, validate_egress_url_syntax,
     validate_http_header_value, validate_slug, validate_upstream_mcp_header_name,
     wire::{strict_enum, strict_struct, string_enum},
 };
@@ -41,7 +41,7 @@ strict_enum! {
     tag = "kind", decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum UpstreamExpected {
-        Absent {},
+        Absent,
         Existing {
             upstream_id: UpstreamId,
             #[serde(deserialize_with = "crate::wire::deserialize_version")]
@@ -126,7 +126,8 @@ impl UpstreamPutRequest {
     /// The exact URL, including its query, and header values are part of the
     /// recipient's identity. Operator approval is a separate mutable decision.
     pub fn destination_digest(&self) -> Result<String, ValidationError> {
-        // Emit the object directly in canonical key order.
+        // Emit the object directly in canonical key order straight into SHA-256
+        // without materializing an unzeroized JSON buffer of query/header values.
         #[derive(serde::Serialize)]
         struct Destination<'a> {
             headers: Cow<'a, BTreeMap<String, String>>,
@@ -138,8 +139,11 @@ impl UpstreamPutRequest {
             registration_mode: self.registration_mode,
             url: &self.url,
         };
-        let bytes = serde_json::to_vec(&destination).map_err(|_| ValidationError::InvalidJson)?;
-        Ok(sha256_hex(&bytes))
+        let mut hasher = crate::CanonicalHasher::new();
+        hasher
+            .update_serialized(&destination)
+            .map_err(|_| ValidationError::InvalidJson)?;
+        Ok(hasher.finish())
     }
 }
 
@@ -193,7 +197,7 @@ strict_struct! {
 }
 
 strict_struct! {
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct UpstreamContract {
         pub tool: DiscoveredUpstreamTool,
         pub contract_digest: String => (pattern = "^[0-9a-f]{64}$"),
@@ -201,7 +205,7 @@ strict_struct! {
 }
 
 strict_struct! {
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct UpstreamDetail {
         pub upstream: Upstream,
         #[serde(deserialize_with = "Option::deserialize")]

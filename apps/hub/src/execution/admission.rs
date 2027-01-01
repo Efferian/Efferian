@@ -501,7 +501,14 @@ impl Test {
             let secret = account_pin
                 .as_ref()
                 .zip(sealed_account?)
-                .map(|(pin, sealed)| catalog::decrypt_account(&vault, pin, &sealed))
+                .map(|(pin, sealed)| {
+                    catalog::decrypt_account(
+                        &vault,
+                        efferian_protocol::AccountTarget::Managed,
+                        pin,
+                        &sealed,
+                    )
+                })
                 .transpose()?;
             let account = account_pin
                 .zip(secret.as_ref())

@@ -36,28 +36,10 @@ fn terminal_control(ch: char) -> bool {
 }
 
 impl Output {
+    // Escape terminal controls and direction overrides in both text and JSON
+    // output even when the serializer permits them as literal Unicode. Keep
+    // JSON reversible for downstream tools.
     pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
-        match self {
-            Self::Text => {
-                let text = Zeroizing::new(
-                    serde_saphyr::to_string(value)
-                        .map_err(|_| CliError::message("could not encode command output"))?,
-                );
-                io::stdout().lock().write_all(text.as_bytes())?;
-            }
-            Self::Json => {
-                let mut stdout = io::stdout().lock();
-                serde_json::to_writer_pretty(&mut stdout, value)?;
-                writeln!(stdout)?;
-            }
-        }
-        Ok(())
-    }
-
-    // Catalog descriptions and schema keys can come from an external service.
-    // Escape terminal controls and direction overrides even when the serializer
-    // permits them as literal Unicode. Keep JSON reversible for downstream tools.
-    pub(crate) fn print_catalog(&self, value: &impl Serialize) -> Result<()> {
         let text = match self {
             Self::Text => Zeroizing::new(
                 serde_saphyr::to_string_with_options(
@@ -66,7 +48,7 @@ impl Output {
                 )
                 .map_err(|_| CliError::message("could not encode command output"))?,
             ),
-            Self::Json => Zeroizing::new(serde_json::to_string(value)?),
+            Self::Json => Zeroizing::new(serde_json::to_string_pretty(value)?),
         };
         let mut out = io::stdout().lock();
         let mut start = 0;
@@ -88,6 +70,16 @@ impl Output {
     pub(crate) fn done(self) -> Result<()> {
         self.print(&serde_json::json!({ "status": "ok" }))
     }
+}
+
+pub(crate) fn parse_positive_i64(value: &str) -> std::result::Result<std::num::NonZeroU64, String> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid version: expected an integer in 1..={}", i64::MAX))?;
+    if !(1..=i64::MAX as u64).contains(&parsed) {
+        return Err(format!("version must be in 1..={}", i64::MAX));
+    }
+    std::num::NonZeroU64::new(parsed).ok_or_else(|| format!("version must be in 1..={}", i64::MAX))
 }
 
 #[derive(Args, Debug, Default)]

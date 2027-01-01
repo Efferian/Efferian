@@ -59,6 +59,15 @@ impl CanonicalHasher {
         Ok(())
     }
 
+    pub fn update_serialized(&mut self, value: &impl Serialize) -> Result<(), DigestError> {
+        let mut writer = Sha256Writer {
+            hasher: &mut self.0,
+            written: 0,
+        };
+        serde_json::to_writer(&mut writer, value)?;
+        Ok(())
+    }
+
     pub fn finish(self) -> String {
         let hash: [u8; 32] = self.0.finalize().into();
         encode_hex_lower(&hash)

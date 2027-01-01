@@ -4,7 +4,7 @@ mod bounded_http;
 
 pub(crate) use bounded_http::discover;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use efferian_protocol::{
@@ -19,7 +19,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IDLE_PER_HOST: usize = 32;
 
 #[derive(Clone)]
-struct EgressClient {
+pub(crate) struct EgressClient {
     client: Client,
     policy: Arc<EgressPolicy>,
 }
@@ -39,7 +39,7 @@ pub enum EgressError {
 }
 
 impl EgressClient {
-    fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
+    pub(crate) fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             return Err(EgressError::MissingTlsProvider);
         }
@@ -92,11 +92,6 @@ fn client_builder(policy: Arc<EgressPolicy>, resolver: Arc<dyn Resolve>) -> Clie
 
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 
-fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
-    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
-}
-
 struct SystemResolver {
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -104,7 +99,7 @@ struct SystemResolver {
 impl SystemResolver {
     fn new() -> Self {
         Self {
-            slots: Arc::clone(dns_lookup_slots()),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
         }
     }
 }

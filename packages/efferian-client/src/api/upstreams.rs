@@ -32,7 +32,7 @@ impl HubClient {
             self.json_with_status(request, UPSERT).await?;
         let upstream = &result.upstream;
         let expected_matches = match body.expected {
-            UpstreamExpected::Absent {} => {
+            UpstreamExpected::Absent => {
                 matches!(result.outcome, Outcome::Created | Outcome::Unchanged)
                     && upstream.config_version == NonZeroU64::MIN
             }
@@ -60,7 +60,7 @@ impl HubClient {
             || upstream.address != address
             || upstream.destination_digest != digest
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("upstream write outcome"));
         }
         Ok(result)
     }
@@ -101,7 +101,7 @@ impl HubClient {
             || !detail.upstream.available
             || detail.discovered_at_ms.is_none()
         {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("upstream discovery identity"));
         }
         Ok(detail)
     }
@@ -116,7 +116,7 @@ impl HubClient {
         let detail: UpstreamDetail =
             decode_json_with_depth(expect_status(response, OK).await?, MAX_JSON_DEPTH + 4).await?;
         if detail.upstream.slug != slug || detail.validate().is_err() {
-            return Err(ClientError::ResponseMismatch);
+            return Err(ClientError::ResponseMismatch("upstream detail"));
         }
         Ok(detail)
     }

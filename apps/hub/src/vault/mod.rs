@@ -6,8 +6,8 @@ use std::{fmt, num::NonZeroU64};
 
 use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::inout::InOutBuf};
 use efferian_protocol::{
-    AccountId, AccountKind, EnrollmentId, ExecutionId, HistoryId, HubId, HubMode, NodeId,
-    PrincipalId, SecretString, TokenId, ZeroizingBytes,
+    AccountId, AccountKind, AccountTarget, EnrollmentId, ExecutionId, HistoryId, HubId, HubMode,
+    NodeId, PrincipalId, SecretString, TokenId, ZeroizingBytes,
 };
 use hmac::{Hmac, Mac, digest::FixedOutput};
 use sha2::Sha256;
@@ -170,6 +170,7 @@ pub struct AccountAad {
     pub account_id: AccountId,
     pub secret_version: NonZeroU64,
     pub kind: AccountKind,
+    pub target: AccountTarget,
 }
 
 #[derive(Clone, Copy)]
@@ -295,10 +296,16 @@ impl Vault {
             AccountKind::SshKey => "ssh_key",
             AccountKind::SecretKv => "secret_kv",
         };
-        format!(
-            "efferian:v0:{}:k{ACTIVE_KEY_ID}:account:{}:v{}:{kind}",
-            self.hub_id, aad.account_id, aad.secret_version,
-        )
+        match aad.target {
+            AccountTarget::Managed => format!(
+                "efferian:v0:{}:k{ACTIVE_KEY_ID}:account:{}:v{}:{kind}:managed",
+                self.hub_id, aad.account_id, aad.secret_version,
+            ),
+            AccountTarget::Upstream { upstream_id } => format!(
+                "efferian:v0:{}:k{ACTIVE_KEY_ID}:account:{}:v{}:{kind}:upstream:{upstream_id}",
+                self.hub_id, aad.account_id, aad.secret_version,
+            ),
+        }
     }
 
     fn execution_aad(&self, aad: &ExecutionAad) -> String {

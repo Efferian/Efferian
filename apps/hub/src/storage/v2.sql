@@ -62,6 +62,9 @@ CREATE INDEX idx_auth_tokens_principal_active
     WHERE revoked_at_ms IS NULL;
 CREATE INDEX idx_auth_tokens_expires ON auth_tokens(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
 CREATE INDEX idx_auth_tokens_revoked ON auth_tokens(revoked_at_ms) WHERE revoked_at_ms IS NOT NULL;
+CREATE INDEX idx_auth_tokens_limits
+    ON auth_tokens(token_id)
+    WHERE limits_json IS NOT NULL AND limits_json != '[]';
 
 CREATE TABLE node_enrollments (
     enrollment_id           TEXT    PRIMARY KEY NOT NULL,

@@ -1,12 +1,14 @@
 use std::{
+    collections::HashSet,
     num::NonZeroU64,
     sync::{Arc, Weak},
 };
 
 use efferian_protocol::{
-    HistoryId, MAX_API_BODY_BYTES, PublicationBinding, ToolId, validate_publication_bindings,
+    HistoryId, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, ToolId, deserialize_version,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::IgnoredAny;
 
 use super::SweepResult;
 use crate::storage::{
@@ -36,6 +38,8 @@ struct Ticket {
 struct Candidates {
     cursor: Cursor,
     keys: Vec<Revision>,
+    costs: Vec<usize>,
+    #[cfg(test)]
     bytes: usize,
 }
 
@@ -54,17 +58,19 @@ fn candidates(
     conn: &Connection,
     cutoff: i64,
     mut cursor: Cursor,
+    known_referenced: &HashSet<Revision>,
 ) -> Result<Option<Candidates>, StorageError> {
     let mut statement = conn.prepare_cached(CANDIDATES)?;
     let mut rows = statement.query(params![cursor.0, cursor.1, cursor.2, cutoff, GC_ROWS])?;
-    let mut keys = Vec::new();
+    let mut entries = Vec::new();
     let mut bytes = 0;
     let mut visited = false;
     while let Some(row) = rows.next()? {
         let tool = id::<ToolId>(row, 1)?;
         let version = NonZeroU64::new(row.get(2)?)
             .ok_or(StorageError::InvalidDatabase("invalid revision number"))?;
-        if !row.get::<_, bool>(4)? {
+        let key = (tool, version);
+        if !row.get::<_, bool>(4)? && !known_referenced.contains(&key) {
             let cost = row
                 .get::<_, usize>(3)?
                 .saturating_add(size_of::<Revision>());
@@ -74,18 +80,105 @@ fn candidates(
             if bytes + cost > MAX_WORK_BYTES {
                 break;
             }
-            keys.push((tool, version));
+            entries.push((key, cost));
             bytes += cost;
         }
         visited = true;
         cursor = (row.get(0)?, tool.to_string(), version.get());
     }
-    keys.sort_unstable();
+    entries.sort_unstable_by_key(|&(key, _)| key);
+    let (keys, costs): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
     Ok(visited.then_some(Candidates {
         cursor,
         keys,
+        costs,
+        #[cfg(test)]
         bytes,
     }))
+}
+
+// Fail closed on corrupted or oversized edition bindings while extracting only
+// `(tool_id, tool_version)` without allocating per-binding strings or sets.
+fn scan_edition_bindings(
+    bytes: &[u8],
+    mut visit: impl FnMut(Revision),
+) -> Result<(), StorageError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BindingKey {
+        #[serde(rename = "public_name")]
+        _public_name: IgnoredAny,
+        #[serde(default, rename = "description_override")]
+        _description_override: IgnoredAny,
+        #[serde(default, rename = "curated_featured")]
+        _curated_featured: IgnoredAny,
+        #[serde(rename = "execution_mode")]
+        _execution_mode: IgnoredAny,
+        #[serde(default, rename = "inline_wait_ms")]
+        _inline_wait_ms: IgnoredAny,
+        tool_id: ToolId,
+        #[serde(deserialize_with = "deserialize_version")]
+        tool_version: NonZeroU64,
+        #[serde(rename = "definition_digest")]
+        _definition_digest: IgnoredAny,
+    }
+
+    struct BindingsVisitor<F>(F);
+
+    impl<'de, F: FnMut(Revision)> serde::de::Visitor<'de> for BindingsVisitor<F> {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a binding array")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            mut self,
+            mut seq: A,
+        ) -> Result<usize, A::Error> {
+            let mut count = 0usize;
+            while let Some(item) = seq.next_element::<BindingKey>()? {
+                count += 1;
+                if count > MAX_PROFILE_BINDINGS {
+                    return Err(serde::de::Error::custom("too many bindings"));
+                }
+                (self.0)((item.tool_id, item.tool_version));
+            }
+            if count == 0 {
+                return Err(serde::de::Error::custom("empty bindings"));
+            }
+            Ok(count)
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    serde::Deserializer::deserialize_seq(&mut decoder, BindingsVisitor(&mut visit))
+        .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
+    decoder
+        .end()
+        .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
+    Ok(())
+}
+
+fn pre_scan_referenced(conn: &Connection) -> Result<HashSet<Revision>, StorageError> {
+    let mut editions = conn.prepare_cached(
+        "SELECT octet_length(bindings_json), bindings_json FROM profile_editions",
+    )?;
+    let mut rows = editions.query([])?;
+    let mut seen = HashSet::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
+            return Err(StorageError::InvalidDatabase("oversized edition bindings"));
+        }
+        let raw = row
+            .get_ref(1)?
+            .as_bytes()
+            .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
+        scan_edition_bindings(raw, |key| {
+            seen.insert(key);
+        })?;
+    }
+    Ok(seen)
 }
 
 fn referenced(conn: &Connection, keys: &[Revision]) -> Result<u32, StorageError> {
@@ -98,19 +191,15 @@ fn referenced(conn: &Connection, keys: &[Revision]) -> Result<u32, StorageError>
         if row.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
             return Err(StorageError::InvalidDatabase("oversized edition bindings"));
         }
-        let bindings: Vec<PublicationBinding> = serde_json::from_slice(
-            row.get_ref(1)?
-                .as_bytes()
-                .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?,
-        )
-        .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
-        validate_publication_bindings(&bindings)
+        let raw = row
+            .get_ref(1)?
+            .as_bytes()
             .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
-        for binding in bindings {
-            if let Ok(index) = keys.binary_search(&(binding.tool_id, binding.tool_version)) {
+        scan_edition_bindings(raw, |key| {
+            if let Ok(index) = keys.binary_search(&key) {
                 held |= 1 << index;
             }
-        }
+        })?;
         if held.count_ones() as usize == keys.len() {
             break;
         }
@@ -187,15 +276,22 @@ impl WriteTx<'_> {
 
 impl StorageHandle {
     pub(super) async fn collect_revisions(&self, cutoff: i64) -> SweepResult<()> {
+        // Scan retained profile editions once up front so already-published
+        // revisions older than 24h are skipped without per-batch full scans or
+        // writer no-op turns. Any newly published edition during the sweep is
+        // still fenced by register_revisions -> new RO referenced -> remove.
+        let known_referenced = Arc::new(self.read_snapshot(pre_scan_referenced).await?);
         let mut cursor = (i64::MIN, String::new(), 0);
         loop {
+            let referenced_set = Arc::clone(&known_referenced);
             let page = self
-                .read_snapshot(move |conn| candidates(conn, cutoff, cursor))
+                .read_snapshot(move |conn| candidates(conn, cutoff, cursor, &referenced_set))
                 .await?;
             let Some(Candidates {
                 cursor: next,
                 keys,
-                bytes,
+                costs,
+                ..
             }) = page
             else {
                 return Ok(());
@@ -216,7 +312,19 @@ impl StorageHandle {
             let held = self
                 .read_snapshot(move |conn| referenced(conn, &keys))
                 .await?;
-            self.gc_work(bytes, move |tx| tx.remove_revisions(ticket, held))
+            if held.count_ones() as usize == ticket.keys.len() {
+                // Dropping ticket releases the Weak registration without a
+                // no-op writer transaction or queue budget charge.
+                drop(ticket);
+                continue;
+            }
+            let removable_bytes: usize = costs
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| held & (1 << index) == 0)
+                .map(|(_, &cost)| cost)
+                .sum();
+            self.gc_work(removable_bytes, move |tx| tx.remove_revisions(ticket, held))
                 .await?;
         }
     }

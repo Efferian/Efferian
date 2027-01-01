@@ -58,7 +58,7 @@ struct FollowState {
 impl FollowState {
     fn deliver(&mut self, frame: &EventStreamFrame, out: impl Write) -> Result<()> {
         match frame {
-            EventStreamFrame::Ping {} => Ok(()),
+            EventStreamFrame::Ping => Ok(()),
             EventStreamFrame::ResyncRequired {
                 oldest_available_seq,
                 latest_seq,

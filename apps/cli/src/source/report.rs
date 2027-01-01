@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use efferian_protocol::{
-    HttpMethod, IoMode, NodeId, TargetSelector, ToolKind, ToolSpec, deserialize_strict_json,
-    sha256_hex,
+    HttpMethod, IoMode, NodeId, TargetSelector, ToolSpec, deserialize_strict_json, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,18 +72,6 @@ fn read_action<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Ac
 }
 
 impl SourceSummary {
-    pub const fn kind(&self) -> ToolKind {
-        let Self::Managed { action, .. } = self else {
-            return ToolKind::UpstreamRef;
-        };
-        match action {
-            Action::Command { .. } => ToolKind::Command,
-            Action::Script { .. } => ToolKind::Script,
-            Action::Http { .. } => ToolKind::Http,
-            Action::Ssh { .. } => ToolKind::Ssh,
-        }
-    }
-
     pub(super) fn managed(spec: &ToolSpec) -> Result<Self> {
         let unsupported = || invalid("/spec/kind", "expected a managed action");
         let budget = spec.output_budget().ok_or_else(unsupported)?;
@@ -199,7 +186,7 @@ pub(crate) fn check(path: &Path, output: Output) -> Result<()> {
     if has_account {
         deferred_checks.push("shared_account");
     }
-    output.print_catalog(&Report {
+    output.print(&Report {
         operations,
         deferred_checks,
     })

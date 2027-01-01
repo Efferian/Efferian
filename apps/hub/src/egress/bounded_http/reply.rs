@@ -5,6 +5,7 @@ use bytes::Bytes;
 use efferian_protocol::{
     DiscoveredUpstreamTool, MAX_DISCOVERED_BYTES, MAX_DISCOVERED_TOOLS, MAX_JSON_DEPTH,
     canonical_json_bytes, deserialize_strict_json_with_depth, first_lossy_json_number_offset,
+    sha256_hex,
 };
 use rmcp::model::{DiscoverResult, ListToolsResult, RequestId, ServerJsonRpcMessage, ServerResult};
 use serde_json::Value;
@@ -15,6 +16,8 @@ use super::{
     invalid,
 };
 use crate::http::JSON_OFFLOAD_BYTES;
+
+const MAX_CURSOR_BYTES: usize = 4 * 1024;
 
 pub(super) struct Reply {
     pub message: ServerJsonRpcMessage,
@@ -131,7 +134,9 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
 
 fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
     if result.get("resultType").is_some_and(|v| v != "complete")
-        || result.get("nextCursor").is_some_and(|v| !v.is_string())
+        || result
+            .get("nextCursor")
+            .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > MAX_CURSOR_BYTES))
     {
         return Err(invalid());
     }
@@ -180,7 +185,10 @@ fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
         if comma {
             catalog.bytes.push(b',');
         }
+        let start = catalog.bytes.len();
         catalog.bytes.extend_from_slice(&json);
+        let end = catalog.bytes.len();
+        catalog.entries.push(((start, end), sha256_hex(&json)));
         names.push(contract.name);
     }
     Ok(Page { names, catalog })

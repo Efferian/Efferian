@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin},
+    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
     storage::{CatalogWrite, WriteTxError, id, opt_id, scalar, scalar_text},
     vault::{AccountAad, Vault},
 };
@@ -212,7 +212,7 @@ fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccoun
             available: row.get(3)?,
             target: match opt_id(row, 4)? {
                 Some(upstream_id) => AccountTarget::Upstream { upstream_id },
-                None => AccountTarget::Managed {},
+                None => AccountTarget::Managed,
             },
         })
     })
@@ -220,6 +220,18 @@ fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccoun
 }
 
 pub(crate) fn check_account(conn: &Connection, pin: &AccountPin) -> ApiResult<()> {
+    match check_account_tx(conn, pin) {
+        Ok(()) => Ok(()),
+        Err(WriteTxError::Domain(error)) => Err(error),
+        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+        Err(_) => Err(ApiError::internal()),
+    }
+}
+
+pub(super) fn check_account_tx(
+    conn: &Connection,
+    pin: &AccountPin,
+) -> Result<(), WriteTxError<ApiError>> {
     let found = conn
         .prepare_cached(
             "SELECT kind, secret_version FROM accounts
@@ -231,7 +243,7 @@ pub(crate) fn check_account(conn: &Connection, pin: &AccountPin) -> ApiResult<()
         })
         .optional()?;
     if found != Some((pin.kind, pin.secret_version.get())) {
-        return Err(conflict());
+        return Err(conflict().into());
     }
     Ok(())
 }
@@ -241,6 +253,19 @@ pub(super) fn check_upstream_account(
     upstream_id: UpstreamId,
     pin: &AccountPin,
 ) -> ApiResult<()> {
+    match check_upstream_account_tx(conn, upstream_id, pin) {
+        Ok(()) => Ok(()),
+        Err(WriteTxError::Domain(error)) => Err(error),
+        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+        Err(_) => Err(ApiError::internal()),
+    }
+}
+
+pub(super) fn check_upstream_account_tx(
+    conn: &Connection,
+    upstream_id: UpstreamId,
+    pin: &AccountPin,
+) -> Result<(), WriteTxError<ApiError>> {
     if pin.kind != AccountKind::HttpAuth
         || !conn
             .prepare_cached(
@@ -255,22 +280,23 @@ pub(super) fn check_upstream_account(
                 pin.secret_version.get(),
             ])?
     {
-        return Err(conflict());
+        return Err(conflict().into());
     }
     Ok(())
 }
 
-fn aad(pin: &AccountPin) -> AccountAad {
+fn aad(pin: &AccountPin, target: AccountTarget) -> AccountAad {
     AccountAad {
         account_id: pin.account_id,
         secret_version: pin.secret_version,
         kind: pin.kind,
+        target,
     }
 }
 
 /// Only call in an authorized read snapshot, never on the database writer.
 pub(crate) fn read_sealed_account(conn: &Connection, pin: &AccountPin) -> ApiResult<Vec<u8>> {
-    read_sealed_for(conn, AccountTarget::Managed {}, pin)
+    read_sealed_for(conn, AccountTarget::Managed, pin)
 }
 
 pub(super) fn read_sealed_for(
@@ -279,7 +305,7 @@ pub(super) fn read_sealed_for(
     pin: &AccountPin,
 ) -> ApiResult<Vec<u8>> {
     match target {
-        AccountTarget::Managed {} => check_account(conn, pin)?,
+        AccountTarget::Managed => check_account(conn, pin)?,
         AccountTarget::Upstream { upstream_id } => check_upstream_account(conn, upstream_id, pin)?,
     }
     conn.prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
@@ -290,10 +316,11 @@ pub(super) fn read_sealed_for(
 /// Decrypt and validate a sealed account outside any database connection.
 pub(crate) fn decrypt_account(
     vault: &Vault,
+    target: AccountTarget,
     pin: &AccountPin,
     sealed: &[u8],
 ) -> ApiResult<AccountSecretPayload> {
-    let plaintext = vault.open_account(&aad(pin), sealed)?;
+    let plaintext = vault.open_account(&aad(pin, target), sealed)?;
     let payload = decode_account_secret(&plaintext)?;
     if payload.kind() != pin.kind || payload.validate().is_err() {
         return Err(ApiError::internal());
@@ -341,7 +368,7 @@ impl PreparedAccount {
         let current = lookup(conn, slug)?;
         let previous = current.as_ref().map(SharedAccount::pin);
         match (current, expected) {
-            (None, AccountExpected::Absent {}) => Ok(AccountSnapshot {
+            (None, AccountExpected::Absent) => Ok(AccountSnapshot {
                 previous,
                 current: None,
             }),
@@ -387,7 +414,7 @@ impl PreparedAccount {
                 Outcome::Created,
             ),
             Some((mut account, existing_sealed)) => {
-                let existing = decrypt_account(vault, &account.pin(), &existing_sealed)?;
+                let existing = decrypt_account(vault, target, &account.pin(), &existing_sealed)?;
                 if secret.ct_eq(&existing) {
                     (account, Outcome::Unchanged)
                 } else {
@@ -400,7 +427,7 @@ impl PreparedAccount {
             None
         } else {
             let bytes = encode_account_secret(&secret)?;
-            Some(vault.seal_account(&aad(&account.pin()), &bytes)?)
+            Some(vault.seal_account(&aad(&account.pin(), target), &bytes)?)
         };
         Ok(Self {
             previous: snapshot.previous,
@@ -486,7 +513,7 @@ pub(crate) async fn put_account(
         + prepared.sealed.as_ref().map_or(0, Vec::capacity);
     state.storage.execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
         let now = tx.now_ms();
-        let ctx = refresh_admin(tx.conn(), &credential, now)?;
+        let ctx = refresh_admin_tx(tx, &credential)?;
         let PreparedAccount { previous, response, sealed } = prepared;
         let account = &response.account;
         let current = lookup(tx.conn(), &account.slug)?;
@@ -501,7 +528,7 @@ pub(crate) async fn put_account(
 
         let id = account.account_id.to_string();
         let upstream_id = match account.target {
-            AccountTarget::Managed {} => None,
+            AccountTarget::Managed => None,
             AccountTarget::Upstream { upstream_id } => {
                 let id = upstream_id.to_string();
                 if !tx.conn().prepare_cached(

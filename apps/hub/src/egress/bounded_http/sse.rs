@@ -2,22 +2,39 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
 use sse_stream::{Error as SseError, Sse, SseStream as Parser};
 
-use super::MAX_RESPONSE_BYTES;
+use super::{MAX_RESPONSE_BYTES, MAX_SSE_RESPONSE_BYTES};
 
 pub(super) type SseStream = stream::BoxStream<'static, Result<Sse, SseError>>;
 
 #[derive(Debug, thiserror::Error)]
-enum HubSseByteError {
+pub(super) enum HubSseByteError {
     #[error("upstream SSE event exceeded its byte limit")]
     EventTooLarge,
+    #[error("upstream SSE response exceeded its total byte limit")]
+    ResponseTooLarge,
+    #[error("upstream SSE response timed out")]
+    Timeout,
     #[error("upstream SSE response was interrupted")]
     Transport,
+}
+
+pub(super) fn is_timeout(error: &SseError) -> bool {
+    match error {
+        SseError::Body(body) => matches!(
+            body.downcast_ref::<HubSseByteError>(),
+            Some(HubSseByteError::Timeout)
+        ),
+        _ => false,
+    }
 }
 
 pub(super) fn bounded(response: reqwest::Response, limit: usize) -> SseStream {
     let source = Box::pin(response.bytes_stream());
     let wire = stream::unfold(
-        Some((source, WireBytes::new(limit.min(MAX_RESPONSE_BYTES)))),
+        Some((
+            source,
+            WireBytes::new(limit.min(MAX_RESPONSE_BYTES), MAX_SSE_RESPONSE_BYTES),
+        )),
         |state| async move {
             let (mut source, mut wire) = state?;
             let next = wire.next_piece(&mut source).await?;
@@ -36,11 +53,11 @@ struct WireBytes {
 }
 
 impl WireBytes {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, total_limit: usize) -> Self {
         Self {
             remaining: Bytes::new(),
             eof: false,
-            budget: EventBudget::new(limit),
+            budget: EventBudget::new(limit, total_limit),
         }
     }
 
@@ -62,7 +79,13 @@ impl WireBytes {
             match source.next().await {
                 Some(Ok(chunk)) if chunk.is_empty() => {}
                 Some(Ok(chunk)) => self.push(chunk),
-                Some(Err(_)) => return Some(Err(HubSseByteError::Transport)),
+                Some(Err(error)) => {
+                    return Some(Err(if error.is_timeout() {
+                        HubSseByteError::Timeout
+                    } else {
+                        HubSseByteError::Transport
+                    }));
+                }
                 None => self.eof = true,
             }
         }
@@ -82,16 +105,20 @@ impl WireBytes {
 
 struct EventBudget {
     limit: usize,
+    total_limit: usize,
     size: usize,
+    total: usize,
     line_is_empty: bool,
     after_cr: Option<bool>,
 }
 
 impl EventBudget {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, total_limit: usize) -> Self {
         Self {
             limit,
+            total_limit,
             size: 0,
+            total: 0,
             line_is_empty: true,
             after_cr: None,
         }
@@ -139,6 +166,10 @@ impl EventBudget {
     }
 
     fn spend(&mut self, bytes: usize) -> Result<(), HubSseByteError> {
+        self.total = self.total.saturating_add(bytes);
+        if self.total > self.total_limit {
+            return Err(HubSseByteError::ResponseTooLarge);
+        }
         self.size += bytes;
         if self.size > self.limit {
             return Err(HubSseByteError::EventTooLarge);
@@ -153,21 +184,21 @@ mod tests {
 
     #[test]
     fn trailing_cr_can_finish_now_when_an_optional_lf_fits() {
-        let mut budget = EventBudget::new(4);
+        let mut budget = EventBudget::new(4, 1024);
         assert!(matches!(budget.prefix(b"x\r\r", false), Ok(3)));
         assert!(matches!(budget.prefix(b"\nx\n\n", false), Ok(4)));
     }
 
     #[test]
     fn the_last_cr_counts_an_optional_lf_at_the_exact_frame_cap() {
-        let mut budget = EventBudget::new(3);
+        let mut budget = EventBudget::new(3, 1024);
         assert!(matches!(budget.prefix(b"x\n\r", false), Ok(2)));
         assert!(matches!(
             budget.prefix(b"\r\n", false),
             Err(HubSseByteError::EventTooLarge)
         ));
 
-        let mut budget = EventBudget::new(3);
+        let mut budget = EventBudget::new(3, 1024);
         assert!(matches!(budget.prefix(b"x\n\r", false), Ok(2)));
         assert!(matches!(budget.prefix(b"\r", true), Ok(1)));
     }

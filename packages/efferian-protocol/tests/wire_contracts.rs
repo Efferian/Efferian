@@ -845,7 +845,7 @@ fn event_frames_enforce_per_kind_payloads_and_aggregate_ids() -> Result {
         }
     }
     assert_eq!(
-        serde_json::to_string(&EventStreamFrame::Ping {})?,
+        serde_json::to_string(&EventStreamFrame::Ping)?,
         r#"{"type":"ping"}"#
     );
     for value in [

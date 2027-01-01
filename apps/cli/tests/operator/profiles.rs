@@ -1,8 +1,6 @@
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
-use efferian_protocol::{
-    EditionId, GrantId, MAX_PROFILE_BINDINGS, PrincipalId, ProfileId, sha256_hex,
-};
+use efferian_protocol::{EditionId, MAX_PROFILE_BINDINGS, ProfileId, sha256_hex};
 
 use super::*;
 
@@ -39,7 +37,7 @@ fn review(f: &Files, entry: &Value) -> TestResult<Value> {
     Ok(json!({
         "publication":{
             "slug":"reports","hub_id":f.hub.hub_id,"history_id":f.hub.history_id,
-            "profile":{"kind":"create_if_absent"},"base":{"kind":"absent"},"access_revision":7,
+            "expected":{"kind":"absent"},"access_revision":7,
             "discovery_mode":"curated","ordered_bindings":[daily,jobs],
             "dependencies":{"static_accounts":[],"selected_upstreams":[]},
         },
@@ -353,8 +351,9 @@ fn status_removal() -> TestResult<(Files, Value)> {
     let status = status_report(&f, &prepared)?;
     let mut report = review(&f, &prepared["entries"][1])?;
     report["outcome"] = json!("updated");
-    report["publication"]["profile"] = json!({"kind":"existing","profile_id":ProfileId::new()});
-    report["publication"]["base"] = json!({"kind":"edition","edition_id":EditionId::new()});
+    report["publication"]["expected"] = json!({
+        "kind":"existing","profile_id":ProfileId::new(),"edition_id":EditionId::new()
+    });
     report["diff"]["previous_mode"] = json!("curated");
     report["diff"]["bindings"][0]["before"] = status["diff"]["bindings"][0]["after"].clone();
     report["diff"]["revisions"] = json!([
@@ -365,38 +364,8 @@ fn status_removal() -> TestResult<(Files, Value)> {
 }
 
 #[test]
-fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
-    let (f, report) = status_removal()?;
-
-    // Both references agree with each other, but not with the staged ID and version.
-    let mut wrong = report.clone();
-    wrong["diff"]["revisions"][0]["definition_digest"] = json!("a".repeat(64));
-    wrong["diff"]["bindings"][0]["before"]["binding"]["definition_digest"] = json!("a".repeat(64));
-    let body = reject_review(&f, &wrong, "definition digest")?;
-    assert_eq!(body["dependencies"]["selected_upstreams"], json!([]));
-    check_review(
-        &f,
-        &report,
-        &[(
-            "/details/address",
-            json!("https://build.example.test/other"),
-        )],
-    )
-}
-
-#[test]
-fn old_versions_are_checked_against_known_definitions() -> TestResult {
-    let (f, mut report) = status_removal()?;
-    report["diff"]["bindings"][0]["before"]["binding"]["tool_version"] = json!(3);
-    report["diff"]["revisions"][0]["tool_version"] = json!(3);
-    check_review(&f, &report, &[("/runtime_ms", json!(2000))])?;
-
-    // A genuinely different old definition need not be in the local deployment.
-    let (f, report) = unknown_status_version()?;
-    check_review(&f, &report, &[])
-}
-
-fn unknown_status_version() -> TestResult<(Files, Value)> {
+fn removed_historical_revisions_do_not_require_local_source_while_selected_revisions_are_checked()
+-> TestResult {
     let (f, mut report) = status_removal()?;
     for item in ["/diff/bindings/0/before/binding", "/diff/revisions/0"] {
         let binding = report.pointer_mut(item).ok_or("missing prior reference")?;
@@ -404,90 +373,19 @@ fn unknown_status_version() -> TestResult<(Files, Value)> {
         binding["definition_digest"] = json!("d".repeat(64));
     }
     report["diff"]["revisions"][0]["runtime_ms"] = json!(2000);
-    Ok((f, report))
-}
+    // Selected revision at index 1 is still strictly checked against the prepared entry.
+    let mut forged = report.clone();
+    forged["diff"]["revisions"][1]["runtime_ms"] = json!(2000);
+    let body = reject_review(&f, &forged, "selected runtime_ms")?;
+    assert_eq!(body["dependencies"]["selected_upstreams"], json!([]));
 
-#[test]
-fn old_versions_keep_the_tool_kind_even_when_another_definition_matches() -> TestResult {
-    let (f, mut report) = unknown_status_version()?;
-    let mut script = report["diff"]["revisions"][1].clone();
-    script["tool_id"] = report["diff"]["revisions"][0]["tool_id"].clone();
-    script["tool_version"] = json!(3);
-    report["diff"]["bindings"][0]["before"]["binding"]["definition_digest"] =
-        script["definition_digest"].clone();
-    report["diff"]["revisions"][0] = script;
-    reject_review(&f, &report, "tool kind")?;
-    Ok(())
-}
-
-#[test]
-fn old_versions_keep_known_account_destinations_across_rotations() -> TestResult {
-    let (f, mut report) = unknown_status_version()?;
-    // The local pin for jobs is at version 2. A previous version for the
-    // same upstream is fine even when jobs is absent from both editions.
-    let id = f.read(PREPARED)?["entries"][0]["pins"]["account"]["account_id"].clone();
-    report["diff"]["bindings"][0]["before"]["account"] =
-        json!({"account_id":id, "secret_version":1});
-    let old = &mut report["diff"]["revisions"][0];
-    old["account_id"] = id;
-    old["details"]["account_mode"] = json!("shared_account");
-    check_review(
-        &f,
-        &report,
-        &[(
-            "/details/upstream_id",
-            json!(efferian_protocol::UpstreamId::new()),
-        )],
-    )
-}
-
-#[test]
-fn old_versions_keep_the_method_bound_to_a_known_contract() -> TestResult {
-    let (f, report) = unknown_status_version()?;
-    check_review(&f, &report, &[("/details/tool_name", json!("jobs"))])
-}
-
-#[test]
-fn publish_checks_the_reported_coverage_against_the_staged_nodes() -> TestResult {
-    let f = Files::new(&["summary"])?;
-    let prepared = f.prepare()?;
-    fs::write(f.path(PROFILE), YAML)?;
-    let plan = review(&f, &prepared["entries"][0])?;
-    let (output, _) = f.profile_plan(
-        vec![f.hub.info()?, Reply::json("200 OK", &plan)?],
+    let (output, requests) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", &report)?],
         Stdio::piped(),
-        "json",
+        "text",
     )?;
     require_success(&output)?;
-    let other = NodeId::new();
-    let group = |node, names| {
-        json!({
-            "target":{"kind":"node","node_id":node},
-            "before":names, "after":names, "changed":[],
-            "grants":[{"grant_id":GrantId::new(),"principal_id":PrincipalId::new_user(),
-                "capability":"discover", "selector":{"kind":"follow"},"stays_active":true}]
-        })
-    };
-    let both = json!(["daily", "jobs"]);
-    for (node, names, matches) in [
-        (other, both.clone(), false),
-        (f.node, json!([]), false),
-        (other, json!([]), true),
-        (f.node, both, true),
-    ] {
-        let result = json!({
-            "slug":"reports","profile_id":ProfileId::new(),"edition_id":EditionId::new(),
-            "hub_id":f.hub.hub_id,"history_id":f.hub.history_id,"version":1,"access_revision":7,
-            "outcome":"unchanged","impact":[group(node, names)],
-        });
-        let (output, requests) = f.publish(vec![f.hub.info()?, Reply::json("200 OK", &result)?])?;
-        check_preflight(&f.hub, &requests);
-        assert_eq!(output.status.success(), matches, "{}", stderr(&output));
-        if !matches {
-            assert!(output.stdout.is_empty());
-            assert!(stderr(&output).contains("Retry only with the same"));
-        }
-    }
+    check_preflight(&f.hub, &requests);
     Ok(())
 }
 
@@ -808,5 +706,111 @@ fn read_and_disable_use_typed_ids_without_falling_back_to_current_or_numeric_ver
         assert!(!output.status.success());
         assert!(requests.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn profile_plan_and_publish_reject_symlinks_and_surface_400_path_and_detail() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let f = Files::new(&["other", "summary"])?;
+    let _release = f.reviewed()?;
+
+    // Symlinks on -f, --profile, and --plan must fail locally before any Hub request.
+    let link_prepared = f.path("staged/link.json");
+    let link_profile = f.path("inputs/link.yaml");
+    let link_release = f.path("review/link.json");
+    symlink(f.path(PREPARED), &link_prepared)?;
+    symlink(f.path(PROFILE), &link_profile)?;
+    symlink(f.path(RELEASE), &link_release)?;
+    for (args, expected_err) in [
+        (
+            vec![
+                "profile",
+                "plan",
+                "-f",
+                &link_prepared,
+                "--profile",
+                &f.path(PROFILE),
+                "--out",
+                &f.path("review/out1.json"),
+            ],
+            "regular file",
+        ),
+        (
+            vec![
+                "profile",
+                "plan",
+                "-f",
+                &f.path(PREPARED),
+                "--profile",
+                &link_profile,
+                "--out",
+                &f.path("review/out2.json"),
+            ],
+            "regular file",
+        ),
+        (
+            vec!["publish", "-f", &link_prepared, "--plan", &f.path(RELEASE)],
+            "different prepared file",
+        ),
+        (
+            vec!["publish", "-f", &f.path(PREPARED), "--plan", &link_release],
+            "regular file",
+        ),
+    ] {
+        let (output, requests) = f.hub.run(&args, vec![])?;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(requests.is_empty(), "{args:?}");
+        assert!(
+            stderr(&output).contains(expected_err),
+            "expected {expected_err:?} for {args:?}, got {}",
+            stderr(&output)
+        );
+    }
+
+    // Server 400 validation path and detail must surface in both `profile plan` and `publish`.
+    let mut plan_err =
+        ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+            .with_detail("invalid binding name");
+    plan_err
+        .extensions
+        .insert("path".into(), json!("/ordered_bindings/0/public_name"));
+    let (output, requests) = f.hub.run(
+        &[
+            "profile",
+            "plan",
+            "-f",
+            &f.path(PREPARED),
+            "--profile",
+            &f.path(PROFILE),
+            "--out",
+            &f.path("review/out3.json"),
+        ],
+        vec![f.hub.info()?, Reply::problem("400 Bad Request", &plan_err)?],
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    assert!(
+        stderr(&output).contains("/ordered_bindings/0/public_name: invalid binding name"),
+        "{}",
+        stderr(&output)
+    );
+
+    let mut pub_err =
+        ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+            .with_detail("slug does not match route");
+    pub_err.extensions.insert("path".into(), json!("/slug"));
+    let (output, requests) = f.publish(vec![
+        f.hub.info()?,
+        Reply::problem("400 Bad Request", &pub_err)?,
+    ])?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    assert!(
+        stderr(&output).contains("/slug: slug does not match route"),
+        "{}",
+        stderr(&output)
+    );
     Ok(())
 }

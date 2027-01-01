@@ -38,23 +38,29 @@ async fn scan(
     let uri = format!("http://{}/mcp", listener.local_addr()?);
     let attempts = Arc::new(AtomicUsize::new(0));
     let checks = attempts.clone();
-    let task = discover(
-        policy()?,
-        Arc::new(Semaphore::new(1)),
-        uri,
-        BTreeMap::from([("X-Example".into(), "fixture".into())]),
-        Some(("X-Auth".into(), SecretString::new("auth-marker"))),
-        move || {
-            let count = checks.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if count < allowed {
-                    Ok(())
-                } else {
-                    Err(ApiError::conflict(code::REVISION_CONFLICT))
+    let egress = EgressClient::new(policy()?)?;
+    let task = async {
+        discover(
+            egress,
+            Arc::new(Semaphore::new(32)),
+            Arc::new(Semaphore::new(1)),
+            uri,
+            BTreeMap::from([("X-Example".into(), "fixture".into())]),
+            Some(("X-Auth".into(), SecretString::new("auth-marker"))),
+            move || {
+                let count = checks.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if count < allowed {
+                        Ok(())
+                    } else {
+                        Err(ApiError::conflict(code::REVISION_CONFLICT))
+                    }
                 }
-            }
-        },
-    );
+            },
+        )
+        .await
+        .map(|catalog| catalog.bytes)
+    };
     let serve = async {
         for index in 0..count {
             let (socket, headers, request) = read_request(&listener).await?;
@@ -185,8 +191,7 @@ async fn exact_contract_survives_sdk_conversion_and_page_metadata_is_discarded()
 
 #[tokio::test]
 async fn raw_pages_reject_duplicates_incomplete_results_and_malformed_schemas() -> TestResult {
-    let invalid_header =
-        r#"{"name":"a","inputSchema":{"properties":{"id":{"type":"array","x-mcp-header":"Id"}}}}"#;
+    let invalid_header = r#"{"name":"bad","inputSchema":{"properties":{"id":{"type":"array","x-mcp-header":"Id"}}}}"#;
     let valid = r#"{"name":"a","inputSchema":{}}"#;
     for media in [JSON, EVENTS] {
         for result in [
@@ -330,7 +335,8 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let mut task = Box::pin(discover(
-            policy()?,
+            EgressClient::new(policy()?)?,
+            Arc::new(Semaphore::new(32)),
             Arc::new(Semaphore::new(1)),
             url,
             BTreeMap::new(),
@@ -357,7 +363,8 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
     let task = tokio::spawn(discover(
-        policy()?,
+        EgressClient::new(policy()?)?,
+        Arc::new(Semaphore::new(32)),
         Arc::new(Semaphore::new(1)),
         url,
         BTreeMap::new(),
@@ -381,18 +388,19 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
 
 #[tokio::test]
 async fn cancellation_releases_the_connection_and_physical_client_slot() -> TestResult {
-    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let egress = EgressClient::new(policy()?)?;
+    let slots = Arc::new(Semaphore::new(1));
     for (after_hello, stream) in [(false, false), (false, true), (true, false), (true, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let configured = || -> TestResult<_> {
             Ok(BoundedHttpClient::new(
-                policy()?,
+                egress.clone(),
+                Arc::clone(&slots),
                 Arc::new(Semaphore::new(1)),
                 BTreeMap::new(),
                 None,
                 || async { Ok(()) },
-                &SLOTS,
             )?)
         };
         let (client, owner) = configured()?;
@@ -412,11 +420,129 @@ async fn cancellation_releases_the_connection_and_physical_client_slot() -> Test
         assert!(configured().is_err());
         task.abort();
         assert!(task.await.is_err());
-        let _slot = tokio::time::timeout(DEADLINE, SLOTS.acquire()).await??;
+        let _slot = tokio::time::timeout(DEADLINE, slots.acquire()).await??;
         let read = tokio::time::timeout(DEADLINE, stalled.read_u8()).await?;
         assert!(
             matches!(read, Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset))
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_caps_total_bytes_non_final_frames_cursor_len_malformed_frames_and_maps_timeout_to_504()
+-> TestResult {
+    async fn raw_sse(
+        payload: Vec<u8>,
+    ) -> TestResult<ApiResult<super::discovery::DiscoveredCatalog>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let task = discover(
+            EgressClient::new(policy()?)?,
+            Arc::new(Semaphore::new(32)),
+            Arc::new(Semaphore::new(1)),
+            url,
+            BTreeMap::new(),
+            None,
+            || async { Ok(()) },
+        );
+        let serve = async {
+            let (mut socket, _, _) = read_request(&listener).await?;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await?;
+            let _ = socket.write_all(&payload).await;
+            TestResult::Ok(())
+        };
+        let (observed, served) =
+            tokio::time::timeout(DEADLINE, async { tokio::join!(task, serve) }).await?;
+        served?;
+        Ok(observed)
+    }
+
+    // 1. > 64 non-final SSE notification frames in one POST -> 502 upstream_invalid_response.
+    let mut too_many_frames = String::new();
+    for _ in 0..65 {
+        too_many_frames
+            .push_str("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n");
+    }
+    too_many_frames.push_str(&format!("data: {HELLO}\n\n"));
+    assert_failure(raw_sse(too_many_frames.into_bytes()).await?, invalid())?;
+
+    // 2. Cumulative SSE response > 4 MiB across small (< 2 MiB) frames -> 502 upstream_invalid_response.
+    let pad = " ".repeat(1_500_000);
+    let big_frame =
+        format!("data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}{pad}\n\n");
+    let oversized_total = format!("{big_frame}{big_frame}{big_frame}data: {HELLO}\n\n");
+    assert_failure(raw_sse(oversized_total.into_bytes()).await?, invalid())?;
+
+    // 3. Multi-line `data:` valid SSE, UTF-8 BOM, invalid UTF-8, server-request JSON-RPC -> 502.
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(format!("data: {HELLO}\n\n").as_bytes());
+    let server_request =
+        b"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"sampling/createMessage\"}\n\n".to_vec();
+    let bad_utf8 = b"data: \xff\xfe\n\n".to_vec();
+    for payload in [bom, server_request, bad_utf8] {
+        assert_failure(raw_sse(payload).await?, invalid())?;
+    }
+    // Multi-line `data:` splitting JSON across two lines is valid SSE and decodes cleanly.
+    let (left, right) = HELLO.split_once(',').ok_or("comma in HELLO")?;
+    let multiline = format!("data: {left},\ndata: {right}\n\n");
+    let (client, _owner) = loopback_client()?;
+    let response = http::Response::builder()
+        .header(CONTENT_TYPE, EVENTS)
+        .body(multiline)?;
+    assert!(
+        client
+            .read_post(
+                response.into(),
+                &RequestId::Number(1),
+                Expected::Discover,
+                Default::default(),
+            )
+            .await
+            .is_ok()
+    );
+
+    // 4. Notification inside application/json POST reply (not a response) -> 502.
+    assert!(
+        post(
+            200,
+            JSON,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#,
+            Default::default(),
+        )
+        .await?
+        .is_err()
+    );
+
+    // 5. Oversized `nextCursor` (> 4 KiB) -> 502 upstream_invalid_response.
+    let ok_cursor = json!({"tools": [], "nextCursor": "c".repeat(4096)}).to_string();
+    let huge_cursor = json!({"tools": [], "nextCursor": "c".repeat(4097)}).to_string();
+    assert_eq!(pages(JSON, &[&ok_cursor, r#"{"tools":[]}"#]).await??, b"[]");
+    assert_failure(pages(JSON, &[&huge_cursor]).await?, invalid())?;
+
+    // 6. Stalled SSE body read past deadline maps to 504 upstream_timeout (not 502).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let task = tokio::spawn(discover(
+        EgressClient::new(policy()?)?,
+        Arc::new(Semaphore::new(32)),
+        Arc::new(Semaphore::new(1)),
+        url,
+        BTreeMap::new(),
+        None,
+        || async { Ok(()) },
+    ));
+    let (mut socket, _, _) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n")
+        .await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_failure(tokio::time::timeout(DEADLINE, task).await??, timed_out())?;
     Ok(())
 }

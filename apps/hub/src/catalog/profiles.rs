@@ -7,20 +7,20 @@ mod revisions;
 #[cfg(test)]
 mod tests;
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{io, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionBase, EditionId,
-    Event, MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileId, ProfilePlan, ProfilePlanRequest,
-    ProfileState, ProfileTarget, Publication, PublishResponse, canonical_json_bytes, error_codes,
-    json_byte_len, json_fits_byte_limit,
+    ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionId, Event,
+    MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileExpected, ProfileId, ProfilePlan,
+    ProfilePlanRequest, ProfileState, Publication, PublishResponse, ValidationError,
+    canonical_json_bytes, error_codes, json_fits_byte_limit,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use super::{Credential, conflict, next_version};
+use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin},
+    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
     storage::{
         CatalogWrite, PriorityKind, RevocationReason, RevocationSignal, StorageError, WriteTx,
         WriteTxError, access_revision,
@@ -42,6 +42,15 @@ impl From<PlanValidationError> for ApiError {
             Error::HistoryChanged => Self::conflict(error_codes::HISTORY_CHANGED),
             Error::AccessRevisionConflict | Error::BaseEditionConflict => conflict(),
             Error::Sqlite(error) => error.into(),
+        }
+    }
+}
+
+impl From<PlanValidationError> for WriteTxError<ApiError> {
+    fn from(error: PlanValidationError) -> Self {
+        match error {
+            PlanValidationError::Sqlite(error) => Self::Sqlite(error),
+            other => Self::Domain(other.into()),
         }
     }
 }
@@ -87,10 +96,7 @@ fn read_edition(
         ordered_bindings: json(row, 7)?,
         dependencies: json(row, 8)?,
     };
-    let mut normalized = edition.composition();
-    normalized.normalize().map_err(|_| ApiError::internal())?;
-    if normalized.ordered_bindings != edition.ordered_bindings
-        || normalized.dependencies != edition.dependencies
+    if !edition.is_normalized()
         || (edition.archive_expires_at_ms.is_none() != (head.active() == Some(edition_id)))
         || (edition.version == head.last_version) != (edition_id == head.last_edition_id)
         || edition.version > head.last_version
@@ -180,7 +186,8 @@ pub(crate) async fn disable_profile(
     request: DisableProfileRequest,
 ) -> ApiResult<DisableProfileResponse> {
     if i64::try_from(request.access_revision).is_err() {
-        return Err(ApiError::bad_input());
+        return Err(invalid_input("/access_revision")
+            .with_validation_error(ValidationError::InvalidField("access revision")));
     }
     let proof = credential.clone();
     state
@@ -198,7 +205,7 @@ fn disable(
     slug: String,
     request: DisableProfileRequest,
 ) -> Result<DisableProfileResponse, WriteTxError<ApiError>> {
-    refresh_admin(tx.conn(), proof, tx.now_ms())?;
+    refresh_admin_tx(tx, proof)?;
     let head = ProfileHead::read(tx.conn(), &slug)?
         .filter(|h| !h.deleted)
         .ok_or_else(ApiError::not_found)?;
@@ -243,6 +250,7 @@ struct Inspection {
     head: Option<ProfileHead>,
     guard: PublicationGuard,
     dependencies: revisions::Proofs,
+    pending_discoveries: Vec<revisions::PendingDiscovery>,
     archived_bytes: usize,
 }
 
@@ -265,12 +273,8 @@ fn inspect(
             history_id,
             access_revision,
             slug: slug.to_owned(),
-            profile: head.map_or(ProfileTarget::CreateIfAbsent {}, |h| {
-                ProfileTarget::Existing {
-                    profile_id: h.profile_id,
-                }
-            }),
-            base: head.map_or(EditionBase::Absent {}, |h| EditionBase::Edition {
+            expected: head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
+                profile_id: h.profile_id,
                 edition_id: h.last_edition_id,
             }),
             discovery_mode: request.discovery_mode,
@@ -280,7 +284,9 @@ fn inspect(
         Intent::Publish(plan) => plan.clone(),
     };
     if publication.slug != slug {
-        return Err(ApiError::bad_input());
+        return Err(
+            invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
+        );
     }
     let guard = PublicationGuard::normalize(&mut publication)?;
     if !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
@@ -303,11 +309,9 @@ fn inspect(
         }
         None => (None, 0),
     };
-    let unchanged = previous.as_ref().is_some_and(|edition| {
-        edition.discovery_mode == publication.discovery_mode
-            && edition.ordered_bindings == publication.ordered_bindings
-            && edition.dependencies == publication.dependencies
-    });
+    let unchanged = previous
+        .as_ref()
+        .is_some_and(|edition| edition.matches_composition(&publication));
     guard.check_base(head, unchanged)?;
     let outcome = match head {
         None => Outcome::Created,
@@ -346,17 +350,47 @@ fn inspect(
         guard,
         head,
         dependencies: checked.proofs,
+        pending_discoveries: checked.pending_discoveries,
         archived_bytes,
     })
 }
 
-// Encode on the blocking reader. Neither an aborted write nor another
-// snapshot attempt should drop a large impact tree on an async worker.
+/// Encode a review/publish reply in a single pass while enforcing the 8 MiB
+/// ceiling before growing past it. Run on `cpu_offload` outside `ReadPool`.
 fn encode_report(report: &impl Serialize) -> ApiResult<Vec<u8>> {
-    let len = json_byte_len(report, RESPONSE_BYTES).ok_or_else(ApiError::too_large)?;
-    let mut bytes = Vec::with_capacity(len);
-    serde_json::to_writer(&mut bytes, report).map_err(|_| ApiError::internal())?;
-    Ok(bytes)
+    struct BoundedWriter {
+        buf: Vec<u8>,
+        overflow: bool,
+    }
+
+    impl io::Write for BoundedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let Some(next) = self.buf.len().checked_add(bytes.len()) else {
+                self.overflow = true;
+                return Err(io::ErrorKind::FileTooLarge.into());
+            };
+            if next > RESPONSE_BYTES {
+                self.overflow = true;
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        overflow: false,
+    };
+    match serde_json::to_writer(&mut writer, report) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.overflow => Err(ApiError::too_large()),
+        Err(_) => Err(ApiError::internal()),
+    }
 }
 
 pub(crate) async fn plan_profile(
@@ -365,14 +399,24 @@ pub(crate) async fn plan_profile(
     slug: String,
     request: ProfilePlanRequest,
 ) -> ApiResult<Vec<u8>> {
+    let _review_permit = Arc::clone(&state.profile_reviews)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal())?;
     let (app, proof) = (state.clone(), credential.clone());
-    state
+    let view = state
         .storage
-        .read_snapshot(move |conn| {
-            let view = inspect(conn, &app, &proof, &slug, Intent::Plan(request))?;
+        .read_snapshot(move |conn| inspect(conn, &app, &proof, &slug, Intent::Plan(request)))
+        .await?;
+    drop(_review_permit);
+    state
+        .run_cpu(move || {
+            for pending in view.pending_discoveries {
+                pending.verify()?;
+            }
             encode_report(&view.plan)
         })
-        .await
+        .await?
 }
 
 struct Write {
@@ -394,7 +438,10 @@ struct NewEdition {
 }
 
 impl Inspection {
-    fn prepare(self) -> ApiResult<(Write, PublishResponse)> {
+    fn prepare(mut self) -> ApiResult<(Write, PublishResponse)> {
+        for pending in self.pending_discoveries {
+            self.dependencies.push_discovery(pending.verify()?);
+        }
         let ProfilePlan {
             publication: plan,
             impact,
@@ -467,13 +514,9 @@ impl Write {
         tx: &mut WriteTx<'_>,
         proof: &Credential,
     ) -> Result<bool, WriteTxError<ApiError>> {
-        let author = refresh_admin(tx.conn(), proof, tx.now_ms())?
-            .caller
-            .principal_id;
-        let head = tx
-            .publication_head(&self.guard, &self.slug)
-            .map_err(ApiError::from)?;
-        if head != self.head || !self.dependencies.confirm(tx.conn())? {
+        let author = refresh_admin_tx(tx, proof)?.caller.principal_id;
+        let head = tx.publication_head(&self.guard, &self.slug)?;
+        if head != self.head || !self.dependencies.confirm_tx(tx.conn())? {
             return Ok(false);
         }
         let Some(next) = self.insert else {
@@ -533,18 +576,27 @@ pub(crate) async fn publish_profile(
 ) -> ApiResult<(Outcome, Vec<u8>)> {
     let request = Arc::new(request);
     for _ in 0..=2 {
+        let _review_permit = Arc::clone(&state.profile_reviews)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
         let (app, proof) = (state.clone(), credential.clone());
         let slug = slug.clone();
         let original = Arc::clone(&request);
-        let (write, response) = state
+        let view = state
             .storage
             .read_snapshot(move |conn| {
-                let (write, result) =
-                    inspect(conn, &app, &proof, &slug, Intent::Publish(&original))?.prepare()?;
+                inspect(conn, &app, &proof, &slug, Intent::Publish(&original))
+            })
+            .await?;
+        drop(_review_permit);
+        let (write, response) = state
+            .run_cpu(move || {
+                let (write, result) = view.prepare()?;
                 let response = (result.outcome, encode_report(&result)?);
                 Ok::<_, ApiError>((write, response))
             })
-            .await?;
+            .await??;
         let proof = credential.clone();
         let bytes = write.work_bytes(&proof);
         if state

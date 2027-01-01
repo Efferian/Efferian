@@ -44,7 +44,7 @@ fn context(caller: PrincipalView, grants: Vec<GrantEntry>) -> AuthContext {
 }
 
 fn admin() -> AuthContext {
-    context(principal(PrincipalKind::Admin), vec![GrantEntry::Admin {}])
+    context(principal(PrincipalKind::Admin), vec![GrantEntry::Admin])
 }
 
 fn orchestrator() -> PrincipalView {

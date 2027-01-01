@@ -11,8 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin},
-    storage::{CatalogWrite, WriteTx, WriteTxError, id, scalar, scalar_text},
+    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
+    storage::{CatalogWrite, StorageError, WriteTx, WriteTxError, id, scalar, scalar_text},
 };
 
 mod discovery;
@@ -30,6 +30,42 @@ struct RegistrationWrite {
     mode: String,
     expected: UpstreamExpected,
     approved: bool,
+}
+
+/// Revoking `context_approved` adds zero catalog bytes or slugs and must
+/// remain available under 75% storage pressure. Reuse the existing overflow
+/// chain for `discovered_tools_json` inside this savepoint (just as
+/// `archive_on_disable` does for `profile_editions`) so updating the row cannot
+/// fail with `SQLITE_FULL` in the control reserve.
+fn revoke_approval_in_place(
+    tx: &mut WriteTx<'_>,
+    upstream_id: UpstreamId,
+    next: NonZeroU64,
+    now: i64,
+) -> Result<(), StorageError> {
+    let id = upstream_id.to_string();
+    let conn = tx.conn();
+    let cache: String = conn
+        .prepare_cached(
+            "SELECT discovered_tools_json FROM upstreams
+             WHERE upstream_id = ?1 AND context_approved = 1
+               AND octet_length(discovered_tools_json) <= ?2",
+        )?
+        .query_row(params![id, MAX_DISCOVERED_BYTES], |row| row.get(0))?;
+    // Release the overflow chain for immediate page reuse within this savepoint.
+    // No other reader observes the empty placeholder even if the second UPDATE fails.
+    conn.prepare_cached(
+        "UPDATE upstreams SET discovered_tools_json = '[]' WHERE upstream_id = ?1",
+    )?
+    .execute([&id])?;
+    conn.prepare_cached(
+        "UPDATE upstreams SET context_approved = 0, config_version = ?2,
+                updated_at_ms = ?3, discovered_tools_json = ?4
+         WHERE upstream_id = ?1",
+    )?
+    .execute(params![id, next.get(), now, cache])?;
+    tx.bump_access_revision()?;
+    Ok(())
 }
 
 impl RegistrationWrite {
@@ -64,7 +100,7 @@ impl RegistrationWrite {
         let registration_bytes = self.url.len() + self.mode.len() + self.headers.len();
         let Some((upstream_id, config_version, approved, same_destination, cache_bytes)) = current
         else {
-            if !matches!(self.expected, UpstreamExpected::Absent {}) {
+            if !matches!(self.expected, UpstreamExpected::Absent) {
                 return Err(conflict().into());
             }
             let upstream_id = UpstreamId::new();
@@ -84,7 +120,7 @@ impl RegistrationWrite {
             return Ok((Outcome::Created, upstream_id, NonZeroU64::MIN));
         };
         let expected = match self.expected {
-            UpstreamExpected::Absent {} => {
+            UpstreamExpected::Absent => {
                 config_version == NonZeroU64::MIN && self.approved == approved
             }
             UpstreamExpected::Existing {
@@ -99,17 +135,21 @@ impl RegistrationWrite {
             return Ok((Outcome::Unchanged, upstream_id, config_version));
         }
         let next = next_version(config_version)?;
-        let change = CatalogWrite::Approval {
-            row_bytes: registration_bytes + cache_bytes,
-        };
-        tx.write_catalog(change, |tx| {
-            tx.conn().prepare_cached(
-                "UPDATE upstreams SET context_approved = ?2, config_version = ?3, updated_at_ms = ?4
-                 WHERE upstream_id = ?1",
-            )?.execute(params![upstream_id.to_string(), self.approved, next.get(), now])?;
-            tx.bump_access_revision()?;
-            Ok(())
-        })?;
+        if !self.approved {
+            revoke_approval_in_place(tx, upstream_id, next, now)?;
+        } else {
+            let change = CatalogWrite::Approval {
+                row_bytes: registration_bytes + cache_bytes,
+            };
+            tx.write_catalog(change, |tx| {
+                tx.conn().prepare_cached(
+                    "UPDATE upstreams SET context_approved = ?2, config_version = ?3, updated_at_ms = ?4
+                     WHERE upstream_id = ?1",
+                )?.execute(params![upstream_id.to_string(), self.approved, next.get(), now])?;
+                tx.bump_access_revision()?;
+                Ok(())
+            })?;
+        }
         Ok((Outcome::Updated, upstream_id, next))
     }
 }
@@ -163,7 +203,7 @@ pub(crate) async fn put_upstream(
     let (outcome, upstream_id, config_version) = state
         .storage
         .execute_work(bytes, move |tx| {
-            refresh_admin(tx.conn(), &credential, tx.now_ms())?;
+            refresh_admin_tx(tx, &credential)?;
             write.apply(tx)
         })
         .await?;
@@ -203,7 +243,22 @@ pub(super) struct DiscoveryProof {
 }
 
 impl DiscoveryProof {
+    pub(super) fn same_registration(self, other: Self) -> bool {
+        self.upstream_id == other.upstream_id
+            && self.config_version == other.config_version
+            && self.context_approved == other.context_approved
+    }
+
     pub(super) fn confirm(&self, conn: &Connection) -> ApiResult<bool> {
+        match self.confirm_tx(conn) {
+            Ok(same) => Ok(same),
+            Err(WriteTxError::Domain(error)) => Err(error),
+            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    pub(super) fn confirm_tx(&self, conn: &Connection) -> Result<bool, WriteTxError<ApiError>> {
         let revision = conn
             .prepare_cached(
                 "SELECT discovery_revision FROM upstreams
@@ -231,8 +286,8 @@ struct Registration {
     proof: DiscoveryProof,
 }
 
-fn registration(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Registration> {
-    let (slug, available, url, registration_mode, raw_headers, proof) = conn
+fn registration_opt(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Option<Registration>> {
+    let Some((slug, available, url, registration_mode, raw_headers, proof)) = conn
         .prepare_cached(
             "SELECT slug, disabled_at_ms IS NULL, url, registration_mode, headers_template_json,
                 config_version, context_approved, discovery_revision
@@ -255,7 +310,9 @@ fn registration(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Registr
             ))
         })
         .optional()?
-        .ok_or_else(conflict)?;
+    else {
+        return Ok(None);
+    };
     let mut request = UpstreamPutRequest {
         expected: UpstreamExpected::Existing {
             upstream_id,
@@ -282,12 +339,16 @@ fn registration(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Registr
             .destination_digest()
             .map_err(|_| ApiError::internal())?,
     };
-    Ok(Registration {
+    Ok(Some(Registration {
         public,
         url: request.url,
         headers: request.headers,
         proof,
-    })
+    }))
+}
+
+fn registration(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Registration> {
+    registration_opt(conn, upstream_id)?.ok_or_else(conflict)
 }
 
 impl Registration {
@@ -302,8 +363,11 @@ impl Registration {
 }
 
 /// A retained edition can still describe a destination after its withdrawal.
+/// Missing an FK-referenced row indicates database corruption.
 pub(super) fn metadata(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Upstream> {
-    Ok(registration(conn, upstream_id)?.public)
+    Ok(registration_opt(conn, upstream_id)?
+        .ok_or_else(ApiError::internal)?
+        .public)
 }
 
 fn cache_bytes(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<(Option<i64>, String)> {
@@ -381,6 +445,38 @@ pub(crate) async fn get_upstream(
         .await?
 }
 
+/// Build `UpstreamDetail` directly from the validated canonical catalog bytes
+/// and pre-computed SHA-256 digests produced by discovery without re-parsing or
+/// re-hashing up to 1 MiB of tool schemas.
+fn encode_detail_canonical(
+    upstream: &Upstream,
+    discovered_at_ms: i64,
+    raw: &str,
+    entries: &[((usize, usize), String)],
+) -> ApiResult<Vec<u8>> {
+    use std::io::Write as _;
+
+    let upstream_json = serde_json::to_vec(upstream).map_err(|_| ApiError::internal())?;
+    let mut out = Vec::with_capacity(upstream_json.len() + raw.len() + entries.len() * 104 + 64);
+    out.extend_from_slice(br#"{"upstream":"#);
+    out.extend_from_slice(&upstream_json);
+    write!(out, r#","discovered_at_ms":{discovered_at_ms},"tools":["#)
+        .map_err(|_| ApiError::internal())?;
+    for (index, ((start, end), digest)) in entries.iter().enumerate() {
+        let slice = raw.get(*start..*end).ok_or_else(ApiError::internal)?;
+        if index != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#"{"tool":"#);
+        out.extend_from_slice(slice.as_bytes());
+        out.extend_from_slice(br#","contract_digest":""#);
+        out.extend_from_slice(digest.as_bytes());
+        out.extend_from_slice(br#""}"#);
+    }
+    out.extend_from_slice(b"]}");
+    Ok(out)
+}
+
 /// Keep the observation compact until the blocking job that consumes it.
 pub(super) struct DiscoverySnapshot {
     raw: String,
@@ -388,21 +484,44 @@ pub(super) struct DiscoverySnapshot {
 }
 
 impl DiscoverySnapshot {
+    pub(super) fn proof(&self) -> DiscoveryProof {
+        self.proof
+    }
+
     pub(super) fn read(
         conn: &Connection,
         upstream_id: UpstreamId,
         policy: &EgressPolicy,
     ) -> ApiResult<Self> {
+        let (_, snapshot) = Self::read_with_metadata(conn, upstream_id, policy, false)?;
+        Ok(snapshot)
+    }
+
+    /// Read both public upstream metadata and raw catalog bytes in one pass.
+    /// When `require_approved` is true, reject unapproved upstreams before
+    /// reading up to 1 MiB of `discovered_tools_json`.
+    pub(super) fn read_with_metadata(
+        conn: &Connection,
+        upstream_id: UpstreamId,
+        policy: &EgressPolicy,
+        require_approved: bool,
+    ) -> ApiResult<(Upstream, Self)> {
         let source = registration(conn, upstream_id)?;
         source.check(policy)?;
+        if require_approved && !source.proof.context_approved {
+            return Err(conflict());
+        }
         let (observed, raw) = cache_bytes(conn, upstream_id)?;
         if observed.is_none() {
             return Err(conflict());
         }
-        Ok(Self {
-            raw,
-            proof: source.proof,
-        })
+        Ok((
+            source.public,
+            Self {
+                raw,
+                proof: source.proof,
+            },
+        ))
     }
 
     pub(super) fn select(
@@ -419,39 +538,36 @@ impl DiscoverySnapshot {
         }
         Ok((tool, self.proof))
     }
-}
 
-/// One cache read per destination, one comparison per selected method.
-/// Rebinding the same contract under multiple public names is allowed.
-pub(super) fn check_contracts<'a>(
-    conn: &Connection,
-    upstream_id: UpstreamId,
-    contracts: impl IntoIterator<Item = (&'a str, &'a str)>,
-    policy: &EgressPolicy,
-) -> ApiResult<DiscoveryProof> {
-    let DiscoverySnapshot { raw, proof } = DiscoverySnapshot::read(conn, upstream_id, policy)?;
-    let tools = decode_cache(&raw)?;
-    if !proof.context_approved {
-        return Err(conflict());
-    }
-    let mut selected = BTreeMap::new();
-    for (name, digest) in contracts {
-        if selected
-            .insert(name, digest)
-            .is_some_and(|prior| prior != digest)
-        {
+    /// Verify all selected `(tool_name, contract_digest)` pairs against the
+    /// raw catalog outside `ReadPool` (on the CPU offload pool).
+    pub(super) fn check_contracts<'a>(
+        self,
+        contracts: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> ApiResult<DiscoveryProof> {
+        if !self.proof.context_approved {
             return Err(conflict());
         }
-    }
-    for tool in tools {
-        if let Some(expected) = selected.remove(tool.name.as_str())
-            && tool.contract_digest().map_err(|_| ApiError::internal())? != expected
-        {
+        let tools = decode_cache(&self.raw)?;
+        let mut selected = BTreeMap::new();
+        for (name, digest) in contracts {
+            if selected
+                .insert(name, digest)
+                .is_some_and(|prior| prior != digest)
+            {
+                return Err(conflict());
+            }
+        }
+        for tool in tools {
+            if let Some(expected) = selected.remove(tool.name.as_str())
+                && tool.contract_digest().map_err(|_| ApiError::internal())? != expected
+            {
+                return Err(conflict());
+            }
+        }
+        if !selected.is_empty() {
             return Err(conflict());
         }
+        Ok(self.proof)
     }
-    if !selected.is_empty() {
-        return Err(conflict());
-    }
-    Ok(proof)
 }

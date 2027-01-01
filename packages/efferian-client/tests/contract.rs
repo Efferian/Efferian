@@ -173,7 +173,7 @@ async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
         "post_v1_enrollment_exchange",
         200,
         Expected::default().preflight().body(json!({"kind": "new"})),
-        client.exchange_enrollment(&enrollment_token, &ExchangeEnrollment::New {})
+        client.exchange_enrollment(&enrollment_token, &ExchangeEnrollment::New)
     );
     assert_eq!(exchanged.node_id, node_id);
     assert_eq!(exchanged.node_token.expose_secret(), NODE_TOKEN);
@@ -308,7 +308,7 @@ async fn events(contract: &mut Contract, client: &HubClient) -> TestResult {
     );
     assert!(matches!(
         stream.next_frame().await?,
-        Some(EventStreamFrame::Ping {})
+        Some(EventStreamFrame::Ping)
     ));
     let frame = stream
         .next_frame()

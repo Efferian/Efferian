@@ -66,7 +66,7 @@ async fn upstream_updates_reject_mismatched_metadata_without_echoing_configurati
     let serve = respond(&listener, "201 Created", PUT, response);
     assert!(matches!(
         exchange(serve, client.put_upstream("reports", &body)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     Ok(())
 }
@@ -120,7 +120,7 @@ async fn discovered_contracts_retain_their_full_schema_depth_and_identity() -> T
         assert!(
             matches!(
                 exchange(serve, client.discover_upstream("reports", &request)).await?,
-                Err(ClientError::ResponseMismatch)
+                Err(ClientError::ResponseMismatch(_))
             ),
             "{field}"
         );
@@ -181,7 +181,7 @@ async fn upstream_plan_checks_the_chosen_contract_account_and_method() -> TestRe
         assert!(
             matches!(
                 exchange(serve, client.plan_tool("reports", &request)).await?,
-                Err(ClientError::ResponseMismatch)
+                Err(ClientError::ResponseMismatch(_))
             ),
             "{field}"
         );
@@ -209,7 +209,7 @@ async fn upstream_plan_checks_the_chosen_contract_account_and_method() -> TestRe
         assert!(
             matches!(
                 exchange(serve, client.put_tool("reports", &stage)).await?,
-                Err(ClientError::ResponseMismatch)
+                Err(ClientError::ResponseMismatch(_))
             ),
             "{field}"
         );
@@ -263,6 +263,34 @@ async fn upstream_accounts_reject_unsafe_headers_and_target_substitution() -> Te
     }
     put["secret"] = json!({"kind":"http_auth","auth":{"kind":"bearer","token":"hidden-value"}});
     let request: AccountPutRequest = serde_json::from_value(put)?;
+    // Managed accounts also validate secret payloads and i64 secret_version before network IO.
+    let invalid_managed: AccountPutRequest = serde_json::from_value(json!({
+        "expected":{"kind":"absent"},
+        "target":{"kind":"managed"},
+        "secret":{"kind":"secret_kv","entries":{}}
+    }))?;
+    assert!(matches!(
+        client.put_shared_account("reports", &invalid_managed).await,
+        Err(ClientError::InvalidRequest(_))
+    ));
+    let overflow_version: AccountPutRequest = serde_json::from_value(json!({
+        "expected":{"kind":"existing","account_id":AccountId::new(),"secret_version":1},
+        "target":{"kind":"managed"},
+        "secret":{"kind":"secret_kv","entries":{"k":"v"}}
+    }))?;
+    let overflow_version = AccountPutRequest {
+        expected: efferian_client::AccountExpected::Existing {
+            account_id: AccountId::new(),
+            secret_version: std::num::NonZeroU64::MAX,
+        },
+        ..overflow_version
+    };
+    assert!(matches!(
+        client
+            .put_shared_account("reports", &overflow_version)
+            .await,
+        Err(ClientError::InvalidRequest(_))
+    ));
     exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
     for wrong in [
         json!({"kind":"managed"}),
@@ -278,7 +306,7 @@ async fn upstream_accounts_reject_unsafe_headers_and_target_substitution() -> Te
         );
         assert!(matches!(
             exchange(serve, client.put_shared_account("reports", &request)).await?,
-            Err(ClientError::ResponseMismatch)
+            Err(ClientError::ResponseMismatch(_))
         ));
     }
     Ok(())

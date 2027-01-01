@@ -100,7 +100,7 @@ efferian profile plan -f prepared.json --profile profile.yaml \
 jq '{publication_digest,publication,diff,impact}' review.json
 ```
 
-Check the Hub, history, profile, expected base and `access_revision`. Inspect each changed name and position under `diff.bindings`. Match its tool ID and version to `diff.revisions` for targets, paths, limits and fingerprints. Check the static account versions and selected upstream contracts in `publication.dependencies`. A script digest covers the exact code bytes. Compare sensitive fields by digest against trusted sources.
+Check the Hub, history, slug, `expected` base (`absent` or `existing` `profile_id` and `edition_id`) and `access_revision`. Inspect each changed name and position under `diff.bindings`. Match its tool ID and version to `diff.revisions` for targets, paths, limits and fingerprints. Check the static account versions and selected upstream contracts in `publication.dependencies`. A script digest covers the exact code bytes. Compare sensitive fields by digest against trusted sources.
 
 The CLI checks every selected revision against its prepared target and `review_digest` before printing the report or saving the release file. This fingerprint covers the input schema digest, limits, displayed action details and per-field digests. For an external method it includes the registered address, destination and contract digests, and any output schema digest. This lets you verify the original selection without contacting the provider again.
 

@@ -23,8 +23,7 @@ fn plan(f: &Fixture) -> Publication {
         hub_id: f.hub_id,
         history_id: f.history_id,
         slug: "demo".to_owned(),
-        profile: ProfileTarget::CreateIfAbsent {},
-        base: EditionBase::Absent {},
+        expected: ProfileExpected::Absent,
         access_revision: 0,
         discovery_mode: DiscoveryMode::Full,
         ordered_bindings: vec![PublicationBinding {
@@ -87,9 +86,6 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         let changes = tx.conn().total_changes();
         assert!(validate_base(tx, &new).is_ok());
         assert!(matches!(validate_base(tx, &Publication {
-            base: EditionBase::Edition { edition_id }, ..new.clone()
-        }), Err(PlanError::InvalidShape(_))));
-        assert!(matches!(validate_base(tx, &Publication {
             hub_id: HubId::new(), ..new.clone()
         }), Err(PlanError::HubIdentityMismatch)));
         assert!(matches!(validate_base(tx, &Publication {
@@ -102,8 +98,7 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         let mut new = Publication { access_revision: 1, ..new };
         assert!(validate_base(tx, &new).is_ok());
         let existing = Publication {
-            profile: ProfileTarget::Existing { profile_id },
-            base: EditionBase::Edition { edition_id },
+            expected: ProfileExpected::Existing { profile_id, edition_id },
             ..new.clone()
         };
         assert!(matches!(validate_base(tx, &existing), Err(PlanError::BaseEditionConflict)));
@@ -119,8 +114,8 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         assert!(matches!(validate_base(tx, &new), Err(PlanError::BaseEditionConflict)));
         for stale in [
             Publication { slug: "other".to_owned(), ..existing.clone() },
-            Publication { profile: ProfileTarget::Existing { profile_id: ProfileId::new() }, ..existing.clone() },
-            Publication { base: EditionBase::Edition { edition_id: EditionId::new() }, ..existing.clone() },
+            Publication { expected: ProfileExpected::Existing { profile_id: ProfileId::new(), edition_id }, ..existing.clone() },
+            Publication { expected: ProfileExpected::Existing { profile_id, edition_id: EditionId::new() }, ..existing.clone() },
         ] {
             assert!(matches!(validate_base(tx, &stale), Err(PlanError::BaseEditionConflict)));
         }

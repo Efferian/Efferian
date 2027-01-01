@@ -86,7 +86,7 @@ The Hub accounts for catalog use at startup and updates the totals on commit.
 - `max_catalog_slugs` counts all tool, account, profile and upstream names, including reserved ones.
 - `max_catalog_bytes` covers stored revision definitions, sealed secrets, edition bindings and dependencies, upstream URLs, modes, literal headers and cached catalogs. Each profile grant adds its stored string lengths plus 16 bytes. Global administrator grants are excluded.
 
-Disabling a profile remains available under catalog pressure. It archives the active edition, so it need not free any space immediately. Do not remove individual rows to free space.
+Disabling a profile and revoking an upstream's `context_approved` (`true` to `false`) remain available under catalog pressure. Disabling archives the active edition, so it need not free any space immediately. Do not remove individual rows to free space.
 
 ## Enroll and run a Node
 
@@ -166,7 +166,7 @@ With `context_approved: true` the operator confirms that calls have no hidden sh
 
 To change only `context_approved`, repeat `upstream add` with the full file, `--upstream-id ID` and `--config-version N` from the last read. A change advances both configuration and access revisions.
 
-Explicit discovery uses stateless MCP 2026-07-28 over Streamable HTTP, with `server/discover` and paginated `tools/list`. The Hub checks the egress policy and credential, follows no redirects and never retries automatically. Allow only the required networks. The request sequence has 30 seconds, at most 512 pages and 512 methods. A JSON reply or SSE event is limited to 2 MiB. The stored catalog is limited to 1 MiB. A successful empty catalog removes all methods from discovery. Errors leave the previous complete catalog in place.
+Explicit discovery uses stateless MCP 2026-07-28 over Streamable HTTP, with `server/discover` and paginated `tools/list`. The Hub checks the egress policy and credential, follows no redirects and never retries automatically. Allow only the required networks. The request sequence has 30 seconds, at most 512 pages and 512 methods, and cursors of at most 4 KiB. A JSON reply or single SSE event is limited to 2 MiB; an SSE response is also capped at 4 MiB total and 64 non-final frames. The stored catalog is limited to 1 MiB. A successful empty catalog removes all methods from discovery. Errors leave the previous complete catalog in place.
 
 For `502 upstream_auth_failed`, verify the account and service. Check the service's protocol, reply and size limits on `502 upstream_invalid_response`. Verify connectivity and the egress policy on `502 upstream_unavailable` or `504 upstream_timeout`. The Hub never forwards a provider's raw error.
 

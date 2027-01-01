@@ -126,7 +126,7 @@ impl EventStream {
                         }
                         self.expiry = Some(expiry_sleep(self.clock.as_ref(), deadline));
                     }
-                    _ = self.ping.tick() => break EventStreamFrame::Ping {},
+                    _ = self.ping.tick() => break EventStreamFrame::Ping,
                     item = &mut feed_next => match item {
                         Ok(Some(frame)) => break frame,
                         Ok(None) => return None,

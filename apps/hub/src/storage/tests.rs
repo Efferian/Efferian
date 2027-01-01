@@ -3162,3 +3162,55 @@ async fn cancelled_stream_catchup_retains_sub_semaphore_permit_until_worker_exit
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+#[tokio::test]
+async fn event_decoder_rejects_mismatched_edition_id_column_on_profile_and_other_events()
+-> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let actor = efferian_protocol::ActorId::Principal(f.principal);
+    let profile = f.seed_profile(&handle).await?;
+    let node = f.node;
+    let edition = f.edition_id;
+
+    // 1. profile.published with edition_id = NULL must fail closed as InvalidDatabase.
+    handle
+        .execute_work(0, move |tx| {
+            tx.append_event(actor, efferian_protocol::Event::ProfilePublished(profile))?;
+            tx.conn().execute(
+                "UPDATE events SET edition_id = NULL WHERE kind = 'profile.published'",
+                [],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let err = handle.read_events(None, None, 10).await;
+    assert!(matches!(
+        err,
+        Err(EventsReadError::Storage(StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(..)
+        )))
+    ));
+
+    // 2. Non-execution, non-profile.published event with edition_id IS NOT NULL must also fail closed.
+    handle
+        .execute_work(0, move |tx| {
+            tx.conn().execute("DELETE FROM events", [])?;
+            tx.append_event(actor, efferian_protocol::Event::NodeConnected(node))?;
+            tx.conn().execute(
+                "UPDATE events SET edition_id = ?1 WHERE kind = 'node.connected'",
+                [edition.to_string()],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let err = handle.read_events(None, None, 10).await;
+    assert!(matches!(
+        err,
+        Err(EventsReadError::Storage(StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(..)
+        )))
+    ));
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

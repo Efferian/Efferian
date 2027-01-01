@@ -1812,3 +1812,161 @@ fn unchanged_stage_never_accepts_the_same_definition_at_a_new_version() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn plan_epipe_leaves_no_plan_file_and_stage_epipe_reports_saved_prepared_digest() -> TestResult {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let f = Files::new(&["summary"])?;
+    let node = f.node;
+    let hub_id = f.hub.hub_id;
+    let history_id = f.hub.history_id;
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = f.hub.respond(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            _ => plan_reply(request, &[node], None),
+        },
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !Path::new(&f.path("review/plan.json")).exists(),
+        "plan file must not be published when stdout fails"
+    );
+
+    // Succeed plan normally, then trigger EPIPE on stage stdout: prepared file
+    // is already durably published and stderr must report both path and digest.
+    f.plan()?;
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, _) = f.hub.respond(
+        &[
+            "stage",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--plan",
+            &f.path("review/plan.json"),
+            "--out",
+            &f.path("staged/ready.json"),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            _ if request.method == "PUT" => put_reply(request, ToolId::new(), "created"),
+            _ => plan_reply(request, &[node], None),
+        },
+    )?;
+    assert!(!output.status.success());
+    let prepared = f.read("staged/ready.json")?;
+    let digest = prepared["prepared_digest"]
+        .as_str()
+        .ok_or("missing prepared_digest")?;
+    let err = stderr(&output);
+    assert!(err.contains("staged/ready.json"), "{err}");
+    assert!(err.contains(digest), "{err}");
+    Ok(())
+}
+
+#[test]
+fn test_and_execution_get_escape_c1_and_bidi_controls_in_text_and_json() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    f.prepare()?;
+    let nasty = "safe-\u{009b}31m-\u{009d}0;title\u{0007}-\u{202e}evil";
+    let exec_id = ExecutionId::new();
+    let payload = json!({
+        "kind": "json_value_and_stderr",
+        "value": {"note": nasty},
+        "stderr": nasty,
+    });
+    for mode in ["text", "json"] {
+        let p = payload.clone();
+        let (output, _) = f.run(
+            &[
+                "test",
+                "-f",
+                &f.path("staged/ready.json"),
+                "--tool",
+                "summary",
+                "--node",
+                &f.node.to_string(),
+                "-o",
+                mode,
+            ],
+            move |r| execution(r, exec_id, "succeeded", "available", Some(p.clone())),
+        )?;
+        require_success(&output)?;
+        let out = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            !out.contains(['\u{009b}', '\u{009d}', '\u{0007}', '\u{202e}']),
+            "raw terminal control leaked in test -o {mode}: {out:?}"
+        );
+        if mode == "json" {
+            let parsed: Value = serde_json::from_str(out)?;
+            assert_eq!(parsed["payload"]["value"]["note"], nasty);
+            assert_eq!(parsed["payload"]["stderr"], nasty);
+        }
+
+        let exec_detail = json!({
+            "hub_id": f.hub.hub_id,
+            "history_id": f.hub.history_id,
+            "origin_history_id": f.hub.history_id,
+            "caller_principal_id": f.hub.principal_id,
+            "request_id": RequestId::new(),
+            "execution_id": exec_id,
+            "invoke_kind": "tool_test",
+            "tool_id": ToolId::new(),
+            "tool_version": 1,
+            "definition_digest": "a".repeat(64),
+            "public_name": "summary",
+            "node_id": f.node,
+            "runtime_ms": 1000,
+            "max_output_bytes": 4096,
+            "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+            "revision": 1,
+            "state": "succeeded",
+            "effect_may_have_occurred": true,
+            "summary": {"exit_code": 0, "effect_may_have_occurred": true, "duration_ms": 5, "truncated": false, "stdout_truncated": false, "stderr_truncated": false},
+            "access": "available",
+            "preview_truncated": false,
+            "payload": payload.clone(),
+        });
+        let (get_out, _) = f.hub.run(
+            &[
+                "execution",
+                "get",
+                &exec_id.to_string(),
+                "--sensitive",
+                "-o",
+                mode,
+            ],
+            vec![f.hub.info()?, Reply::json("200 OK", &exec_detail)?],
+        )?;
+        require_success(&get_out)?;
+        let out = std::str::from_utf8(&get_out.stdout)?;
+        assert!(
+            !out.contains(['\u{009b}', '\u{009d}', '\u{0007}', '\u{202e}']),
+            "raw terminal control leaked in execution get -o {mode}: {out:?}"
+        );
+        if mode == "json" {
+            let parsed: Value = serde_json::from_str(out)?;
+            assert_eq!(parsed["payload"]["value"]["note"], nasty);
+        }
+    }
+    Ok(())
+}

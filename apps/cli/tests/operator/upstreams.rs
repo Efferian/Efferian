@@ -299,3 +299,96 @@ fn upstream_account_put_sends_only_http_auth_to_an_explicit_destination() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn version_flags_reject_values_above_i64_max_at_cli_parse() -> TestResult {
+    let hub = Harness::new()?;
+    let overflow = (i64::MAX as u64 + 1).to_string();
+    let up_id = UpstreamId::new().to_string();
+    let acc_id = AccountId::new().to_string();
+    for args in [
+        vec![
+            "upstream",
+            "add",
+            "ci",
+            "-f",
+            "nonexistent.yaml",
+            "--upstream-id",
+            &up_id,
+            "--config-version",
+            &overflow,
+        ],
+        vec![
+            "account",
+            "put",
+            "reader",
+            "--shared",
+            "--secret-from",
+            "env:NONE",
+            "--account-id",
+            &acc_id,
+            "--secret-version",
+            &overflow,
+        ],
+    ] {
+        let (output, requests) = hub.run(&args, vec![])?;
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(requests.is_empty());
+        assert!(stderr(&output).contains("9223372036854775807"));
+    }
+    Ok(())
+}
+
+#[test]
+fn upstream_add_surfaces_server_400_path_and_detail_only_after_info_verification() -> TestResult {
+    let hub = Harness::new()?;
+    let up_file = hub.directory.join("ci.yaml");
+    fs::write(
+        &up_file,
+        "url: https://ci.example/mcp\nregistration_mode: streamable_http\ncontext_approved: false\n",
+    )?;
+    // Unverified /v1/info 400 must NOT echo spoofed detail or path.
+    let mut spoofed =
+        ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+            .with_detail("SPOOFED_INFO_DETAIL");
+    spoofed.extensions.insert("path".into(), json!("/spoofed"));
+    let (output, requests) = hub.run(
+        &[
+            "upstream",
+            "add",
+            "ci",
+            "-f",
+            &up_file.display().to_string(),
+        ],
+        vec![Reply::problem("400 Bad Request", &spoofed)?],
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 1);
+    let err = stderr(&output);
+    assert!(!err.contains("SPOOFED_INFO_DETAIL"), "{err}");
+    assert!(!err.contains("/spoofed"), "{err}");
+
+    // Verified PUT /v1/upstreams/{slug} 400 surfaces sanitized path and detail.
+    let mut up_problem =
+        ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
+            .with_detail("disallowed egress host");
+    up_problem.extensions.insert("path".into(), json!("/url"));
+    let (output, requests) = hub.run(
+        &[
+            "upstream",
+            "add",
+            "ci",
+            "-f",
+            &up_file.display().to_string(),
+        ],
+        vec![hub.info()?, Reply::problem("400 Bad Request", &up_problem)?],
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    let err = stderr(&output);
+    assert!(
+        err.contains("/url: disallowed egress host"),
+        "missing server path/detail in upstream add: {err}"
+    );
+    Ok(())
+}

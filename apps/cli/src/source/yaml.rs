@@ -364,10 +364,11 @@ impl UpstreamFile {
         if !(1..=DEFAULT_UPSTREAM_HARD_TIMEOUT_MS).contains(&self.runtime_ms) {
             return Err(invalid("/runtime_ms", "invalid upstream runtime limit"));
         }
-        if self.description.as_ref().is_some_and(|s| {
-            s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-                .is_empty()
-        }) {
+        if self
+            .description
+            .as_deref()
+            .is_some_and(|s| !efferian_protocol::has_description_text(s))
+        {
             return Err(invalid("/description", "expected a nonempty description"));
         }
         let account = deployment.account(self.account.as_deref())?;

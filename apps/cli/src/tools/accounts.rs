@@ -34,7 +34,7 @@ pub(crate) enum AccountCommand {
         secret_from: String,
         #[arg(long, requires = "secret_version")]
         account_id: Option<AccountId>,
-        #[arg(long, requires = "account_id")]
+        #[arg(long, requires = "account_id", value_parser = crate::support::parse_positive_i64)]
         secret_version: Option<NonZeroU64>,
     },
 }
@@ -58,16 +58,11 @@ impl AccountCommand {
                 ..
             } => {
                 let expected = match (account_id, secret_version) {
-                    (None, None) => AccountExpected::Absent {},
-                    (Some(account_id), Some(secret_version)) => {
-                        if i64::try_from(secret_version.get()).is_err() {
-                            return Err(CliError::message("invalid --secret-version"));
-                        }
-                        AccountExpected::Existing {
-                            account_id,
-                            secret_version,
-                        }
-                    }
+                    (None, None) => AccountExpected::Absent,
+                    (Some(account_id), Some(secret_version)) => AccountExpected::Existing {
+                        account_id,
+                        secret_version,
+                    },
                     _ => {
                         return Err(CliError::message(
                             "supply both --account-id and --secret-version",
@@ -84,7 +79,7 @@ impl AccountCommand {
                             "an upstream account requires an http_auth secret",
                         ));
                     }
-                    None => AccountTarget::Managed {},
+                    None => AccountTarget::Managed,
                 };
                 let request = AccountPutRequest {
                     expected,

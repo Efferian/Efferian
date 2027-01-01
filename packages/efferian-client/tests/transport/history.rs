@@ -39,7 +39,7 @@ pub(super) async fn preflight(listener: &TcpListener, info: &Value) -> TestResul
 
 async fn consume(client: &HubClient, token: &EnrollmentToken) -> Result<(), ClientError> {
     client
-        .exchange_enrollment(token, &ExchangeEnrollment::New {})
+        .exchange_enrollment(token, &ExchangeEnrollment::New)
         .await
         .map(drop)
 }

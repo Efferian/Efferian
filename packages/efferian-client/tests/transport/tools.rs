@@ -69,7 +69,7 @@ async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> Tes
     };
     assert!(matches!(
         exchange(serve, client.put_shared_account("reports", &body)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     account["secret"] = json!("confidential-token");
     let serve = respond(
@@ -246,7 +246,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     };
     assert!(matches!(
         exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     let mut metadata = detail.clone();
     metadata["access"] = json!("withheld");
@@ -265,7 +265,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     let get = || respond(&listener, "200 OK", "GET /v1/executions/", detail.clone());
     assert!(matches!(
         exchange(get(), client.get_execution(ExecutionId::new(), &query)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     let complete = exchange(get(), client.get_execution(id, &query)).await??;
     assert!(!format!("{complete:?}").contains("private-output"));
@@ -281,7 +281,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     let serve = respond(&listener, "200 OK", "GET /v1/executions/", incomplete);
     assert!(matches!(
         exchange(serve, client.get_execution(id, &query)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
 
     for (field, wrong) in [
@@ -300,7 +300,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
             .await?
             .err()
             .ok_or("accepted an unrelated test response")?;
-        assert!(matches!(error, ClientError::ResponseMismatch), "{field}");
+        assert!(matches!(error, ClientError::ResponseMismatch(_)), "{field}");
         assert!(!format!("{error} {error:?}").contains("private-output"));
     }
 
@@ -414,7 +414,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         assert!(
             matches!(
                 exchange(serve, client.get_execution(id, &query)).await?,
-                Err(ClientError::ResponseMismatch)
+                Err(ClientError::ResponseMismatch(_))
             ),
             "expected ResponseMismatch for {label}"
         );
@@ -539,7 +539,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
     {
         let request = ToolPutRequest {
             candidate: candidate.clone(),
-            expected: ToolExpected::Absent {},
+            expected: ToolExpected::Absent,
             proposed_version: v1,
             pins: pins.clone(),
         };
@@ -561,7 +561,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             return Err("invalid Absent transition must fail".into());
         };
         assert!(
-            matches!(err, ClientError::ResponseMismatch),
+            matches!(err, ClientError::ResponseMismatch(_)),
             "unexpected error for Absent->{outcome}@v{version}: {err:?}"
         );
     }
@@ -597,7 +597,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             return Err("invalid Existing transition must fail".into());
         };
         assert!(
-            matches!(err, ClientError::ResponseMismatch),
+            matches!(err, ClientError::ResponseMismatch(_)),
             "unexpected error for Existing->{outcome}@v{version}: {err:?}"
         );
     }
@@ -633,7 +633,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
     let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", repeated);
     assert!(matches!(
         exchange(serve, client.put_tool("demo", &stale)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     Ok(())
 }
@@ -674,7 +674,7 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
     let serve = respond(&listener, "200 OK", path, plan.clone());
     assert!(matches!(
         exchange(serve, client.plan_tool("demo", &body)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     let wrong = json!([NodeId::new()]);
     plan["pins"]["node_ids"] = wrong.clone();
@@ -683,7 +683,7 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
     let serve = respond(&listener, "200 OK", path, plan);
     assert!(matches!(
         exchange(serve, client.plan_tool("demo", &body)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     Ok(())
 }

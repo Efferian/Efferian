@@ -163,6 +163,25 @@ pub(crate) fn load_snapshot(path: &Path) -> Result<Snapshot> {
 
 pub(crate) fn visit_operations(
     path: &Path,
+    on_operation: impl FnMut(Operation) -> Result<()>,
+) -> Result<String> {
+    visit_operations_inner(path, true, on_operation)
+}
+
+/// Re-read and fingerprint a deployment for a previously prepared artifact
+/// without recompiling Draft 2020-12 JSON schemas and regex DFAs. Full schema
+/// compilation already ran in `check` and `plan`, and the caller still checks
+/// the deployment fingerprint, example digest, review digest and fixed digest.
+pub(crate) fn verify_operations(
+    path: &Path,
+    on_operation: impl FnMut(Operation) -> Result<()>,
+) -> Result<String> {
+    visit_operations_inner(path, false, on_operation)
+}
+
+fn visit_operations_inner(
+    path: &Path,
+    compile_schemas: bool,
     mut on_operation: impl FnMut(Operation) -> Result<()>,
 ) -> Result<String> {
     let mut inputs = Inputs {
@@ -200,7 +219,7 @@ pub(crate) fn visit_operations(
             ));
         }
         let operation = inputs
-            .operation(&raw, &deployment, directory(&path))
+            .operation(&raw, &deployment, directory(&path), compile_schemas)
             .map_err(|error| CliError::message(format!("{name}: {error}")))?;
         // A shared account has one immutable kind and target, including when
         // two different deployment bindings resolve to the same account slug.
@@ -384,6 +403,7 @@ impl Inputs {
         raw: &Value,
         deployment: &Deployment,
         directory: &Path,
+        compile_schemas: bool,
     ) -> Result<Operation> {
         if raw.get("upstream_ref").is_some() {
             let file: yaml::UpstreamFile = yaml::decode(raw, "upstream operation")?;
@@ -404,7 +424,7 @@ impl Inputs {
             annotations: file.annotations.take(),
             spec: file.resolve(deployment, target, directory, self)?,
         };
-        check_example(&definition, &example, account.is_some())?;
+        check_example(&definition, &example, account.is_some(), compile_schemas)?;
         let example_digest = digest(&example)?;
         let Value::Object(example) = example else {
             return Err(invalid("/candidate/example", "expected an example object"));
@@ -533,72 +553,81 @@ fn compile_exact_multiple_of<'a>(
     Ok(Box::new(ExactMultipleOf { divisor }))
 }
 
-fn check_example(definition: &ToolDefinition, example: &Value, has_account: bool) -> Result<()> {
+fn check_example(
+    definition: &ToolDefinition,
+    example: &Value,
+    has_account: bool,
+    compile_schemas: bool,
+) -> Result<()> {
     let source_error = |issue: ToolValidationError| {
         invalid(&format!("/candidate/definition{}", issue.path), issue.error)
     };
     let summary = definition
         .validate_source_with_summary(has_account)
         .map_err(source_error)?;
-    let schema = definition
-        .input_schema
-        .as_ref()
-        .ok_or_else(|| invalid("/candidate/definition/input_schema", "missing schema"))?;
-    let schema_options = || {
-        jsonschema::options()
-            .with_draft(jsonschema::Draft::Draft202012)
-            .offline()
-            .should_validate_formats(false)
-            .with_keyword("multipleOf", compile_exact_multiple_of)
-            .with_pattern_options(
-                jsonschema::PatternOptions::regex()
-                    .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)
-                    .dfa_size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES),
-            )
-    };
-    efferian_protocol::inspect_input_schema(
-        schema,
-        |target| jsonschema::meta::validate(target).map_err(|_| ()),
-        |pattern, is_eager| {
-            verify_deterministic_pattern(pattern).map_err(|_| ())?;
-            if is_eager {
-                return Ok(());
-            }
-            let probe = serde_json::json!({ "pattern": pattern });
-            schema_options().build(&probe).map(drop).map_err(|_| ())
-        },
-        |path| {
+    if compile_schemas {
+        let schema = definition
+            .input_schema
+            .as_ref()
+            .ok_or_else(|| invalid("/candidate/definition/input_schema", "missing schema"))?;
+        let schema_options = || {
+            jsonschema::options()
+                .with_draft(jsonschema::Draft::Draft202012)
+                .offline()
+                .should_validate_formats(false)
+                .with_keyword("multipleOf", compile_exact_multiple_of)
+                .with_pattern_options(
+                    jsonschema::PatternOptions::regex()
+                        .size_limit(efferian_protocol::INPUT_SCHEMA_PATTERN_SIZE_LIMIT_BYTES)
+                        .dfa_size_limit(
+                            efferian_protocol::INPUT_SCHEMA_PATTERN_DFA_SIZE_LIMIT_BYTES,
+                        ),
+                )
+        };
+        efferian_protocol::inspect_input_schema(
+            schema,
+            |target| jsonschema::meta::validate(target).map_err(|_| ()),
+            |pattern, is_eager| {
+                verify_deterministic_pattern(pattern).map_err(|_| ())?;
+                if is_eager {
+                    return Ok(());
+                }
+                let probe = serde_json::json!({ "pattern": pattern });
+                schema_options().build(&probe).map(drop).map_err(|_| ())
+            },
+            |path| {
+                invalid(
+                    &truncate_json_pointer(&format!("/candidate/definition/input_schema{path}")),
+                    "invalid JSON schema",
+                )
+            },
+        )?;
+        let validator = schema_options().build(schema).map_err(|error| {
             invalid(
-                &truncate_json_pointer(&format!("/candidate/definition/input_schema{path}")),
+                &truncate_json_pointer(&format!(
+                    "/candidate/definition/input_schema{}",
+                    error.instance_path()
+                )),
                 "invalid JSON schema",
             )
-        },
-    )?;
-    let validator = schema_options().build(schema).map_err(|error| {
-        invalid(
-            &truncate_json_pointer(&format!(
-                "/candidate/definition/input_schema{}",
-                error.instance_path()
-            )),
-            "invalid JSON schema",
-        )
-    })?;
-    // Union schemas (`anyOf`/`oneOf`) must never enter `Validator::validate`,
-    // because `jsonschema` calls unbounded `collect_errors` on branch failure.
-    if summary.has_union {
-        if !validator.is_valid(example) {
-            return Err(invalid(
-                "/candidate/example",
-                "example violates the input schema",
-            ));
-        }
-    } else {
-        validator.validate(example).map_err(|error| {
-            invalid(
-                &truncate_json_pointer(&format!("/candidate/example{}", error.instance_path())),
-                "example violates the input schema",
-            )
         })?;
+        // Union schemas (`anyOf`/`oneOf`) must never enter `Validator::validate`,
+        // because `jsonschema` calls unbounded `collect_errors` on branch failure.
+        if summary.has_union {
+            if !validator.is_valid(example) {
+                return Err(invalid(
+                    "/candidate/example",
+                    "example violates the input schema",
+                ));
+            }
+        } else {
+            validator.validate(example).map_err(|error| {
+                invalid(
+                    &truncate_json_pointer(&format!("/candidate/example{}", error.instance_path())),
+                    "example violates the input schema",
+                )
+            })?;
+        }
     }
     let arguments = example
         .as_object()

@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::storage::{
     DAY_MS, OpenMode, ShutdownReport, StorageConfig, WriteError, WriteTxError,
-    retention::tests::{check, revisions},
+    retention::tests::{check, edition, revisions},
     tests::{Fixture, TestResult, pause_writer},
 };
 
@@ -20,7 +20,9 @@ impl StorageHandle {
         (ready, release): Gate,
     ) -> TestResult {
         let page = self
-            .read_snapshot(move |conn| candidates(conn, cutoff, (i64::MIN, String::new(), 0)))
+            .read_snapshot(move |conn| {
+                candidates(conn, cutoff, (i64::MIN, String::new(), 0), &HashSet::new())
+            })
             .await?
             .ok_or("no revision candidates")?;
         assert_eq!(page.keys.len(), 2);
@@ -130,13 +132,18 @@ async fn overflow_bodies_bound_the_page_and_new_execution_holds_its_exact_versio
         "UPDATE tool_revisions SET definition_json = ?1, definition_digest = ?2 WHERE version > 1",
         params![body, efferian_protocol::sha256_hex(body.as_bytes())],
     )?;
-    let page = candidates(&db.conn, DAY_MS, (i64::MIN, String::new(), 0))?
-        .ok_or("missing first candidate page")?;
+    let page = candidates(
+        &db.conn,
+        DAY_MS,
+        (i64::MIN, String::new(), 0),
+        &HashSet::new(),
+    )?
+    .ok_or("missing first candidate page")?;
     assert!(page.bytes <= MAX_WORK_BYTES && page.bytes + body.len() > MAX_WORK_BYTES);
     assert!(page.keys.len() < 20);
     assert_eq!(page.cursor.2 as usize, page.keys.len());
-    let last =
-        candidates(&db.conn, DAY_MS, page.cursor)?.ok_or("missing remaining candidate page")?;
+    let last = candidates(&db.conn, DAY_MS, page.cursor, &HashSet::new())?
+        .ok_or("missing remaining candidate page")?;
     assert_eq!(last.keys.len() + page.keys.len(), 20);
     f.set_wall_ms(DAY_MS);
     let (storage, runtime) = db.start_runtime()?;
@@ -162,6 +169,37 @@ async fn overflow_bodies_bound_the_page_and_new_execution_holds_its_exact_versio
     check(&storage, &expected, &[]).await?;
     storage.collect_catalog(DAY_MS).await?;
     check(&storage, &[1], &[]).await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_revisions_are_skipped_by_prescan_without_writer_noop_turns() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let tx = db.conn.unchecked_transaction()?;
+    revisions(&tx, &f, 8)?;
+    let (_, active) = edition(&tx, &f, "active", &[1, 2, 3, 4, 5, 6, 7, 8], None)?;
+    tx.commit()?;
+    f.set_wall_ms(DAY_MS);
+    let (storage, runtime) = db.start_runtime()?;
+    let ver_before: i64 = storage
+        .read_snapshot(|conn| {
+            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StorageError::from)
+        })
+        .await?;
+    // All 8 revisions are expired (>24h) but published in `active`. Pre-scan skips
+    // all of them without queuing a single writer write or bumping data_version.
+    storage.collect_catalog(DAY_MS).await?;
+    let ver_after: i64 = storage
+        .read_snapshot(|conn| {
+            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StorageError::from)
+        })
+        .await?;
+    assert_eq!(ver_before, ver_after);
+    check(&storage, &[1, 2, 3, 4, 5, 6, 7, 8], &[active]).await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

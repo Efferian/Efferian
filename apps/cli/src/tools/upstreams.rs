@@ -28,7 +28,7 @@ pub(crate) enum UpstreamCommand {
         file: PathBuf,
         #[arg(long, requires = "config_version")]
         upstream_id: Option<UpstreamId>,
-        #[arg(long, requires = "upstream_id")]
+        #[arg(long, requires = "upstream_id", value_parser = crate::support::parse_positive_i64)]
         config_version: Option<NonZeroU64>,
     },
     /// Read the destination and last successful catalog without refreshing it.
@@ -57,7 +57,7 @@ impl UpstreamCommand {
                 config_version,
             } => {
                 let expected = match (upstream_id, config_version) {
-                    (None, None) => UpstreamExpected::Absent {},
+                    (None, None) => UpstreamExpected::Absent,
                     (Some(upstream_id), Some(config_version)) => UpstreamExpected::Existing {
                         upstream_id,
                         config_version,
@@ -81,13 +81,16 @@ impl UpstreamCommand {
                     .normalize()
                     .map_err(|error| CliError::message(error.public_detail()))?;
                 check_body(&slug, "upstream", &request)?;
-                runtime
-                    .output
-                    .print_catalog(&client.put_upstream(&slug, &request).await?)
+                client.verify_identity().await?;
+                let response = client
+                    .put_upstream(&slug, &request)
+                    .await
+                    .map_err(|error| {
+                        CliError::message(crate::support::format_client_error(&error))
+                    })?;
+                runtime.output.print(&response)
             }
-            Self::Get { slug } => runtime
-                .output
-                .print_catalog(&client.get_upstream(&slug).await?),
+            Self::Get { slug } => runtime.output.print(&client.get_upstream(&slug).await?),
             Self::Discover { slug, account } => {
                 if let Some(name) = &account {
                     validate_slug(name).map_err(|_| CliError::message("invalid account slug"))?;
@@ -121,7 +124,7 @@ impl UpstreamCommand {
                         "discovery returned a different registration",
                     ));
                 }
-                runtime.output.print_catalog(&detail)
+                runtime.output.print(&detail)
             }
         }
     }

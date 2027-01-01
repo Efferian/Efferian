@@ -28,7 +28,7 @@ const TABLES: [&str; 15] = [
     "upstreams",
 ];
 
-const INDEXES: [&str; 47] = [
+const INDEXES: [&str; 48] = [
     "idx_account_bindings_account",
     "idx_account_bindings_upstream",
     "idx_accounts_owner",
@@ -37,6 +37,7 @@ const INDEXES: [&str; 47] = [
     "idx_accounts_upstream",
     "idx_auth_tokens_created_by",
     "idx_auth_tokens_expires",
+    "idx_auth_tokens_limits",
     "idx_auth_tokens_principal",
     "idx_auth_tokens_principal_active",
     "idx_auth_tokens_revoked",

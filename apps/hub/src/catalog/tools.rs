@@ -1,12 +1,12 @@
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
-    MAX_FIXED_TARGET_NODES, MAX_TOOL_DEFINITION_BYTES, ManagedAccount, NodeId, Outcome,
-    PrincipalId, TargetSelector, ToolCandidate, ToolDefinition, ToolExpected, ToolId, ToolKind,
-    ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec, ToolSummary,
-    ToolValidationError, UpstreamAccountMode, UpstreamId, ValidationError, canonical_json_bytes,
-    compute_input_schema_sha256, error_codes, is_sha256_hex, sha256_hex,
+    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+    EgressPolicy, MAX_FIXED_TARGET_NODES, MAX_TOOL_DEFINITION_BYTES, ManagedAccount, NodeId,
+    Outcome, PrincipalId, TargetSelector, ToolCandidate, ToolDefinition, ToolExpected, ToolId,
+    ToolKind, ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec,
+    ToolSummary, ToolValidationError, UpstreamAccountMode, UpstreamId, ValidationError,
+    canonical_json_bytes, compute_input_schema_sha256, error_codes, is_sha256_hex, sha256_hex,
     validate_upstream_tool_name,
 };
 use http::StatusCode;
@@ -14,14 +14,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     Credential,
-    accounts::check_upstream_account,
-    check_account, conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
+    accounts::{check_account_tx, check_upstream_account, check_upstream_account_tx},
+    conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
     schema::CandidateCompilePermit,
     targets::Selection,
     upstreams::{DiscoveryProof, DiscoverySnapshot},
 };
 use crate::{
-    http::{ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin},
+    http::{
+        ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin,
+        refresh_admin_tx,
+    },
     storage::{CatalogWrite, WriteTx, WriteTxError, id, opt_id, scalar, scalar_text},
 };
 
@@ -169,17 +172,7 @@ pub(crate) async fn put_tool(
     let tool = Arc::new(tool);
     for attempt in 0..=MAX_SNAPSHOT_RECHECKS {
         if attempt != 0 {
-            let proof = credential.clone();
-            let clock = state.clock.clone();
-            let tool = tool.clone();
-            let policy = state.config.egress_policy();
-            selection = state
-                .storage
-                .read_snapshot(move |conn| {
-                    refresh_admin(conn, &proof, clock.wall_now_ms())?;
-                    selection.refresh(conn, &tool, &policy)
-                })
-                .await?;
+            selection = refresh_target_proof(state, credential, selection, &tool).await?;
         }
         let proof = credential.clone();
         let tool = tool.clone();
@@ -193,7 +186,7 @@ pub(crate) async fn put_tool(
         let result = state
             .storage
             .execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
-                let ctx = refresh_admin(tx.conn(), &proof, tx.now_ms())?;
+                let ctx = refresh_admin_tx(tx, &proof)?;
                 if !selected.current(tx.conn(), &tool.pins)? {
                     return Ok(None);
                 }
@@ -262,13 +255,15 @@ enum TargetProof {
 }
 
 impl TargetProof {
-    fn current(&self, conn: &Connection, pins: &ToolPins) -> ApiResult<bool> {
+    fn current(&self, conn: &Connection, pins: &ToolPins) -> Result<bool, WriteTxError<ApiError>> {
         match (self, pins) {
             (Self::Nodes(selected), ToolPins::Managed { node_ids, account }) => {
                 if let Some(pin) = account {
-                    check_account(conn, pin)?;
+                    check_account_tx(conn, pin)?;
                 }
-                selected.current(conn, node_ids)
+                selected
+                    .current(conn, node_ids)
+                    .map_err(WriteTxError::Domain)
             }
             (
                 Self::Upstream(proof),
@@ -279,38 +274,11 @@ impl TargetProof {
                 },
             ) => {
                 if let Some(pin) = account {
-                    check_upstream_account(conn, *upstream_id, pin)?;
+                    check_upstream_account_tx(conn, *upstream_id, pin)?;
                 }
-                proof.confirm(conn)
+                proof.confirm_tx(conn)
             }
-            _ => Err(ApiError::internal()),
-        }
-    }
-
-    fn refresh(
-        self,
-        conn: &Connection,
-        tool: &PreparedTool,
-        policy: &EgressPolicy,
-    ) -> ApiResult<Self> {
-        match (self, &tool.pins, &tool.summary) {
-            (Self::Nodes(selection), ToolPins::Managed { node_ids, .. }, _) => {
-                selection.refresh(conn, node_ids).map(Self::Nodes)
-            }
-            (
-                Self::Upstream(_),
-                ToolPins::Upstream {
-                    upstream_id,
-                    contract_digest,
-                    ..
-                },
-                ToolSummary::Upstream { tool_name, .. },
-            ) => {
-                let (_, proof) = DiscoverySnapshot::read(conn, *upstream_id, policy)?
-                    .select(tool_name, contract_digest)?;
-                Ok(Self::Upstream(proof))
-            }
-            _ => Err(ApiError::internal()),
+            _ => Err(WriteTxError::Domain(ApiError::internal())),
         }
     }
 
@@ -323,6 +291,61 @@ impl TargetProof {
     }
 }
 
+/// Re-read targets/discovery snapshots inside `read_snapshot` and offload up
+/// to 1 MiB upstream catalog decoding to `run_cpu`, preserving `config_version`
+/// and `context_approved` fencing across retry attempts.
+async fn refresh_target_proof(
+    state: &AppState,
+    credential: &Credential,
+    previous: TargetProof,
+    tool: &PreparedTool,
+) -> ApiResult<TargetProof> {
+    let proof = credential.clone();
+    let clock = state.clock.clone();
+    let policy = state.config.egress_policy();
+    match (previous, &tool.pins, &tool.summary) {
+        (TargetProof::Nodes(selection), ToolPins::Managed { node_ids, .. }, _) => {
+            let node_ids = node_ids.clone();
+            state
+                .storage
+                .read_snapshot(move |conn| {
+                    refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                    selection.refresh(conn, &node_ids).map(TargetProof::Nodes)
+                })
+                .await
+        }
+        (
+            TargetProof::Upstream(prior_proof),
+            ToolPins::Upstream {
+                upstream_id,
+                contract_digest,
+                ..
+            },
+            ToolSummary::Upstream { tool_name, .. },
+        ) => {
+            let upstream_id = *upstream_id;
+            let snapshot = state
+                .storage
+                .read_snapshot(move |conn| {
+                    refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                    let snapshot = DiscoverySnapshot::read(conn, upstream_id, &policy)?;
+                    if !snapshot.proof().same_registration(prior_proof) {
+                        return Err(conflict());
+                    }
+                    Ok::<_, ApiError>(snapshot)
+                })
+                .await?;
+            let tool_name = tool_name.clone();
+            let contract_digest = contract_digest.clone();
+            let (_, next_proof) = state
+                .run_cpu(move || snapshot.select(&tool_name, &contract_digest))
+                .await??;
+            Ok(TargetProof::Upstream(next_proof))
+        }
+        _ => Err(ApiError::internal()),
+    }
+}
+
 enum Source {
     Managed {
         example: serde_json::Map<String, serde_json::Value>,
@@ -330,7 +353,8 @@ enum Source {
         sealed_account: Option<ApiResult<Vec<u8>>>,
     },
     Upstream {
-        discovery: DiscoverySnapshot,
+        account_check: Option<ApiResult<()>>,
+        discovery: ApiResult<DiscoverySnapshot>,
         contract_digest: String,
     },
 }
@@ -399,14 +423,15 @@ impl ToolSnapshot {
                     return Err(invalid_input("/candidate/account")
                         .with_validation_error(ValidationError::InvalidAccount));
                 }
-                if let Some(pin) = account {
-                    check_upstream_account(conn, *upstream_id, &pin)?;
-                }
-                let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy)?;
+                // Defer 409 DB conflicts until after authored-input 400 validation.
+                let account_check =
+                    account.map(|pin| check_upstream_account(conn, *upstream_id, &pin));
+                let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy);
                 Ok(Self {
                     definition,
                     account,
                     source: Source::Upstream {
+                        account_check,
                         discovery,
                         contract_digest,
                     },
@@ -512,9 +537,17 @@ impl PreparedTool {
         } = snapshot;
         let (example, targets, sealed_account) = match source {
             Source::Upstream {
+                account_check,
                 discovery,
                 contract_digest,
             } => {
+                definition
+                    .validate_upstream_authored(max_runtime_ms, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS)
+                    .map_err(definition_issue)?;
+                if let Some(check) = account_check {
+                    check?;
+                }
+                let discovery = discovery?;
                 let ToolSpec::UpstreamRef {
                     upstream_id,
                     ref upstream_tool_name,
@@ -609,7 +642,7 @@ impl PreparedTool {
         let payload = account
             .as_ref()
             .zip(sealed_account)
-            .map(|(pin, sealed)| decrypt_account(vault, pin, &sealed?))
+            .map(|(pin, sealed)| decrypt_account(vault, AccountTarget::Managed, pin, &sealed?))
             .transpose()?;
         let managed = account
             .zip(payload.as_ref())
@@ -704,7 +737,7 @@ impl PreparedTool {
                 return Err(conflict());
             }
             return Ok(Decision {
-                base: ToolExpected::Absent {},
+                base: ToolExpected::Absent,
                 outcome: Outcome::Created,
                 version: NonZeroU64::MIN,
             });
@@ -727,7 +760,7 @@ impl PreparedTool {
         if identical {
             let allowed = match expected {
                 None => true,
-                Some(ToolExpected::Absent {}) => current.last_version == NonZeroU64::MIN,
+                Some(ToolExpected::Absent) => current.last_version == NonZeroU64::MIN,
                 Some(ToolExpected::Existing {
                     tool_id,
                     last_version,
@@ -777,7 +810,7 @@ impl PreparedTool {
             return Err(conflict().into());
         }
         let tool_id = match base {
-            ToolExpected::Absent {} => ToolId::new(),
+            ToolExpected::Absent => ToolId::new(),
             ToolExpected::Existing { tool_id, .. } => tool_id,
         };
         if outcome != Outcome::Unchanged {
