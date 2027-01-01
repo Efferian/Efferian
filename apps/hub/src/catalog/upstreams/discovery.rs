@@ -2,13 +2,15 @@
 
 use efferian_protocol::{
     AccountKind, AccountPin, AccountSecretPayload, AccountTarget, MAX_API_BODY_BYTES,
-    MAX_DISCOVERED_BYTES, UpstreamDetail, UpstreamDiscoverRequest, ValidationError, error_codes,
+    MAX_DISCOVERED_BYTES, UpstreamDiscoverRequest, ValidationError, error_codes,
     validate_upstream_mcp_auth_header_name,
 };
 use http::StatusCode;
 use rusqlite::{Connection, params};
 
-use super::{Credential, DiscoveryProof, conflict, detail, invalid_input, lookup, registration};
+use super::{
+    Credential, DiscoveryProof, conflict, encode_detail, invalid_input, lookup, registration,
+};
 use crate::{
     catalog::accounts::{check_upstream_account, decrypt_account, read_sealed_for},
     egress,
@@ -82,7 +84,7 @@ pub(crate) async fn discover_upstream(
     credential: &Credential,
     slug: String,
     request: UpstreamDiscoverRequest,
-) -> ApiResult<UpstreamDetail> {
+) -> ApiResult<Vec<u8>> {
     if request
         .account
         .is_some_and(|pin| pin.kind != AccountKind::HttpAuth)
@@ -177,6 +179,6 @@ pub(crate) async fn discover_upstream(
     let raw = String::from_utf8(bytes).map_err(|_| ApiError::internal())?;
     let (now, raw) = discovery.save(state, credential, raw).await?;
     state
-        .run_cpu(move || detail(source.public, Some(now), &raw))
+        .run_cpu(move || encode_detail(source.public, Some(now), &raw))
         .await?
 }

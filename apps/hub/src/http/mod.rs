@@ -177,8 +177,9 @@ impl AppState {
         }
     }
 
-    /// Catalog snapshots and impact reports can contain megabytes of JSON.
-    /// Keep both encoding and destruction of the source tree off Tokio workers.
+    /// Offload encoding of registration and profile metadata. Encode large
+    /// JSON trees in the job that builds them and pass bytes to `catalog_json`
+    /// so cancellation cannot drop the tree while waiting for a permit.
     async fn catalog_response(
         &self,
         status: StatusCode,

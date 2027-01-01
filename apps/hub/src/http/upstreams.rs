@@ -67,8 +67,8 @@ async fn get_upstream(
     _: ApiQuery<NoQuery>,
     _: EmptyBody,
 ) -> ApiResult<Response> {
-    let upstream = catalog::get_upstream(&state, &credential, slug).await?;
-    state.catalog_response(StatusCode::OK, upstream).await
+    let bytes = catalog::get_upstream(&state, &credential, slug).await?;
+    Ok(super::catalog_json(StatusCode::OK, bytes))
 }
 
 /// Fetch the complete tool list and replace the cache only on success.
@@ -93,6 +93,6 @@ async fn discover_upstream(
     _: ApiQuery<NoQuery>,
     ApiJson(request): ApiJson<UpstreamDiscoverRequest>,
 ) -> ApiResult<Response> {
-    let upstream = catalog::discover_upstream(&state, &credential, slug, request).await?;
-    state.catalog_response(StatusCode::OK, upstream).await
+    let bytes = catalog::discover_upstream(&state, &credential, slug, request).await?;
+    Ok(super::catalog_json(StatusCode::OK, bytes))
 }

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
 
 use axum::{Json, Router, routing::post};
 use efferian_protocol::{
@@ -402,6 +402,47 @@ fn page(name: &str) -> Value {
 
 fn loopback() -> TestResult<Config> {
     Ok(toml::from_str("allowed_egress_cidrs=['127.0.0.1/32']")?)
+}
+
+#[tokio::test]
+async fn cached_detail_decodes_and_encodes_in_one_cpu_job() -> TestResult {
+    let mut server = Provider::start().await?;
+    let hub = TestHub::start("discovery-cpu", loopback()?, 1000).await?;
+    let request = registration(&server.url);
+    let source = &put(&hub, ENDPOINT, request, StatusCode::CREATED).await?["upstream"];
+    let run = discover(&hub, source, None);
+    let mut result = page("jobs");
+    result["tools"][0]["inputSchema"]["const"] = json!(vec!["x"; 32768]);
+    server
+        .begin(None)
+        .await?
+        .send(result)
+        .map_err(|_| "request cancelled")?;
+    let expected = finish(run, StatusCode::OK).await?;
+
+    let actual = timeout(DEADLINE, async {
+        let cpu = &hub.state.cpu_offload;
+        cpu.forget_permits(cpu.available_permits());
+        let mut read = pin!(cached(&hub));
+        // Offer one permit until GET has queued for it, then reserve its
+        // return before the blocking job starts. A second job cannot run.
+        poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            cpu.add_permits(1);
+            match cpu.forget_permits(1) {
+                0 => Poll::Ready(()),
+                _ => Poll::Pending,
+            }
+        })
+        .await;
+        let mut reclaim = pin!(cpu.acquire());
+        assert!(futures_util::poll!(&mut reclaim).is_pending());
+        read.await
+    })
+    .await??;
+    assert_eq!(actual, expected);
+    hub.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

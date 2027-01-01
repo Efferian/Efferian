@@ -334,11 +334,12 @@ fn decode_cache(raw: &str) -> ApiResult<Vec<DiscoveredUpstreamTool>> {
     Ok(tools)
 }
 
-fn detail(
+// Keep the decoded schemas and their destruction inside a single CPU job.
+fn encode_detail(
     upstream: Upstream,
     discovered_at_ms: Option<i64>,
     raw: &str,
-) -> ApiResult<UpstreamDetail> {
+) -> ApiResult<Vec<u8>> {
     let mut tools = Vec::new();
     for tool in decode_cache(raw)? {
         let contract_digest = tool.contract_digest().map_err(|_| ApiError::internal())?;
@@ -350,18 +351,19 @@ fn detail(
     if discovered_at_ms.is_none() && !tools.is_empty() {
         return Err(ApiError::internal());
     }
-    Ok(UpstreamDetail {
+    serde_json::to_vec(&UpstreamDetail {
         upstream,
         discovered_at_ms,
         tools,
     })
+    .map_err(|_| ApiError::internal())
 }
 
 pub(crate) async fn get_upstream(
     state: &AppState,
     credential: &Credential,
     slug: String,
-) -> ApiResult<UpstreamDetail> {
+) -> ApiResult<Vec<u8>> {
     let credential = credential.clone();
     let clock = state.clock.clone();
     let (upstream, discovered_at_ms, raw) = state
@@ -375,7 +377,7 @@ pub(crate) async fn get_upstream(
         })
         .await?;
     state
-        .run_cpu(move || detail(upstream, discovered_at_ms, &raw))
+        .run_cpu(move || encode_detail(upstream, discovered_at_ms, &raw))
         .await?
 }
 
