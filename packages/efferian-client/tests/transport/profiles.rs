@@ -397,6 +397,43 @@ fn changed_method(pins: Pins) -> TestResult<(Publication, Value)> {
 }
 
 #[tokio::test]
+async fn equal_definition_and_destination_digests_have_one_projection() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, response) = changed_method(pins)?;
+    let request = publication.composition();
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let mut same = response.clone();
+    let prior = &mut same["diff"]["bindings"][0]["before"]["binding"];
+    prior["tool_id"] = json!(ToolId::new());
+    prior["definition_digest"] = json!(request.ordered_bindings[0].definition_digest);
+    let id = prior["tool_id"].clone();
+    let old = &mut same["diff"]["revisions"][2];
+    old["tool_id"] = id;
+    old["definition_digest"] = json!(request.ordered_bindings[0].definition_digest);
+    let conflicting_contract = same.clone();
+    same["diff"]["revisions"][2]["details"]["contract_digest"] = json!("d".repeat(64));
+    let serve = respond(&listener, "200 OK", PLAN, same.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    same["diff"]["revisions"][2]["runtime_ms"] = json!(999);
+
+    // Two registrations may refer to exactly the same endpoint.
+    let mut other = response;
+    other["diff"]["revisions"][2]["details"]["upstream_id"] = json!(UpstreamId::new());
+    let serve = respond(&listener, "200 OK", PLAN, other.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    other["diff"]["revisions"][2]["details"]["address"] = json!("https://other.example/mcp");
+    for bad in [conflicting_contract, same, other] {
+        let serve = respond(&listener, "200 OK", PLAN, bad);
+        assert!(matches!(
+            exchange(serve, client.plan_profile("reports", &request)).await?,
+            Err(ClientError::ResponseMismatch)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_tool_keeps_its_kind_across_revisions() -> TestResult {
     let pins = Pins::new();
     let (listener, client) = setup(pins).await?;
@@ -606,6 +643,72 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
             );
         }
     }
+    // Both names use one managed definition. A change to the same name
+    // must be reported consistently on all targets it retains.
+    body.dependencies.selected_upstreams.clear();
+    let unchanged = || {
+        let mut group = impact(node(), both.clone());
+        group["before"] = both.clone();
+        group
+    };
+    let mut changed = unchanged();
+    changed["changed"] = both.clone();
+    let mut too_many: Vec<_> = (0..efferian_protocol::MAX_FIXED_TARGET_NODES)
+        .map(|_| unchanged())
+        .collect();
+    response["impact"] = json!(too_many);
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+    too_many.push(unchanged());
+    for bad in [json!([changed, unchanged()]), json!(too_many)] {
+        response["impact"] = bad;
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        assert!(matches!(
+            exchange(serve, client.publish_profile("reports", &body)).await?,
+            Err(ClientError::ResponseMismatch)
+        ));
+    }
+
+    // Tool identity fixes the kind across versions. Definition identity
+    // fixes the entire target set even across different tools.
+    let mut versions = body.clone();
+    versions.ordered_bindings[1].tool_version = std::num::NonZeroU64::MIN;
+    versions.ordered_bindings[1].definition_digest = "b".repeat(64);
+    versions.dependencies.selected_upstreams = vec![contract.clone()];
+    let mut copies = body.clone();
+    copies.ordered_bindings[1].tool_id = ToolId::new();
+    let local = impact(node(), json!(["two"]));
+    let remote = impact(target(upstream), json!(["one"]));
+    for (request, groups) in [
+        (&versions, json!([remote, local])),
+        (&versions, json!([remote])),
+        (&versions, json!([local])),
+        (&copies, json!([local])),
+    ] {
+        response["impact"] = groups;
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        assert!(matches!(
+            exchange(serve, client.publish_profile("reports", request)).await?,
+            Err(ClientError::ResponseMismatch)
+        ));
+    }
+    // Different revisions may legitimately refer to different providers.
+    versions
+        .dependencies
+        .selected_upstreams
+        .push(UpstreamContractDependency {
+            upstream_id: other,
+            contract_digest: "e".repeat(64),
+        });
+    for groups in [
+        json!([remote]),
+        json!([remote, impact(target(other), json!(["two"]))]),
+    ] {
+        response["impact"] = groups;
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        exchange(serve, client.publish_profile("reports", &versions)).await??;
+    }
+
     // Both aliases reach the provider. A separate revision can cover several
     // Nodes, including when there is no grant on the provider itself.
     let mut managed = body.ordered_bindings[0].clone();
@@ -775,6 +878,16 @@ async fn exact_profile_get_requires_the_selected_edition_even_when_disabled() ->
     distinct["edition"]["ordered_bindings"][1]["definition_digest"] = json!("f".repeat(64));
     let serve = respond(&listener, "200 OK", &path, distinct);
     exchange(serve, client.get_profile("reports", Some(old))).await??;
+    let pin = || json!({"account_id":AccountId::new(), "secret_version":1});
+    let mut impossible = state.clone();
+    let mut accounts = [pin(), pin()];
+    accounts.sort_by_key(|account| account["account_id"].to_string());
+    impossible["edition"]["dependencies"]["static_accounts"] = json!(accounts);
+    let serve = respond(&listener, "200 OK", &path, impossible);
+    assert!(matches!(
+        exchange(serve, client.get_profile("reports", Some(old))).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
     for (field, wrong) in [
         (
             "/edition/ordered_bindings/1/definition_digest",

@@ -7,12 +7,12 @@ use efferian_protocol::{
     AccountKind, AccountTarget, ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase,
     EditionId, EditionSelector, ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES,
     MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget,
-    PublicationBinding, RevisionDetails, RevisionReview, Target, TargetImpact, ToolId,
-    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
-    validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
-    validate_public_tool_name, validate_publication_bindings, validate_script_interpreter,
-    validate_ssh_host, validate_ssh_path, validate_ssh_port, validate_ssh_user,
-    validate_upstream_tool_name,
+    PublicationBinding, PublicationDependencies, RevisionDetails, RevisionReview, Target,
+    TargetImpact, ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex,
+    json_fits_byte_limit, resolve_http_url, validate_absolute_path_syntax,
+    validate_command_program, validate_egress_url_syntax, validate_public_tool_name,
+    validate_publication_bindings, validate_script_interpreter, validate_ssh_host,
+    validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -97,7 +97,7 @@ impl HubClient {
             || result.access_revision != body.access_revision
             || matches!(body.profile, ProfileTarget::Existing { profile_id } if profile_id != result.profile_id)
             || !transition_ok
-            || !consistent_digests(&body.ordered_bindings)
+            || !consistent_bindings(&body.ordered_bindings, &body.dependencies)
             || !grants_match(&result.impact, result.outcome, active_before)
             || !published_names_match(body, &result.impact, result.outcome)
         {
@@ -147,7 +147,7 @@ impl HubClient {
                 || composition.ordered_bindings != edition.ordered_bindings
                 || composition.dependencies != edition.dependencies
                 || !json_fits_byte_limit(&composition, MAX_API_BODY_BYTES)
-                || !consistent_digests(&edition.ordered_bindings)
+                || !consistent_bindings(&edition.ordered_bindings, &edition.dependencies)
             {
                 return Err(ClientError::ResponseMismatch);
             }
@@ -191,15 +191,28 @@ fn base_id(publication: &Publication) -> Option<EditionId> {
     }
 }
 
-// GET and publish have no revision reviews to compare with each alias.
-fn consistent_digests(bindings: &[PublicationBinding]) -> bool {
+// Repeating a fact in the same response cannot change its value.
+fn record<K: Ord, V: Copy + Eq>(index: &mut BTreeMap<K, V>, key: K, value: V) -> bool {
+    index.insert(key, value).is_none_or(|prior| prior == value)
+}
+
+// GET and publish have no revision reviews. Each distinct definition can
+// reference at most one static account and one external contract.
+fn consistent_bindings(
+    bindings: &[PublicationBinding],
+    dependencies: &PublicationDependencies,
+) -> bool {
     let mut digests = BTreeMap::new();
-    bindings.iter().all(|binding| {
+    let mut definitions = BTreeSet::new();
+    for binding in bindings {
         let revision = (binding.tool_id, binding.tool_version);
-        digests
-            .insert(revision, &binding.definition_digest)
-            .is_none_or(|prior| prior == &binding.definition_digest)
-    })
+        if !record(&mut digests, revision, &binding.definition_digest) {
+            return false;
+        }
+        definitions.insert(&binding.definition_digest);
+    }
+    dependencies.static_accounts.len() <= definitions.len()
+        && dependencies.selected_upstreams.len() <= definitions.len()
 }
 
 fn valid_review(review: &RevisionReview) -> bool {
@@ -303,19 +316,31 @@ type ReviewIndex<'a> = BTreeMap<(ToolId, NonZeroU64), &'a RevisionReview>;
 // but a tool keeps its kind and an account keeps its kind and destination.
 fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
     let mut reviews = BTreeMap::new();
+    let mut definitions = BTreeMap::new();
     let mut tools = BTreeMap::new();
     let mut accounts = BTreeMap::new();
     let mut destinations = BTreeMap::new();
+    let mut addresses = BTreeMap::new();
     let mut contracts = BTreeMap::new();
     for review in revisions {
         let kind = std::mem::discriminant(&review.details);
+        // The same frozen bytes can be staged under several tool IDs and
+        // versions. Compare their public projection without copying it.
+        let definition = (
+            &review.input_schema_sha256,
+            review.runtime_ms,
+            review.max_output_bytes,
+            &review.node_ids,
+            review.account_id,
+            &review.details,
+            &review.field_digests,
+        );
         if reviews
             .insert((review.tool_id, review.tool_version), review)
             .is_some()
             || !valid_review(review)
-            || tools
-                .insert(review.tool_id, kind)
-                .is_some_and(|prior| prior != kind)
+            || !record(&mut tools, review.tool_id, kind)
+            || !record(&mut definitions, &review.definition_digest, definition)
         {
             return None;
         }
@@ -333,10 +358,7 @@ fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
                     },
                 ),
             };
-            if accounts
-                .insert(id, identity)
-                .is_some_and(|prior| prior != identity)
-            {
+            if !record(&mut accounts, id, identity) {
                 return None;
             }
         }
@@ -352,14 +374,10 @@ fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
             ..
         } = &review.details
         {
-            let destination = (address, destination_digest);
             let method = (tool_name, &review.input_schema_sha256, output_schema_sha256);
-            if destinations
-                .insert(upstream_id, destination)
-                .is_some_and(|prior| prior != destination)
-                || contracts
-                    .insert(contract_digest, method)
-                    .is_some_and(|prior| prior != method)
+            if !record(&mut destinations, upstream_id, destination_digest)
+                || !record(&mut addresses, destination_digest, address)
+                || !record(&mut contracts, contract_digest, method)
             {
                 return None;
             }
@@ -496,9 +514,7 @@ fn review_matches(plan: &ProfilePlan) -> bool {
     // A later publication may skip rotations but cannot undo them.
     let mut previous_accounts = BTreeMap::new();
     for pin in old.values().filter_map(|(_, account)| *account) {
-        if previous_accounts
-            .insert(pin.account_id, pin.secret_version)
-            .is_some_and(|version| version != pin.secret_version)
+        if !record(&mut previous_accounts, pin.account_id, pin.secret_version)
             || current_account(pin.account_id)
                 .is_some_and(|now| pin.secret_version > now.secret_version)
         {
@@ -560,9 +576,7 @@ fn side_matches<'a>(
             ..
         } = &review.details
         {
-            if methods
-                .insert((upstream_id, tool_name), contract_digest)
-                .is_some_and(|prior| prior != contract_digest)
+            if !record(&mut methods, (upstream_id, tool_name), contract_digest)
                 || !covers(Target::Upstream {
                     upstream_id: *upstream_id,
                 })
@@ -611,6 +625,32 @@ fn grants_match(
     true
 }
 
+// Groups are unique by target. A binding can cover multiple Nodes or one
+// upstream. Some of its targets may have no grants and hence no group.
+#[derive(Default)]
+struct Coverage {
+    nodes: usize,
+    upstream: bool,
+}
+
+impl Coverage {
+    fn add(&mut self, target: Target) -> bool {
+        if self.upstream {
+            return false;
+        }
+        match target {
+            Target::Node { .. } => {
+                self.nodes += 1;
+                self.nodes <= MAX_FIXED_TARGET_NODES
+            }
+            Target::Upstream { .. } => {
+                self.upstream = true;
+                self.nodes == 0
+            }
+        }
+    }
+}
+
 // Publish does not return the revision details. Check the names and their
 // order against the submitted edition without looking up a moving target.
 fn published_names_match(
@@ -624,15 +664,17 @@ fn published_names_match(
     let mut order = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for (index, binding) in publication.ordered_bindings.iter().enumerate() {
-        let revision = (binding.tool_id, binding.tool_version);
-        order.insert(&binding.public_name, (index, revision));
-        *aliases.entry(revision).or_insert(0usize) += 1;
+        order.insert(&binding.public_name, (index, binding));
+        *aliases.entry(&binding.definition_digest).or_insert(0usize) += 1;
     }
     let mut contracts = BTreeMap::new();
     for selection in &publication.dependencies.selected_upstreams {
         *contracts.entry(selection.upstream_id).or_insert(0usize) += 1;
     }
-    let mut destinations = BTreeMap::new();
+    let mut kinds = BTreeMap::new();
+    let mut previous_targets = BTreeMap::<_, Coverage>::new();
+    let mut current_targets = BTreeMap::<_, Coverage>::new();
+    let mut changes = BTreeMap::new();
     for group in groups {
         if group.before.len() > MAX_PROFILE_BINDINGS
             || group.after.len() > order.len()
@@ -646,35 +688,47 @@ fn published_names_match(
             Target::Node { .. } => None,
             Target::Upstream { upstream_id } => Some(upstream_id),
         };
-        let before: BTreeSet<_> = group.before.iter().collect();
-        if before.len() != group.before.len()
-            || before
-                .iter()
-                .any(|name| validate_public_tool_name(name).is_err())
-        {
+        let mut before = BTreeSet::new();
+        for name in &group.before {
+            if !before.insert(name)
+                || validate_public_tool_name(name).is_err()
+                || !previous_targets.entry(name).or_default().add(group.target)
+            {
+                return false;
+            }
+        }
+        if previous_targets.len() > MAX_PROFILE_BINDINGS {
             return false;
         }
         let mut previous = None;
         let mut changed = group.changed.iter().peekable();
         let mut covered = BTreeSet::new();
         for name in &group.after {
-            let Some(&(index, revision)) = order.get(name) else {
+            let Some(&(index, binding)) = order.get(name) else {
                 return false;
             };
+            let marked = changed.next_if_eq(&name).is_some();
+            // A retained name changes once, across all shared targets.
+            let valid_change = if before.contains(name) {
+                record(&mut changes, name, marked)
+            } else {
+                !marked
+            };
             if previous.replace(index).is_some_and(|last| last >= index)
-                || (changed.next_if_eq(&name).is_some() && !before.contains(name))
-                || destinations
-                    .insert(revision, upstream)
-                    .is_some_and(|prior| prior != upstream)
+                || !record(&mut kinds, binding.tool_id, upstream.is_some())
+                || !valid_change
             {
                 return false;
             }
-            covered.insert(revision);
+            covered.insert(&binding.definition_digest);
         }
-        // A revision is pinned to one upstream or a set of Nodes. Every
-        // alias travels with that revision on each covered target.
+        // Every alias of the same frozen definition travels together, even
+        // if the bytes were staged under different IDs or versions.
         if changed.next().is_some()
             || covered.iter().map(|key| aliases[key]).sum::<usize>() != group.after.len()
+            || covered
+                .iter()
+                .any(|&digest| !current_targets.entry(digest).or_default().add(group.target))
         {
             return false;
         }
@@ -685,7 +739,21 @@ fn published_names_match(
             }
         }
     }
-    // Targets without grants have no group. Their selected contracts still
-    // require at least one distinct revision each.
-    destinations.len() + contracts.values().sum::<usize>() <= aliases.len()
+    // A provider with no group still needs a distinct definition per
+    // contract. A tool known to be managed cannot supply one.
+    let mut available = aliases;
+    available.retain(|digest, _| !current_targets.contains_key(*digest));
+    for binding in &publication.ordered_bindings {
+        let digest = &binding.definition_digest;
+        match kinds.get(&binding.tool_id) {
+            Some(false) => {
+                available.remove(digest);
+            }
+            Some(true) if contracts.is_empty() && !current_targets.contains_key(digest) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    contracts.values().sum::<usize>() <= available.len()
 }
