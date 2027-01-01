@@ -325,6 +325,11 @@ async fn recheck_disclosure(
         .await
 }
 
+async fn drop_built(state: &AppState, held: Held<(Option<Vec<u8>>, ZeroizingBytes)>) {
+    let size = held.value.1.len();
+    state.drop_cpu(held, size).await;
+}
+
 async fn read(
     state: &AppState,
     credential: &Credential,
@@ -483,8 +488,7 @@ async fn read(
             {
                 Ok(checked) => checked,
                 Err(err) => {
-                    let size = held_built.value.1.len();
-                    state.drop_cpu(held_built, size).await;
+                    drop_built(state, held_built).await;
                     return Err(err);
                 }
             };
@@ -504,8 +508,7 @@ async fn read(
                 });
             }
             let Some(raw_summary) = raw_summary else {
-                let size = held_built.value.1.len();
-                state.drop_cpu(held_built, size).await;
+                drop_built(state, held_built).await;
                 return Err(ApiError::internal());
             };
             let summary_res: ApiResult<ExecutionSummary> =
@@ -514,15 +517,15 @@ async fn read(
                         .run_cpu(move || {
                             serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())
                         })
-                        .await?
+                        .await
+                        .and_then(|res| res)
                 } else {
                     serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())
                 };
             let summary = match summary_res {
                 Ok(summary) => summary,
                 Err(err) => {
-                    let size = held_built.value.1.len();
-                    state.drop_cpu(held_built, size).await;
+                    drop_built(state, held_built).await;
                     return Err(err);
                 }
             };
@@ -532,8 +535,7 @@ async fn read(
             metadata.effect_may_have_occurred = summary.effect_may_have_occurred;
             metadata.summary = summary;
             if current != ResultAccess::Available {
-                let size = held_built.value.1.len();
-                state.drop_cpu(held_built, size).await;
+                drop_built(state, held_built).await;
                 let body = serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?;
                 return Ok(DetailResponse {
                     state: state_flag,
@@ -542,19 +544,16 @@ async fn read(
             }
             if attempt == 0 {
                 let (permit, (sealed_opt, pre_serialized)) = held_built.into_parts();
-                let Some(sealed) = sealed_opt else {
-                    let size = pre_serialized.len();
-                    state
-                        .drop_cpu(Held::new(pre_serialized, permit), size)
-                        .await;
-                    return Err(ApiError::internal());
-                };
-                held_loop = Held::new((sealed, metadata.clone(), Some(pre_serialized)), permit);
-            } else {
-                let size = held_built.value.1.len();
-                state.drop_cpu(held_built, size).await;
-                break;
+                if let Some(sealed) = sealed_opt {
+                    held_loop = Held::new((sealed, metadata.clone(), Some(pre_serialized)), permit);
+                    continue;
+                }
+                // `keep_sealed` is always true on attempt 0; fail closed cleanly.
+                drop_built(state, Held::new((None, pre_serialized), permit)).await;
+                return Err(ApiError::internal());
             }
+            drop_built(state, held_built).await;
+            break;
         }
         return Err(ApiError::overloaded());
     }

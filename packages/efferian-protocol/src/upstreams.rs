@@ -129,13 +129,14 @@ impl UpstreamPutRequest {
     /// The exact URL, including its query, and header values are part of the
     /// recipient's identity. Operator approval is a separate mutable decision.
     pub fn destination_digest(&self) -> Result<String, ValidationError> {
-        let headers = self.canonical_headers()?;
-        upstream_destination_digest(self.registration_mode, &self.url, headers.as_ref())
+        upstream_destination_digest(self.registration_mode, &self.url, &self.headers)
     }
 }
 
-/// Compute the canonical destination digest from already-canonicalized
-/// lowercase headers without cloning the URL or re-running header validation.
+/// Compute the canonical destination digest for a Streamable HTTP upstream.
+/// Already-lowercase header maps are streamed directly into SHA-256 without
+/// allocation; mixed-case maps are folded into borrowed `&str` values and
+/// reject case-insensitive duplicates with [`ValidationError::HeaderCollision`].
 pub fn upstream_destination_digest(
     registration_mode: RegistrationMode,
     url: &str,
@@ -144,20 +145,43 @@ pub fn upstream_destination_digest(
     // Emit the object directly in canonical key order straight into SHA-256
     // without materializing an unzeroized JSON buffer of query/header values.
     #[derive(serde::Serialize)]
-    struct Destination<'a> {
-        headers: &'a BTreeMap<String, String>,
+    struct Destination<'a, H: serde::Serialize> {
+        headers: H,
         registration_mode: RegistrationMode,
         url: &'a str,
     }
-    let destination = Destination {
-        headers,
-        registration_mode,
-        url,
-    };
     let mut hasher = crate::CanonicalHasher::new();
-    hasher
-        .update_serialized(&destination)
-        .map_err(|_| ValidationError::InvalidJson)?;
+    if headers
+        .keys()
+        .all(|key| !key.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        let destination = Destination {
+            headers,
+            registration_mode,
+            url,
+        };
+        hasher
+            .update_serialized(&destination)
+            .map_err(|_| ValidationError::InvalidJson)?;
+    } else {
+        let mut folded = BTreeMap::new();
+        for (name, value) in headers {
+            if folded
+                .insert(name.to_ascii_lowercase(), value.as_str())
+                .is_some()
+            {
+                return Err(ValidationError::HeaderCollision);
+            }
+        }
+        let destination = Destination {
+            headers: &folded,
+            registration_mode,
+            url,
+        };
+        hasher
+            .update_serialized(&destination)
+            .map_err(|_| ValidationError::InvalidJson)?;
+    }
     Ok(hasher.finish())
 }
 

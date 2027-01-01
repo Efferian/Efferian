@@ -586,6 +586,10 @@ where
     F: Send + 'static,
     Read: FnOnce(&Connection, &mut revisions::RowsChecked) -> ApiResult<Option<T>> + Send + 'static,
 {
+    if !state.is_accepting() {
+        drop_stream(state, stream).await;
+        return Err(ApiError::overloaded());
+    }
     let preview = stream.value.1.is_preview();
     let snap_rev = stream.value.0.meta.guard.access_revision();
     let proof = credential.clone();

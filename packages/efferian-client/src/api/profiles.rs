@@ -141,19 +141,8 @@ impl HubClient {
         {
             return Err(ClientError::ResponseMismatch("profile state"));
         }
-        if let Some(edition) = &state.edition {
-            #[derive(serde::Serialize)]
-            struct BorrowedComposition<'a> {
-                discovery_mode: efferian_protocol::DiscoveryMode,
-                ordered_bindings: &'a [PublicationBinding],
-                dependencies: &'a efferian_protocol::PublicationDependencies,
-            }
-            let composition = BorrowedComposition {
-                discovery_mode: edition.discovery_mode,
-                ordered_bindings: &edition.ordered_bindings,
-                dependencies: &edition.dependencies,
-            };
-            if edition.profile_id != state.profile_id
+        if let Some(edition) = &state.edition
+            && (edition.profile_id != state.profile_id
                 || !edition.published_by.matches_kind(PrincipalKind::Admin)
                 || edition.version > state.last_version
                 || (edition.edition_id == state.last_edition_id)
@@ -161,10 +150,9 @@ impl HubClient {
                 || (Some(edition.edition_id) == state.active_edition_id)
                     != edition.archive_expires_at_ms.is_none()
                 || !edition.is_normalized()
-                || !json_fits_byte_limit(&composition, MAX_API_BODY_BYTES)
-            {
-                return Err(ClientError::ResponseMismatch("profile edition"));
-            }
+                || !edition.composition_fits_byte_limit(MAX_API_BODY_BYTES))
+        {
+            return Err(ClientError::ResponseMismatch("profile edition"));
         }
         Ok(state)
     }

@@ -802,6 +802,67 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
             },
             proposed_version: NonZeroU64::MIN,
         },
+        // Upstream candidate + pins mismatch on upstream_id (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let digest = "a".repeat(64);
+            let up_cand = ToolCandidate::Upstream {
+                definition: efferian_protocol::ToolDefinition {
+                    description: None,
+                    input_schema: None,
+                    annotations: None,
+                    spec: efferian_protocol::ToolSpec::UpstreamRef {
+                        upstream_id: up_id,
+                        upstream_tool_name: "ping".into(),
+                        account_mode: efferian_protocol::UpstreamAccountMode::None,
+                        shared_account_id: None,
+                        runtime_ms: 1000,
+                    },
+                },
+                contract_digest: digest.clone(),
+                account: None,
+            };
+            ToolPutRequest {
+                candidate: up_cand,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: efferian_protocol::UpstreamId::new(),
+                    contract_digest: digest,
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream candidate + pins mismatch on contract_digest (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let up_cand = ToolCandidate::Upstream {
+                definition: efferian_protocol::ToolDefinition {
+                    description: None,
+                    input_schema: None,
+                    annotations: None,
+                    spec: efferian_protocol::ToolSpec::UpstreamRef {
+                        upstream_id: up_id,
+                        upstream_tool_name: "ping".into(),
+                        account_mode: efferian_protocol::UpstreamAccountMode::None,
+                        shared_account_id: None,
+                        runtime_ms: 1000,
+                    },
+                },
+                contract_digest: "a".repeat(64),
+                account: None,
+            };
+            ToolPutRequest {
+                candidate: up_cand,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "b".repeat(64),
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
     ];
     for req in &bad_puts {
         assert!(matches!(

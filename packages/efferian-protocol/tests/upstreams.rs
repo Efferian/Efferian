@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use efferian_protocol::{
-    MAX_HTTP_URL_BYTES, MAX_UPSTREAM_HEADERS, UpstreamDetail, UpstreamDiscoverRequest, UpstreamId,
-    UpstreamPutRequest, canonical_json_sha256,
+    MAX_HTTP_URL_BYTES, MAX_UPSTREAM_HEADERS, RegistrationMode, UpstreamDetail,
+    UpstreamDiscoverRequest, UpstreamId, UpstreamPutRequest, ValidationError,
+    canonical_json_sha256, upstream_destination_digest,
 };
 use serde_json::{Value, json};
 
@@ -46,6 +49,34 @@ fn destination_identity_uses_exact_url_mode_and_case_folded_header_names() -> Te
     input["headers"]["X-Q"] = json!("One");
     let changed: UpstreamPutRequest = serde_json::from_value(input)?;
     assert_ne!(changed.destination_digest()?, digest);
+
+    // Direct `upstream_destination_digest` matches `UpstreamPutRequest::destination_digest`
+    // for both lowercase and mixed-case header maps and rejects case collisions.
+    let mixed = BTreeMap::from([
+        ("X-Region".to_owned(), "private-literal".to_owned()),
+        ("X-Q".to_owned(), "one".to_owned()),
+    ]);
+    let lower = BTreeMap::from([
+        ("x-region".to_owned(), "private-literal".to_owned()),
+        ("x-q".to_owned(), "one".to_owned()),
+    ]);
+    let raw_url = request()["url"].as_str().ok_or("url")?.to_owned();
+    assert_eq!(
+        upstream_destination_digest(RegistrationMode::StreamableHttp, &raw_url, &mixed)?,
+        digest
+    );
+    assert_eq!(
+        upstream_destination_digest(RegistrationMode::StreamableHttp, &raw_url, &lower)?,
+        digest
+    );
+    let colliding = BTreeMap::from([
+        ("X-Q".to_owned(), "one".to_owned()),
+        ("x-q".to_owned(), "two".to_owned()),
+    ]);
+    assert_eq!(
+        upstream_destination_digest(RegistrationMode::StreamableHttp, &raw_url, &colliding),
+        Err(ValidationError::HeaderCollision)
+    );
     Ok(())
 }
 

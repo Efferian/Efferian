@@ -276,6 +276,19 @@ impl RevisionReview {
                         }
                         let parsed = validate_egress_url_syntax(base_url)?;
                         let parsed = check_http_base_url(parsed)?;
+                        // Reject oversized path_segments before cloning literal
+                        // values and percent-encoding them inside resolve_http_url.
+                        let mut min_len = parsed.as_str().trim_end_matches('/').len();
+                        for segment in path_segments {
+                            let add = match segment {
+                                ArgBinding::Literal { value } => 1usize.saturating_add(value.len()),
+                                ArgBinding::Arg { .. } => 2,
+                            };
+                            min_len = min_len.saturating_add(add);
+                            if min_len > MAX_HTTP_URL_BYTES {
+                                return Err(invalid);
+                            }
+                        }
                         let parts: Vec<String> = path_segments
                             .iter()
                             .map(|segment| match segment {

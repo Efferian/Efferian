@@ -1071,11 +1071,29 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let id: ExecutionId = serde_json::from_value(accepted["execution_id"].clone())?;
 
-    // 1. `apply_node_result` offloads `OutputSpec::parse` when definition >= 4 KiB.
-    let big_stdout = vec![b'q'; 6 * 1024];
-    let receipt_meta = ExecuteResPayload {
-        execution_id: id,
-        request_key: req.request_key(),
+    // 1. `apply_node_result` offloads `OutputSpec::parse` when definition >= 4 KiB,
+    //    even for a tiny `< 4 KiB` stdout receipt where `prepare_and_seal_result`
+    //    runs inline (so `OutputSpec::parse` is the sole `cpu_offload` user).
+    let req_small = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest.clone(),
+        ..f.request.clone()
+    };
+    let (st_small, acc_small) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/offload-def/test",
+            Some(serde_json::to_value(&req_small)?),
+        )
+        .await?;
+    assert_eq!(st_small, StatusCode::ACCEPTED, "{acc_small}");
+    let id_small: ExecutionId = serde_json::from_value(acc_small["execution_id"].clone())?;
+    let small_meta = ExecuteResPayload {
+        execution_id: id_small,
+        request_key: req_small.request_key(),
         state: TerminalExecutionState::Succeeded,
         effect_may_have_occurred: true,
         exit_code: Some(0),
@@ -1089,11 +1107,11 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
         stderr_truncated: false,
         body_truncation_reason: None,
         loss_reason: None,
-        finished_at_ms: req.request_id.timestamp_ms(),
+        finished_at_ms: req_small.request_id.timestamp_ms(),
     };
-    let raw_frame = encode_execute_res_frame(1, &receipt_meta, Some(&big_stdout), None)?;
-    let BridgeMessage::ExecuteRes(receipt) =
-        decode_bridge_frame(&raw_frame, BridgeReceiver::Hub)?.message
+    let small_frame = encode_execute_res_frame(1, &small_meta, Some(b"ok"), None)?;
+    let BridgeMessage::ExecuteRes(small_receipt) =
+        decode_bridge_frame(&small_frame, BridgeReceiver::Hub)?.message
     else {
         return Err("expected ExecuteRes".into());
     };
@@ -1101,18 +1119,29 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
     let cpu_held = Arc::clone(&f.hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
         .await?;
-    let mut finish_fut = Box::pin(f.finish(receipt));
-    // `apply_node_result` acquires `cpu_offload` directly for `OutputSpec::parse`
-    // once `read_snapshot` returns the 6 KiB definition; while all permits are
-    // held it must stay pending, then complete as soon as `cpu_held` drops.
+    let mut finish_small = Box::pin(f.finish(small_receipt));
     assert!(
-        timeout(Duration::from_millis(100), &mut finish_fut)
+        timeout(Duration::from_millis(100), &mut finish_small)
             .await
             .is_err(),
-        "apply_node_result must wait on cpu_offload for >= 4 KiB definition"
+        "apply_node_result must offload OutputSpec::parse for >= 4 KiB definition"
     );
     drop(cpu_held);
-    timeout(SHORT, finish_fut).await??;
+    timeout(SHORT, finish_small).await??;
+
+    // Now finish a second execution with a 6 KiB stdout payload for detail::read
+    // bulkhead, cancellation, and SQL guard tests below.
+    let big_stdout = vec![b'q'; 6 * 1024];
+    let mut receipt_meta = small_meta;
+    receipt_meta.execution_id = id;
+    receipt_meta.request_key = req.request_key();
+    let raw_frame = encode_execute_res_frame(1, &receipt_meta, Some(&big_stdout), None)?;
+    let BridgeMessage::ExecuteRes(receipt) =
+        decode_bridge_frame(&raw_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    f.finish(receipt).await?;
 
     // 2. `catalog_reads` bounds BOTH `sensitive=false` and `sensitive=true`.
     let initial_reads = f.hub.state.catalog_reads.available_permits();
@@ -1122,7 +1151,13 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
             .await?;
         let path = format!("/v1/executions/{id}{query}");
         let mut read_fut = Box::pin(f.hub.request_admin(Method::GET, &path, None));
-        assert!(futures_util::poll!(&mut read_fut).is_pending());
+        assert!(
+            timeout(Duration::from_millis(100), &mut read_fut)
+                .await
+                .is_err(),
+            "{query}: detail::read must block while catalog_reads is saturated"
+        );
+        assert_eq!(f.hub.state.cpu_offload_waiters(), 0);
         drop(reads_held);
         let (st, body) = timeout(SHORT, read_fut).await??;
         assert_eq!(st, StatusCode::OK, "{query}: {body}");
@@ -1214,19 +1249,22 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
         .await?;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 
-    // 4b. Oversized `summary_json` (> MAX_API_BODY_BYTES) -> 500.
+    // 4b. Oversized valid JSON `summary_json` (> MAX_API_BODY_BYTES) -> 500
+    //     specifically via SQL `octet_length` guard (valid whitespace-padded JSON
+    //     would parse to 200 OK if the SQL guard were removed).
     let restore_blob = saved_row.1.clone();
+    let padded_summary = format!(
+        "{}{}",
+        " ".repeat(efferian_protocol::MAX_API_BODY_BYTES + 16),
+        saved_row.0
+    );
     f.hub
         .write(move |conn| {
             conn.execute(
                 "UPDATE executions
                  SET sealed_result_blob = ?1, result_bytes = length(?1), summary_json = ?2
                  WHERE execution_id = ?3",
-                rusqlite::params![
-                    restore_blob,
-                    "s".repeat(efferian_protocol::MAX_API_BODY_BYTES + 16),
-                    id.to_string()
-                ],
+                rusqlite::params![restore_blob, padded_summary, id.to_string()],
             )?;
             Ok(())
         })
@@ -1237,10 +1275,17 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
         .await?;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 
-    // 4c. Oversized `definition_json` (> MAX_TOOL_DEFINITION_BYTES) -> 500 on
-    //     `detail::read` AND `Unavailable` on `apply_node_result`.
+    // 4c. Oversized valid JSON `definition_json` (> MAX_TOOL_DEFINITION_BYTES) ->
+    //     500 on `detail::read` AND `Unavailable` on `apply_node_result`
+    //     specifically via SQL `octet_length` guards.
     let restore_summary = saved_row.0;
     let tid_oversize = tool.tool_id.to_string();
+    let padded_oversize_def = format!(
+        "{}{}",
+        " ".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 16),
+        saved_def
+    );
+    let padded_oversize_def2 = padded_oversize_def.clone();
     f.hub
         .write(move |conn| {
             conn.execute(
@@ -1249,10 +1294,7 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
             )?;
             conn.execute(
                 "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
-                rusqlite::params![
-                    "x".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 16),
-                    tid_oversize
-                ],
+                rusqlite::params![padded_oversize_def, tid_oversize],
             )?;
             Ok(())
         })
@@ -1264,7 +1306,7 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 
     // Also verify `apply_node_result` fails closed with `Unavailable` on an
-    // active execution referencing an oversized `definition_json`.
+    // active execution referencing an oversized valid JSON `definition_json`.
     let tid_restore = tool.tool_id.to_string();
     f.hub
         .write(move |conn| {
@@ -1297,10 +1339,7 @@ async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_
         .write(move |conn| {
             conn.execute(
                 "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
-                rusqlite::params![
-                    "x".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 16),
-                    tid_oversize2
-                ],
+                rusqlite::params![padded_oversize_def2, tid_oversize2],
             )?;
             Ok(())
         })

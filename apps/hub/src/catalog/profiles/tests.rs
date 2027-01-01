@@ -467,7 +467,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         initial_reviews
     );
 
-    // 2. Upstream-profile RowsStep::Stream drift (discovery_revision &
+    // 2. Upstream-profile streaming drift (discovery_revision &
     //    access_revision) and permit release on drift/error/cancellation.
     let (status, up_resp) = hub
         .request_admin(
@@ -621,7 +621,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         initial_reviews
     );
 
-    // 2b. access_revision drifts during publish_profile RowsStep::Stream:
+    // 2b. access_revision drifts during publish_profile streaming:
     //     fails closed with 409 revision_conflict and releases permit cleanly.
     let cpu_held = Arc::clone(&hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
@@ -667,7 +667,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         initial_reviews
     );
 
-    // 2c. Active RowsStep::Stream error (500 in DiscoverySnapshot::decode_verified)
+    // 2c. Active streaming error (500 in DiscoverySnapshot::decode_verified)
     //     and cancellation mid-stream both release profile_reviews permits cleanly.
     let saved_catalog: String = hub
         .state
@@ -1050,7 +1050,8 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
 
     // 6. End-to-end `publish_profile` on a 0-grant profile MUST still verify
     //    `previous.dependencies` and historical `tool_revisions` for 500
-    //    corruption on BOTH unchanged retries and new-edition updates.
+    //    corruption on BOTH `unchanged == true` retries (built from active v2)
+    //    and `unchanged == false` new-edition updates.
     let (live_rev, active_profile_id, active_ed_id, saved_deps): (
         u64,
         efferian_protocol::ProfileId,
@@ -1093,14 +1094,16 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         }
     })
     .await?;
-    let mut unchanged_pub = plan.clone();
+    // Clone from active `v2_plan.publication` so `unchanged_pub` matches
+    // `discovery_mode`, `ordered_bindings`, and `dependencies` (`unchanged == true`).
+    let mut unchanged_pub = v2_plan.publication.clone();
     unchanged_pub.expected = ProfileExpected::Existing {
         profile_id: active_profile_id,
         edition_id: active_ed_id,
     };
     unchanged_pub.access_revision = live_rev;
     unchanged_pub.dependencies = corrupt_deps;
-    let mut updated_pub = plan.clone();
+    let mut updated_pub = v2_plan.publication.clone();
     updated_pub.expected = ProfileExpected::Existing {
         profile_id: active_profile_id,
         edition_id: active_ed_id,
@@ -1128,6 +1131,48 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         }
     })
     .await?;
+    // Also verify corrupted historical `tool_revisions.definition_digest`
+    // triggers 500 on 0-grant `publish_profile` with `unchanged == true`.
+    let hist_binding = &v2_plan.publication.ordered_bindings[0];
+    let saved_hist_digest = hist_binding.definition_digest.clone();
+    hub.write({
+        let tid = hist_binding.tool_id.to_string();
+        let ver = hist_binding.tool_version.get();
+        move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_digest = ?1 WHERE tool_id = ?2 AND version = ?3",
+                params!["0".repeat(64), tid, ver],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut hist_unchanged = v2_plan.publication.clone();
+    hist_unchanged.expected = ProfileExpected::Existing {
+        profile_id: active_profile_id,
+        edition_id: active_ed_id,
+    };
+    hist_unchanged.access_revision = live_rev;
+    let err = publish_profile(&hub.state, &proof, plan.slug.clone(), hist_unchanged, 0)
+        .await
+        .err()
+        .ok_or("expected 500 on 0-grant publish with corrupt historical tool_revision")?;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(err).status(),
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    hub.write({
+        let tid = hist_binding.tool_id.to_string();
+        let ver = hist_binding.tool_version.get();
+        move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_digest = ?1 WHERE tool_id = ?2 AND version = ?3",
+                params![saved_hist_digest, tid, ver],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
 
     // 7. `read_row_chunk` when a deferred previous revision disappears:
     //    - if `profile_editions` still retains `previous_edition_id` -> 500;
@@ -1144,7 +1189,13 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         .read_snapshot(move |conn| RawEdition::read(conn, big_head, big_head.last_edition_id))
         .await?
         .decode()?;
-    let dropped_binding = big_prev.ordered_bindings[9].clone();
+    // Pick the lexicographically highest ToolId deterministically so it is
+    // guaranteed to sit in the deferred tail of `before_digests` (> 1 MiB).
+    let dropped_binding = big_prev.ordered_bindings[1..]
+        .iter()
+        .max_by_key(|b| b.tool_id)
+        .ok_or("missing managed binding")?
+        .clone();
     let reduced_bindings = vec![big_prev.ordered_bindings[0].clone()];
     let reduced_deps = big_prev.dependencies.clone();
     let checked_gc = hub
@@ -1316,6 +1367,42 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     assert!(
         saw_drift,
         "expected Ok(None) drift when 0-grant historical edition was GC'd"
+    );
+
+    // 8. Graceful shutdown (`hub.state.stop()`) during streaming aborts
+    //    `read_fenced_step` immediately with 503 overloaded and releases permit.
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut stop_fut = Box::pin(plan_profile(
+        &hub.state,
+        &proof,
+        "up-profile".into(),
+        up_req,
+        0,
+    ));
+    tokio::select! {
+        res = &mut stop_fut => return Err(format!("plan finished before stop: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    hub.state.stop();
+    drop(cpu_held);
+    let err = stop_fut
+        .await
+        .err()
+        .ok_or("expected 503 overloaded when Hub stops before read_fenced_step")?;
+    let resp = axum::response::IntoResponse::into_response(err);
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await?;
+    let problem: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(problem["code"], error_codes::OVERLOADED);
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
     );
 
     hub.shutdown().await;

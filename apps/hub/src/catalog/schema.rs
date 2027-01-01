@@ -2243,17 +2243,15 @@ mod tests {
         let tool_id = ToolId::new();
         let version = NonZeroU64::MIN;
         let node = NodeId::new();
-        let (mut req, digest) = make_compile_request(
-            tool_id,
-            version,
-            "lossy-def",
-            node,
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        // Build the request directly from a schema whose JSON contains a lossy
+        // binary64 number so `req.schema_digest` matches (unmasking the
+        // `first_lossy_json_number_offset` guard ahead of digest verification).
+        let lossy_schema: Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"n":{"type":"number","minimum":1.0000000000000001e18}},"additionalProperties":false}"#,
         )?;
-        req.raw = req.raw.replace(
-            r#""type":"object""#,
-            r#""minimum":1.0000000000000001e18,"type":"object""#,
-        );
+        let (req, digest) =
+            make_compile_request(tool_id, version, "lossy-def", node, lossy_schema)?;
+        assert!(efferian_protocol::first_lossy_json_number_offset(req.raw.as_bytes()).is_some());
         let err = cache
             .compile_revision(req)
             .await
@@ -2264,6 +2262,7 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert!(cache.get(tool_id, version, "lossy-def", &digest).is_none());
+        assert_eq!(cache.compile_count(), 0);
         Ok(())
     }
 }

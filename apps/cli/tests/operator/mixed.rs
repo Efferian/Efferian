@@ -670,7 +670,7 @@ fn pure_upstream_deployment_without_node_ids_and_two_upstreams_mixed_work_end_to
                     "status": 400,
                     "code": "invalid_input",
                     "detail": "hidden-upstream-detail",
-                    "path": "/hidden-upstream-path",
+                    "extensions": {"path": "/hidden-upstream-path"},
                     "retryable": false,
                     "trace_id": efferian_protocol::TraceId::new(),
                 }))?;
@@ -709,7 +709,7 @@ fn pure_upstream_deployment_without_node_ids_and_two_upstreams_mixed_work_end_to
                     "status": 400,
                     "code": "invalid_input",
                     "detail": "hidden-account-detail",
-                    "path": "/hidden-account-path",
+                    "extensions": {"path": "/hidden-account-path"},
                     "retryable": false,
                     "trace_id": efferian_protocol::TraceId::new(),
                 }))?;

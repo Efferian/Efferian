@@ -673,6 +673,23 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
         let serve = respond(&listener, "200 OK", PUBLISH, response.clone());
         let retry = exchange(serve, client.publish_profile(&body)).await??;
         assert_eq!(retry.edition_id, edition);
+        if !absent {
+            // Unchanged with base = Some(base) and edition_id != base requires version > 1,
+            // while edition_id == base allows version == 1.
+            let mut bad_v1 = response.clone();
+            bad_v1["version"] = json!(1);
+            let serve = respond(&listener, "200 OK", PUBLISH, bad_v1);
+            assert!(matches!(
+                exchange(serve, client.publish_profile(&body)).await?,
+                Err(ClientError::ResponseMismatch("profile publish outcome"))
+            ));
+            let mut same_base_v1 = response.clone();
+            same_base_v1["edition_id"] = json!(base);
+            same_base_v1["version"] = json!(1);
+            let serve = respond(&listener, "200 OK", PUBLISH, same_base_v1);
+            let same = exchange(serve, client.publish_profile(&body)).await??;
+            assert_eq!(same.edition_id, base);
+        }
 
         // PublishResponse TargetImpact must respect after subsequence, changed
         // subset of before/after, and Unchanged before == after invariants.

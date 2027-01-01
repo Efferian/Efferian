@@ -374,8 +374,7 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     let bad_cwd_bytes = canonical_json_bytes(&serde_json::to_value(&bad_cwd)?)?;
     assert!(ToolRevisionDefinition::decode(&bad_cwd_bytes, ToolKind::Command).is_err());
 
-    // Decode rejects lossy JSON numbers in raw revision bytes, and
-    // validate_managed_policy rejects ToolSpec::UpstreamRef.
+    // Decode rejects lossy JSON numbers in raw revision bytes.
     let valid_text = String::from_utf8(valid_bytes)?;
     let lossy_text = valid_text.replace(
         r#""type":"object""#,
@@ -447,7 +446,7 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     // RevisionReview::validate accepts Arg { name: "" } in Http.path_segments
     // (matching ToolDefinition) and rejects oversized Http URLs and excessive
     // path_segments arrays.
-    let mut http_review = RevisionReview {
+    let http_review = RevisionReview {
         tool_id: ToolId::new(),
         tool_version: std::num::NonZeroU64::MIN,
         definition_digest: "a".repeat(64),
@@ -467,10 +466,41 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
             .collect(),
     };
     http_review.validate()?;
-    if let RevisionDetails::Http { base_url, .. } = &mut http_review.details {
-        *base_url = format!("https://api.example/{}", "a".repeat(70_000));
+    // Oversized base_url (including dot-segments that collapse after parsing),
+    // excessive path_segments count, and oversized literal segments must all
+    // fail pre-checks before URL construction.
+    let mut bad_url = http_review.clone();
+    if let RevisionDetails::Http { base_url, .. } = &mut bad_url.details {
+        *base_url = format!(
+            "https://api.example/{}",
+            "../".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES / 3 + 2)
+        );
     }
-    assert!(http_review.validate().is_err());
+    assert_eq!(
+        bad_url.validate(),
+        Err(ValidationError::InvalidField("revision review"))
+    );
+    let mut too_many_segments = http_review.clone();
+    if let RevisionDetails::Http { path_segments, .. } = &mut too_many_segments.details {
+        *path_segments = vec![
+            ArgBinding::Arg { name: "".into() };
+            efferian_protocol::MAX_HTTP_URL_BYTES / 2 + 1
+        ];
+    }
+    assert_eq!(
+        too_many_segments.validate(),
+        Err(ValidationError::InvalidField("revision review"))
+    );
+    let mut oversized_literal = http_review;
+    if let RevisionDetails::Http { path_segments, .. } = &mut oversized_literal.details {
+        *path_segments = vec![ArgBinding::Literal {
+            value: " ".repeat(efferian_protocol::MAX_HTTP_URL_BYTES + 16),
+        }];
+    }
+    assert_eq!(
+        oversized_literal.validate(),
+        Err(ValidationError::InvalidField("revision review"))
+    );
 
     // canonical_bytes rejects lossy numbers and UpstreamRef decode requires
     // type=object on both input_schema and output_schema (verified with real

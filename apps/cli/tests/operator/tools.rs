@@ -679,6 +679,35 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| r.method == "GET"));
     }
+    // `efferian test` verifies `/v1/info` identity before resolving the shared
+    // account so Hub identity mismatches are never misattributed to the account.
+    let wrong_hub = efferian_protocol::HubId::new();
+    let history = f.hub.history_id;
+    let (output, requests) = f.hub.respond(
+        &[
+            "test",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--tool",
+            "summary",
+            "--node",
+            &node.to_string(),
+        ],
+        &[],
+        Stdio::piped(),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(wrong_hub, history),
+            other => Err(format!("unexpected route after bad info: {other}").into()),
+        },
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 1);
+    let err_text = stderr(&output);
+    assert!(
+        err_text.contains("the Hub ID does not match the pinned identity"),
+        "{err_text}"
+    );
+    assert!(!err_text.contains("shared account"), "{err_text}");
     // Tampering with a non-selected entry's pins.account.kind or mixing
     // secret_version across entries sharing the same account slug fails offline.
     let mut bad_kind = doc.clone();

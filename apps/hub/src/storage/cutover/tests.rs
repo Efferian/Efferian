@@ -321,7 +321,10 @@ async fn profile_head_fails_closed_on_corrupt_active_and_deleted_invariants() ->
                 "UPDATE profiles SET active_edition_id = ?1 WHERE profile_id = ?2",
                 params![ed2.to_string(), profile_id.to_string()],
             )?;
-            assert!(ProfileHead::read(conn, "corrupt-head").is_err());
+            assert!(matches!(
+                ProfileHead::read(conn, "corrupt-head"),
+                Err(rusqlite::Error::InvalidColumnType(1, _, _))
+            ));
 
             // Corrupt 2: deleted profile with disabled_at_ms IS NULL.
             conn.execute(
@@ -329,7 +332,10 @@ async fn profile_head_fails_closed_on_corrupt_active_and_deleted_invariants() ->
                  WHERE profile_id = ?2",
                 params![ed1.to_string(), profile_id.to_string()],
             )?;
-            assert!(ProfileHead::read(conn, "corrupt-head").is_err());
+            assert!(matches!(
+                ProfileHead::read(conn, "corrupt-head"),
+                Err(rusqlite::Error::InvalidColumnType(1, _, _))
+            ));
             conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
             Ok::<_, WriteTxError<Infallible>>(())
         })

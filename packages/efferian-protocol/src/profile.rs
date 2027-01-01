@@ -491,6 +491,25 @@ impl ProfileEdition {
         }
     }
 
+    /// Check whether this edition's `ProfilePlanRequest` wire composition fits
+    /// within `limit` bytes without cloning `ordered_bindings` or `dependencies`.
+    pub fn composition_fits_byte_limit(&self, limit: usize) -> bool {
+        #[derive(serde::Serialize)]
+        struct BorrowedComposition<'a> {
+            discovery_mode: DiscoveryMode,
+            ordered_bindings: &'a [PublicationBinding],
+            dependencies: &'a PublicationDependencies,
+        }
+        crate::json_fits_byte_limit(
+            &BorrowedComposition {
+                discovery_mode: self.discovery_mode,
+                ordered_bindings: &self.ordered_bindings,
+                dependencies: &self.dependencies,
+            },
+            limit,
+        )
+    }
+
     pub fn is_normalized(&self) -> bool {
         is_normalized_composition(&self.ordered_bindings, &self.dependencies)
     }

@@ -573,13 +573,14 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
     let pad = "p".repeat(200 * 1024);
 
     // 1. Insert 4 x ~200 KiB revisions (800 KiB total > 512 KiB PAGE_BYTES),
-    //    with the 4th (second page) referencing `target`, proving boundary rows
-    //    are never skipped across PAGE_BYTES page breaks.
+    //    with the boundary 3rd row (i == 2, where 600 KiB > 512 KiB triggers
+    //    the page break) referencing `target`, proving boundary rows are never
+    //    skipped across PAGE_BYTES page breaks.
     let tool_ids: Vec<String> = (0..4).map(|_| ToolId::new().to_string()).collect();
     let tids = tool_ids.clone();
     hub.write(move |conn| {
         for (i, tid) in tids.iter().enumerate() {
-            let node = if i == 3 { target } else { other };
+            let node = if i == 2 { target } else { other };
             let def = json!({
                 "description": pad,
                 "spec": {
@@ -610,7 +611,7 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
 
     // 2. Oversized `definition_json` (> MAX_TOOL_DEFINITION_BYTES) must return
     //    NULL from SQL guard and fail closed with 409 `resource_in_use`.
-    let oversized_tid = tool_ids[3].clone();
+    let oversized_tid = tool_ids[2].clone();
     hub.write(move |conn| {
         let huge = json!({
             "description": "x".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 128),
@@ -628,10 +629,11 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
     .await?;
     assert_resource_in_use(hub.delete(target).await?);
 
-    // 3. Replace the 4th revision with a valid 200 KiB revision targeting `other`,
-    //    then trigger mid-pagination `access_revision` drift while `delete_node`
-    //    waits on `cpu_offload` for page 1; it must retry and return 204.
-    let valid_tid = tool_ids[3].clone();
+    // 3. Replace the boundary 3rd revision with a valid 200 KiB revision targeting
+    //    `other`, then trigger mid-pagination `access_revision` drift while
+    //    `delete_node` holds `catalog_reads` and waits on `cpu_offload` for page 1;
+    //    it must retry, return 204, and release `catalog_reads`.
+    let valid_tid = tool_ids[2].clone();
     hub.write(move |conn| {
         let valid = json!({
             "description": "y".repeat(200 * 1024),
@@ -648,6 +650,7 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
     })
     .await?;
 
+    let initial_reads = hub.hub.state.catalog_reads.available_permits();
     let cpu_total = hub.hub.state.cpu_offload.available_permits();
     let cpu_held = std::sync::Arc::clone(&hub.hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
@@ -661,6 +664,10 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
             }
         }) => res?,
     }
+    assert_eq!(
+        hub.hub.state.catalog_reads.available_permits(),
+        initial_reads - 1
+    );
     hub.hub
         .state
         .storage
@@ -672,6 +679,10 @@ async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift(
     drop(cpu_held);
     let (status, body) = del_fut.await?;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        hub.hub.state.catalog_reads.available_permits(),
+        initial_reads
+    );
 
     hub.shutdown().await;
     Ok(())
