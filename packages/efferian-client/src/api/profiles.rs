@@ -12,9 +12,8 @@ use efferian_protocol::{
     PublicationDependencies, RevisionDetails, RevisionReview, Target, TargetImpact, ToolId,
     UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
     validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
-    validate_public_tool_name, validate_publication_bindings, validate_script_interpreter,
-    validate_ssh_host, validate_ssh_path, validate_ssh_port, validate_ssh_user,
-    validate_upstream_tool_name,
+    validate_publication_bindings, validate_script_interpreter, validate_ssh_host,
+    validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -662,7 +661,7 @@ fn published_names_match(
     for selection in &publication.dependencies.selected_upstreams {
         *contracts.entry(selection.upstream_id).or_insert(0usize) += 1;
     }
-    let mut previous_targets = BTreeMap::<_, Coverage>::new();
+    let mut previous_order = order::Previous::default();
     let mut current_targets = BTreeMap::<_, Coverage>::new();
     // An unchanged name keeps its global position on every visible target.
     // None records a change, including arrival at or departure from a target.
@@ -680,18 +679,9 @@ fn published_names_match(
             Target::Node { .. } => None,
             Target::Upstream { upstream_id } => Some(upstream_id),
         };
-        let mut before = BTreeSet::new();
-        for name in &group.before {
-            if !before.insert(name)
-                || validate_public_tool_name(name).is_err()
-                || !previous_targets.entry(name).or_default().add(group.target)
-            {
-                return false;
-            }
-        }
-        if previous_targets.len() > MAX_PROFILE_BINDINGS {
+        let Some(mut before) = previous_order.include(group) else {
             return false;
-        }
+        };
         let mut previous = None;
         let mut changed = group.changed.iter().peekable();
         let mut covered = BTreeSet::new();
@@ -733,13 +723,7 @@ fn published_names_match(
         }
     }
     target_kinds_match(aliases, &current_targets, contracts.values().sum())
-        && (outcome == Outcome::Unchanged
-            || previous_targets.is_empty()
-            || order::previous_order_fits(
-                groups,
-                previous_targets.into_keys(),
-                &retained_positions,
-            ))
+        && (outcome == Outcome::Unchanged || previous_order.fits(&retained_positions))
 }
 
 // All versions of a tool have one kind. Two tools sharing a definition

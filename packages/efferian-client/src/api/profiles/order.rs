@@ -3,30 +3,51 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
-use efferian_protocol::{MAX_PROFILE_BINDINGS, TargetImpact};
+use efferian_protocol::{MAX_PROFILE_BINDINGS, TargetImpact, validate_public_tool_name};
 
-pub(super) fn previous_order_fits<'a>(
-    groups: &[TargetImpact],
-    names: impl Iterator<Item = &'a String>,
-    positions: &BTreeMap<&String, Option<usize>>,
-) -> bool {
-    // Each distinct name occupies one slot. Only adjacent pairs are needed,
-    // so the number of edges is bounded by the total number of visible names.
-    let ids: BTreeMap<_, _> = names.zip(0..).collect();
-    let mut next = vec![Vec::new(); ids.len()];
-    let mut fixed = vec![None; ids.len()];
-    for (name, &id) in &ids {
-        fixed[id] = positions[name];
-    }
-    for group in groups {
-        for pair in group.before.windows(2) {
-            next[ids[&pair[0]]].push(ids[&pair[1]]);
+use super::Coverage;
+
+#[derive(Default)]
+pub(super) struct Previous<'a> {
+    names: BTreeMap<&'a String, (usize, Coverage)>,
+    next: Vec<Vec<usize>>,
+}
+
+impl<'a> Previous<'a> {
+    // Number each name while checking coverage. Only adjacent pairs are
+    // needed, so the number of edges is bounded by the size of the report.
+    pub(super) fn include(&mut self, group: &'a TargetImpact) -> Option<BTreeSet<&'a String>> {
+        let mut before = BTreeSet::new();
+        let mut last = None::<usize>;
+        for name in &group.before {
+            if !before.insert(name) || validate_public_tool_name(name).is_err() {
+                return None;
+            }
+            let (id, coverage) = self.names.entry(name).or_insert_with(|| {
+                let id = self.next.len();
+                self.next.push(Vec::new());
+                (id, Coverage::default())
+            });
+            if !coverage.add(group.target) {
+                return None;
+            }
+            if let Some(prior) = last.replace(*id) {
+                self.next[prior].push(*id);
+            }
         }
+        (self.names.len() <= MAX_PROFILE_BINDINGS).then_some(before)
     }
-    fits(&next, &fixed, MAX_PROFILE_BINDINGS)
+
+    pub(super) fn fits(self, positions: &BTreeMap<&String, Option<usize>>) -> bool {
+        let mut fixed = vec![None; self.names.len()];
+        for (name, (id, _)) in self.names {
+            fixed[id] = positions[name];
+        }
+        fits(&self.next, &fixed, MAX_PROFILE_BINDINGS)
+    }
 }
 
 fn fits(next: &[Vec<usize>], fixed: &[Option<usize>], capacity: usize) -> bool {
