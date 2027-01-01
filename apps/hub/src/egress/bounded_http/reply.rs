@@ -11,22 +11,18 @@ use rmcp::model::{
 };
 use serde_json::Value;
 
-use super::{
-    ApiError, ApiResult, BoundedHttpClient, Expected,
-    discovery::{Catalog, Page},
-    invalid,
-};
+use super::{ApiError, ApiResult, BoundedHttpClient, Expected, discovery::Catalog, invalid};
 use crate::http::JSON_OFFLOAD_BYTES;
 
 const MAX_CURSOR_BYTES: usize = 4 * 1024;
 
 pub(super) struct Reply {
     pub message: ServerJsonRpcMessage,
-    pub page: Option<Page>,
+    pub names: Option<Vec<String>>,
 }
 
 pub(super) enum Frame {
-    Notification(Expected),
+    Notification,
     Response(Box<Reply>),
 }
 
@@ -37,27 +33,46 @@ impl BoundedHttpClient {
         id: &RequestId,
         expected: Expected,
     ) -> ApiResult<Frame> {
-        if raw.len() < JSON_OFFLOAD_BYTES {
-            return decode(&raw, id, expected);
+        let mut catalog = match expected {
+            Expected::Discover => None,
+            Expected::List => Some(self.scan.take_catalog()?),
+        };
+        let offload = raw.len() >= JSON_OFFLOAD_BYTES
+            || catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.bytes() >= JSON_OFFLOAD_BYTES);
+        if !offload {
+            let result = decode(&raw, id, catalog.as_mut());
+            if let Some(catalog) = catalog {
+                self.scan.put_catalog(catalog);
+            }
+            return result;
         }
-        let permit = self
-            .scan
-            .cpu
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::internal())?;
+        let permit = match self.scan.cpu.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(catalog) = catalog {
+                    self.scan.put_catalog(catalog);
+                }
+                return Err(ApiError::internal());
+            }
+        };
         let id = id.clone();
-        tokio::task::spawn_blocking(move || {
+        let (result, catalog) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            decode(&raw, &id, expected)
+            let result = decode(&raw, &id, catalog.as_mut());
+            (result, catalog)
         })
         .await
-        .map_err(|_| ApiError::internal())?
+        .map_err(|_| ApiError::internal())?;
+        if let Some(catalog) = catalog {
+            self.scan.put_catalog(catalog);
+        }
+        result
     }
 }
 
-fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
+fn decode(raw: &[u8], id: &RequestId, catalog: Option<&mut Catalog>) -> ApiResult<Frame> {
     // RPC object, result object, tools array and tool object precede each schema.
     let mut decoder = serde_json::Deserializer::from_slice(raw);
     let Value::Object(mut object) =
@@ -83,7 +98,7 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
                 .is_some_and(|s| s.starts_with("notifications/"))
             && object.get("params").is_none_or(Value::is_object)
         {
-            return Ok(Frame::Notification(expected));
+            return Ok(Frame::Notification);
         }
         return Err(invalid());
     }
@@ -94,8 +109,8 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
         .remove("result")
         .filter(Value::is_object)
         .ok_or_else(invalid)?;
-    let (typed, page) = match expected {
-        Expected::Discover => {
+    let (typed, names) = match catalog {
+        None => {
             if !result.get("capabilities").is_some_and(Value::is_object) {
                 return Err(invalid());
             }
@@ -121,10 +136,16 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
             hello.capabilities.tools = tools;
             (ServerResult::DiscoverResult(hello), None)
         }
-        Expected::List(catalog) => {
-            let page = project(&mut result, catalog)?;
+        Some(catalog) => {
+            let names = project(&mut result, catalog)?;
             let mut list: ListToolsResult =
                 serde_json::from_value(result).map_err(|_| invalid())?;
+            if list.next_cursor.is_none() {
+                // Finalize the JSON array and free deduplication keys off Tokio.
+                catalog.json.push(']');
+                catalog.seen.clear();
+                catalog.closed = true;
+            }
             // Drop unneeded provider metadata before crossing back to the worker.
             list.meta = None;
             for tool in &mut list.tools {
@@ -132,17 +153,18 @@ fn decode(raw: &[u8], id: &RequestId, expected: Expected) -> ApiResult<Frame> {
                 *tool = Default::default();
                 tool.name = name;
             }
-            (ServerResult::ListToolsResult(list), Some(page))
+            (ServerResult::ListToolsResult(list), Some(names))
         }
     };
     Ok(Frame::Response(Box::new(Reply {
         message: ServerJsonRpcMessage::response(typed, id.clone()),
-        page,
+        names,
     })))
 }
 
-fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
-    if result.get("resultType").is_some_and(|v| v != "complete")
+fn project(result: &mut Value, catalog: &mut Catalog) -> ApiResult<Vec<String>> {
+    if catalog.closed
+        || result.get("resultType").is_some_and(|v| v != "complete")
         || result
             .get("nextCursor")
             .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > MAX_CURSOR_BYTES))
@@ -183,14 +205,29 @@ fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
         if !catalog.seen.insert(contract.name.clone()) {
             return Err(invalid());
         }
-        let json = String::from_utf8(contract.canonical_json_bytes().map_err(|_| invalid())?)
-            .map_err(|_| invalid())?;
+        let json = contract.canonical_json_string().map_err(|_| invalid())?;
         // Include the closing bracket even if the provider sends more pages.
         let additional = json.len() + usize::from(comma) + 1;
-        if catalog.json.len() + additional > MAX_DISCOVERED_BYTES {
+        let needed = catalog
+            .json
+            .len()
+            .checked_add(additional)
+            .ok_or_else(invalid)?;
+        if needed > MAX_DISCOVERED_BYTES {
             return Err(invalid());
         }
-        catalog.json.reserve(additional);
+        if needed > catalog.json.capacity() {
+            let target = catalog
+                .json
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(MAX_DISCOVERED_BYTES);
+            catalog
+                .json
+                .try_reserve_exact(target - catalog.json.len())
+                .map_err(|_| ApiError::internal())?;
+        }
         if comma {
             catalog.json.push(',');
         }
@@ -202,7 +239,7 @@ fn project(result: &mut Value, mut catalog: Catalog) -> ApiResult<Page> {
             .push(((start, end), sha256_hex(json.as_bytes())));
         names.push(contract.name);
     }
-    Ok(Page { names, catalog })
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -227,23 +264,47 @@ mod tests {
             }
         });
         let raw = serde_json::to_vec(&payload)?;
-        let Frame::Response(reply) = decode(
-            &raw,
-            &RequestId::Number(3),
-            Expected::List(Catalog::default()),
-        )?
+        let mut catalog = Catalog::default();
+        let Frame::Response(reply) = decode(&raw, &RequestId::Number(3), Some(&mut catalog))?
         else {
             return Err("missing reply".into());
         };
         assert!(serde_json::to_vec(&reply.message)?.len() < 256);
-        let page = reply.page.ok_or("missing raw projection")?;
-        let tool: DiscoveredUpstreamTool = serde_json::from_str(&page.catalog.json[1..])?;
+        assert_eq!(reply.names.as_deref(), Some(&["sample".to_owned()][..]));
+        assert!(!catalog.closed);
+        assert!(catalog.json.capacity() <= MAX_DISCOVERED_BYTES);
+        let tool: DiscoveredUpstreamTool = serde_json::from_str(&catalog.json[1..])?;
         assert_eq!(
             tool.input_schema,
             payload["result"]["tools"][0]["inputSchema"]
         );
         assert_eq!(tool.description.as_deref(), Some("help"));
-        assert!(decode(&raw, &RequestId::Number(3), Expected::List(page.catalog)).is_err());
+        assert!(decode(&raw, &RequestId::Number(3), Some(&mut catalog)).is_err());
+
+        // Final page (no nextCursor) closes the JSON array and frees `seen` inside `decode`.
+        let final_page = json!({
+            "jsonrpc": "2.0", "id": 4,
+            "result": { "tools": [] }
+        });
+        let Frame::Response(_) = decode(
+            &serde_json::to_vec(&final_page)?,
+            &RequestId::Number(4),
+            Some(&mut catalog),
+        )?
+        else {
+            return Err("missing final reply".into());
+        };
+        assert!(catalog.closed);
+        assert!(catalog.seen.is_empty());
+        assert!(catalog.json.ends_with(']'));
+        assert!(
+            decode(
+                &serde_json::to_vec(&final_page)?,
+                &RequestId::Number(5),
+                Some(&mut catalog),
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -266,7 +327,7 @@ mod tests {
             decode(
                 &serde_json::to_vec(&incompatible)?,
                 &RequestId::Number(1),
-                Expected::Discover,
+                None
             )
             .is_err()
         );
@@ -285,7 +346,7 @@ mod tests {
         let Frame::Response(reply) = decode(
             &serde_json::to_vec(&compatible)?,
             &RequestId::Number(1),
-            Expected::Discover,
+            None,
         )?
         else {
             return Err("missing reply".into());

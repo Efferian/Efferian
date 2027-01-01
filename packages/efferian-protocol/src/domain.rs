@@ -207,6 +207,7 @@ wire_enum! {
 }
 
 impl ToolKind {
+    /// Account kind used by tools of this family whenever an account is bound.
     pub const fn expected_account_kind(self) -> AccountKind {
         match self {
             Self::Command | Self::Script => AccountKind::SecretKv,

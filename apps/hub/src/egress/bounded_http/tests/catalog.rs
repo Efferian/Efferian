@@ -384,6 +384,38 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
 
 #[tokio::test]
 async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResult {
+    // 1. Timeout during bootstrap (`server/discover`) before `HELLO_RESULT` must
+    //    cancel the in-flight POST via `drop(owner)`, avoid deadlocking on
+    //    `worker_done.closed()`, and return `cleanup` holding the slot.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).try_acquire_owned()?;
+    let held_headers =
+        crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
+    let task = tokio::spawn(discover(
+        EgressClient::new(policy()?)?,
+        held_headers,
+        Arc::new(Semaphore::new(1)),
+        url,
+        || async { Ok(()) },
+    ));
+    let (mut stalled_boot, _, _) =
+        tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await??;
+    assert_failure(result, timed_out())?;
+    assert!(cleanup.is_some());
+    assert_eq!(slots.available_permits(), 0);
+    drop(cleanup);
+    assert_eq!(slots.available_permits(), 1);
+    let read = tokio::time::timeout(DEADLINE, stalled_boot.read_u8()).await?;
+    assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+
+    // 2. Timeout spanning bootstrap + page 2 shares one 30s deadline and retains
+    //    accumulated catalog bytes inside `DiscoveryCleanup` for off-Tokio drop.
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp", listener.local_addr()?);
     let slots = Arc::new(Semaphore::new(1));
@@ -402,13 +434,29 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     tokio::time::advance(Duration::from_secs(20)).await;
     tokio::time::resume();
     send(socket, JSON, rpc(&request["id"], HELLO_RESULT)).await?;
+    let (socket, _, page1) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    let big_page = json!({
+        "tools": [{
+            "name": "jobs",
+            "description": "x".repeat(8192),
+            "inputSchema": {"type": "object"}
+        }],
+        "nextCursor": "page-2"
+    })
+    .to_string();
+    send(socket, JSON, rpc(&page1["id"], &big_page)).await?;
     let (mut stalled, _, _) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::time::resume();
     let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await??;
     assert_failure(result, timed_out())?;
-    assert!(cleanup.is_some());
+    let cleanup = cleanup.ok_or("missing cleanup on timeout")?;
+    assert!(
+        cleanup.bytes() >= 8192,
+        "cleanup.bytes() must account for accumulated catalog, got {}",
+        cleanup.bytes()
+    );
     assert_eq!(slots.available_permits(), 0);
     drop(cleanup);
     assert_eq!(slots.available_permits(), 1);

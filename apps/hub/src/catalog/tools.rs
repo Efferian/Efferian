@@ -418,7 +418,9 @@ impl ToolSnapshot {
                     );
                 }
                 if *shared_account_id != account.map(|pin| pin.account_id)
-                    || account.is_some_and(|pin| pin.kind != AccountKind::HttpAuth)
+                    || account.is_some_and(|pin| {
+                        definition.spec.expected_account_kind() != Some(pin.kind)
+                    })
                 {
                     return Err(invalid_input("/candidate/account")
                         .with_validation_error(ValidationError::InvalidAccount));

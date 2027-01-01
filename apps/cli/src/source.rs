@@ -49,7 +49,9 @@ impl OperationBody {
     pub fn account_kind(&self) -> Option<AccountKind> {
         match self {
             Self::Managed(source) => source.definition.spec.expected_account_kind(),
-            Self::Upstream(_) => Some(ToolKind::UpstreamRef.expected_account_kind()),
+            Self::Upstream(source) => (source.account_mode
+                == efferian_protocol::UpstreamAccountMode::SharedAccount)
+                .then_some(ToolKind::UpstreamRef.expected_account_kind()),
         }
     }
 

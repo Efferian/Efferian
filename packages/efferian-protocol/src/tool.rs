@@ -161,13 +161,23 @@ impl ToolSpec {
         }
     }
 
+    /// Static account kind permitted for [`Self::account_id`], or `None` when
+    /// `UpstreamAccountMode::None` or `UpstreamAccountMode::CallerBound`
+    /// forbids a static account binding.
     pub const fn expected_account_kind(&self) -> Option<AccountKind> {
         match self {
             Self::UpstreamRef {
-                account_mode: UpstreamAccountMode::CallerBound,
+                account_mode: UpstreamAccountMode::None | UpstreamAccountMode::CallerBound,
                 ..
             } => None,
-            _ => Some(self.kind().expected_account_kind()),
+            Self::UpstreamRef {
+                account_mode: UpstreamAccountMode::SharedAccount,
+                ..
+            }
+            | Self::Command { .. }
+            | Self::Script { .. }
+            | Self::Http { .. }
+            | Self::Ssh { .. } => Some(self.kind().expected_account_kind()),
         }
     }
 

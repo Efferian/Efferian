@@ -268,19 +268,22 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
         )
         .is_err()
     );
-    let many_tiny: BTreeMap<String, String> = (0..2047)
+    let many_tiny: BTreeMap<String, String> = (0..256)
         .map(|i| (format!("x{i:03x}"), String::new()))
         .collect();
+    let raw_tiny_bytes: usize = many_tiny.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(raw_tiny_bytes < crate::http::JSON_OFFLOAD_BYTES);
     let tiny_headers = DiscoveryHeaders::build(many_tiny, None)?;
     assert!(
         tiny_headers.bytes() >= crate::http::JSON_OFFLOAD_BYTES,
-        "2047 tiny headers must exceed offload threshold, got {}",
+        "256 tiny headers (raw {raw_tiny_bytes} B) must exceed offload threshold via ENTRY_OVERHEAD, got {}",
         tiny_headers.bytes()
     );
     let no_auth = DiscoveryHeaders::build(
         BTreeMap::from([("X-User".into(), "configuration".into())]),
         None,
     )?;
+    assert!(no_auth.bytes() > "X-User".len() + "configuration".len());
     let with_auth = DiscoveryHeaders::build(
         BTreeMap::from([("X-User".into(), "configuration".into())]),
         Some((

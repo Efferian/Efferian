@@ -98,13 +98,24 @@ pub(crate) struct DiscoveredCatalog {
     pub entries: Vec<((usize, usize), String)>,
 }
 
+/// Opaque teardown handle owning `Scan` (including any retained `Catalog`,
+/// pagination cursors, validated headers/secrets, and the `discovery_slots`
+/// permit) so callers can drop all discovery state off Tokio workers.
+pub(crate) struct DiscoveryCleanup(Scan);
+
+impl DiscoveryCleanup {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.cleanup_bytes()
+    }
+}
+
 pub(crate) async fn discover<F>(
     egress: EgressClient,
     held_headers: Held<DiscoveryHeaders>,
     cpu: Arc<Semaphore>,
     url: String,
     check: impl Fn() -> F + Send + Sync + 'static,
-) -> (ApiResult<DiscoveredCatalog>, Option<Held<DiscoveryHeaders>>)
+) -> (ApiResult<DiscoveredCatalog>, Option<DiscoveryCleanup>)
 where
     F: Future<Output = ApiResult<()>> + Send + 'static,
 {
@@ -116,11 +127,11 @@ where
     };
     // Drop `owner` to cancel any in-flight `post` immediately, then wait for
     // `rmcp`'s transport worker to drop its last `BoundedHttpClient` clone so
-    // `Arc::try_unwrap(scan)` reclaims `Held<DiscoveryHeaders>` deterministically
+    // `Arc::try_unwrap(scan)` reclaims all discovery state deterministically
     // on `Ok`, bootstrap/mid-stream `Err`, and `DISCOVERY_TIMEOUT`.
     drop(owner);
     worker_done.closed().await;
-    let cleanup = Arc::try_unwrap(scan).ok().map(|scan| scan.headers);
+    let cleanup = Arc::try_unwrap(scan).ok().map(DiscoveryCleanup);
     (result, cleanup)
 }
 
@@ -141,6 +152,8 @@ impl BoundedHttpClient {
             cpu,
             check: Box::new(move || Box::pin(check())),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
+            catalog: Mutex::new(Some(Catalog::default())),
+            cursors: Mutex::new(BTreeSet::new()),
             headers: held_headers,
         });
         (
@@ -206,12 +219,23 @@ fn add_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> 
     Ok(())
 }
 
-// Move the same accumulator through every page. The driver receives it back
-// only with a valid response, after both wire budgets have been enforced.
+// Kept inside `Scan` across network awaits and only moved into `reply::decode`
+// (on `spawn_blocking` once over threshold) so failures or timeouts never drop
+// accumulated catalog allocations on Tokio worker threads.
 pub(super) struct Catalog {
     pub seen: BTreeSet<String>,
     pub json: String,
     pub entries: Vec<((usize, usize), String)>,
+    pub closed: bool,
+}
+
+impl Catalog {
+    pub(super) fn bytes(&self) -> usize {
+        self.json
+            .len()
+            .saturating_add(self.seen.len().saturating_mul(64))
+            .saturating_add(self.entries.len().saturating_mul(96))
+    }
 }
 
 impl Default for Catalog {
@@ -220,18 +244,15 @@ impl Default for Catalog {
             seen: BTreeSet::new(),
             json: String::from("["),
             entries: Vec::new(),
+            closed: false,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Expected {
     Discover,
-    List(Catalog),
-}
-
-pub(super) struct Page {
-    pub names: Vec<String>,
-    pub catalog: Catalog,
+    List,
 }
 
 // Exactly one RPC may cross the send boundary at a time. Only the driver
@@ -239,7 +260,7 @@ pub(super) struct Page {
 enum Exchange {
     Ready(Expected),
     Sent,
-    Received(Page),
+    Received(Vec<String>),
     Failed(ApiError),
 }
 
@@ -248,9 +269,11 @@ pub(super) struct Scan {
     pub cpu: Arc<Semaphore>,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
     exchange: Mutex<Exchange>,
+    catalog: Mutex<Option<Catalog>>,
+    cursors: Mutex<BTreeSet<String>>,
     // Keep `headers: Held<DiscoveryHeaders>` last so Rust's top-to-bottom drop
-    // order frees `exchange` and scrubs `auth`/`literals` strictly before
-    // releasing the discovery slot on cancellation, timeout, or shutdown.
+    // order frees `exchange`, `catalog`, and `cursors`, then scrubs
+    // `auth`/`literals` strictly before releasing the discovery slot.
     headers: Held<DiscoveryHeaders>,
 }
 
@@ -261,15 +284,43 @@ impl Scan {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn catalog(&self) -> MutexGuard<'_, Option<Catalog>> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cursors(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn take_catalog(&self) -> ApiResult<Catalog> {
+        self.catalog().take().ok_or_else(invalid)
+    }
+
+    pub(super) fn put_catalog(&self, catalog: Catalog) {
+        *self.catalog() = Some(catalog);
+    }
+
+    fn cleanup_bytes(&self) -> usize {
+        self.headers
+            .value
+            .bytes()
+            .saturating_add(self.catalog().as_ref().map_or(0, Catalog::bytes))
+            .saturating_add(self.cursors().len().saturating_mul(96))
+    }
+
     pub(super) fn begin(&self, request: &ClientRequest) -> ApiResult<Expected> {
         let Exchange::Ready(expected) = std::mem::replace(&mut *self.exchange(), Exchange::Sent)
         else {
             return Err(invalid());
         };
         if !matches!(
-            (&expected, request),
+            (expected, request),
             (Expected::Discover, ClientRequest::DiscoverRequest(_))
-                | (Expected::List(_), ClientRequest::ListToolsRequest(_))
+                | (Expected::List, ClientRequest::ListToolsRequest(_))
         ) {
             return Err(invalid());
         }
@@ -311,8 +362,8 @@ impl Scan {
         Ok(())
     }
 
-    pub(super) fn received(&self, page: Page) {
-        *self.exchange() = Exchange::Received(page);
+    pub(super) fn received(&self, names: Vec<String>) {
+        *self.exchange() = Exchange::Received(names);
     }
 
     pub(super) fn failed(&self, error: ApiError) {
@@ -327,37 +378,38 @@ impl Scan {
     }
 
     async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<DiscoveredCatalog> {
-        let mut catalog = Catalog::default();
-        let mut cursors = BTreeSet::new();
         let mut params = None;
         for _ in 0..MAX_PAGES {
-            *self.exchange() = Exchange::Ready(Expected::List(catalog));
+            *self.exchange() = Exchange::Ready(Expected::List);
             let listed = peer.list_tools(params).await.map_err(|_| self.failure())?;
-            let Exchange::Received(page) = std::mem::replace(&mut *self.exchange(), Exchange::Sent)
+            let Exchange::Received(names) =
+                std::mem::replace(&mut *self.exchange(), Exchange::Sent)
             else {
                 return Err(invalid());
             };
 
             // rmcp can silently omit tools with invalid header annotations.
             // Compare the exact page before retaining the unfiltered projection.
-            if listed.tools.len() != page.names.len() {
+            if listed.tools.len() != names.len() {
                 return Err(invalid());
             }
-            for (name, sdk) in page.names.into_iter().zip(listed.tools) {
+            for (name, sdk) in names.into_iter().zip(listed.tools) {
                 if name != sdk.name {
                     return Err(invalid());
                 }
             }
-            catalog = page.catalog;
             let Some(cursor) = listed.next_cursor else {
-                catalog.json.push(']');
-                catalog.json.shrink_to_fit();
+                let catalog = self.take_catalog()?;
+                if !catalog.closed {
+                    self.put_catalog(catalog);
+                    return Err(invalid());
+                }
                 return Ok(DiscoveredCatalog {
                     json: catalog.json,
                     entries: catalog.entries,
                 });
             };
-            if !cursors.insert(sha256_hex(cursor.as_bytes())) {
+            if !self.cursors().insert(sha256_hex(cursor.as_bytes())) {
                 return Err(invalid());
             }
             params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));

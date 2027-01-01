@@ -733,6 +733,15 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
         unchanged_impact["impact"][0]["grants"][0]["selector"] = json!({"kind": "follow"});
         unchanged_impact["impact"][0]["grants"][0]["stays_active"] = json!(true);
         let serve = respond(&listener, "200 OK", PUBLISH, unchanged_impact.clone());
+        if absent {
+            // Even an idempotent Absent retry at v1 cannot carry grants, because
+            // adding any grant bumps access_revision.
+            assert!(matches!(
+                exchange(serve, client.publish_profile(&body)).await?,
+                Err(ClientError::ResponseMismatch("created profile impact"))
+            ));
+            continue;
+        }
         exchange(serve, client.publish_profile(&body)).await??;
         for (field, wrong) in [
             ("/impact/0/after", json!(["two", "one"])),

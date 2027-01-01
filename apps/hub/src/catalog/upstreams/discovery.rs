@@ -224,13 +224,17 @@ pub(crate) async fn discover_upstream(
         Ok(catalog) => catalog,
         Err(err) => {
             if let Some(cleanup) = cleanup {
-                state.drop_cpu(cleanup, header_bytes).await;
+                let drop_bytes = cleanup.bytes();
+                state.drop_cpu(cleanup, drop_bytes).await;
             }
             return Err(err);
         }
     };
     if catalog.json.len() > MAX_DISCOVERED_BYTES {
-        let drop_bytes = header_bytes.saturating_add(catalog.json.len());
+        let drop_bytes = cleanup
+            .as_ref()
+            .map_or(header_bytes, egress::DiscoveryCleanup::bytes)
+            .saturating_add(catalog.json.len());
         state.drop_cpu((catalog, cleanup), drop_bytes).await;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -243,9 +247,11 @@ pub(crate) async fn discover_upstream(
     let (now, raw) = match discovery.save(state, credential, raw).await {
         Ok(saved) => saved,
         Err(err) => {
-            state
-                .drop_cpu((entries, cleanup), header_bytes.saturating_add(raw_len))
-                .await;
+            let drop_bytes = cleanup
+                .as_ref()
+                .map_or(header_bytes, egress::DiscoveryCleanup::bytes)
+                .saturating_add(raw_len);
+            state.drop_cpu((entries, cleanup), drop_bytes).await;
             return Err(err);
         }
     };

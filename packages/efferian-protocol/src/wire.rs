@@ -1097,7 +1097,10 @@ mod tests {
         let before_ok = count();
         let mut ok = ZeroizingBytes::with_capacity(5);
         ok.extend_from_slice(b"hello");
-        assert_eq!(ok.into_utf8_string().ok().as_deref(), Some("hello"));
+        let ptr = ok.as_ptr();
+        let text = ok.into_utf8_string();
+        assert_eq!(text.as_deref().ok(), Some("hello"));
+        assert_eq!(text.as_ref().ok().map(|s| s.as_ptr()), Some(ptr));
         assert_eq!(count(), before_ok);
 
         let before_bad = count();

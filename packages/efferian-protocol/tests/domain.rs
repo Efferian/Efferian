@@ -626,3 +626,102 @@ fn review_normalizes_defaults_and_sets_without_sorting_bindings() -> Result {
     assert!(request.normalize().is_err());
     Ok(())
 }
+
+#[test]
+fn expected_account_kind_covers_all_tool_kinds_and_upstream_account_modes() -> Result {
+    assert_eq!(
+        ToolKind::Command.expected_account_kind(),
+        AccountKind::SecretKv
+    );
+    assert_eq!(
+        ToolKind::Script.expected_account_kind(),
+        AccountKind::SecretKv
+    );
+    assert_eq!(
+        ToolKind::Http.expected_account_kind(),
+        AccountKind::HttpAuth
+    );
+    assert_eq!(ToolKind::Ssh.expected_account_kind(), AccountKind::SshKey);
+    assert_eq!(
+        ToolKind::UpstreamRef.expected_account_kind(),
+        AccountKind::HttpAuth
+    );
+
+    let target = TargetSelector::Fixed {
+        node_ids: vec![NodeId::new()],
+    };
+    let command = ToolSpec::Command {
+        program: "/bin/echo".into(),
+        io: IoMode::Text,
+        args: vec![],
+        cwd: "/tmp".into(),
+        env: Default::default(),
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let script = ToolSpec::Script {
+        interpreter: "/bin/sh".into(),
+        code: "echo ok".into(),
+        io: IoMode::Text,
+        args: vec![],
+        cwd: "/tmp".into(),
+        env: Default::default(),
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let http = ToolSpec::Http {
+        method: HttpMethod::Get,
+        base_url: "https://example.test".into(),
+        path_segments: vec![],
+        query: Default::default(),
+        headers: Default::default(),
+        body: None,
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let ssh = ToolSpec::Ssh {
+        host: "example.test".into(),
+        port: 22,
+        user: "ops".into(),
+        command: "/bin/true".into(),
+        args: vec![],
+        known_hosts_file: "/etc/ssh/known_hosts".into(),
+        account_id: None,
+        identity_file: None,
+        target_selector: target,
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let upstream = |account_mode, shared_account_id| ToolSpec::UpstreamRef {
+        upstream_id: UpstreamId::new(),
+        upstream_tool_name: "ping".into(),
+        account_mode,
+        shared_account_id,
+        runtime_ms: 1000,
+    };
+
+    assert_eq!(command.expected_account_kind(), Some(AccountKind::SecretKv));
+    assert_eq!(script.expected_account_kind(), Some(AccountKind::SecretKv));
+    assert_eq!(http.expected_account_kind(), Some(AccountKind::HttpAuth));
+    assert_eq!(ssh.expected_account_kind(), Some(AccountKind::SshKey));
+    assert_eq!(
+        upstream(UpstreamAccountMode::None, None).expected_account_kind(),
+        None
+    );
+    assert_eq!(
+        upstream(UpstreamAccountMode::CallerBound, None).expected_account_kind(),
+        None
+    );
+    assert_eq!(
+        upstream(UpstreamAccountMode::SharedAccount, Some(AccountId::new()))
+            .expected_account_kind(),
+        Some(AccountKind::HttpAuth)
+    );
+    Ok(())
+}

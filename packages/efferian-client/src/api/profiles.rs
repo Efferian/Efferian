@@ -103,6 +103,9 @@ impl HubClient {
         {
             return Err(ClientError::ResponseMismatch("profile publish outcome"));
         }
+        if base.is_none() && !result.impact.is_empty() {
+            return Err(ClientError::ResponseMismatch("created profile impact"));
+        }
         check_publish_impact(
             &result.impact,
             result.outcome,

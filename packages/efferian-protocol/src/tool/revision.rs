@@ -93,9 +93,9 @@ impl DiscoveredUpstreamTool {
         }
     }
 
-    /// Encode the canonical JSON contract directly without cloning schema ASTs.
-    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, ValidationError> {
-        serde_json::to_vec(&self.canonical_contract()).map_err(|_| ValidationError::InvalidJson)
+    /// Encode the canonical JSON contract directly as UTF-8 without cloning schema ASTs.
+    pub fn canonical_json_string(&self) -> Result<String, ValidationError> {
+        serde_json::to_string(&self.canonical_contract()).map_err(|_| ValidationError::InvalidJson)
     }
 
     pub fn contract_digest(&self) -> Result<String, ValidationError> {

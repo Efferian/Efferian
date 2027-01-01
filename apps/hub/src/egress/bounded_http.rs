@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use efferian_protocol::error_codes as code;
 use futures_util::StreamExt;
 use http::{
@@ -23,7 +23,7 @@ mod discovery;
 mod reply;
 mod sse;
 
-pub(crate) use discovery::{DiscoveryHeaders, discover};
+pub(crate) use discovery::{DiscoveryCleanup, DiscoveryHeaders, discover};
 use discovery::{Expected, Scan};
 use reply::{Frame, Reply};
 use sse::SseStream;
@@ -38,6 +38,8 @@ const EVENTS: &str = "text/event-stream";
 struct BoundedHttpClient {
     egress: EgressClient,
     scan: Arc<Scan>,
+    // Keep `_worker_alive` after `scan` so Rust's top-to-bottom drop order
+    // decrements `Arc<Scan>` strictly before closing `worker_done` in `discover`.
     _worker_alive: tokio::sync::watch::Receiver<()>,
 }
 
@@ -117,8 +119,8 @@ impl StreamableHttpClient for BoundedHttpClient {
         };
         match result {
             Ok(reply) => {
-                if let Some(page) = reply.page {
-                    self.scan.received(page);
+                if let Some(names) = reply.names {
+                    self.scan.received(names);
                 }
                 Ok(Post::Json(reply.message, None))
             }
@@ -222,7 +224,7 @@ impl BoundedHttpClient {
             .await?;
             return match self.decode(raw, id, expected).await? {
                 Frame::Response(reply) => Ok(*reply),
-                Frame::Notification(_) => Err(invalid()),
+                Frame::Notification => Err(invalid()),
             };
         }
         if !media.eq_ignore_ascii_case(EVENTS) {
@@ -233,7 +235,6 @@ impl BoundedHttpClient {
         // immediately at its reply, without reconnecting or accepting a later ID.
         // Bound total SSE bytes and non-final frames so an upstream cannot stall
         // the Hub's shared CPU-offload pool with endless notifications/keepalives.
-        let mut expected = expected;
         let mut ignored = 0usize;
         let mut frames = sse::bounded(response, limits.max_sse_event_size);
         while let Some(frame) = frames.next().await {
@@ -259,12 +260,11 @@ impl BoundedHttpClient {
             };
             match self.decode(data.into(), id, expected).await? {
                 Frame::Response(reply) => return Ok(*reply),
-                Frame::Notification(waiting) => {
+                Frame::Notification => {
                     ignored += 1;
                     if ignored > MAX_SSE_NON_FINAL_FRAMES {
                         return Err(invalid());
                     }
-                    expected = waiting;
                 }
             }
         }
@@ -300,7 +300,7 @@ async fn read_json(response: reqwest::Response, limit: usize) -> ApiResult<Bytes
         return Err(invalid());
     }
     let mut stream = response.bytes_stream();
-    let mut body = BytesMut::new();
+    let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             if error.is_timeout() {
@@ -312,9 +312,15 @@ async fn read_json(response: reqwest::Response, limit: usize) -> ApiResult<Bytes
         if chunk.len() > limit - body.len() {
             return Err(invalid());
         }
+        let next = body.len() + chunk.len();
+        if next > body.capacity() {
+            let target = body.capacity().saturating_mul(2).max(next).min(limit);
+            body.try_reserve_exact(target - body.len())
+                .map_err(|_| ApiError::internal())?;
+        }
         body.extend_from_slice(&chunk);
     }
-    Ok(body.freeze())
+    Ok(Bytes::from(body))
 }
 
 #[cfg(test)]

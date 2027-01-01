@@ -619,7 +619,10 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
                 .then(|| json!({"readOnlyHint": true, "x-extra": {"b": -0.0, "a": "ok"}})),
         };
         let value = serde_json::to_value(&tool)?;
-        assert_eq!(tool.canonical_json_bytes()?, canonical_json_bytes(&value)?);
+        assert_eq!(
+            tool.canonical_json_string()?.as_bytes(),
+            canonical_json_bytes(&value)?
+        );
         assert_eq!(tool.contract_digest()?, canonical_json_sha256(&value)?);
     }
 
