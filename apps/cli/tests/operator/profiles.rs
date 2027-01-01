@@ -295,6 +295,17 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
 
     fs::write(f.path(PROFILE), YAML)?;
     let response = review(&f, &prepared)?;
+    let mut retargeted = response.clone();
+    retargeted["diff"]["revisions"][0]["node_ids"] = json!([efferian_protocol::NodeId::new()]);
+    let (output, _) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", &retargeted)?],
+        Stdio::piped(),
+        "json",
+    )?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!Path::new(&f.path(RELEASE)).exists());
+
     let replies =
         || -> TestResult<_> { Ok(vec![f.hub.info()?, Reply::json("200 OK", &response)?]) };
     let (writer, reader) = UnixStream::pair()?;

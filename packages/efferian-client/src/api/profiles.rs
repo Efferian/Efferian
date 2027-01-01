@@ -6,9 +6,10 @@ use std::{
 use efferian_protocol::{
     DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector, MAX_API_BODY_BYTES,
     MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
-    ProfileTarget, RevisionDetails, RevisionReview, TargetImpact, UpstreamAccountMode,
-    ValidationError, is_sha256_hex, json_fits_byte_limit, validate_egress_url_syntax,
-    validate_public_tool_name, validate_upstream_tool_name,
+    ProfileTarget, PublicationBinding, RevisionDetails, RevisionReview, Target, TargetImpact,
+    ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit,
+    validate_egress_url_syntax, validate_public_tool_name, validate_publication_bindings,
+    validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -39,13 +40,12 @@ impl HubClient {
             || !json_fits_byte_limit(publication, MAX_API_BODY_BYTES)
             || publication.validate_shape().is_err()
             || publication.composition() != expected
-            || !review_matches(&plan)
-            || !impact_matches(
-                publication,
+            || !grants_match(
                 &plan.impact,
                 plan.outcome,
                 plan.diff.previous_mode.and(base_id(publication)),
             )
+            || !review_matches(&plan)
         {
             return Err(ClientError::ResponseMismatch);
         }
@@ -94,7 +94,8 @@ impl HubClient {
             || result.access_revision != body.access_revision
             || matches!(body.profile, ProfileTarget::Existing { profile_id } if profile_id != result.profile_id)
             || !transition_ok
-            || !impact_matches(body, &result.impact, result.outcome, active_before)
+            || !grants_match(&result.impact, result.outcome, active_before)
+            || !published_names_match(body, &result.impact, result.outcome)
         {
             return Err(ClientError::ResponseMismatch);
         }
@@ -264,10 +265,12 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         }
     }
     let dependencies = &publication.dependencies;
+    let mut used = BTreeSet::new();
     let mut selected = BTreeMap::new();
     let mut accounts = BTreeSet::new();
     let mut upstreams = BTreeSet::new();
     for (index, binding) in publication.ordered_bindings.iter().enumerate() {
+        used.insert((binding.tool_id, binding.tool_version));
         let Some(review) = reviews.get(&(binding.tool_id, binding.tool_version)) else {
             return false;
         };
@@ -303,6 +306,7 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         return false;
     }
     let mut names = BTreeSet::new();
+    let mut old = BTreeMap::new();
     for change in &diff.bindings {
         if let Some(before) = &change.before {
             let binding = &before.binding;
@@ -312,12 +316,14 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             if !active
                 || binding.public_name != change.public_name
                 || !(1..=MAX_PROFILE_BINDINGS).contains(&(before.position as usize))
-                || validate_public_tool_name(&change.public_name).is_err()
+                || old.insert(before.position as usize, binding).is_some()
+                || validate_publication_bindings(std::slice::from_ref(binding)).is_err()
                 || review.definition_digest != binding.definition_digest
                 || review.account_id != before.account.map(|a| a.account_id)
             {
                 return false;
             }
+            used.insert((binding.tool_id, binding.tool_version));
         }
         if !names.insert(&change.public_name)
             || change.before == change.after
@@ -330,54 +336,85 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             return false;
         }
     }
-    active || names.len() == selected.len()
+    // Unchanged bindings keep their positions and are omitted from the diff.
+    for (name, (position, binding, _)) in selected {
+        if !names.contains(name) && old.insert(position, binding).is_some() {
+            return false;
+        }
+    }
+    if used.len() != reviews.len()
+        || active == old.is_empty()
+        || old.keys().copied().ne(1..=old.len())
+    {
+        return false;
+    }
+    if plan.impact.is_empty() {
+        return true;
+    }
+    coverage_matches(&plan.impact, |g| &g.before, old.into_values(), &reviews)
+        && coverage_matches(
+            &plan.impact,
+            |g| &g.after,
+            publication.ordered_bindings.iter(),
+            &reviews,
+        )
+        && plan.impact.iter().all(|group| {
+            let before: BTreeSet<_> = group.before.iter().collect();
+            let mode_changed = diff.previous_mode != Some(publication.discovery_mode);
+            group
+                .changed
+                .iter()
+                .eq(group.after.iter().filter(|name| {
+                    before.contains(*name) && (mode_changed || names.contains(*name))
+                }))
+        })
 }
 
-fn impact_matches(
-    publication: &Publication,
+// Only pinned destinations matter. Targets without grants have no impact
+// group, even when the binding covers them.
+fn coverage_matches<'a>(
+    groups: &[TargetImpact],
+    names: fn(&TargetImpact) -> &[String],
+    bindings: impl Iterator<Item = &'a PublicationBinding>,
+    reviews: &BTreeMap<(ToolId, NonZeroU64), &RevisionReview>,
+) -> bool {
+    let mut groups: BTreeMap<_, _> = groups.iter().map(|g| (g.target, names(g).iter())).collect();
+    for binding in bindings {
+        let Some(review) = reviews.get(&(binding.tool_id, binding.tool_version)) else {
+            return false;
+        };
+        let mut covers = |target| {
+            groups
+                .get_mut(&target)
+                .is_none_or(|list| list.next() == Some(&binding.public_name))
+        };
+        if let RevisionDetails::UpstreamRef { upstream_id, .. } = review.details {
+            if !covers(Target::Upstream { upstream_id }) {
+                return false;
+            }
+        } else if !review
+            .node_ids
+            .iter()
+            .all(|&node_id| covers(Target::Node { node_id }))
+        {
+            return false;
+        }
+    }
+    groups.values().all(|list| list.len() == 0)
+}
+
+fn grants_match(
     groups: &[TargetImpact],
     outcome: Outcome,
     active_before: Option<EditionId>,
 ) -> bool {
-    if groups.is_empty() {
-        return true;
-    }
     if outcome == Outcome::Created {
-        return false;
+        return groups.is_empty();
     }
-    let names: BTreeSet<_> = publication
-        .ordered_bindings
-        .iter()
-        .map(|b| &b.public_name)
-        .collect();
     let mut targets = BTreeSet::new();
     let mut grants = BTreeSet::new();
     for group in groups {
-        if !targets.insert(group.target)
-            || group.grants.is_empty()
-            || group.before.len() > MAX_PROFILE_BINDINGS
-            || group.after.len() > names.len()
-            || group.changed.len() > group.after.len()
-            || (active_before.is_none() && !group.before.is_empty())
-        {
-            return false;
-        }
-        let before: BTreeSet<_> = group.before.iter().collect();
-        let after: BTreeSet<_> = group.after.iter().collect();
-        if before.len() != group.before.len()
-            || after.len() != group.after.len()
-            || before
-                .iter()
-                .any(|name| validate_public_tool_name(name).is_err())
-            || !after.is_subset(&names)
-            || group.changed.iter().collect::<BTreeSet<_>>().len() != group.changed.len()
-            || group
-                .changed
-                .iter()
-                .any(|name| !before.contains(name) || !after.contains(name))
-            || (outcome == Outcome::Unchanged
-                && (group.before != group.after || !group.changed.is_empty()))
-        {
+        if !targets.insert(group.target) || group.grants.is_empty() {
             return false;
         }
         for grant in &group.grants {
@@ -394,4 +431,49 @@ fn impact_matches(
         }
     }
     true
+}
+
+// Publish does not return the revision details. Check the names and their
+// order against the submitted edition without looking up a moving target.
+fn published_names_match(
+    publication: &Publication,
+    groups: &[TargetImpact],
+    outcome: Outcome,
+) -> bool {
+    if groups.is_empty() {
+        return true;
+    }
+    let order: BTreeMap<_, _> = publication
+        .ordered_bindings
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| (&binding.public_name, index))
+        .collect();
+    groups.iter().all(|group| {
+        if group.before.len() > MAX_PROFILE_BINDINGS
+            || group.after.len() > order.len()
+            || group.changed.len() > group.after.len()
+            || (outcome == Outcome::Unchanged
+                && (group.before != group.after || !group.changed.is_empty()))
+        {
+            return false;
+        }
+        let before: BTreeSet<_> = group.before.iter().collect();
+        let mut previous = None;
+        let mut changed = group.changed.iter().peekable();
+        before.len() == group.before.len()
+            && before
+                .iter()
+                .all(|name| validate_public_tool_name(name).is_ok())
+            && group.after.iter().all(|name| {
+                let Some(&index) = order.get(name) else {
+                    return false;
+                };
+                if previous.replace(index).is_some_and(|last| last >= index) {
+                    return false;
+                }
+                changed.next_if_eq(&name).is_none() || before.contains(name)
+            })
+            && changed.next().is_none()
+    })
 }

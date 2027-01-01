@@ -58,7 +58,14 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
         respond(&listener, "200 OK", PLAN, response.clone()).await
     };
     exchange(serve, client.plan_profile("reports", &request)).await??;
+    let mut extra = response["diff"]["revisions"][0].clone();
+    extra["tool_id"] = json!(ToolId::new());
     for (field, wrong) in [
+        ("/impact/0/target/node_id", json!(NodeId::new())),
+        (
+            "/diff/revisions",
+            json!([response["diff"]["revisions"][0], extra]),
+        ),
         ("/publication/hub_id", json!(HubId::new())),
         ("/publication/history_id", json!(HistoryId::new())),
         ("/publication/slug", json!("different")),
@@ -156,6 +163,11 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
     };
     exchange(serve, client.plan_profile("reports", &request)).await??;
     for (field, wrong) in [
+        ("/impact/0/after", json!(["two", "one"])),
+        ("/impact/0/before", json!(["two", "one"])),
+        ("/impact/0/changed", json!(["one"])),
+        ("/impact/0/target/upstream_id", json!(UpstreamId::new())),
+        ("/diff/bindings/1/before/position", json!(1)),
         ("/diff/bindings/1/after/account/secret_version", json!(3)),
         (
             "/diff/bindings/0/before/account/account_id",
@@ -214,6 +226,35 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     );
     let updated = || respond(&listener, "201 Created", PUBLISH, response.clone());
     exchange(updated(), client.publish_profile("reports", &body)).await??;
+    let impact = json!([{
+        "target":{"kind":"node","node_id":NodeId::new()},
+        "before":["two","one"],"after":["one","two"],"changed":["one","two"],
+        "grants":[{
+            "grant_id":GrantId::new(),"principal_id":PrincipalId::new_user(),"capability":"discover",
+            "selector":{"kind":"edition","edition_id":base},"stays_active":false
+        }]
+    }]);
+    let mut with_grant = response.clone();
+    with_grant["impact"] = impact;
+    let serve = respond(&listener, "201 Created", PUBLISH, with_grant.clone());
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+    for (field, wrong) in [
+        ("after", json!(["two", "one"])),
+        ("before", json!(["one"])),
+        ("after", json!(["one", "one"])),
+        ("changed", json!(["two", "one"])),
+    ] {
+        let mut bad = with_grant.clone();
+        bad["impact"][0][field] = wrong;
+        let serve = respond(&listener, "201 Created", PUBLISH, bad);
+        assert!(
+            matches!(
+                exchange(serve, client.publish_profile("reports", &body)).await?,
+                Err(ClientError::ResponseMismatch)
+            ),
+            "{field}"
+        );
+    }
     for (field, wrong, status) in [
         ("outcome", json!("updated"), "200 OK"),
         ("outcome", json!("created"), "201 Created"),

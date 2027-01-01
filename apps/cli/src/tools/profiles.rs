@@ -1,14 +1,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
 use clap::{Args, Subcommand};
 use efferian_protocol::{
     API_CONTRACT_VERSION, DisableProfileRequest, DiscoveryMode, EditionId, ExecutionMode,
-    MAX_PROFILE_BINDINGS, ProfileId, ProfilePlanRequest, Publication, PublicationBinding,
-    PublicationDependencies, StaticAccountDependency, ToolPins, UpstreamContractDependency,
-    canonical_json_sha256, deserialize_object, error_codes, sha256_hex, validate_slug,
+    MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
+    PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, ToolId,
+    ToolPins, UpstreamContractDependency, canonical_json_sha256, deserialize_object, error_codes,
+    sha256_hex, validate_slug,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +97,7 @@ struct Binding {
 struct Selection {
     slug: String,
     request: ProfilePlanRequest,
+    targets: BTreeMap<(ToolId, NonZeroU64), ToolPins>,
     prepared_digest: String,
     profile_digest: String,
 }
@@ -119,6 +122,7 @@ impl Selection {
             .collect();
         let mut accounts = BTreeSet::new();
         let mut contracts = BTreeSet::new();
+        let mut targets = BTreeMap::new();
         let mut ordered_bindings = Vec::with_capacity(file.bindings.len());
         for (index, NamedBinding(binding)) in file.bindings.into_iter().enumerate() {
             let tool = tools.get(binding.tool.as_str()).ok_or_else(|| {
@@ -126,6 +130,9 @@ impl Selection {
                     "/bindings/{index}/tool is absent from the prepared deployment"
                 ))
             })?;
+            targets
+                .entry((tool.tool_id, tool.tool_version))
+                .or_insert_with(|| tool.pins.clone());
             if let Some(pin) = tool.pins.account() {
                 accounts.insert(StaticAccountDependency {
                     account_id: pin.account_id,
@@ -169,9 +176,37 @@ impl Selection {
         Ok(Self {
             slug: file.slug,
             request,
+            targets,
             prepared_digest: verified.prepared_digest,
             profile_digest: sha256_hex(&bytes),
         })
+    }
+
+    fn check_review(&self, plan: &ProfilePlan) -> Result<()> {
+        for revision in &plan.diff.revisions {
+            let Some(pins) = self.targets.get(&(revision.tool_id, revision.tool_version)) else {
+                // Revisions only present in the previous edition have no local pins.
+                continue;
+            };
+            let matches_target = match pins {
+                ToolPins::Managed { node_ids, .. } => node_ids == &revision.node_ids,
+                ToolPins::Upstream {
+                    upstream_id,
+                    contract_digest,
+                    ..
+                } => matches!(
+                    &revision.details,
+                    RevisionDetails::UpstreamRef { upstream_id: id, contract_digest: digest, .. }
+                        if id == upstream_id && digest == contract_digest
+                ),
+            };
+            if !matches_target || pins.account().map(|pin| pin.account_id) != revision.account_id {
+                return Err(CliError::message(
+                    "profile review does not match prepared tool targets",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -283,6 +318,7 @@ impl ProfileCommand {
                 let plan = client
                     .plan_profile(&selection.slug, &selection.request)
                     .await?;
+                selection.check_review(&plan)?;
                 let publication_digest = digest(&plan.publication)?;
                 // A failed review output must not leave a usable plan on disk.
                 print_report(runtime.output, &publication_digest, &plan)?;
