@@ -223,6 +223,9 @@ def stage(hub, name, deployment="source/catalog.yaml"):
     assert [row["tool_version"] for row in result["entries"]] == [
         item["proposed_version"] for item in reviewed["entries"]
     ]
+    assert [row["review_digest"] for row in result["entries"]] == [
+        item["review_digest"] for item in reviewed["entries"]
+    ]
     return result["entries"]
 
 
@@ -307,11 +310,19 @@ class Review:
         assert release["profile_digest"] == hashlib.sha256(self.profile.read_bytes()).hexdigest()
         assert self.body["slug"] == slug
         entries = {item["slug"]: item for item in document["entries"]}
+        reviews = {
+            (row["tool_id"], row["tool_version"]): row for row in self.plan["diff"]["revisions"]
+        }
         for binding, tool in zip(self.body["ordered_bindings"], tools, strict=True):
             assert binding["public_name"] == BINDINGS[tool]["public_name"]
             assert binding["curated_featured"] == BINDINGS[tool].get("curated_featured", False)
             for key in ("tool_id", "tool_version", "definition_digest"):
                 assert binding[key] == entries[tool][key]
+            row = reviews[binding["tool_id"], binding["tool_version"]]
+            assert entries[tool]["review_digest"] == digest([
+                row["input_schema_sha256"], row["runtime_ms"], row["max_output_bytes"],
+                row["details"], row["field_digests"],
+            ])
             if tool == "jobs":
                 assert binding["execution_mode"] == "async" and "inline_wait_ms" not in binding
             else:

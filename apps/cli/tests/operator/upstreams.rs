@@ -110,6 +110,34 @@ fn registration_binds_the_exact_destination_and_only_updates_by_explicit_id_and_
 }
 
 #[test]
+fn discovery_cannot_change_the_selected_registration() -> TestResult {
+    let hub = Harness::new()?;
+    let upstream = metadata(UpstreamId::new(), 1)?;
+    let snapshot = json!({"upstream":upstream, "discovered_at_ms":null, "tools":[]});
+    for (field, value) in [
+        ("context_approved", json!(true)),
+        ("address", json!("https://example.test/unexpected")),
+        ("destination_digest", json!("0".repeat(64))),
+    ] {
+        let mut discovered = json!({"upstream":upstream, "discovered_at_ms":10, "tools":[]});
+        discovered["upstream"][field] = value;
+        let (output, requests) = hub.run(
+            &["upstream", "discover", "ci", "-o", "json"],
+            vec![
+                hub.info()?,
+                Reply::json("200 OK", &snapshot)?,
+                Reply::json("200 OK", &discovered)?,
+            ],
+        )?;
+        assert_eq!(requests.len(), 3);
+        assert!(!output.status.success(), "accepted a different {field}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr(&output).contains("unexpected"));
+    }
+    Ok(())
+}
+
+#[test]
 fn discover_never_sends_an_unrelated_credential_or_falls_back_to_anonymous() -> TestResult {
     let hub = Harness::new()?;
     let id = UpstreamId::new();

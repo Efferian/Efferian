@@ -346,7 +346,7 @@ pub(super) fn inspect(
                 };
                 let projection = review::revision(
                     binding,
-                    &stored.revision,
+                    stored.revision,
                     &stored.targets.nodes,
                     destination,
                     stored.contract,

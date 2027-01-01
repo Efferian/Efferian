@@ -7,13 +7,14 @@ use std::{
 use clap::Args;
 use efferian_protocol::{
     AccountTarget, DEFAULT_INLINE_WAIT_MS, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
-    MAX_RUNTIME_MS, Outcome, PrincipalId, RequestId, ToolCandidate, ToolExpected, ToolId, ToolPins,
-    ToolPlanRequest, ToolPutRequest, ToolSummary, ToolTestRequest, UpstreamDetail, sha256_hex,
+    MAX_RUNTIME_MS, Outcome, PrincipalId, RequestId, RevisionFields, ToolCandidate, ToolExpected,
+    ToolId, ToolPins, ToolPlanRequest, ToolPutRequest, ToolSummary, ToolTestRequest,
+    UpstreamDetail, sha256_hex,
 };
 
 use super::{
     accounts::SharedAccounts,
-    artifacts::{Destination, Document, Planned, Prepared},
+    artifacts::{Destination, Document, Planned, Prepared, managed_review_digest, review_digest},
     check_body,
     upstreams::CONTEXT_APPROVAL,
 };
@@ -219,7 +220,7 @@ async fn inspect(
             (
                 source.candidate(upstream_id, selected.contract_digest.clone(), pin),
                 None,
-                Some((upstream_id, &selected.tool)),
+                Some((&detail.upstream, selected)),
             )
         }
         _ => return Err(CliError::message("inconsistent operation source")),
@@ -230,18 +231,20 @@ async fn inspect(
     let inconsistent = || CliError::message("inconsistent plan response");
     // The SDK validates the complete managed revision. For an upstream
     // reference, only this caller has the catalog used to select the method.
-    let context_approved = match (contract, &plan.summary) {
-        (None, ToolSummary::Managed { .. }) => None,
+    let (context_approved, review_digest) = match (contract, &plan.summary) {
+        (None, ToolSummary::Managed { .. }) => {
+            (None, managed_review_digest(candidate.definition())?)
+        }
         (
-            Some(contract),
+            Some((service, selected)),
             ToolSummary::Upstream {
                 context_approved, ..
             },
-        ) if catalog.is_some_and(|c| c.upstream.context_approved == *context_approved) => {
+        ) if service.context_approved == *context_approved => {
             let frozen = candidate
                 .definition()
                 .freeze_revision(
-                    Some(contract),
+                    Some((service.upstream_id, &selected.tool)),
                     MAX_RUNTIME_MS,
                     DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
                     &EgressPolicy::default(),
@@ -252,7 +255,16 @@ async fn inspect(
             {
                 return Err(inconsistent());
             }
-            Some(*context_approved)
+            let fields = RevisionFields::project(&frozen.definition, Some((service, selected)))
+                .map_err(|_| inconsistent())?;
+            let digest = review_digest(
+                &frozen.input_schema_sha256,
+                frozen.definition.spec.runtime_ms(),
+                frozen.definition.spec.max_output_bytes(),
+                &fields.details,
+                &fields.field_digests,
+            )?;
+            (Some(*context_approved), digest)
         }
         _ => return Err(inconsistent()),
     };
@@ -263,6 +275,7 @@ async fn inspect(
             example_digest,
             context_approved,
             summary,
+            review_digest,
             definition_digest: plan.definition_digest,
             pins: plan.pins,
             expected: plan.expected,
@@ -298,6 +311,7 @@ impl Planned {
             && self.context_approved == current.context_approved
             && self.summary == current.summary
             && self.definition_digest == current.definition_digest
+            && self.review_digest == current.review_digest
             && self.pins == current.pins
             && self.proposed_version == current.proposed_version
     }
@@ -318,6 +332,7 @@ impl Write {
             example_digest: observed.example_digest.clone(),
             summary: observed.summary.clone(),
             definition_digest: observed.definition_digest.clone(),
+            review_digest: observed.review_digest.clone(),
             pins: observed.pins.clone(),
             tool_id,
             tool_version,

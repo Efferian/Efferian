@@ -10,7 +10,7 @@ use efferian_protocol::{
     AccountId, AccountPin, AccountTarget, ToolId, ToolPins, UpstreamId, is_sha256_hex,
 };
 
-use super::artifacts::{Document, Prepared, Verified};
+use super::artifacts::{Document, Prepared, Verified, managed_review_digest};
 use crate::{
     CliError, Context, Result,
     source::{self, ManagedSource, Operation, OperationBody, SourceSummary},
@@ -100,6 +100,7 @@ impl<'a> Links<'a> {
             || entry.account != op.account
             || entry.summary != op.summary
             || !is_sha256_hex(&entry.definition_digest)
+            || !is_sha256_hex(&entry.review_digest)
             || !self.tools.insert(entry.tool_id)
         {
             return false;
@@ -111,6 +112,8 @@ impl<'a> Links<'a> {
                 ToolPins::Managed { .. },
             ) => {
                 if entry.example_digest.as_ref() != Some(&source.example_digest)
+                    || !managed_review_digest(&source.definition)
+                        .is_ok_and(|digest| digest == entry.review_digest)
                     || !entry
                         .pins
                         .fixed_digest(&source.definition, source.pinned_node_ids.as_deref())

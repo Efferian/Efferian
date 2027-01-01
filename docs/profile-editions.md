@@ -75,7 +75,7 @@ efferian plan -f deployment.yaml --out plan.json
 
 ```bash
 efferian stage -f deployment.yaml --plan plan.json --out prepared.json
-jq '.entries[] | {slug,tool_id,tool_version,definition_digest,pins}' prepared.json
+jq '.entries[] | {slug,tool_id,tool_version,definition_digest,review_digest,pins}' prepared.json
 ```
 
 - `check` validates the files offline. The Hub checks the selected cached contract during planning and staging. A revision freezes the original description, annotations, input and optional output schema, including the values behind any local overrides. Updating another method does not change this revision.
@@ -101,6 +101,8 @@ jq '{publication_digest,publication,diff,impact}' review.json
 ```
 
 Check the Hub, history, profile, expected base and `access_revision`. Inspect each changed name and position under `diff.bindings`. Match its tool ID and version to `diff.revisions` for targets, paths, limits and fingerprints. Check the static account versions and selected upstream contracts in `publication.dependencies`. A script digest covers the exact code bytes. Compare sensitive fields by digest against trusted sources.
+
+The CLI checks every selected revision against its prepared target and `review_digest` before printing the report or saving the release file. This fingerprint covers the input schema digest, limits, displayed action details and per-field digests. For an external method it includes the registered address, destination and contract digests, and any output schema digest. This lets you verify the original selection without contacting the provider again.
 
 `impact` groups public names by Node or upstream. Compare `before` and `after` for additions and removals. `changed` highlights retained names with changes. Inspect the matching grants. A following grant tracks a new active edition. A pin on the current edition stops applying on replacement. The report describes grant coverage only. Token limits and caller restrictions can narrow access.
 

@@ -68,7 +68,12 @@ fn revision() -> TestResult<Value> {
         "tool_id":TOOL, "tool_version":1, "definition_digest":DIGEST,
         "input_schema_sha256":compute_input_schema_sha256(&definition["input_schema"])?,
         "runtime_ms":10000,"node_ids":[NODE],"max_output_bytes":4096,
-        "account_id":ACCOUNT, "field_digests":{},
+        "account_id":ACCOUNT, "field_digests":{
+            "description":canonical_json_sha256(&definition["description"])?,
+            "annotations":canonical_json_sha256(&definition["annotations"])?,
+            "args":canonical_json_sha256(&definition["spec"]["args"])?,
+            "env":canonical_json_sha256(&definition["spec"]["env"])?
+        },
         "details":{"kind":"script","interpreter":"/usr/bin/python3","cwd":"/srv/worker",
             "io":"json","code_sha256":sha256_hex(code.as_bytes())}
     }))

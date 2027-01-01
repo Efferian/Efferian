@@ -1,3 +1,6 @@
+mod review;
+pub use review::RevisionFields;
+
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 use crate::{

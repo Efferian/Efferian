@@ -97,6 +97,7 @@ impl HubClient {
             || result.access_revision != body.access_revision
             || matches!(body.profile, ProfileTarget::Existing { profile_id } if profile_id != result.profile_id)
             || !transition_ok
+            || !consistent_digests(&body.ordered_bindings)
             || !grants_match(&result.impact, result.outcome, active_before)
             || !published_names_match(body, &result.impact, result.outcome)
         {
@@ -146,6 +147,7 @@ impl HubClient {
                 || composition.ordered_bindings != edition.ordered_bindings
                 || composition.dependencies != edition.dependencies
                 || !json_fits_byte_limit(&composition, MAX_API_BODY_BYTES)
+                || !consistent_digests(&edition.ordered_bindings)
             {
                 return Err(ClientError::ResponseMismatch);
             }
@@ -189,9 +191,26 @@ fn base_id(publication: &Publication) -> Option<EditionId> {
     }
 }
 
+// GET and publish have no revision reviews to compare with each alias.
+fn consistent_digests(bindings: &[PublicationBinding]) -> bool {
+    let mut digests = BTreeMap::new();
+    bindings.iter().all(|binding| {
+        let revision = (binding.tool_id, binding.tool_version);
+        digests
+            .insert(revision, &binding.definition_digest)
+            .is_none_or(|prior| prior == &binding.definition_digest)
+    })
+}
+
 fn valid_review(review: &RevisionReview) -> bool {
+    let fields = review.details.field_digest_keys();
     if !is_sha256_hex(&review.definition_digest)
         || !is_sha256_hex(&review.input_schema_sha256)
+        || review
+            .field_digests
+            .keys()
+            .map(String::as_str)
+            .ne(fields.iter().copied())
         || !review.field_digests.values().all(|d| is_sha256_hex(d))
         || !(1..=MAX_RUNTIME_MS).contains(&review.runtime_ms)
     {
@@ -309,6 +328,8 @@ fn review_matches(plan: &ProfilePlan) -> bool {
     }
 
     let mut reviews = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    let mut contracts = BTreeMap::new();
     for review in &diff.revisions {
         if reviews
             .insert((review.tool_id, review.tool_version), review)
@@ -316,6 +337,30 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             || !valid_review(review)
         {
             return false;
+        }
+        // A destination is immutable across editions. The contract binds
+        // the method and its schemas before any local overrides.
+        if let RevisionDetails::UpstreamRef {
+            upstream_id,
+            address,
+            destination_digest,
+            tool_name,
+            contract_digest,
+            output_schema_sha256,
+            ..
+        } = &review.details
+        {
+            let destination = (address, destination_digest);
+            let method = (tool_name, &review.input_schema_sha256, output_schema_sha256);
+            if destinations
+                .insert(upstream_id, destination)
+                .is_some_and(|prior| prior != destination)
+                || contracts
+                    .insert(contract_digest, method)
+                    .is_some_and(|prior| prior != method)
+            {
+                return false;
+            }
         }
     }
     let dependencies = &publication.dependencies;
@@ -422,15 +467,15 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             return false;
         }
     }
-    if plan.impact.is_empty() {
+    if plan.impact.is_empty() && destinations.is_empty() {
         return true;
     }
-    coverage_matches(
+    side_matches(
         &plan.impact,
         |g| &g.before,
         old.into_values().map(|(binding, _)| binding),
         &reviews,
-    ) && coverage_matches(
+    ) && side_matches(
         &plan.impact,
         |g| &g.after,
         publication.ordered_bindings.iter(),
@@ -445,15 +490,17 @@ fn review_matches(plan: &ProfilePlan) -> bool {
     })
 }
 
-// Only pinned destinations matter. Targets without grants have no impact
-// group, even when the binding covers them.
-fn coverage_matches<'a>(
+// Each edition was checked against one catalog. A method can change or
+// disappear between editions. Targets without grants have no impact group.
+fn side_matches<'a>(
     groups: &[TargetImpact],
     names: fn(&TargetImpact) -> &[String],
     bindings: impl Iterator<Item = &'a PublicationBinding>,
     reviews: &BTreeMap<(ToolId, NonZeroU64), &RevisionReview>,
 ) -> bool {
+    let has_grants = !groups.is_empty();
     let mut groups: BTreeMap<_, _> = groups.iter().map(|g| (g.target, names(g).iter())).collect();
+    let mut methods = BTreeMap::new();
     for binding in bindings {
         let Some(review) = reviews.get(&(binding.tool_id, binding.tool_version)) else {
             return false;
@@ -463,14 +510,27 @@ fn coverage_matches<'a>(
                 .get_mut(&target)
                 .is_none_or(|list| list.next() == Some(&binding.public_name))
         };
-        if let RevisionDetails::UpstreamRef { upstream_id, .. } = review.details {
-            if !covers(Target::Upstream { upstream_id }) {
+        if let RevisionDetails::UpstreamRef {
+            upstream_id,
+            tool_name,
+            contract_digest,
+            ..
+        } = &review.details
+        {
+            if methods
+                .insert((upstream_id, tool_name), contract_digest)
+                .is_some_and(|prior| prior != contract_digest)
+                || !covers(Target::Upstream {
+                    upstream_id: *upstream_id,
+                })
+            {
                 return false;
             }
-        } else if !review
-            .node_ids
-            .iter()
-            .all(|&node_id| covers(Target::Node { node_id }))
+        } else if has_grants
+            && !review
+                .node_ids
+                .iter()
+                .all(|&node_id| covers(Target::Node { node_id }))
         {
             return false;
         }

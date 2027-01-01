@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -7,8 +8,9 @@ use std::{
 };
 
 use efferian_protocol::{
-    API_CONTRACT_VERSION, HistoryId, HubId, Outcome, ToolExpected, ToolId, ToolPins,
-    canonical_json_sha256, deserialize_object, json_fits_byte_limit,
+    API_CONTRACT_VERSION, HistoryId, HubId, Outcome, RevisionDetails, RevisionFields,
+    ToolDefinition, ToolExpected, ToolId, ToolPins, canonical_json_sha256,
+    compute_input_schema_sha256, deserialize_object, json_fits_byte_limit,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -83,6 +85,7 @@ pub(super) struct Planned {
     #[serde(deserialize_with = "deserialize_object")]
     pub summary: SourceSummary,
     pub definition_digest: String,
+    pub review_digest: String,
     pub pins: ToolPins,
     pub expected: ToolExpected,
     pub change: Outcome,
@@ -109,10 +112,45 @@ pub(super) struct Prepared {
     #[serde(deserialize_with = "deserialize_object")]
     pub summary: SourceSummary,
     pub definition_digest: String,
+    pub review_digest: String,
     pub pins: ToolPins,
     pub tool_id: ToolId,
     #[serde(deserialize_with = "efferian_protocol::deserialize_version")]
     pub tool_version: NonZeroU64,
+}
+
+// A definition digest covers private authoring data that the Hub omits from
+// profile reports. Seal the public fields separately while the exact method
+// is still available. Assigned IDs and target pins are checked directly.
+pub(super) fn review_digest(
+    input_schema_sha256: &str,
+    runtime_ms: u64,
+    max_output_bytes: Option<u32>,
+    details: &RevisionDetails,
+    field_digests: &BTreeMap<String, String>,
+) -> Result<String> {
+    let fields = serde_json::to_value((
+        input_schema_sha256,
+        runtime_ms,
+        max_output_bytes,
+        details,
+        field_digests,
+    ))?;
+    canonical_json_sha256(&fields).map_err(|_| CliError::message("invalid review fields"))
+}
+
+pub(super) fn managed_review_digest(definition: &ToolDefinition) -> Result<String> {
+    let invalid = || CliError::message("invalid managed review fields");
+    let schema = definition.input_schema.as_ref().ok_or_else(invalid)?;
+    let inputs = compute_input_schema_sha256(schema).map_err(|_| invalid())?;
+    let fields = RevisionFields::project(definition, None).map_err(|_| invalid())?;
+    review_digest(
+        &inputs,
+        definition.spec.runtime_ms(),
+        definition.spec.max_output_bytes(),
+        &fields.details,
+        &fields.field_digests,
+    )
 }
 
 impl Entry for Planned {

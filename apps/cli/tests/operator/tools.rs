@@ -247,6 +247,54 @@ fn put_reply(request: &Request, tool_id: ToolId, outcome: &str) -> TestResult<Re
 }
 
 #[test]
+fn plan_and_prepared_preserve_the_exact_review_fingerprint() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let prepared = f.prepare()?;
+    let plan = f.read("review/plan.json")?;
+    let digest = &plan["entries"][0]["review_digest"];
+    assert!(efferian_protocol::is_sha256_hex(
+        digest.as_str().ok_or("missing digest")?
+    ));
+    assert_eq!(digest, &prepared["entries"][0]["review_digest"]);
+
+    fs::remove_file(f.path("staged/ready.json"))?;
+    let node = f.node;
+    for missing in [false, true] {
+        let mut bad_plan = plan.clone();
+        let mut bad_prepared = prepared.clone();
+        for doc in [&mut bad_plan, &mut bad_prepared] {
+            let entry = &mut doc["entries"][0];
+            if missing {
+                entry
+                    .as_object_mut()
+                    .ok_or("entry")?
+                    .remove("review_digest");
+            } else {
+                entry["review_digest"] = json!("0".repeat(64));
+            }
+        }
+        f.write("review/plan.json", &bad_plan)?;
+        let (output, requests) = f.stage(move |req| plan_reply(req, &[node], None))?;
+        assert!(!output.status.success());
+        assert!(requests.iter().all(|r| r.method != "PUT"));
+        assert_eq!(requests.is_empty(), missing);
+
+        // A new whole-file digest cannot substitute different managed metadata.
+        bad_prepared
+            .as_object_mut()
+            .ok_or("prepared")?
+            .remove("prepared_digest");
+        bad_prepared["prepared_digest"] = json!(canonical_json_sha256(&bad_prepared)?);
+        f.write("staged/ready.json", &bad_prepared)?;
+        let (output, requests) = f.test(f.node, |_| Err("unexpected request".into()))?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
+        fs::remove_file(f.path("staged/ready.json"))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot() -> TestResult {
     let f = Files::new(&["summary", "second"])?;
     let plan = f.plan()?;

@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use efferian_protocol::{
-    CanonicalHasher, HttpMethod, IoMode, NodeId, RevisionDetails, RevisionReview, TargetSelector,
-    ToolSpec, deserialize_object, sha256_hex,
+    HttpMethod, IoMode, NodeId, TargetSelector, ToolSpec, deserialize_object, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,37 +62,6 @@ pub(crate) enum Action {
 }
 
 impl SourceSummary {
-    // The SDK validates the report's shape. Only the CLI has the verified
-    // local metadata to compare with the fields shown to the operator.
-    pub(crate) fn matches_review(&self, review: &RevisionReview) -> bool {
-        match self {
-            Self::Managed {
-                action,
-                runtime_ms,
-                max_output_bytes,
-                ..
-            } => {
-                review.runtime_ms == *runtime_ms
-                    && review.max_output_bytes == Some(*max_output_bytes)
-                    && action.matches_review(review)
-            }
-            Self::Upstream {
-                tool_name,
-                account_mode,
-                runtime_ms,
-                ..
-            } => {
-                review.runtime_ms == *runtime_ms
-                    && review.max_output_bytes.is_none()
-                    && matches!(
-                        &review.details,
-                        RevisionDetails::UpstreamRef { tool_name: name, account_mode: mode, .. }
-                            if name == tool_name && mode == account_mode
-                    )
-            }
-        }
-    }
-
     pub(super) fn managed(spec: &ToolSpec) -> Result<Self> {
         let unsupported = || invalid("/spec/kind", "expected a managed action");
         let budget = spec.output_budget().ok_or_else(unsupported)?;
@@ -148,56 +116,6 @@ impl SourceSummary {
             stdout_bytes: budget.stdout_bytes,
             stderr_bytes: budget.stderr_bytes,
         })
-    }
-}
-
-impl Action {
-    fn matches_review(&self, review: &RevisionReview) -> bool {
-        let details = &review.details;
-        match self {
-            Self::Command { program, io, cwd } => matches!(
-                details,
-                RevisionDetails::Command { program: path, io: mode, cwd: dir }
-                    if (path, mode, dir) == (program, io, cwd)
-            ),
-            Self::Script {
-                interpreter,
-                io,
-                cwd,
-                code_sha256,
-            } => matches!(
-                details,
-                RevisionDetails::Script {
-                    interpreter: path, io: mode, cwd: dir, code_sha256: digest,
-                } if (path, mode, dir, digest) == (interpreter, io, cwd, code_sha256)
-            ),
-            Self::Http { method, base_url } => matches!(
-                details,
-                RevisionDetails::Http { method: verb, base_url: url, .. }
-                    if (verb, url) == (method, base_url)
-            ),
-            Self::Ssh {
-                host,
-                port,
-                user,
-                command,
-                known_hosts_file,
-                identity_file,
-            } => {
-                // SSH commands appear only as canonical JSON digests in the review.
-                let mut digest = CanonicalHasher::new();
-                digest.update_str(command).is_ok()
-                    && review.field_digests.get("command") == Some(&digest.finish())
-                    && matches!(
-                        details,
-                        RevisionDetails::Ssh {
-                            host: hostname, port: number, user: login,
-                            known_hosts_file: known_hosts, identity_file: identity,
-                        } if (hostname, number, login, known_hosts, identity)
-                            == (host, port, user, known_hosts_file, identity_file)
-                    )
-            }
-        }
     }
 }
 

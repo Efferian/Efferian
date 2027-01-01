@@ -8,14 +8,16 @@ use clap::{Args, Subcommand};
 use efferian_protocol::{
     API_CONTRACT_VERSION, DisableProfileRequest, DiscoveryMode, EditionId, ExecutionMode,
     MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
-    PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, ToolId,
-    ToolPins, UpstreamContractDependency, canonical_json_sha256, deserialize_object, error_codes,
-    sha256_hex, validate_slug,
+    PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, Target,
+    TargetImpact, ToolId, ToolPins, UpstreamContractDependency, canonical_json_sha256,
+    deserialize_object, error_codes, sha256_hex, validate_slug,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{
-    artifacts::{Destination, Document, Prepared, absolute_name, parent, read_document},
+    artifacts::{
+        Destination, Document, Prepared, absolute_name, parent, read_document, review_digest,
+    },
     check_body,
 };
 use crate::{
@@ -211,7 +213,14 @@ impl Selection {
             };
             if !matches_target
                 || tool.pins.account().map(|pin| pin.account_id) != revision.account_id
-                || !tool.summary.matches_review(revision)
+                || tool.review_digest
+                    != review_digest(
+                        &revision.input_schema_sha256,
+                        revision.runtime_ms,
+                        revision.max_output_bytes,
+                        &revision.details,
+                        &revision.field_digests,
+                    )?
             {
                 return Err(CliError::message(format!(
                     "profile review does not match prepared tool {} version {}",
@@ -220,6 +229,40 @@ impl Selection {
             }
         }
         Ok(())
+    }
+
+    // The publication itself carries no Node IDs. Compare only targets in
+    // the reply, since a destination without grants has no impact group.
+    fn matches_impact(&self, impact: &[TargetImpact]) -> bool {
+        if impact.is_empty() {
+            return true;
+        }
+        let mut after: BTreeMap<_, _> = impact
+            .iter()
+            .map(|group| (group.target, group.after.iter()))
+            .collect();
+        for binding in &self.request.ordered_bindings {
+            let Some(entry) = self.revisions.get(&(binding.tool_id, binding.tool_version)) else {
+                return false;
+            };
+            let mut covered = |target| {
+                after
+                    .get_mut(&target)
+                    .is_none_or(|names| names.next() == Some(&binding.public_name))
+            };
+            let matches = match &entry.pins {
+                ToolPins::Managed { node_ids, .. } => node_ids
+                    .iter()
+                    .all(|&node_id| covered(Target::Node { node_id })),
+                ToolPins::Upstream { upstream_id, .. } => covered(Target::Upstream {
+                    upstream_id: *upstream_id,
+                }),
+            };
+            if !matches {
+                return false;
+            }
+        }
+        after.values().all(|names| names.len() == 0)
     }
 }
 
@@ -244,7 +287,7 @@ fn digest(publication: &Publication) -> Result<String> {
 }
 
 impl Release {
-    fn verify(path: &Path, requested: &Path, context: &Context) -> Result<Self> {
+    fn verify(path: &Path, requested: &Path, context: &Context) -> Result<(Self, Selection)> {
         let release: Self = read_document(path, "invalid publication plan file")?;
         let publication = &release.publication;
         if release.kind != PLAN_KIND
@@ -278,7 +321,7 @@ impl Release {
                 "publication inputs changed. Review a new profile plan",
             ));
         }
-        Ok(release)
+        Ok((release, selected))
     }
 
     fn publish_error(&self, error: efferian_client::ClientError) -> CliError {
@@ -370,7 +413,7 @@ impl ProfileCommand {
 
 impl PublishArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let release = Release::verify(&self.plan, &self.file, &runtime.context)?;
+        let (release, selected) = Release::verify(&self.plan, &self.file, &runtime.context)?;
         let publication = &release.publication;
         let digest = &release.publication_digest;
         runtime.client.verify_identity().await?;
@@ -379,6 +422,9 @@ impl PublishArgs {
             .publish_profile(&publication.slug, publication)
             .await
             .map_err(|error| release.publish_error(error))?;
+        if !selected.matches_impact(&response.impact) {
+            return Err(release.publish_error(efferian_client::ClientError::ResponseMismatch));
+        }
         print_report(runtime.output, digest, &response).map_err(|error| {
             CliError::message(format!(
                 "could not print confirmed edition {} ({digest}). {error}",

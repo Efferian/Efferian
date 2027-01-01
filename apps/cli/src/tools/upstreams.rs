@@ -115,9 +115,13 @@ impl UpstreamCommand {
                     config_version: upstream.config_version,
                     account,
                 };
-                runtime
-                    .output
-                    .print_catalog(&client.discover_upstream(&slug, &request).await?)
+                let detail = client.discover_upstream(&slug, &request).await?;
+                if detail.upstream != upstream {
+                    return Err(CliError::message(
+                        "discovery returned a different registration",
+                    ));
+                }
+                runtime.output.print_catalog(&detail)
             }
         }
     }

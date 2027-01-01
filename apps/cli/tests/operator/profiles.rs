@@ -1,6 +1,8 @@
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
-use efferian_protocol::{EditionId, MAX_PROFILE_BINDINGS, ProfileId, sha256_hex};
+use efferian_protocol::{
+    EditionId, GrantId, MAX_PROFILE_BINDINGS, PrincipalId, ProfileId, sha256_hex,
+};
 
 use super::*;
 
@@ -49,7 +51,12 @@ fn review(f: &Files, entry: &Value) -> TestResult<Value> {
                 "definition_digest":entry["definition_digest"],
                 "input_schema_sha256":canonical_json_sha256(&json!({"type":"object"}))?,
                 "node_ids":[f.node],"runtime_ms":1000,"max_output_bytes":4096,
-                "account_id":null,"field_digests":{},
+                "account_id":null,"field_digests":{
+                    "description":canonical_json_sha256(&json!("Summary"))?,
+                    "annotations":canonical_json_sha256(&Value::Null)?,
+                    "args":canonical_json_sha256(&json!([]))?,
+                    "env":canonical_json_sha256(&json!({}))?
+                },
                 "details":{"kind":"script","interpreter":"/bin/python3","cwd":"/srv/worker",
                     "io":"json","code_sha256":sha256_hex(CODE.as_bytes())},
             }],
@@ -184,6 +191,11 @@ fn profile_review_checks_script_and_limits_even_when_pins_and_digests_match() ->
         &f,
         &report,
         &[
+            ("/input_schema_sha256", json!("1".repeat(64))),
+            ("/field_digests/description", json!("2".repeat(64))),
+            ("/field_digests/annotations", json!("3".repeat(64))),
+            ("/field_digests/args", json!("4".repeat(64))),
+            ("/field_digests/env", json!("5".repeat(64))),
             ("/details/code_sha256", json!(sha256_hex(b"another script"))),
             ("/details/interpreter", json!("/bin/python")),
             ("/details/cwd", json!("/tmp")),
@@ -217,8 +229,15 @@ fn profile_review_checks_the_actual_command_http_and_ssh_destinations() -> TestR
             json!({"method":"GET","base_url":"api","path_segments":[]}),
             json!({"kind":"http","method":"GET","base_url":"https://example.test/api","path_segments":[]}),
             vec![
+                (
+                    "/details/path_segments",
+                    json!([{"kind":"literal", "value":"other"}]),
+                ),
                 ("/details/base_url", json!("https://other.test/api")),
                 ("/details/method", json!("DELETE")),
+                ("/field_digests/headers", json!("0".repeat(64))),
+                ("/field_digests/query", json!("1".repeat(64))),
+                ("/field_digests/body", json!("2".repeat(64))),
             ],
         ),
         (
@@ -254,8 +273,21 @@ fn profile_review_checks_the_actual_command_http_and_ssh_destinations() -> TestR
         let mut report = review(&f, &prepared["entries"][0])?;
         let revision = &mut report["diff"]["revisions"][0];
         revision["details"] = details;
+        let fields = revision["field_digests"]
+            .as_object_mut()
+            .ok_or("missing fields")?;
         if kind == "ssh" {
-            revision["field_digests"]["command"] = json!(canonical_json_sha256(&json!("echo"))?);
+            fields.remove("env");
+            fields.insert(
+                "command".into(),
+                json!(canonical_json_sha256(&json!("echo"))?),
+            );
+        } else if kind == "http" {
+            fields.remove("env");
+            fields.remove("args");
+            fields.insert("headers".into(), json!(canonical_json_sha256(&json!({}))?));
+            fields.insert("query".into(), json!(canonical_json_sha256(&json!({}))?));
+            fields.insert("body".into(), json!(canonical_json_sha256(&Value::Null)?));
         }
         check_review(&f, &report, &changes)?;
     }
@@ -278,10 +310,15 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
     let revision = &mut report["diff"]["revisions"][0];
     revision["node_ids"] = json!([]);
     revision["max_output_bytes"] = Value::Null;
+    revision["field_digests"] = json!({
+        "description":canonical_json_sha256(&json!("provider-marker"))?,
+        "annotations":canonical_json_sha256(&json!({"read_only_hint": true}))?
+    });
     revision["details"] = json!({
         "kind":"upstream_ref","upstream_id":pins["upstream_id"],"contract_digest":pins["contract_digest"],
         "account_mode":"caller_bound","tool_name":"status","address":"https://build.example.test/mcp",
-        "destination_digest":"1".repeat(64),"output_schema_sha256":"a".repeat(64)
+        "destination_digest":"1".repeat(64),
+        "output_schema_sha256":canonical_json_sha256(&json!({"type":"object","title":"old"}))?
     });
     check_review(
         &f,
@@ -289,9 +326,59 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
         &[
             ("/details/tool_name", json!("jobs")),
             ("/details/account_mode", json!("none")),
+            (
+                "/details/address",
+                json!("https://build.example.test/other"),
+            ),
+            ("/details/destination_digest", json!("a".repeat(64))),
+            ("/details/output_schema_sha256", json!("b".repeat(64))),
             ("/runtime_ms", json!(2000)),
         ],
     )
+}
+
+#[test]
+fn publish_checks_the_reported_coverage_against_the_staged_nodes() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let prepared = f.prepare()?;
+    fs::write(f.path(PROFILE), YAML)?;
+    let plan = review(&f, &prepared["entries"][0])?;
+    let (output, _) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", &plan)?],
+        Stdio::piped(),
+        "json",
+    )?;
+    require_success(&output)?;
+    let other = NodeId::new();
+    let group = |node, names| {
+        json!({
+            "target":{"kind":"node","node_id":node},
+            "before":names, "after":names, "changed":[],
+            "grants":[{"grant_id":GrantId::new(),"principal_id":PrincipalId::new_user(),
+                "capability":"discover", "selector":{"kind":"follow"},"stays_active":true}]
+        })
+    };
+    let both = json!(["daily", "jobs"]);
+    for (node, names, matches) in [
+        (other, both.clone(), false),
+        (f.node, json!([]), false),
+        (other, json!([]), true),
+        (f.node, both, true),
+    ] {
+        let result = json!({
+            "slug":"reports","profile_id":ProfileId::new(),"edition_id":EditionId::new(),
+            "hub_id":f.hub.hub_id,"history_id":f.hub.history_id,"version":1,"access_revision":7,
+            "outcome":"unchanged","impact":[group(node, names)],
+        });
+        let (output, requests) = f.publish(vec![f.hub.info()?, Reply::json("200 OK", &result)?])?;
+        check_preflight(&f.hub, &requests);
+        assert_eq!(output.status.success(), matches, "{}", stderr(&output));
+        if !matches {
+            assert!(output.stdout.is_empty());
+            assert!(stderr(&output).contains("Retry only with the same"));
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use efferian_protocol::{
     BindingChange, BindingReview, EditionSelector, GrantImpact, NodeId, Outcome, ProfileDiff,
     ProfileEdition, Publication, PublicationBinding, PublicationDependencies, PublishResponse,
-    RevisionDetails, RevisionReview, Target, TargetImpact, ToolRevisionDefinition, ToolSpec,
-    Upstream, canonical_json_sha256, json_byte_len, sha256_hex,
+    RevisionFields, RevisionReview, Target, TargetImpact, ToolRevisionDefinition, Upstream,
+    UpstreamContract, json_byte_len,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -93,120 +93,31 @@ fn check_retry(head: ProfileHead, plan: &Publication, groups: &[TargetImpact]) -
     Ok(())
 }
 
-fn digest(value: &impl Serialize) -> ApiResult<String> {
-    let json = serde_json::to_value(value).map_err(|_| ApiError::internal())?;
-    canonical_json_sha256(&json).map_err(|_| ApiError::internal())
-}
-
 pub(super) fn revision(
     binding: &PublicationBinding,
-    revision: &ToolRevisionDefinition,
+    revision: ToolRevisionDefinition,
     nodes: &[NodeId],
     upstream: Option<&Upstream>,
     contract: Option<String>,
 ) -> ApiResult<RevisionReview> {
     let definition = &revision.definition;
-    let mut field_digests = BTreeMap::new();
-    field_digests.insert("description".into(), digest(&definition.description)?);
-    field_digests.insert("annotations".into(), digest(&definition.annotations)?);
-    let details = match &definition.spec {
-        ToolSpec::Command {
-            program,
-            cwd,
-            io,
-            args,
-            env,
-            ..
-        } => {
-            field_digests.insert("args".into(), digest(args)?);
-            field_digests.insert("env".into(), digest(env)?);
-            RevisionDetails::Command {
-                program: program.clone(),
-                cwd: cwd.clone(),
-                io: *io,
-            }
-        }
-        ToolSpec::Script {
-            interpreter,
-            cwd,
-            io,
-            args,
-            env,
-            code,
-            ..
-        } => {
-            field_digests.insert("args".into(), digest(args)?);
-            field_digests.insert("env".into(), digest(env)?);
-            RevisionDetails::Script {
-                interpreter: interpreter.clone(),
-                cwd: cwd.clone(),
-                io: *io,
-                code_sha256: sha256_hex(code.as_bytes()),
-            }
-        }
-        ToolSpec::Http {
-            method,
-            base_url,
-            path_segments,
-            query,
-            headers,
-            body,
-            ..
-        } => {
-            field_digests.insert("query".into(), digest(query)?);
-            field_digests.insert("headers".into(), digest(headers)?);
-            field_digests.insert("body".into(), digest(body)?);
-            RevisionDetails::Http {
-                method: *method,
-                base_url: base_url.clone(),
-                path_segments: path_segments.clone(),
-            }
-        }
-        ToolSpec::Ssh {
-            host,
-            port,
-            user,
-            command,
-            args,
-            known_hosts_file,
-            identity_file,
-            ..
-        } => {
-            field_digests.insert("args".into(), digest(args)?);
-            field_digests.insert("command".into(), digest(command)?);
-            RevisionDetails::Ssh {
-                host: host.clone(),
-                port: *port,
-                user: user.clone(),
-                known_hosts_file: known_hosts_file.clone(),
-                identity_file: identity_file.clone(),
-            }
-        }
-
-        ToolSpec::UpstreamRef {
-            upstream_id,
-            upstream_tool_name,
-            account_mode,
-            ..
-        } => {
-            let service = upstream.ok_or_else(ApiError::internal)?;
-            let method = revision.upstream.as_ref().ok_or_else(ApiError::internal)?;
-            RevisionDetails::UpstreamRef {
-                upstream_id: *upstream_id,
-                address: service.address.clone(),
-                destination_digest: service.destination_digest.clone(),
-                tool_name: upstream_tool_name.clone(),
-                contract_digest: contract.ok_or_else(ApiError::internal)?,
-                account_mode: *account_mode,
-                output_schema_sha256: method.output_schema.as_ref().map(digest).transpose()?,
-            }
-        }
-    };
+    let selected = revision
+        .upstream
+        .zip(contract)
+        .map(|(tool, contract_digest)| UpstreamContract {
+            tool,
+            contract_digest,
+        });
+    let RevisionFields {
+        details,
+        field_digests,
+    } = RevisionFields::project(definition, upstream.zip(selected.as_ref()))
+        .map_err(|_| ApiError::internal())?;
     Ok(RevisionReview {
         tool_id: binding.tool_id,
         tool_version: binding.tool_version,
         definition_digest: binding.definition_digest.clone(),
-        input_schema_sha256: revision.input_schema_sha256.clone(),
+        input_schema_sha256: revision.input_schema_sha256,
         runtime_ms: definition.spec.runtime_ms(),
         max_output_bytes: definition.spec.max_output_bytes(),
         account_id: definition.spec.account_id(),

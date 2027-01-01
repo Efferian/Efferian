@@ -1,4 +1,4 @@
-use efferian_client::{DisableProfileRequest, Publication};
+use efferian_client::{DisableProfileRequest, Publication, PublicationBinding};
 use efferian_protocol::{
     AccountId, EditionBase, EditionId, GrantId, MAX_API_BODY_BYTES, ProfileId, ProfileTarget,
     UpstreamContractDependency, UpstreamId,
@@ -11,6 +11,21 @@ use super::{
 
 const PLAN: &str = "POST /v1/profiles/reports/plan ";
 const PUBLISH: &str = "POST /v1/profiles/reports/publish ";
+
+fn field_digests(kind: &str) -> TestResult<Value> {
+    let fields: &[&str] = match kind {
+        "command" | "script" => &["args", "env"],
+        "http" => &["query", "headers", "body"],
+        "ssh" => &["args", "command"],
+        "upstream_ref" => &[],
+        _ => return Err("unknown revision fixture".into()),
+    };
+    let mut digests = json!({"description":"a".repeat(64),"annotations":"b".repeat(64)});
+    for &field in fields {
+        digests[field] = json!("c".repeat(64));
+    }
+    Ok(digests)
+}
 
 fn sample(pins: Pins, profile: ProfileId, base: EditionId) -> TestResult<Publication> {
     let tool = ToolId::new();
@@ -41,7 +56,7 @@ fn managed_plan(pins: Pins) -> TestResult<(Publication, Value)> {
             "definition_digest":binding.definition_digest,"input_schema_sha256":"b".repeat(64),
             "node_ids":[node],"account_id":null,"max_output_bytes":4096,"runtime_ms":1000,
             "details":{"kind":"command","program":"status","cwd":"/srv","io":"text"},
-            "field_digests":{}
+            "field_digests":field_digests("command")?
         }]},
         "impact":[{"target":{"kind":"node","node_id":node},"before":["one","two"],
             "after":["one","two"],"changed":[],"grants":[{
@@ -92,10 +107,8 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
         ),
         ("/diff/revisions/0/definition_digest", json!("e".repeat(64))),
         ("/diff/revisions/0/node_ids", json!([])),
-        (
-            "/diff/revisions/0/field_digests",
-            json!({"code":"raw-data"}),
-        ),
+        ("/diff/revisions/0/field_digests", field_digests("ssh")?),
+        ("/diff/revisions/0/field_digests/env", json!("raw-data")),
         ("/diff/revisions", json!([])),
         (
             "/impact/0/grants/0/selector/edition_id",
@@ -132,9 +145,30 @@ async fn plan_rejects_impossible_managed_destinations_without_echoing_them() -> 
     let http = json!({"kind":"http","method":"GET","base_url":"http://127.0.0.1",
         "path_segments":[{"kind":"literal","value":"tasks"},{"kind":"arg","name":"id"}]});
     for details in [&command, &script, &ssh, &http] {
+        let kind = details["kind"].as_str().ok_or("kind")?;
+        let fields = field_digests(kind)?;
         response["diff"]["revisions"][0]["details"] = details.clone();
+        response["diff"]["revisions"][0]["field_digests"] = fields.clone();
         let serve = respond(&listener, "200 OK", PLAN, response.clone());
         exchange(serve, client.plan_profile("reports", &request)).await??;
+        let mut missing = fields.clone();
+        missing
+            .as_object_mut()
+            .ok_or("fields")?
+            .remove("description");
+        let mut extra = fields;
+        extra["other"] = json!("f".repeat(64));
+        for invalid in [json!({}), missing, extra] {
+            response["diff"]["revisions"][0]["field_digests"] = invalid;
+            let serve = respond(&listener, "200 OK", PLAN, response.clone());
+            assert!(
+                matches!(
+                    exchange(serve, client.plan_profile("reports", &request)).await?,
+                    Err(ClientError::ResponseMismatch)
+                ),
+                "{kind}"
+            );
+        }
     }
     for (details, field, wrong) in [
         (&command, "program", json!("")),
@@ -161,6 +195,8 @@ async fn plan_rejects_impossible_managed_destinations_without_echoing_them() -> 
         let mut bad = details.clone();
         bad[field] = wrong;
         response["diff"]["revisions"][0]["details"] = bad;
+        response["diff"]["revisions"][0]["field_digests"] =
+            field_digests(details["kind"].as_str().ok_or("kind")?)?;
         let serve = respond(&listener, "200 OK", PLAN, response.clone());
         let error = exchange(serve, client.plan_profile("reports", &request))
             .await?
@@ -237,7 +273,7 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
                 "address":"https://provider.example/mcp","destination_digest":"c".repeat(64),
                 "tool_name":"reports","contract_digest":digest,"account_mode":"shared_account",
                 "output_schema_sha256":null},
-            "field_digests":{}
+            "field_digests":field_digests("upstream_ref")?
         }]},
         "impact":[{"target":{"kind":"upstream","upstream_id":upstream},"before":["one","two"],
             "after":["one","two"],"changed":["one","two"],"grants":[{
@@ -273,6 +309,7 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
         .ok_or("binding")?
         .remove("inline_wait_ms");
     for (field, wrong) in [
+        ("/diff/revisions/0/field_digests", json!({})),
         ("/diff/bindings/1/before/account", version(2)),
         ("/diff/bindings", json!(rollback)),
         ("/diff/bindings", json!(missing_wait)),
@@ -301,6 +338,101 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
         let mut tampered = response.clone();
         *tampered.pointer_mut(field).ok_or("missing fixture field")? = wrong;
         let serve = respond(&listener, "200 OK", PLAN, tampered);
+        assert!(
+            matches!(
+                exchange(serve, client.plan_profile("reports", &request)).await?,
+                Err(ClientError::ResponseMismatch)
+            ),
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_destination_can_change_its_methods_between_editions() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let mut publication = sample(pins, ProfileId::new(), EditionId::new())?;
+    let upstream = UpstreamId::new();
+    publication.ordered_bindings[1].tool_id = ToolId::new();
+    publication.ordered_bindings[1].definition_digest = "b".repeat(64);
+    for digest in ["d", "e"] {
+        publication
+            .dependencies
+            .selected_upstreams
+            .push(UpstreamContractDependency {
+                upstream_id: upstream,
+                contract_digest: digest.repeat(64),
+            });
+    }
+    let request = publication.composition();
+    let current = &request.ordered_bindings[0];
+    let mut previous = current.clone();
+    previous.tool_version = std::num::NonZeroU64::MIN;
+    previous.definition_digest = "f".repeat(64);
+    let fields = field_digests("upstream_ref")?;
+    let review = |binding: &PublicationBinding, name: &str, digest: &str| {
+        json!({
+            "tool_id":binding.tool_id,"tool_version":binding.tool_version,
+            "definition_digest":binding.definition_digest,"input_schema_sha256":"a".repeat(64),
+            "node_ids":[],"account_id":null,"max_output_bytes":null,"runtime_ms":1000,
+            "details":{"kind":"upstream_ref","upstream_id":upstream,
+                "address":"https://provider.example/mcp","destination_digest":"1".repeat(64),
+                "tool_name":name,"contract_digest":digest.repeat(64),"account_mode":"none",
+                "output_schema_sha256":null},
+            "field_digests":fields
+        })
+    };
+    let response = json!({
+        "publication":publication, "outcome":"updated","impact":[],
+        "diff":{"previous_mode":"full","disabled_at_ms":null,"bindings":[{
+            "public_name":"one",
+            "before":{"position":1,"binding":previous,"account":null},
+            "after":{"position":1,"binding":current,"account":null}
+        }],"revisions":[
+            review(current,"reports","d"),
+            review(&request.ordered_bindings[1],"status","e"),
+            review(&previous,"reports","c")
+        ]}
+    });
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let mut removed = response.clone();
+    removed["diff"]["revisions"][2]["details"]["tool_name"] = json!("retired");
+    // An override can change a revision while the provider schema stays fixed.
+    let mut overridden = response.clone();
+    overridden["diff"]["revisions"][2]["details"]["contract_digest"] = json!("d".repeat(64));
+    overridden["diff"]["revisions"][2]["field_digests"]["description"] = json!("9".repeat(64));
+    for valid in [response.clone(), removed, overridden.clone()] {
+        let serve = respond(&listener, "200 OK", PLAN, valid);
+        exchange(serve, client.plan_profile("reports", &request)).await??;
+    }
+    overridden["diff"]["revisions"][2]["input_schema_sha256"] = json!("8".repeat(64));
+    let serve = respond(&listener, "200 OK", PLAN, overridden);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    for (field, wrong) in [
+        (
+            "/diff/revisions/1/details/address",
+            json!("https://other.example/mcp"),
+        ),
+        (
+            "/diff/revisions/2/details/destination_digest",
+            json!("2".repeat(64)),
+        ),
+        ("/diff/revisions/2/field_digests", json!({})),
+        ("/diff/revisions/1/details/tool_name", json!("reports")),
+        ("/diff/revisions/2/details/tool_name", json!("status")),
+        (
+            "/diff/revisions/2/details/contract_digest",
+            json!("e".repeat(64)),
+        ),
+    ] {
+        let mut bad = response.clone();
+        *bad.pointer_mut(field).ok_or("missing fixture field")? = wrong;
+        let serve = respond(&listener, "200 OK", PLAN, bad);
         assert!(
             matches!(
                 exchange(serve, client.plan_profile("reports", &request)).await?,
@@ -418,6 +550,31 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     );
     let updated = || respond(&listener, "201 Created", PUBLISH, response.clone());
     exchange(updated(), client.publish_profile("reports", &body)).await??;
+    let mut conflicting = body.clone();
+    conflicting.ordered_bindings[1].definition_digest = "f".repeat(64);
+    let conflict = async {
+        let (mut socket, _) = listener.accept().await?;
+        assert!(read_request(&mut socket).await?.starts_with(PUBLISH));
+        let problem =
+            ProblemDetails::new(409, "revision_conflict", "Conflict", false, TraceId::new());
+        reply(
+            &mut socket,
+            "409 Conflict",
+            "Content-Type: application/problem+json\r\n",
+            &serde_json::to_vec(&problem)?,
+        )
+        .await?;
+        Ok(())
+    };
+    let error = exchange(conflict, client.publish_profile("reports", &conflicting))
+        .await?
+        .err()
+        .ok_or("lost conflict")?;
+    assert_eq!(error.diagnostic_code(), Some("revision_conflict"));
+    assert!(matches!(
+        exchange(updated(), client.publish_profile("reports", &conflicting)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
     let impact = json!([{
         "target":{"kind":"node","node_id":NodeId::new()},
         "before":["two","one"],"after":["one","two"],"changed":["one","two"],
@@ -505,7 +662,16 @@ async fn exact_profile_get_requires_the_selected_edition_even_when_disabled() ->
         respond(&listener, "200 OK", &path, state.clone()).await
     };
     exchange(serve, client.get_profile("reports", Some(old))).await??;
+    let mut distinct = state.clone();
+    distinct["edition"]["ordered_bindings"][1]["tool_version"] = json!(1);
+    distinct["edition"]["ordered_bindings"][1]["definition_digest"] = json!("f".repeat(64));
+    let serve = respond(&listener, "200 OK", &path, distinct);
+    exchange(serve, client.get_profile("reports", Some(old))).await??;
     for (field, wrong) in [
+        (
+            "/edition/ordered_bindings/1/definition_digest",
+            json!("f".repeat(64)),
+        ),
         ("/edition/edition_id", json!(last)),
         ("/edition/version", json!(3)),
         ("/edition/profile_id", json!(ProfileId::new())),
