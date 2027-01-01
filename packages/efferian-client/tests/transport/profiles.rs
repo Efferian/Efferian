@@ -1,7 +1,7 @@
 use efferian_client::{DisableProfileRequest, Publication, PublicationBinding};
 use efferian_protocol::{
-    AccountId, EditionBase, EditionId, GrantId, MAX_API_BODY_BYTES, ProfileId, ProfileTarget,
-    UpstreamContractDependency, UpstreamId,
+    AccountId, EditionBase, EditionId, GrantId, MAX_API_BODY_BYTES, MAX_DISCOVERED_TOOLS,
+    MAX_HTTP_URL_BYTES, ProfileId, ProfileTarget, UpstreamContractDependency, UpstreamId,
 };
 
 use super::{
@@ -290,6 +290,12 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
         respond(&listener, "200 OK", PLAN, response.clone()).await
     };
     exchange(serve, client.plan_profile("reports", &request)).await??;
+    let prefix = "https://provider.example/";
+    let address = format!("{prefix}{}", "x".repeat(MAX_HTTP_URL_BYTES - prefix.len()));
+    let mut at_limit = response.clone();
+    at_limit["diff"]["revisions"][0]["details"]["address"] = json!(address);
+    let serve = respond(&listener, "200 OK", PLAN, at_limit);
+    exchange(serve, client.plan_profile("reports", &request)).await??;
     let mut partial = response.clone();
     partial["diff"]["bindings"] = json!([changes[0]]);
     partial["impact"][0]["changed"] = json!(["one"]);
@@ -334,6 +340,10 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
         (
             "/diff/revisions/0/details/address",
             json!("https://provider.example/?query=hidden"),
+        ),
+        (
+            "/diff/revisions/0/details/address",
+            json!(format!("{address}x")),
         ),
         ("/impact/0/grants/0/stays_active", json!(true)),
         ("/impact/0/changed", json!(["one", "one"])),
@@ -398,6 +408,115 @@ fn changed_method(pins: Pins) -> TestResult<(Publication, Value)> {
         ]}
     });
     Ok((publication, response))
+}
+
+// One method changes between editions. Each side needs its own catalog.
+fn overfull_catalog(pins: Pins) -> TestResult<(Publication, Value)> {
+    let (mut body, mut plan) = changed_method(pins)?;
+    let upstream_id = body.dependencies.selected_upstreams[0].upstream_id;
+    let revisions = plan["diff"]["revisions"]
+        .as_array_mut()
+        .ok_or("revisions")?;
+    for i in body.ordered_bindings.len()..=MAX_DISCOVERED_TOOLS {
+        let binding = PublicationBinding {
+            public_name: format!("n{i}"),
+            tool_id: ToolId::new(),
+            definition_digest: format!("{i:064x}"),
+            ..body.ordered_bindings[0].clone()
+        };
+        let mut review = revisions[0].clone();
+        review["tool_id"] = json!(binding.tool_id);
+        review["definition_digest"] = json!(binding.definition_digest);
+        review["details"]["tool_name"] = json!(binding.public_name);
+        let contract_digest = format!("{:064x}", i + MAX_DISCOVERED_TOOLS);
+        review["details"]["contract_digest"] = json!(contract_digest);
+        revisions.push(review);
+        body.dependencies
+            .selected_upstreams
+            .push(UpstreamContractDependency {
+                upstream_id,
+                contract_digest,
+            });
+        body.ordered_bindings.push(binding);
+    }
+    assert!(serde_json::to_vec(&body)?.len() <= MAX_API_BODY_BYTES);
+    Ok((body, plan))
+}
+
+#[tokio::test]
+async fn review_counts_distinct_methods_in_each_edition_separately() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (mut body, mut plan) = overfull_catalog(pins)?;
+    let last = body.ordered_bindings.pop().ok_or("last binding")?;
+    body.dependencies.selected_upstreams.pop();
+    body.normalize()?;
+    plan["publication"] = json!(body);
+    // The removed method would put only the previous edition over the limit.
+    let mut invalid = plan.clone();
+    invalid["diff"]["bindings"]
+        .as_array_mut()
+        .ok_or("changes")?
+        .push(json!({
+            "public_name":last.public_name,
+            "before":{"position":MAX_DISCOVERED_TOOLS + 1,"binding":last,"account":null},
+            "after":null
+        }));
+    plan["diff"]["revisions"]
+        .as_array_mut()
+        .ok_or("revisions")?
+        .pop();
+    let mut alias = body.ordered_bindings[1].clone();
+    alias.public_name = last.public_name;
+    body.ordered_bindings.push(alias);
+    plan["publication"] = json!(body);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "200 OK", PLAN, plan).await
+    };
+    exchange(serve, client.plan_profile("reports", &body.composition())).await??;
+    body.ordered_bindings.pop();
+    let serve = respond(&listener, "200 OK", PLAN, invalid);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &body.composition())).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn publishing_limits_selected_contracts_per_upstream_even_without_grants() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (mut body, _) = overfull_catalog(pins)?;
+    let ProfileTarget::Existing { profile_id } = body.profile else {
+        return Err("existing profile".into());
+    };
+    let response = json!({
+        "hub_id":pins.hub,"history_id":pins.history,"slug":"reports","profile_id":profile_id,
+        "edition_id":EditionId::new(),"version":2,"access_revision":8,"outcome":"updated","impact":[]
+    });
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    // Split the selection across two catalogs, leaving the input unsorted.
+    let contract = body.dependencies.selected_upstreams[1].clone();
+    body.dependencies.selected_upstreams[1].upstream_id = UpstreamId::new();
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    exchange(serve, client.publish_profile("reports", &body)).await??;
+
+    // Reintroducing that method on the first provider exceeds its limit.
+    body.dependencies.selected_upstreams.push(contract);
+    body.ordered_bindings.push(PublicationBinding {
+        public_name: "other".into(),
+        tool_id: ToolId::new(),
+        definition_digest: "0".repeat(64),
+        ..body.ordered_bindings[1].clone()
+    });
+    let serve = respond(&listener, "201 Created", PUBLISH, response);
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    Ok(())
 }
 
 #[tokio::test]

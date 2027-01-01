@@ -7,11 +7,11 @@ use std::{
 
 use efferian_protocol::{
     ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector,
-    ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
-    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, PrincipalKind, ProfileTarget,
-    PublicationBinding, PublicationDependencies, RevisionDetails, RevisionReview, Target,
-    TargetImpact, ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex,
-    json_fits_byte_limit, resolve_http_url, validate_absolute_path_syntax,
+    ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_DISCOVERED_TOOLS, MAX_FIXED_TARGET_NODES,
+    MAX_HTTP_URL_BYTES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
+    PrincipalKind, ProfileTarget, PublicationBinding, PublicationDependencies, RevisionDetails,
+    RevisionReview, Target, TargetImpact, ToolId, UpstreamAccountMode, ValidationError,
+    is_sha256_hex, json_fits_byte_limit, resolve_http_url, validate_absolute_path_syntax,
     validate_command_program, validate_egress_url_syntax, validate_publication_bindings,
     validate_script_interpreter, validate_ssh_host, validate_ssh_path, validate_ssh_port,
     validate_ssh_user, validate_upstream_tool_name,
@@ -99,9 +99,9 @@ impl HubClient {
             || result.access_revision != body.access_revision
             || matches!(body.profile, ProfileTarget::Existing { profile_id } if profile_id != result.profile_id)
             || !transition_ok
-            || !consistent_bindings(&body.ordered_bindings, &body.dependencies)
+            || !consistent_bindings(&publication.ordered_bindings, &publication.dependencies)
             || !grants_match(&result.impact, result.outcome, active_before)
-            || !published_names_match(body, &result.impact, result.outcome)
+            || !published_names_match(&publication, &result.impact, result.outcome)
         {
             return Err(ClientError::ResponseMismatch);
         }
@@ -200,7 +200,8 @@ fn record<K: Ord, V: Copy + Eq>(index: &mut BTreeMap<K, V>, key: K, value: V) ->
 }
 
 // GET and publish have no revision reviews. Each distinct definition can
-// reference at most one static account and one external contract.
+// reference at most one static account and one external contract. Normalized
+// dependencies group the distinct contracts by upstream.
 fn consistent_bindings(
     bindings: &[PublicationBinding],
     dependencies: &PublicationDependencies,
@@ -216,6 +217,10 @@ fn consistent_bindings(
     }
     dependencies.static_accounts.len() <= definitions.len()
         && dependencies.selected_upstreams.len() <= definitions.len()
+        && dependencies
+            .selected_upstreams
+            .chunk_by(|a, b| a.upstream_id == b.upstream_id)
+            .all(|contracts| contracts.len() <= MAX_DISCOVERED_TOOLS)
 }
 
 fn valid_review(review: &RevisionReview) -> bool {
@@ -297,6 +302,7 @@ fn valid_review(review: &RevisionReview) -> bool {
                 && review.runtime_ms <= DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
                 && review.account_id.is_some()
                     == (*account_mode == UpstreamAccountMode::SharedAccount)
+                && address.len() <= MAX_HTTP_URL_BYTES
                 && validate_egress_url_syntax(address)
                     .is_ok_and(|url| url.query().is_none() && url.as_str() == address)
                 && validate_upstream_tool_name(tool_name).is_ok()
@@ -565,7 +571,9 @@ fn side_matches<'a>(
             ..
         } = &review.details
         {
-            if !record(&mut methods, (upstream_id, tool_name), contract_digest)
+            let catalog = methods.entry(upstream_id).or_insert_with(BTreeMap::new);
+            if !record(catalog, tool_name, contract_digest)
+                || catalog.len() > MAX_DISCOVERED_TOOLS
                 || !covers(Target::Upstream {
                     upstream_id: *upstream_id,
                 })
