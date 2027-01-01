@@ -17,14 +17,11 @@ use super::{
     accounts::{check_account, check_upstream_account},
     conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
     schema::CandidateCompilePermit,
-    targets::Selection,
+    targets::{Selection, validate_pinned_node_ids},
     upstreams::{DiscoveryProof, DiscoverySnapshot},
 };
 use crate::{
-    http::{
-        ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin,
-        refresh_admin_tx,
-    },
+    http::{ApiError, ApiResult, AppState, CandidateRawJson, decode_raw_api_json, refresh_admin},
     storage::{CatalogWrite, WriteTx, WriteTxError, id, opt_id, scalar, scalar_text},
 };
 
@@ -186,7 +183,7 @@ pub(crate) async fn put_tool(
         let result = state
             .storage
             .execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
-                let ctx = refresh_admin_tx(tx, &proof)?;
+                let ctx = refresh_admin(tx.conn(), &proof, tx.now_ms())?;
                 if !selected.current(tx.conn(), &tool.pins)? {
                     return Ok(None);
                 }
@@ -341,14 +338,16 @@ async fn refresh_target_proof(
                 .await?;
             let tool_name = tool_name.clone();
             let contract_digest = contract_digest.clone();
-            let (_, next_proof) = state
+            let next_proof = state
                 .run_cpu(move || {
                     let held = held;
                     let verified = held.snapshot.decode_verified()?;
                     if !verified.proof().same_registration(prior_proof) {
                         return Err(conflict());
                     }
-                    verified.select(&tool_name, &contract_digest)
+                    verified
+                        .select(&tool_name, &contract_digest)
+                        .map(|(_, next_proof)| next_proof)
                 })
                 .await??;
             Ok(TargetProof::Upstream(next_proof))
@@ -357,11 +356,14 @@ async fn refresh_target_proof(
     }
 }
 
+type ResolvedTargets = Result<(Vec<NodeId>, Selection), WriteTxError<ApiError>>;
+
 enum Source {
     Managed {
         example: serde_json::Map<String, serde_json::Value>,
-        targets: Option<ApiResult<(Vec<NodeId>, Selection)>>,
-        sealed_account: Option<ApiResult<Vec<u8>>>,
+        pinned_node_ids: Option<Vec<NodeId>>,
+        targets: Option<ResolvedTargets>,
+        sealed_account: Option<Result<Vec<u8>, WriteTxError<ApiError>>>,
     },
     Upstream {
         account_check: Option<Result<(), WriteTxError<ApiError>>>,
@@ -386,10 +388,15 @@ impl ToolSnapshot {
                 account,
             } => {
                 let spec = &definition.spec;
+                let pinned_valid = match &pinned_node_ids {
+                    None => Some(None),
+                    Some(ids) => validate_pinned_node_ids(ids).ok().map(Some),
+                };
                 let targets = spec
                     .target_selector()
                     .filter(|selector| selector.validate().is_ok())
-                    .map(|selector| Selection::resolve(conn, selector, pinned_node_ids));
+                    .zip(pinned_valid)
+                    .map(|(selector, pinned)| Selection::resolve(conn, selector, pinned));
                 let sealed_account = account
                     .as_ref()
                     .filter(|pin| spec.account_id() == Some(pin.account_id))
@@ -400,6 +407,7 @@ impl ToolSnapshot {
                     account,
                     source: Source::Managed {
                         example,
+                        pinned_node_ids,
                         targets,
                         sealed_account,
                     },
@@ -497,10 +505,7 @@ async fn prepare_tool(
         .run_cpu(move || {
             let held = held;
             let _compile_permit = held._permit;
-            let (tool, selection) =
-                PreparedTool::finish(&vault, max_runtime_ms, &policy, slug, held.value)?;
-            let current = current.transpose()?.flatten();
-            Ok((tool, selection, current))
+            PreparedTool::finish(&vault, max_runtime_ms, &policy, slug, held.value, current)
         })
         .await?
 }
@@ -515,26 +520,42 @@ fn load_current_revision(
                 t.deleted_at_ms IS NULL AND t.disabled_at_ms IS NULL,
                 r.definition_digest, r.input_schema_sha256, r.account_id,
                 r.upstream_id, r.contract_digest,
-                CASE WHEN ?2 IS NULL OR r.definition_digest = ?2 THEN r.definition_json END
+                CASE WHEN ?2 IS NULL OR r.definition_digest = ?2
+                     THEN octet_length(r.definition_json) END,
+                CASE WHEN (?2 IS NULL OR r.definition_digest = ?2)
+                      AND octet_length(r.definition_json) <= ?3
+                     THEN r.definition_json END
          FROM tools t LEFT JOIN tool_revisions r
            ON r.tool_id = t.tool_id AND r.version = t.last_version
          WHERE t.slug = ?1",
     )?
-    .query_row(params![slug, matching_digest], |row| {
-        Ok(CurrentRevision {
-            tool_id: id(row, 0)?,
-            last_version: NonZeroU64::new(row.get(1)?)
-                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
-            kind: scalar(row, 2)?,
-            active: row.get(3)?,
-            digest: row.get(4)?,
-            schema_digest: row.get(5)?,
-            account_id: opt_id(row, 6)?,
-            upstream_id: opt_id(row, 7)?,
-            contract_digest: row.get(8)?,
-            definition_json: row.get(9)?,
-        })
-    })
+    .query_row(
+        params![slug, matching_digest, MAX_TOOL_DEFINITION_BYTES],
+        |row| {
+            let def_len: Option<usize> = row.get(9)?;
+            if let Some(len) = def_len
+                && len > MAX_TOOL_DEFINITION_BYTES
+            {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(
+                    9,
+                    i64::try_from(len).unwrap_or(i64::MAX),
+                ));
+            }
+            Ok(CurrentRevision {
+                tool_id: id(row, 0)?,
+                last_version: NonZeroU64::new(row.get(1)?)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, 0))?,
+                kind: scalar(row, 2)?,
+                active: row.get(3)?,
+                digest: row.get(4)?,
+                schema_digest: row.get(5)?,
+                account_id: opt_id(row, 6)?,
+                upstream_id: opt_id(row, 7)?,
+                contract_digest: row.get(8)?,
+                definition_json: row.get(10)?,
+            })
+        },
+    )
     .optional()
 }
 
@@ -545,13 +566,14 @@ impl PreparedTool {
         egress_policy: &EgressPolicy,
         slug: String,
         snapshot: ToolSnapshot,
-    ) -> ApiResult<(Self, TargetProof)> {
+        current: Option<rusqlite::Result<Option<CurrentRevision>>>,
+    ) -> ApiResult<(Self, TargetProof, Option<CurrentRevision>)> {
         let ToolSnapshot {
             mut definition,
             account,
             source,
         } = snapshot;
-        let (example, targets, sealed_account) = match source {
+        let (example, pinned_node_ids, targets, sealed_account) = match source {
             Source::Upstream {
                 account_check,
                 discovery,
@@ -561,6 +583,7 @@ impl PreparedTool {
                     .validate_upstream_authored(max_runtime_ms, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS)
                     .map_err(definition_issue)?;
                 // Check database corruption (500) before any live 409 conflict.
+                let current = current.transpose()?.flatten();
                 let account_conflict = match account_check {
                     None | Some(Ok(())) => false,
                     Some(Err(WriteTxError::Domain(_))) => true,
@@ -617,13 +640,15 @@ impl PreparedTool {
                         },
                     },
                     TargetProof::Upstream(proof),
+                    current,
                 ));
             }
             Source::Managed {
                 example,
+                pinned_node_ids,
                 targets,
                 sealed_account,
-            } => (example, targets, sealed_account),
+            } => (example, pinned_node_ids, targets, sealed_account),
         };
         let validator = super::SchemaCache::check_candidate_sync(&definition)?;
         let example = serde_json::Value::Object(example);
@@ -659,19 +684,44 @@ impl PreparedTool {
         definition
             .validate_managed_policy(&checked, account.is_some(), max_runtime_ms, egress_policy)
             .map_err(definition_issue)?;
+        if let Some(ids) = pinned_node_ids.as_deref() {
+            validate_pinned_node_ids(ids)?;
+        }
 
-        let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
+        // Check database/Vault corruption (500) before any live 409 conflict.
+        let current = current.transpose()?.flatten();
+        let resolved_targets = match targets.ok_or_else(ApiError::internal)? {
+            Ok(resolved) => Some(resolved),
+            Err(WriteTxError::Domain(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let mut account_conflict = false;
+        let payload = match account.as_ref().zip(sealed_account) {
+            None => None,
+            Some((pin, Ok(sealed))) => Some(decrypt_account(
+                vault,
+                AccountTarget::Managed,
+                pin,
+                &sealed,
+            )?),
+            Some((_, Err(WriteTxError::Domain(_)))) => {
+                account_conflict = true;
+                None
+            }
+            Some((_, Err(err))) => return Err(err.into()),
+        };
+        if account_conflict {
+            return Err(conflict());
+        }
+        let Some((node_ids, selection)) = resolved_targets else {
+            return Err(conflict());
+        };
         definition
             .spec
             .set_target_selector(TargetSelector::Fixed {
                 node_ids: node_ids.clone(),
             })
             .map_err(|_| ApiError::internal())?;
-        let payload = account
-            .as_ref()
-            .zip(sealed_account)
-            .map(|(pin, sealed)| decrypt_account(vault, AccountTarget::Managed, pin, &sealed?))
-            .transpose()?;
         let managed = account
             .zip(payload.as_ref())
             .map(|(pin, payload)| ManagedAccount {
@@ -723,6 +773,7 @@ impl PreparedTool {
                 },
             },
             TargetProof::Nodes(selection),
+            current,
         ))
     }
 
@@ -1131,6 +1182,90 @@ mod tests {
                                 "account_mode": "shared_account",
                                 "shared_account_id": missing_account,
                                 "runtime_ms": 1_000,
+                            }
+                        }
+                    }
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+        assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+        // Restoring the upstream catalog while leaving `tools.kind` corrupt for
+        // `ci_jobs` must STILL report 500 ahead of the missing-account 409.
+        install(&hub, std::slice::from_ref(&jobs)).await?;
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/ci_jobs/plan",
+                Some(json!({
+                    "candidate": {
+                        "kind": "upstream",
+                        "contract_digest": jobs.contract_digest()?,
+                        "account": {"account_id": missing_account, "kind": "http_auth", "secret_version": 1},
+                        "definition": {
+                            "spec": {
+                                "kind": "upstream_ref",
+                                "upstream_id": upstream_id,
+                                "upstream_tool_name": "jobs",
+                                "account_mode": "shared_account",
+                                "shared_account_id": missing_account,
+                                "runtime_ms": 1_000,
+                            }
+                        }
+                    }
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+        assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+        // Managed plan/put with a missing node (409) + corrupt Vault secret blob
+        // (500) must also fail closed with 500 ahead of 409.
+        let (status, acc) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/accounts/bad_kv?visibility=shared",
+                Some(json!({
+                    "expected": {"kind": "absent"},
+                    "target": {"kind": "managed"},
+                    "secret": {"kind": "secret_kv", "entries": {"token": "secret-val"}},
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{acc}");
+        let acc_id = acc["account"]["account_id"].as_str().ok_or("account_id")?;
+        hub.write(|conn| {
+            conn.execute(
+                "UPDATE accounts SET sealed_secret_blob = X'000102' WHERE slug = 'bad_kv'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/managed_corrupt_acc/plan",
+                Some(json!({
+                    "candidate": {
+                        "kind": "managed",
+                        "account": {"account_id": acc_id, "kind": "secret_kv", "secret_version": 1},
+                        "example": {},
+                        "definition": {
+                            "description": "Echo with secret",
+                            "input_schema": {"type": "object", "additionalProperties": false},
+                            "spec": {
+                                "kind": "command",
+                                "io": "text",
+                                "program": "/bin/echo",
+                                "args": [],
+                                "cwd": "/work",
+                                "env": {"TOKEN": {"kind": "secret", "key": "token"}},
+                                "account_id": acc_id,
+                                "target_selector": {"kind": "fixed", "node_ids": [NodeId::new()]},
+                                "runtime_ms": 1_000,
+                                "max_output_bytes": 1024,
                             }
                         }
                     }

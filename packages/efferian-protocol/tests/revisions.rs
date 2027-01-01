@@ -340,6 +340,11 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     unsorted.spec.set_target_selector(TargetSelector::Fixed {
         node_ids: vec![nodes[1], nodes[0]],
     })?;
+    assert!(
+        unsorted
+            .freeze_revision(None, 1000, 1000, &EgressPolicy::default())
+            .is_err()
+    );
     let unsorted_bytes = canonical_json_bytes(&serde_json::to_value(&unsorted)?)?;
     assert!(ToolRevisionDefinition::decode(&unsorted_bytes, ToolKind::Command).is_err());
 
@@ -347,6 +352,11 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     tag_selector
         .spec
         .set_target_selector(TargetSelector::Tag { tag: "blue".into() })?;
+    assert!(
+        tag_selector
+            .freeze_revision(None, 1000, 1000, &EgressPolicy::default())
+            .is_err()
+    );
     let tag_bytes = canonical_json_bytes(&serde_json::to_value(&tag_selector)?)?;
     assert!(ToolRevisionDefinition::decode(&tag_bytes, ToolKind::Command).is_err());
 

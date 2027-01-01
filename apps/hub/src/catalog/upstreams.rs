@@ -13,7 +13,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
+    http::{ApiError, ApiResult, AppState, refresh_admin},
     storage::{CatalogWrite, StorageError, WriteTx, WriteTxError, id, scalar, scalar_text},
 };
 
@@ -210,7 +210,7 @@ pub(crate) async fn put_upstream(
     let (outcome, upstream_id, config_version) = state
         .storage
         .execute_work(bytes, move |tx| {
-            refresh_admin_tx(tx, &credential)?;
+            refresh_admin(tx.conn(), &credential, tx.now_ms())?;
             write.apply(tx)
         })
         .await?;
@@ -286,14 +286,16 @@ fn check_stored_url(url: &str, policy: &EgressPolicy) -> ApiResult<bool> {
     if url.len() > MAX_HTTP_URL_BYTES {
         return Err(ApiError::internal());
     }
-    let parsed = validate_egress_url_syntax(url).map_err(|_| ApiError::internal())?;
-    if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
-        return Err(ApiError::internal());
-    }
     match validate_egress_url(url, policy, EgressUrlMode::RequireHttpsByDefault) {
-        Ok(_) => Ok(true),
-        Err(SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden) => Ok(false),
-        Err(_) => Err(ApiError::internal()),
+        Ok(parsed) if parsed.as_str().len() <= MAX_HTTP_URL_BYTES => Ok(true),
+        Err(SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden) => {
+            let parsed = validate_egress_url_syntax(url).map_err(|_| ApiError::internal())?;
+            if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
+                return Err(ApiError::internal());
+            }
+            Ok(false)
+        }
+        _ => Err(ApiError::internal()),
     }
 }
 
@@ -668,6 +670,10 @@ impl DiscoverySnapshot {
         ))
     }
 
+    pub(super) fn is_live(&self) -> bool {
+        self.live_ok
+    }
+
     pub(super) fn decode_verified(self) -> ApiResult<VerifiedDiscovery> {
         let tools = decode_cache(&self.raw)?;
         if !self.observed && !tools.is_empty() {
@@ -684,10 +690,6 @@ impl DiscoverySnapshot {
 impl VerifiedDiscovery {
     pub(super) fn proof(&self) -> DiscoveryProof {
         self.proof
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        self.live_ok
     }
 
     pub(super) fn select(
@@ -711,12 +713,16 @@ impl VerifiedDiscovery {
 
     /// Verify all selected `(tool_name, contract_digest)` pairs against the
     /// already-decoded catalog on `cpu_offload`.
+    ///
+    /// Returns `Ok(Some(proof))` when all contracts match, `Ok(None)` for live
+    /// availability/approval/contract conflicts (`409`), and `Err(500)` on
+    /// internal serialization/integrity failures.
     pub(super) fn check_contracts<'a>(
         self,
         contracts: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> ApiResult<DiscoveryProof> {
+    ) -> ApiResult<Option<DiscoveryProof>> {
         if !self.live_ok || !self.proof.context_approved {
-            return Err(conflict());
+            return Ok(None);
         }
         let mut selected = BTreeMap::new();
         for (name, digest) in contracts {
@@ -724,19 +730,19 @@ impl VerifiedDiscovery {
                 .insert(name, digest)
                 .is_some_and(|prior| prior != digest)
             {
-                return Err(conflict());
+                return Ok(None);
             }
         }
         for tool in self.tools {
             if let Some(expected) = selected.remove(tool.name.as_str())
                 && tool.contract_digest().map_err(|_| ApiError::internal())? != expected
             {
-                return Err(conflict());
+                return Ok(None);
             }
         }
         if !selected.is_empty() {
-            return Err(conflict());
+            return Ok(None);
         }
-        Ok(self.proof)
+        Ok(Some(self.proof))
     }
 }

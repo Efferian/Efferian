@@ -22,7 +22,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Credential, conflict, invalid_input, next_version, targets::check_nodes};
 use crate::{
-    http::{ApiError, ApiResult, AppState, JSON_OFFLOAD_BYTES, refresh_admin, refresh_admin_tx},
+    http::{ApiError, ApiResult, AppState, JSON_OFFLOAD_BYTES, refresh_admin},
     storage::{
         CatalogWrite, PriorityKind, RevocationReason, RevocationSignal, StorageError, WriteTx,
         WriteTxError, access_revision,
@@ -291,7 +291,7 @@ fn disable(
     slug: String,
     request: DisableProfileRequest,
 ) -> Result<DisableProfileResponse, WriteTxError<ApiError>> {
-    refresh_admin_tx(tx, proof)?;
+    refresh_admin(tx.conn(), proof, tx.now_ms())?;
     let head = ProfileHead::read(tx.conn(), &slug)?
         .filter(|h| !h.deleted)
         .ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?;
@@ -742,7 +742,9 @@ impl Write {
         tx: &mut WriteTx<'_>,
         proof: &Credential,
     ) -> Result<bool, WriteTxError<ApiError>> {
-        let author = refresh_admin_tx(tx, proof)?.caller.principal_id;
+        let author = refresh_admin(tx.conn(), proof, tx.now_ms())?
+            .caller
+            .principal_id;
         let head = tx.publication_head(&self.guard, &self.slug)?;
         if head != self.head || !self.dependencies.confirm(tx.conn())? {
             return Ok(false);

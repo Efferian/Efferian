@@ -18,10 +18,7 @@ use tokio::sync::watch;
 
 use crate::{
     catalog::{self, SchemaCache, TestPreparePermit},
-    http::{
-        ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin,
-        refresh_admin_tx,
-    },
+    http::{ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin},
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
         Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
@@ -253,20 +250,13 @@ pub(crate) async fn admit(
 }
 
 impl Test {
-    fn authorize(&self, conn: &Connection, credential: &Credential, now: i64) -> ApiResult<()> {
-        let context = refresh_admin(conn, credential, now)?;
-        if self.key.caller_principal_id != context.caller.principal_id {
-            return Err(ApiError::forbidden());
-        }
-        Ok(())
-    }
-
-    fn authorize_tx(
+    fn authorize(
         &self,
-        tx: &mut WriteTx<'_>,
+        conn: &Connection,
         credential: &Credential,
+        now: i64,
     ) -> Result<(), WriteTxError<ApiError>> {
-        let context = refresh_admin_tx(tx, credential)?;
+        let context = refresh_admin(conn, credential, now)?;
         if self.key.caller_principal_id != context.caller.principal_id {
             return Err(WriteTxError::Domain(ApiError::forbidden()));
         }
@@ -371,7 +361,7 @@ impl Test {
         let sealed_account = self
             .account
             .as_ref()
-            .map(|pin| catalog::read_sealed_account(conn, pin))
+            .map(|pin| catalog::read_sealed_account(conn, pin).map_err(ApiError::from))
             .transpose();
         let node_epoch = self.node_epoch(conn).map_err(ApiError::from);
         Ok(Preflight {
@@ -626,7 +616,7 @@ impl Test {
         credential: Credential,
         prepared: Prepared,
     ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
-        self.authorize_tx(tx, &credential)?;
+        self.authorize(tx.conn(), &credential, tx.now_ms())?;
         if let Some(mut original) = self.replay(tx.conn())? {
             if !original.snapshot.state.is_terminal() {
                 original.waiter = tx.waiter(original.execution_id);

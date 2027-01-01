@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
+    http::{ApiError, ApiResult, AppState, refresh_admin},
     storage::{CatalogWrite, WriteTxError, id, opt_id, scalar, scalar_text},
     vault::{AccountAad, Vault},
 };
@@ -244,19 +244,30 @@ pub(super) fn check_upstream_account(
     upstream_id: UpstreamId,
     pin: &AccountPin,
 ) -> Result<(), WriteTxError<ApiError>> {
+    let found = conn
+        .prepare_cached(
+            "SELECT a.kind, a.secret_version, a.upstream_id,
+                    a.disabled_at_ms IS NULL AND u.disabled_at_ms IS NULL
+             FROM accounts a LEFT JOIN upstreams u ON u.upstream_id = a.upstream_id
+             WHERE a.account_id = ?1 AND a.visibility = 'shared'",
+        )?
+        .query_row([pin.account_id.to_string()], |row| {
+            Ok((
+                scalar::<AccountKind>(row, 0)?,
+                row.get::<_, u64>(1)?,
+                crate::storage::opt_id::<UpstreamId>(row, 2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .optional()?;
     if pin.kind != AccountKind::HttpAuth
-        || !conn
-            .prepare_cached(
-                "SELECT 1 FROM accounts a JOIN upstreams u ON u.upstream_id = a.upstream_id
-             WHERE a.account_id = ?1 AND a.visibility = 'shared' AND a.kind = 'http_auth'
-               AND a.upstream_id = ?2 AND a.secret_version = ?3
-               AND a.disabled_at_ms IS NULL AND u.disabled_at_ms IS NULL",
-            )?
-            .exists(params![
-                pin.account_id.to_string(),
-                upstream_id.to_string(),
+        || found
+            != Some((
+                AccountKind::HttpAuth,
                 pin.secret_version.get(),
-            ])?
+                Some(upstream_id),
+                true,
+            ))
     {
         return Err(WriteTxError::Domain(conflict()));
     }
@@ -273,7 +284,10 @@ fn aad(pin: &AccountPin, target: AccountTarget) -> AccountAad {
 }
 
 /// Only call in an authorized read snapshot, never on the database writer.
-pub(crate) fn read_sealed_account(conn: &Connection, pin: &AccountPin) -> ApiResult<Vec<u8>> {
+pub(crate) fn read_sealed_account(
+    conn: &Connection,
+    pin: &AccountPin,
+) -> Result<Vec<u8>, WriteTxError<ApiError>> {
     read_sealed_for(conn, AccountTarget::Managed, pin)
 }
 
@@ -281,14 +295,14 @@ pub(super) fn read_sealed_for(
     conn: &Connection,
     target: AccountTarget,
     pin: &AccountPin,
-) -> ApiResult<Vec<u8>> {
+) -> Result<Vec<u8>, WriteTxError<ApiError>> {
     match target {
         AccountTarget::Managed => check_account(conn, pin)?,
         AccountTarget::Upstream { upstream_id } => check_upstream_account(conn, upstream_id, pin)?,
     }
     conn.prepare_cached("SELECT sealed_secret_blob FROM accounts WHERE account_id = ?1")?
         .query_row([pin.account_id.to_string()], |row| row.get(0))
-        .map_err(Into::into)
+        .map_err(WriteTxError::Sqlite)
 }
 
 /// Decrypt and validate a sealed account outside any database connection.
@@ -329,15 +343,19 @@ impl PreparedAccount {
         if let AccountTarget::Upstream { upstream_id } = target {
             let collision = conn
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM json_each(headers_template_json)
-                               WHERE key = ?2 COLLATE NOCASE)
+                    "SELECT CASE WHEN octet_length(headers_template_json) <= ?3
+                                 THEN EXISTS(SELECT 1 FROM json_each(headers_template_json)
+                                             WHERE key = ?2 COLLATE NOCASE)
+                            END
                  FROM upstreams WHERE upstream_id = ?1 AND disabled_at_ms IS NULL",
                 )?
-                .query_row(params![upstream_id.to_string(), auth_header], |row| {
-                    row.get::<_, bool>(0)
-                })
+                .query_row(
+                    params![upstream_id.to_string(), auth_header, MAX_API_BODY_BYTES],
+                    |row| row.get::<_, Option<bool>>(0),
+                )
                 .optional()?
-                .ok_or_else(conflict)?;
+                .ok_or_else(conflict)?
+                .ok_or_else(ApiError::internal)?;
             if collision {
                 return Err(invalid_input("/secret")
                     .with_validation_error(ValidationError::HeaderCollision));
@@ -491,7 +509,7 @@ pub(crate) async fn put_account(
         + prepared.sealed.as_ref().map_or(0, Vec::capacity);
     state.storage.execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
         let now = tx.now_ms();
-        let ctx = refresh_admin_tx(tx, &credential)?;
+        let ctx = refresh_admin(tx.conn(), &credential, now)?;
         let PreparedAccount { previous, response, sealed } = prepared;
         let account = &response.account;
         let current = lookup(tx.conn(), &account.slug)?;

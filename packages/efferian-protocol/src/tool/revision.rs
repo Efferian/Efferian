@@ -10,9 +10,10 @@ use super::{
     MAX_TOOL_DEFINITION_BYTES, ToolAnnotations, ToolDefinition, ToolSpec, validate_definition_size,
 };
 use crate::{
-    EgressPolicy, MAX_JSON_DEPTH, ToolKind, ToolValidationError, UpstreamId, ValidationError,
-    canonical_json_bytes, canonical_json_sha256, compute_input_schema_sha256, mcp_headers,
-    summarize_input_schema, validate_upstream_tool_name, validation_error::at, wire::strict_struct,
+    CanonicalHasher, EgressPolicy, MAX_JSON_DEPTH, TargetSelector, ToolKind, ToolValidationError,
+    UpstreamId, ValidationError, canonical_json_bytes, compute_input_schema_sha256,
+    digest::SortedJson, mcp_headers, summarize_input_schema, validate_upstream_tool_name,
+    validation_error::at, wire::strict_struct,
 };
 
 fn object<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
@@ -78,8 +79,29 @@ impl DiscoveredUpstreamTool {
     }
 
     pub fn contract_digest(&self) -> Result<String, ValidationError> {
-        let value = serde_json::to_value(self).map_err(|_| ValidationError::InvalidJson)?;
-        canonical_json_sha256(&value).map_err(|_| ValidationError::InvalidJson)
+        #[derive(Serialize)]
+        struct CanonicalContract<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            annotations: Option<SortedJson<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            input_schema: SortedJson<'a>,
+            name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_schema: Option<SortedJson<'a>>,
+        }
+        let canonical = CanonicalContract {
+            annotations: self.annotations.as_ref().map(SortedJson),
+            description: self.description.as_deref(),
+            input_schema: SortedJson(&self.input_schema),
+            name: &self.name,
+            output_schema: self.output_schema.as_ref().map(SortedJson),
+        };
+        let mut hasher = CanonicalHasher::new();
+        hasher
+            .update_serialized(&canonical)
+            .map_err(|_| ValidationError::InvalidJson)?;
+        Ok(hasher.finish())
     }
 
     /// Keep extension members in the contract. Only known MCP annotations
@@ -167,6 +189,18 @@ impl ToolDefinition {
             self.validate_upstream_authored(max_runtime_ms, upstream_hard_timeout_ms)?;
         } else {
             self.validate_source_with_summary(self.spec.account_id().is_some())?;
+            let Some(TargetSelector::Fixed { node_ids }) = self.spec.target_selector() else {
+                return Err(ToolValidationError::new(
+                    "/spec/target_selector",
+                    ValidationError::InvalidField("fixed target nodes"),
+                ));
+            };
+            if !node_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err(ToolValidationError::new(
+                    "/spec/target_selector/node_ids",
+                    ValidationError::InvalidField("target node order"),
+                ));
+            }
             self.validate_live_policy(max_runtime_ms, upstream_hard_timeout_ms, policy)
                 .map_err(|error| {
                     let path = if error == ValidationError::RuntimeLimit {

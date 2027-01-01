@@ -120,20 +120,6 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
                 response["diff"]["revisions"][0]["node_ids"][0]
             ]),
         ),
-        (
-            "/diff/revisions/0/details",
-            json!({
-                "kind":"ssh","host":"box.example","port":0,"user":"ops",
-                "known_hosts_file":"/etc/known_hosts","identity_file":null
-            }),
-        ),
-        (
-            "/diff/revisions/0/details",
-            json!({
-                "kind":"ssh","host":"box.example","port":22,"user":"ops",
-                "known_hosts_file":"/etc/known_hosts","identity_file":null
-            }),
-        ),
         ("/diff/revisions/0/field_digests", field_digests("ssh")?),
         ("/diff/revisions/0/field_digests/env", json!("raw-data")),
         ("/diff/revisions", json!([])),
@@ -167,20 +153,57 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
     let serve = respond(&listener, "200 OK", PLAN, json_zero);
     assert!(matches!(
         exchange(serve, client.plan_profile("reports", &request)).await?,
-        Err(ClientError::ResponseMismatch(_))
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
     ));
 
-    let mut ssh_both_auth = response.clone();
-    ssh_both_auth["diff"]["revisions"][0]["account_id"] = json!(AccountId::new());
-    ssh_both_auth["diff"]["revisions"][0]["details"] = json!({
+    // Dedicated SSH fixture with matching field_digests("ssh") and positive
+    // controls for both valid auth modes (identity_file XOR account_id).
+    let mut ssh_identity = response.clone();
+    ssh_identity["diff"]["revisions"][0]["details"] = json!({
         "kind":"ssh","host":"box.example","port":22,"user":"ops",
         "known_hosts_file":"/etc/known_hosts","identity_file":"/etc/ssh/id_ed25519"
     });
-    ssh_both_auth["diff"]["revisions"][0]["field_digests"] = field_digests("ssh")?;
+    ssh_identity["diff"]["revisions"][0]["field_digests"] = field_digests("ssh")?;
+    let serve = respond(&listener, "200 OK", PLAN, ssh_identity.clone());
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+
+    for (field, wrong) in [
+        ("/diff/revisions/0/details/port", json!(0)),
+        ("/diff/revisions/0/details/identity_file", Value::Null),
+    ] {
+        let mut bad_ssh = ssh_identity.clone();
+        *bad_ssh.pointer_mut(field).ok_or("missing ssh field")? = wrong;
+        let serve = respond(&listener, "200 OK", PLAN, bad_ssh);
+        assert!(
+            matches!(
+                exchange(serve, client.plan_profile("reports", &request)).await?,
+                Err(ClientError::ResponseMismatch("profile plan revisions"))
+            ),
+            "{field}"
+        );
+    }
+
+    let ssh_account = AccountId::new();
+    let mut ssh_pub = publication.clone();
+    ssh_pub.dependencies = serde_json::from_value(json!({
+        "static_accounts":[{"account_id":ssh_account,"secret_version":1}],
+        "selected_upstreams":[]
+    }))?;
+    let ssh_req = composition_of(&ssh_pub);
+    let mut ssh_with_account = ssh_identity;
+    ssh_with_account["publication"] = json!(ssh_pub);
+    ssh_with_account["diff"]["revisions"][0]["account_id"] = json!(ssh_account);
+    ssh_with_account["diff"]["revisions"][0]["details"]["identity_file"] = Value::Null;
+    let serve = respond(&listener, "200 OK", PLAN, ssh_with_account.clone());
+    exchange(serve, client.plan_profile("reports", &ssh_req)).await??;
+
+    let mut ssh_both_auth = ssh_with_account;
+    ssh_both_auth["diff"]["revisions"][0]["details"]["identity_file"] =
+        json!("/etc/ssh/id_ed25519");
     let serve = respond(&listener, "200 OK", PLAN, ssh_both_auth);
     assert!(matches!(
-        exchange(serve, client.plan_profile("reports", &request)).await?,
-        Err(ClientError::ResponseMismatch(_))
+        exchange(serve, client.plan_profile("reports", &ssh_req)).await?,
+        Err(ClientError::ResponseMismatch("profile plan revisions"))
     ));
     Ok(())
 }

@@ -576,12 +576,13 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
         }
     }
 
-    // CLI stderr escapes C0/C1/DEL/bidi controls on both clap parse errors and CliError paths.
+    // CLI stderr escapes C0/C1/DEL/bidi controls on clap parse errors,
+    // offline `check -f`, and runtime `cli.run()` CliError paths.
     let bad_arg = "\x1b]0;pwn\x07\u{009b}31m\u{202e}x";
     let clap_out = std::process::Command::new(env!("CARGO_BIN_EXE_efferian"))
         .args(["profile", "get", "reports", "--edition-id", bad_arg])
         .output()?;
-    assert!(!clap_out.status.success());
+    assert_eq!(clap_out.status.code(), Some(2));
     let clap_err = stderr(&clap_out);
     assert!(
         !clap_err
@@ -592,16 +593,45 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
     assert!(clap_err.contains("\\u009b"), "{clap_err:?}");
     assert!(clap_err.contains("\\u202e"), "{clap_err:?}");
 
+    let raw_key_yaml = "\"\\u001b]0;pwn\\u0007\\u009b31m\\u202ex\": \"{{x}}\"\n";
+    let bad_yaml_path = f.path("bad-controls.yaml");
+    fs::write(&bad_yaml_path, raw_key_yaml)?;
     let check_out = std::process::Command::new(env!("CARGO_BIN_EXE_efferian"))
-        .args(["check", &format!("/nonexistent/{bad_arg}")])
+        .args(["check", "-f", &bad_yaml_path])
         .output()?;
-    assert!(!check_out.status.success());
+    assert_eq!(check_out.status.code(), Some(1));
     let check_err = stderr(&check_out);
+    assert!(
+        check_err.contains("templates are not supported"),
+        "{check_err:?}"
+    );
+    for expected in ["\\u{1b}", "\\u{7}", "\\u{9b}", "\\u{202e}"] {
+        assert!(check_err.contains(expected), "{check_err:?}");
+    }
     assert!(
         !check_err
             .chars()
             .any(|ch| ch != '\n' && (ch.is_control() || ch == '\u{202e}')),
         "{check_err:?}"
+    );
+
+    fs::write(f.path(PROFILE), raw_key_yaml)?;
+    let (plan_err_out, plan_err_reqs) = f.profile_plan(vec![], Stdio::piped(), "text")?;
+    assert_eq!(plan_err_out.status.code(), Some(1));
+    assert!(plan_err_reqs.is_empty());
+    let plan_err = stderr(&plan_err_out);
+    assert!(
+        plan_err.contains("templates are not supported"),
+        "{plan_err:?}"
+    );
+    for expected in ["\\u{1b}", "\\u{7}", "\\u{9b}", "\\u{202e}"] {
+        assert!(plan_err.contains(expected), "{plan_err:?}");
+    }
+    assert!(
+        !plan_err
+            .chars()
+            .any(|ch| ch != '\n' && (ch.is_control() || ch == '\u{202e}')),
+        "{plan_err:?}"
     );
     fs::write(
         f.path(PROFILE),

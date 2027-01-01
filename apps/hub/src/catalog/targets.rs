@@ -15,6 +15,20 @@ pub(super) enum Selection {
     Expanded { tag: String, revision: u64 },
 }
 
+pub(super) fn validate_pinned_node_ids(pinned: &[NodeId]) -> ApiResult<Vec<NodeId>> {
+    if !(1..=MAX_FIXED_TARGET_NODES).contains(&pinned.len()) {
+        return Err(invalid_input("/candidate/pinned_node_ids")
+            .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
+    }
+    let mut ids = pinned.to_vec();
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid_input("/candidate/pinned_node_ids")
+            .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
+    }
+    Ok(ids)
+}
+
 impl Selection {
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
@@ -23,11 +37,14 @@ impl Selection {
         }
     }
 
+    /// Resolve target nodes against the snapshot. `pinned` must already have
+    /// passed [`validate_pinned_node_ids`]. Preserves SQLite failures as
+    /// `WriteTxError::Sqlite` (`500`) distinct from live conflicts (`Domain`).
     pub(super) fn resolve(
         conn: &Connection,
         selector: &TargetSelector,
         pinned: Option<Vec<NodeId>>,
-    ) -> ApiResult<(Vec<NodeId>, Self)> {
+    ) -> Result<(Vec<NodeId>, Self), WriteTxError<ApiError>> {
         let ids = match (selector, pinned) {
             (TargetSelector::Tag { tag }, None) => {
                 let ids = expand(conn, tag)?;
@@ -44,20 +61,11 @@ impl Selection {
                 ids.sort_unstable();
                 ids
             }
-            (_, Some(mut ids)) => {
-                if !(1..=MAX_FIXED_TARGET_NODES).contains(&ids.len()) {
-                    return Err(invalid_input("/candidate/pinned_node_ids")
-                        .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
-                }
-                ids.sort_unstable();
-                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return Err(invalid_input("/candidate/pinned_node_ids")
-                        .with_validation_error(ValidationError::InvalidField("pinned_node_ids")));
-                }
+            (_, Some(ids)) => {
                 if let TargetSelector::Fixed { node_ids } = selector
                     && !ids.iter().all(|id| node_ids.contains(id))
                 {
-                    return Err(conflict());
+                    return Err(WriteTxError::Domain(conflict()));
                 }
                 ids
             }
@@ -104,7 +112,7 @@ impl Selection {
 }
 
 /// Read at most one row beyond the limit. Sort only after bounding the result.
-fn expand(conn: &Connection, tag: &str) -> ApiResult<Vec<NodeId>> {
+fn expand(conn: &Connection, tag: &str) -> Result<Vec<NodeId>, WriteTxError<ApiError>> {
     let mut ids = conn
         .prepare_cached(
             "SELECT n.node_id FROM nodes n JOIN hub_meta h ON h.id = 1
@@ -115,7 +123,7 @@ fn expand(conn: &Connection, tag: &str) -> ApiResult<Vec<NodeId>> {
         .query_map(params![tag, MAX_FIXED_TARGET_NODES + 1], |row| id(row, 0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !(1..=MAX_FIXED_TARGET_NODES).contains(&ids.len()) {
-        return Err(conflict());
+        return Err(WriteTxError::Domain(conflict()));
     }
     ids.sort_unstable();
     Ok(ids)

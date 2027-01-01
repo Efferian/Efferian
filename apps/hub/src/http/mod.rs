@@ -262,9 +262,9 @@ impl AppState {
         }
     }
 
-    /// Offload encoding of registration and profile metadata. Encode large
-    /// JSON trees in the job that builds them and pass bytes to `catalog_json`
-    /// so cancellation cannot drop the tree while waiting for a permit.
+    /// Offload encoding of upstream registration responses. Encode large JSON
+    /// trees in the job that builds them and pass bytes to `catalog_json` so
+    /// cancellation cannot drop the tree while waiting for a permit.
     async fn catalog_response(
         &self,
         status: StatusCode,
@@ -349,30 +349,19 @@ pub(crate) const fn outcome_status(outcome: Outcome) -> StatusCode {
     }
 }
 
-/// Check access against the same snapshot as the catalog or execution record.
+/// Check access and live mode against the same snapshot or transaction as the
+/// catalog or execution record, preserving non-local SQLite failures as fatal
+/// `WriteTxError::Sqlite`.
 pub(crate) fn refresh_admin(
     conn: &rusqlite::Connection,
     credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
     now_ms: i64,
-) -> ApiResult<AuthContext> {
+) -> Result<AuthContext, WriteTxError<ApiError>> {
     let ctx = crate::vault::auth::refresh_api(conn, credential, now_ms)?;
     authorize_admin(&ctx)?;
     if !is_live(conn)? {
-        return Err(ApiError::admission_closed());
+        return Err(WriteTxError::Domain(ApiError::admission_closed()));
     }
-    Ok(ctx)
-}
-
-/// Same as [`refresh_admin`], preserving non-local SQLite failures as fatal
-/// `WriteTxError::Sqlite` so the actor aborts the enclosing batch on I/O or
-/// corruption errors instead of treating them as savepoint-local domain errors.
-pub(crate) fn refresh_admin_tx(
-    tx: &WriteTx<'_>,
-    credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
-) -> Result<AuthContext, WriteTxError<ApiError>> {
-    require_live(tx)?;
-    let ctx = crate::vault::auth::refresh_api(tx.conn(), credential, tx.now_ms())?;
-    authorize_admin(&ctx).map_err(|error| WriteTxError::Domain(error.into()))?;
     Ok(ctx)
 }
 

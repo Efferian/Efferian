@@ -9,10 +9,10 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy, NodeId,
-    ProfileEdition, PublicationBinding, PublicationDependencies, RevisionReview, SsrfError,
-    TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec, Upstream,
-    UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
+    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
+    MAX_TOOL_DEFINITION_BYTES, NodeId, ProfileEdition, PublicationBinding, PublicationDependencies,
+    RevisionReview, SsrfError, TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec,
+    Upstream, UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
 };
 use rusqlite::{Connection, params};
 
@@ -154,7 +154,8 @@ pub(super) fn read_raw(
     let mut stmt = conn.prepare_cached(
         "SELECT t.kind, t.disabled_at_ms IS NULL AND t.deleted_at_ms IS NULL,
                 r.definition_digest, r.input_schema_sha256, r.upstream_id,
-                r.contract_digest, r.account_id, r.definition_json
+                r.contract_digest, r.account_id,
+                CASE WHEN octet_length(r.definition_json) <= ?3 THEN r.definition_json END
          FROM tool_revisions r JOIN tools t USING(tool_id)
          WHERE r.tool_id = ?1 AND r.version = ?2",
     )?;
@@ -192,7 +193,11 @@ pub(super) fn read_raw(
             continue;
         }
         let previous_digest = before_digests.remove(&key).map(str::to_owned);
-        let mut query_rows = stmt.query(params![key.0.to_string(), key.1.get()])?;
+        let mut query_rows = stmt.query(params![
+            key.0.to_string(),
+            key.1.get(),
+            MAX_TOOL_DEFINITION_BYTES,
+        ])?;
         let Some(row) = query_rows.next()? else {
             if previous_digest.is_some() {
                 return Err(ApiError::internal());
@@ -207,7 +212,9 @@ pub(super) fn read_raw(
         let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
         let contract_digest: Option<String> = row.get(5)?;
         let account_id: Option<AccountId> = opt_id(row, 6)?;
-        let definition_json: String = row.get(7)?;
+        let definition_json: String = row
+            .get::<_, Option<String>>(7)?
+            .ok_or_else(ApiError::internal)?;
         drop(query_rows);
 
         if (kind == ToolKind::UpstreamRef) != (upstream_id.is_some() && contract_digest.is_some())
@@ -218,9 +225,6 @@ pub(super) fn read_raw(
         }
         if let Some(id) = upstream_id {
             current_upstreams.insert(id);
-            if preview && previous_digest.is_some() {
-                previous_upstreams.insert(id);
-            }
         }
         if let Some(acc_id) = account_id {
             let static_accounts = &dependencies.static_accounts;
@@ -266,7 +270,11 @@ pub(super) fn read_raw(
     // Load remaining historical-only revisions so corrupt/missing DB rows
     // fail closed with 500 ahead of any deferred 409 conflict.
     for (key, prev_digest) in before_digests {
-        let mut query_rows = stmt.query(params![key.0.to_string(), key.1.get()])?;
+        let mut query_rows = stmt.query(params![
+            key.0.to_string(),
+            key.1.get(),
+            MAX_TOOL_DEFINITION_BYTES,
+        ])?;
         let Some(row) = query_rows.next()? else {
             return Err(ApiError::internal());
         };
@@ -277,7 +285,9 @@ pub(super) fn read_raw(
         let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
         let contract_digest: Option<String> = row.get(5)?;
         let account_id: Option<AccountId> = opt_id(row, 6)?;
-        let definition_json: String = row.get(7)?;
+        let definition_json: String = row
+            .get::<_, Option<String>>(7)?
+            .ok_or_else(ApiError::internal)?;
         drop(query_rows);
 
         if (kind == ToolKind::UpstreamRef) != (upstream_id.is_some() && contract_digest.is_some())
@@ -368,15 +378,8 @@ impl RawRevisions {
             }
         }
 
-        let mut first_conflict: Option<ApiError> = self.plan_conflict.then(conflict);
-        let mut verified_snapshots = BTreeMap::new();
-        for (id, snapshot) in self.snapshots {
-            let verified = snapshot.decode_verified()?;
-            if !verified.is_live() {
-                first_conflict.get_or_insert_with(conflict);
-            }
-            verified_snapshots.insert(id, verified);
-        }
+        let mut first_conflict: Option<ApiError> =
+            (self.plan_conflict || self.snapshots.values().any(|s| !s.is_live())).then(conflict);
 
         let mut proofs = Proofs::default();
         let mut facts = Facts::default();
@@ -453,18 +456,10 @@ impl RawRevisions {
             }
             if self.preview && first_conflict.is_none() {
                 let destination = upstream.and_then(|id| destinations.get(&id));
-                if upstream.is_none() || destination.is_some() {
-                    let projection = review::revision(
-                        row.key.0,
-                        row.key.1,
-                        digest,
-                        revision,
-                        &nodes,
-                        destination,
-                    )?;
-                    budget.charge(&projection)?;
-                    facts.reviews.push(projection);
-                }
+                let projection =
+                    review::revision(row.key.0, row.key.1, digest, revision, &nodes, destination)?;
+                budget.charge(&projection)?;
+                facts.reviews.push(projection);
             }
             facts.targets.insert(
                 row.key,
@@ -476,38 +471,47 @@ impl RawRevisions {
             );
         }
 
+        // Stream and drop each upstream catalog strictly one at a time so peak
+        // AST memory stays O(1) while every 500 corruption error still surfaces
+        // ahead of any 409 conflict.
+        let mut selected = BTreeSet::new();
+        for (upstream_id, snapshot) in self.snapshots {
+            let verified = snapshot.decode_verified()?;
+            if let Some(list) = methods.remove(&upstream_id) {
+                selected.extend(list.iter().map(|(_, contract_digest)| {
+                    UpstreamContractDependency {
+                        upstream_id,
+                        contract_digest: contract_digest.clone(),
+                    }
+                }));
+                if first_conflict.is_none() && self.accounts_check.is_ok() {
+                    let pairs = list
+                        .iter()
+                        .map(|(name, digest)| (name.as_str(), digest.as_str()));
+                    match verified.check_contracts(pairs)? {
+                        Some(proof) => proofs.discoveries.push(proof),
+                        None => {
+                            first_conflict.get_or_insert_with(conflict);
+                        }
+                    }
+                }
+            }
+        }
+        if !methods.is_empty() {
+            return Err(ApiError::internal());
+        }
+
         if let Some(err) = first_conflict {
             return Err(err);
         }
         self.accounts_check?;
         proofs.accounts = self.account_proofs;
 
-        let mut selected = BTreeSet::new();
-        let mut pending = Vec::with_capacity(methods.len());
-        for (upstream_id, list) in methods {
-            let snapshot = verified_snapshots
-                .remove(&upstream_id)
-                .ok_or_else(ApiError::internal)?;
-            selected.extend(
-                list.iter()
-                    .map(|(_, contract_digest)| UpstreamContractDependency {
-                        upstream_id,
-                        contract_digest: contract_digest.clone(),
-                    }),
-            );
-            pending.push((snapshot, list));
-        }
         if selected
             .into_iter()
             .ne(dependencies.selected_upstreams.iter().cloned())
         {
             return Err(conflict());
-        }
-        for (snapshot, list) in pending {
-            let pairs = list
-                .iter()
-                .map(|(name, digest)| (name.as_str(), digest.as_str()));
-            proofs.discoveries.push(snapshot.check_contracts(pairs)?);
         }
         Ok(Checked {
             proofs,

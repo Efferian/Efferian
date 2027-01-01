@@ -15,8 +15,8 @@ use super::{
 use crate::{
     catalog::accounts::{check_upstream_account, decrypt_account, read_sealed_for},
     egress,
-    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
-    storage::{CatalogWrite, WriteTx, WriteTxError},
+    http::{ApiError, ApiResult, AppState, refresh_admin},
+    storage::{CatalogWrite, WriteTxError},
 };
 
 #[derive(Clone, Copy)]
@@ -26,28 +26,18 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn check(&self, conn: &Connection, credential: &Credential, now: i64) -> ApiResult<()> {
+    fn check(
+        &self,
+        conn: &Connection,
+        credential: &Credential,
+        now: i64,
+    ) -> Result<(), WriteTxError<ApiError>> {
         refresh_admin(conn, credential, now)?;
         if !self.proof.confirm(conn)? {
-            return Err(conflict());
-        }
-        if let Some(pin) = &self.account {
-            check_upstream_account(conn, self.proof.upstream_id, pin)?;
-        }
-        Ok(())
-    }
-
-    fn check_tx(
-        &self,
-        tx: &WriteTx<'_>,
-        credential: &Credential,
-    ) -> Result<(), WriteTxError<ApiError>> {
-        refresh_admin_tx(tx, credential)?;
-        if !self.proof.confirm(tx.conn())? {
             return Err(WriteTxError::Domain(conflict()));
         }
         if let Some(pin) = &self.account {
-            check_upstream_account(tx.conn(), self.proof.upstream_id, pin)?;
+            check_upstream_account(conn, self.proof.upstream_id, pin)?;
         }
         Ok(())
     }
@@ -66,7 +56,7 @@ impl Discovery {
             + raw.capacity();
         state.storage.execute_work(bytes, move |tx| -> Result<_, WriteTxError<ApiError>> {
             let now = tx.now_ms();
-            self.check_tx(tx, &credential)?;
+            self.check(tx.conn(), &credential, now)?;
             let id = self.proof.upstream_id.to_string();
             let next_revision = self
                 .proof
@@ -131,6 +121,7 @@ pub(crate) async fn discover_upstream(
                 request.account.map(|pin| {
                     read_sealed_for(conn, AccountTarget::Upstream { upstream_id }, &pin)
                         .map(|bytes| (pin, bytes))
+                        .map_err(ApiError::from)
                 })
             } else {
                 None
@@ -186,7 +177,10 @@ pub(crate) async fn discover_upstream(
         let caller = caller.clone();
         async move {
             storage
-                .read_snapshot(move |conn| discovery.check(conn, &caller, clock.wall_now_ms()))
+                .read_snapshot(move |conn| -> ApiResult<()> {
+                    discovery.check(conn, &caller, clock.wall_now_ms())?;
+                    Ok(())
+                })
                 .await
         }
     };

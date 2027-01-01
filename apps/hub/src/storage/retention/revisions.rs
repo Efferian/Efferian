@@ -160,30 +160,92 @@ fn scan_edition_bindings(
     Ok(())
 }
 
+const PRE_SCAN_PAGE_BYTES: usize = 512 * 1024;
+
+fn has_expired_candidates(conn: &Connection, cutoff: i64) -> Result<bool, StorageError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tool_revisions INDEXED BY idx_tool_revisions_stage
+                 WHERE stage_expires_at_ms <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM executions e
+                       WHERE e.tool_id = tool_revisions.tool_id
+                         AND e.tool_version = tool_revisions.version
+                   )
+             )",
+        )?
+        .query_row([cutoff], |row| row.get(0))?)
+}
+
+struct PreScanPage {
+    rows: Vec<(EditionId, Vec<u8>)>,
+    next: Option<String>,
+}
+
+/// Read one bounded page of immutable `profile_editions.bindings_json` rows
+/// ordered by primary key `edition_id` so the RO snapshot and WAL read-mark
+/// stay short and JSON scanning happens outside `ReadPool`.
+fn pre_scan_page(conn: &Connection, after: &str) -> Result<PreScanPage, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT edition_id, octet_length(bindings_json),
+                CASE WHEN octet_length(bindings_json) <= ?3 THEN bindings_json END
+         FROM profile_editions
+         WHERE edition_id > ?1
+         ORDER BY edition_id
+         LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![after, GC_ROWS, MAX_API_BODY_BYTES])?;
+    let mut page = Vec::new();
+    let mut bytes = 0usize;
+    let mut last_cursor = None;
+    while let Some(row) = rows.next()? {
+        let len: usize = row.get(1)?;
+        if len > MAX_API_BODY_BYTES {
+            return Err(StorageError::InvalidDatabase("oversized edition bindings"));
+        }
+        if !page.is_empty() && bytes.saturating_add(len) > PRE_SCAN_PAGE_BYTES {
+            break;
+        }
+        let edition_id: EditionId = id(row, 0)?;
+        let cursor: String = row.get(0)?;
+        let raw: Option<String> = row.get(2)?;
+        let raw = raw
+            .ok_or(StorageError::InvalidDatabase("oversized edition bindings"))?
+            .into_bytes();
+        bytes = bytes.saturating_add(raw.len());
+        last_cursor = Some(cursor);
+        page.push((edition_id, raw));
+    }
+    Ok(PreScanPage {
+        rows: page,
+        next: last_cursor,
+    })
+}
+
+#[cfg(test)]
 fn pre_scan_referenced(
     conn: &Connection,
 ) -> Result<(HashSet<EditionId>, HashSet<Revision>), StorageError> {
-    let mut editions = conn.prepare_cached(
-        "SELECT edition_id, octet_length(bindings_json), bindings_json FROM profile_editions",
-    )?;
-    let mut rows = editions.query([])?;
     let mut known_editions = HashSet::new();
     let mut seen = HashSet::new();
-    while let Some(row) = rows.next()? {
-        let edition_id: EditionId = id(row, 0)?;
-        if row.get::<_, usize>(1)? > MAX_API_BODY_BYTES {
-            return Err(StorageError::InvalidDatabase("oversized edition bindings"));
+    let mut after = String::new();
+    loop {
+        let page = pre_scan_page(conn, &after)?;
+        if page.rows.is_empty() {
+            return Ok((known_editions, seen));
         }
-        let raw = row
-            .get_ref(2)?
-            .as_bytes()
-            .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
-        scan_edition_bindings(raw, |key| {
-            seen.insert(key);
-        })?;
-        known_editions.insert(edition_id);
+        for (edition_id, raw) in page.rows {
+            scan_edition_bindings(&raw, |key| {
+                seen.insert(key);
+            })?;
+            known_editions.insert(edition_id);
+        }
+        let Some(cursor) = page.next else {
+            return Ok((known_editions, seen));
+        };
+        after = cursor;
     }
-    Ok((known_editions, seen))
 }
 
 #[cfg(test)]
@@ -306,12 +368,41 @@ impl WriteTx<'_> {
 
 impl StorageHandle {
     pub(super) async fn collect_revisions(&self, cutoff: i64) -> SweepResult<()> {
-        // Scan retained profile editions once up front so already-published
-        // revisions older than 24h are skipped without per-batch full scans or
-        // writer no-op turns. Any newly published edition during the sweep is
-        // still fenced by register_revisions -> new RO referenced_new -> remove,
-        // reading bindings_json only for editions absent from `known_editions`.
-        let (known_editions, known_referenced) = self.read_snapshot(pre_scan_referenced).await?;
+        // Fast indexed check before scanning profile_editions on ticks with no
+        // expired unreferenced candidates.
+        if !self
+            .read_snapshot(move |conn| has_expired_candidates(conn, cutoff))
+            .await?
+        {
+            return Ok(());
+        }
+        // Scan retained profile editions in short paginated RO snapshots so
+        // ReadPool slots and WAL read-marks are released between pages and JSON
+        // parsing runs outside SQLite. Any newly published edition during the
+        // sweep is still fenced by register_revisions -> referenced_new -> remove.
+        let mut known_editions = HashSet::new();
+        let mut known_referenced = HashSet::new();
+        let mut after = String::new();
+        loop {
+            let cursor = after.clone();
+            let page = self
+                .read_snapshot(move |conn| pre_scan_page(conn, &cursor))
+                .await?;
+            if page.rows.is_empty() {
+                break;
+            }
+            for (edition_id, raw) in page.rows {
+                scan_edition_bindings(&raw, |key| {
+                    known_referenced.insert(key);
+                })?;
+                known_editions.insert(edition_id);
+            }
+            let Some(next_cursor) = page.next else {
+                break;
+            };
+            after = next_cursor;
+            tokio::task::yield_now().await;
+        }
         let mut known_editions = Arc::new(known_editions);
         let mut known_referenced = Arc::new(known_referenced);
         let mut cursor = (i64::MIN, String::new(), 0);
