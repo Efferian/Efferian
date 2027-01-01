@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use efferian_protocol::{
-    HttpMethod, IoMode, NodeId, TargetSelector, ToolKind, ToolSpec, deserialize_object, sha256_hex,
+    HttpMethod, IoMode, NodeId, TargetSelector, ToolKind, ToolSpec, deserialize_strict_json,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,7 @@ use crate::{Output, Result, support::present};
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SourceSummary {
     Managed {
-        #[serde(deserialize_with = "deserialize_object")]
+        #[serde(deserialize_with = "read_action")]
         action: Action,
         runtime_ms: u64,
         max_output_bytes: u32,
@@ -59,6 +60,16 @@ pub(crate) enum Action {
         )]
         identity_file: Option<String>,
     },
+}
+
+// The outer tagged summary buffers the action. In buffered input Serde
+// also accepts numeric variant indices, which are not part of this format.
+fn read_action<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Action, D::Error> {
+    let value = deserialize_strict_json(d)?;
+    if !value.get("kind").is_some_and(serde_json::Value::is_string) {
+        return Err(serde::de::Error::custom("expected a string action kind"));
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 impl SourceSummary {

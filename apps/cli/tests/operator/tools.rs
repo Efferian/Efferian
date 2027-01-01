@@ -247,6 +247,35 @@ fn put_reply(request: &Request, tool_id: ToolId, outcome: &str) -> TestResult<Re
 }
 
 #[test]
+fn plan_requires_a_string_action_kind_before_staging() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let mut plan = f.plan()?;
+    let kind = &mut plan["entries"][0]["summary"]["action"]["kind"];
+    assert_eq!(*kind, "script");
+    *kind = json!(1);
+    f.write("review/plan.json", &plan)?;
+    let (output, requests) = f.stage(|_| Err("unexpected request".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert!(!Path::new(&f.path("staged/ready.json")).exists());
+    Ok(())
+}
+
+#[test]
+fn prepared_requires_a_string_action_kind_before_testing() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let mut prepared = f.prepare()?;
+    // Keep the original digest. A numeric variant index would otherwise
+    // serialize back to the same string when the digest is checked.
+    prepared["entries"][0]["summary"]["action"]["kind"] = json!(1);
+    f.write("staged/ready.json", &prepared)?;
+    let (output, requests) = f.test(f.node, |_| Err("unexpected request".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
 fn plan_and_prepared_preserve_the_exact_review_fingerprint() -> TestResult {
     let f = Files::new(&["summary"])?;
     let prepared = f.prepare()?;
