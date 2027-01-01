@@ -176,7 +176,6 @@ pub(super) struct RawRevisions {
 }
 
 struct PendingUpstream {
-    upstream_id: UpstreamId,
     proof: DiscoveryProof,
     methods: Vec<(String, String)>,
 }
@@ -185,13 +184,11 @@ pub(super) struct RowsChecked {
     proofs: Proofs,
     facts: Facts,
     current_nodes: BTreeSet<NodeId>,
-    methods: BTreeMap<UpstreamId, Vec<(String, String)>>,
     destinations: BTreeMap<UpstreamId, Upstream>,
     destinations_bytes: usize,
     deferred_destinations: VecDeque<DeferredDestination>,
     deferred_rows: VecDeque<DeferredRow>,
-    upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
-    pending_upstreams: VecDeque<PendingUpstream>,
+    pending_upstreams: BTreeMap<UpstreamId, PendingUpstream>,
     selected: BTreeSet<UpstreamContractDependency>,
     previous_edition_id: Option<EditionId>,
     preview: bool,
@@ -200,11 +197,8 @@ pub(super) struct RowsChecked {
 }
 
 impl RowsChecked {
-    pub(super) fn needs_streaming(&self) -> bool {
-        !self.deferred_destinations.is_empty()
-            || !self.deferred_rows.is_empty()
-            || !self.upstream_proofs.is_empty()
-            || !self.current_nodes.is_empty()
+    pub(super) fn is_preview(&self) -> bool {
+        self.preview
     }
 
     pub(super) fn has_deferred_destinations(&self) -> bool {
@@ -223,14 +217,21 @@ impl RowsChecked {
         !self.current_nodes.is_empty()
     }
 
-    pub(super) fn take_current_nodes(&mut self) -> Vec<NodeId> {
-        std::mem::take(&mut self.current_nodes)
+    /// Check live target nodes on `ReadPool`. Only sets `has_conflict` on a
+    /// domain conflict so any buffered `facts.reviews` are dropped off
+    /// `ReadPool` inside `finalize_inspection` / `drop_stream`.
+    pub(super) fn check_current_nodes(&mut self, conn: &Connection) -> ApiResult<()> {
+        let node_ids: Vec<NodeId> = std::mem::take(&mut self.current_nodes)
             .into_iter()
-            .collect()
-    }
-
-    pub(super) fn record_conflict(&mut self) {
-        self.has_conflict = true;
+            .collect();
+        match crate::catalog::targets::check_nodes(conn, &node_ids, None) {
+            Ok(()) => Ok(()),
+            Err(WriteTxError::Domain(_)) => {
+                self.has_conflict = true;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Lower-bound heap footprint of structures retained inside `RowsChecked`
@@ -246,20 +247,25 @@ impl RowsChecked {
                     .len()
                     .saturating_mul(size_of::<DeferredDestination>()),
             )
-            .saturating_add(self.methods.len().saturating_mul(192))
             .saturating_add(self.pending_upstreams.len().saturating_mul(256))
+            .saturating_add(self.selected.len().saturating_mul(96))
+    }
+
+    fn clear_preview_buffers(&mut self) {
+        self.destinations.clear();
+        self.destinations_bytes = 0;
+        self.facts.reviews.clear();
     }
 
     fn mark_conflict(&mut self) {
         self.has_conflict = true;
-        self.destinations.clear();
-        self.facts.reviews.clear();
+        self.current_nodes.clear();
+        self.clear_preview_buffers();
     }
 
     fn mark_too_large(&mut self) {
         self.too_large = true;
-        self.destinations.clear();
-        self.facts.reviews.clear();
+        self.clear_preview_buffers();
     }
 
     fn record_destination(&mut self, upstream: Upstream) {
@@ -411,6 +417,7 @@ impl RowsChecked {
         }
         if self.deferred_rows.is_empty() {
             self.destinations.clear();
+            self.destinations_bytes = 0;
         }
         Ok(())
     }
@@ -472,7 +479,9 @@ impl RowsChecked {
                     _ => return Err(ApiError::internal()),
                 }
             }
-            self.current_nodes.extend(&nodes);
+            if !self.has_conflict {
+                self.current_nodes.extend(&nodes);
+            }
             if let ToolSpec::UpstreamRef {
                 upstream_id,
                 upstream_tool_name,
@@ -483,9 +492,16 @@ impl RowsChecked {
                     .contract_digest()
                     .ok_or_else(ApiError::internal)?
                     .to_owned();
-                self.methods
-                    .entry(*upstream_id)
-                    .or_default()
+                let pending = self
+                    .pending_upstreams
+                    .get_mut(upstream_id)
+                    .ok_or_else(ApiError::internal)?;
+                self.selected.insert(UpstreamContractDependency {
+                    upstream_id: *upstream_id,
+                    contract_digest: contract_digest.clone(),
+                });
+                pending
+                    .methods
                     .push((upstream_tool_name.clone(), contract_digest));
             }
             self.proofs.revisions.push(row.key);
@@ -511,44 +527,18 @@ impl RowsChecked {
         Ok(())
     }
 
-    pub(super) fn prepare_upstreams(&mut self) -> ApiResult<()> {
-        let proofs = std::mem::take(&mut self.upstream_proofs);
-        let mut methods = std::mem::take(&mut self.methods);
-        self.pending_upstreams.reserve(proofs.len());
-        for (upstream_id, proof) in proofs {
-            let list = methods.remove(&upstream_id).unwrap_or_default();
-            self.selected
-                .extend(
-                    list.iter()
-                        .map(|(_, contract_digest)| UpstreamContractDependency {
-                            upstream_id,
-                            contract_digest: contract_digest.clone(),
-                        }),
-                );
-            self.pending_upstreams.push_back(PendingUpstream {
-                upstream_id,
-                proof,
-                methods: list,
-            });
-        }
-        if !methods.is_empty() {
-            return Err(ApiError::internal());
-        }
-        Ok(())
-    }
-
     pub(super) fn peek_upstream(&self) -> ApiResult<(UpstreamId, DiscoveryProof)> {
-        let front = self
+        let (&upstream_id, pending) = self
             .pending_upstreams
-            .front()
+            .first_key_value()
             .ok_or_else(ApiError::internal)?;
-        Ok((front.upstream_id, front.proof))
+        Ok((upstream_id, pending.proof))
     }
 
     pub(super) fn verify_next_upstream(&mut self, verified: VerifiedDiscovery) -> ApiResult<()> {
-        let pending = self
+        let (_, pending) = self
             .pending_upstreams
-            .pop_front()
+            .pop_first()
             .ok_or_else(ApiError::internal)?;
         if !self.has_conflict && !pending.methods.is_empty() {
             let pairs = pending
@@ -566,9 +556,7 @@ impl RowsChecked {
     pub(super) fn finish(self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
         if !self.deferred_destinations.is_empty()
             || !self.deferred_rows.is_empty()
-            || !self.upstream_proofs.is_empty()
             || !self.pending_upstreams.is_empty()
-            || !self.methods.is_empty()
         {
             return Err(ApiError::internal());
         }
@@ -966,6 +954,19 @@ impl RawRevisions {
         budget: &mut review::Budget,
         grants_too_large: bool,
     ) -> ApiResult<RowsChecked> {
+        let pending_upstreams = self
+            .upstream_proofs
+            .into_iter()
+            .map(|(id, proof)| {
+                (
+                    id,
+                    PendingUpstream {
+                        proof,
+                        methods: Vec::new(),
+                    },
+                )
+            })
+            .collect();
         let mut state = RowsChecked {
             proofs: Proofs {
                 accounts: self.account_proofs,
@@ -973,13 +974,11 @@ impl RawRevisions {
             },
             facts: Facts::default(),
             current_nodes: BTreeSet::new(),
-            methods: BTreeMap::new(),
             destinations: BTreeMap::new(),
             destinations_bytes: 0,
             deferred_destinations: self.deferred_destinations,
             deferred_rows: self.deferred_rows,
-            upstream_proofs: self.upstream_proofs,
-            pending_upstreams: VecDeque::new(),
+            pending_upstreams,
             selected: BTreeSet::new(),
             previous_edition_id: self.previous_edition_id,
             preview: self.preview,
@@ -1013,6 +1012,7 @@ impl RawRevisions {
         }
         if state.deferred_destinations.is_empty() && state.deferred_rows.is_empty() {
             state.destinations.clear();
+            state.destinations_bytes = 0;
         }
         Ok(state)
     }

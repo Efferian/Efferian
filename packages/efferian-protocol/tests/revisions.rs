@@ -384,7 +384,9 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     assert_ne!(lossy_text, valid_text);
     assert!(ToolRevisionDefinition::decode(lossy_text.as_bytes(), ToolKind::Command).is_err());
 
-    let checked_example = managed.check_example(&serde_json::Map::new())?;
+    // check_example rejects ToolSpec::UpstreamRef and returns a borrow-bound
+    // CheckedExample<'_> -> PolicyCheckedExample<'_> pipeline so callers cannot
+    // substitute another ToolDefinition or mutate fields between stages.
     let upstream_ref = ToolDefinition {
         description: Some("up".into()),
         annotations: None,
@@ -397,16 +399,11 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
             runtime_ms: 1000,
         },
     };
-    let Err(err) =
-        upstream_ref.validate_managed_policy(checked_example, 1000, &EgressPolicy::default())
-    else {
-        return Err("expected validate_managed_policy to reject UpstreamRef".into());
+    let Err(err) = upstream_ref.check_example(&serde_json::Map::new()) else {
+        return Err("expected check_example to reject UpstreamRef".into());
     };
     assert_eq!(err.path, "/spec/kind");
 
-    // CheckedExample / PolicyCheckedExample must reject cross-kind misuse and
-    // post-policy account_id mutation (e.g. Plain -> RequireHttpsByDefault).
-    let cmd_checked = managed.check_example(&serde_json::Map::new())?;
     let mut http_plain = ToolDefinition {
         description: Some("plain http".into()),
         annotations: None,
@@ -428,28 +425,28 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
             max_output_bytes: 1024,
         },
     };
-    assert!(
-        http_plain
-            .validate_managed_policy(cmd_checked, 1000, &EgressPolicy::default())
-            .is_err()
-    );
     let mut http_args = serde_json::Map::new();
     http_args.insert("".into(), json!("seg"));
-    let http_checked = http_plain.check_example(&http_args)?;
-    let policy_checked =
-        http_plain.validate_managed_policy(http_checked, 1000, &EgressPolicy::default())?;
-    // Mutating account_id after Plain egress check must fail in after_source.
+    let policy_checked = http_plain
+        .check_example(&http_args)?
+        .validate_managed_policy(1000, &EgressPolicy::default())?;
+    policy_checked.validate_managed_example_after_source(None)?;
+    // Adding an account switches egress policy from Plain to
+    // RequireHttpsByDefault so http:// is rejected at validate_managed_policy.
     if let ToolSpec::Http { account_id, .. } = &mut http_plain.spec {
         *account_id = Some(AccountId::new());
     }
-    assert!(
-        http_plain
-            .validate_managed_example_after_source(policy_checked, None)
-            .is_err()
-    );
+    let Err(err) = http_plain
+        .check_example(&http_args)?
+        .validate_managed_policy(1000, &EgressPolicy::default())
+    else {
+        return Err("expected RequireHttpsByDefault to reject plain http://".into());
+    };
+    assert_eq!(err.path, "/spec/base_url");
 
     // RevisionReview::validate accepts Arg { name: "" } in Http.path_segments
-    // (matching ToolDefinition) and rejects oversized Http URLs.
+    // (matching ToolDefinition) and rejects oversized Http URLs and excessive
+    // path_segments arrays.
     let mut http_review = RevisionReview {
         tool_id: ToolId::new(),
         tool_version: std::num::NonZeroU64::MIN,
@@ -475,7 +472,9 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     }
     assert!(http_review.validate().is_err());
 
-    // canonical_bytes rejects lossy numbers and UpstreamRef decode requires type=object.
+    // canonical_bytes rejects lossy numbers and UpstreamRef decode requires
+    // type=object on both input_schema and output_schema (verified with real
+    // canonical bytes and matching contract_digest so the guard is unmasked).
     let mut lossy_def = managed.clone();
     lossy_def.input_schema = Some(serde_json::from_str(
         r#"{"type":"object","properties":{"n":{"type":"number","minimum":1.0000000000000001e18}}}"#,
@@ -483,21 +482,35 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     let frozen_lossy = lossy_def.freeze_revision(None, 1000, 1000, &EgressPolicy::default())?;
     assert!(frozen_lossy.canonical_bytes().is_err());
 
-    let bad_up_bytes = serde_json::to_vec(&json!({
-        "contract_digest": "a".repeat(64),
-        "spec": {
-            "kind": "upstream_ref",
-            "upstream_id": UpstreamId::new(),
-            "upstream_tool_name": "ping",
-            "account_mode": "none",
-            "runtime_ms": 1000,
-        },
-        "upstream": {
-            "name": "ping",
-            "input_schema": {"type": "string"}
-        }
-    }))?;
-    assert!(ToolRevisionDefinition::decode(&bad_up_bytes, ToolKind::UpstreamRef).is_err());
+    for (input_schema, output_schema) in [
+        (json!({"type": "string"}), None),
+        (json!({"type": "object"}), Some(json!({"type": "array"}))),
+    ] {
+        let bad_discovered = DiscoveredUpstreamTool {
+            name: "ping".into(),
+            description: None,
+            annotations: None,
+            input_schema,
+            output_schema,
+        };
+        let digest = bad_discovered.contract_digest()?;
+        let bad_up_value = json!({
+            "contract_digest": digest,
+            "spec": {
+                "kind": "upstream_ref",
+                "upstream_id": UpstreamId::new(),
+                "upstream_tool_name": "ping",
+                "account_mode": "none",
+                "runtime_ms": 1000,
+            },
+            "upstream": bad_discovered,
+        });
+        let bad_up_bytes = efferian_protocol::canonical_json_bytes(&bad_up_value)?;
+        let Err(err) = ToolRevisionDefinition::decode(&bad_up_bytes, ToolKind::UpstreamRef) else {
+            return Err("expected UpstreamRef decode to reject non-object schema".into());
+        };
+        assert_eq!(err, ValidationError::InvalidField("upstream schema"));
+    }
 
     // Http LiteralJson enforces MAX_JSON_DEPTH (64 allowed, 65 rejected) and
     // preserves exact PartialEq round-trip including 0.0/-0.0 normalization.

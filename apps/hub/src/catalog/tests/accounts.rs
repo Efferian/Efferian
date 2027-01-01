@@ -739,7 +739,10 @@ async fn corrupt_account_references_versions_kinds_and_upstream_headers_fail_clo
             Some(json!({
                 "expected": {"kind": "absent"},
                 "target": {"kind": "upstream", "upstream_id": hdr_up_id},
-                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "hdr-secret-marker"}},
+                "secret": {
+                    "kind": "http_auth",
+                    "auth": {"kind": "header", "name": "X-Api-Key", "value": "hdr-secret-marker"},
+                },
             })),
         )
         .await?;
@@ -747,7 +750,7 @@ async fn corrupt_account_references_versions_kinds_and_upstream_headers_fail_clo
     let hdr_acc_id: AccountId = serde_json::from_value(hdr_acc["account"]["account_id"].clone())?;
     hub.write(move |conn| {
         conn.execute(
-            "UPDATE upstreams SET headers_template_json = '{\"authorization\":\"x\"}' WHERE upstream_id = ?1",
+            "UPDATE upstreams SET headers_template_json = '{\"x-api-key\":\"x\"}' WHERE upstream_id = ?1",
             [hdr_up_id.to_string()],
         )?;
         Ok(())

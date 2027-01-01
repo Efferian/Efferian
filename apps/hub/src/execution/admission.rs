@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::{
     catalog::{self, SchemaCache, TestPreparePermit},
-    http::{ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin},
+    http::{ApiError, ApiResult, AppState, Held, TestRawJson, decode_raw_api_json, refresh_admin},
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
         Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
@@ -72,14 +72,7 @@ struct Preflight {
     node_epoch: ApiResult<u64>,
 }
 
-/// Owns decoded `/test` inputs alongside the `TestPreparePermit` so Rust's
-/// top-to-bottom struct field drop order always frees large values before
-/// releasing the permit — including on `.await` cancellation and dropped
-/// closures.
-struct HeldWork<T> {
-    value: T,
-    _permit: TestPreparePermit,
-}
+type HeldWork<T> = Held<T, TestPreparePermit>;
 
 pub(crate) async fn admit(
     state: &AppState,
@@ -102,18 +95,11 @@ pub(crate) async fn admit(
     };
     let body_bytes = raw.len();
     let (bytes, pending) = raw.into_parts();
-    let held_raw = HeldWork {
-        value: bytes,
-        _permit: TestPreparePermit::new(active_slot, pending),
-    };
+    let held_raw = HeldWork::new(bytes, TestPreparePermit::new(active_slot, pending));
     let expected_hub_id = *state.storage.hub_id();
     let expected_history_id = *state.storage.history_id();
     let decode_and_prepare = move || {
-        let held_raw = held_raw;
-        let HeldWork {
-            value: bytes,
-            _permit: prep_permit,
-        } = held_raw;
+        let (prep_permit, bytes) = held_raw.into_parts();
         let request: ToolTestRequest = decode_raw_api_json(bytes)?;
         if request.hub_id != expected_hub_id {
             return Err(ApiError::conflict(code::HUB_IDENTITY_MISMATCH));
@@ -138,10 +124,7 @@ pub(crate) async fn admit(
             .map(|pin| serde_json::to_string(&(pin.kind, pin.account_id, pin.secret_version)))
             .transpose()
             .map_err(|_| ApiError::internal())?;
-        let held = HeldWork {
-            value: Value::Object(request.arguments),
-            _permit: prep_permit,
-        };
+        let held = HeldWork::new(Value::Object(request.arguments), prep_permit);
         let prepared_arguments = held
             .value
             .as_object()
@@ -474,14 +457,7 @@ impl Test {
         let schema_digest = revision.schema_digest;
         let expected_digest = (!digest_verified).then(|| self.definition_digest.clone());
         let use_regex_pool = validator.has_patterns();
-        let HeldWork {
-            value: arguments,
-            _permit,
-        } = held;
-        let inputs = HeldWork {
-            value: (arguments, validator, raw),
-            _permit,
-        };
+        let inputs = held.map(|arguments| (arguments, validator, raw));
         let work = move || {
             let inputs = inputs;
             let (arguments, validator, raw) = &inputs.value;

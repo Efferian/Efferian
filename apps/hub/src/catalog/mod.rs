@@ -10,10 +10,9 @@ mod upstreams;
 use std::num::NonZeroU64;
 
 use efferian_protocol::{TokenId, error_codes};
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
-    http::{ApiError, ApiResult},
+    http::{ApiError, ApiResult, Held},
     vault::auth::VerifiedCredential,
 };
 
@@ -26,31 +25,6 @@ pub(crate) use tools::{plan_tool, put_tool};
 pub(crate) use upstreams::{discover_upstream, get_upstream, put_upstream};
 
 type Credential = VerifiedCredential<TokenId>;
-
-/// Owns a value alongside its bulkhead permit so `value` is always dropped
-/// strictly before `permit` is released — including on `?` errors, panics,
-/// drift retries, and `.await` cancellations.
-struct Held<T, P = OwnedSemaphorePermit> {
-    value: T,
-    permit: P,
-}
-
-impl<T, P> Held<T, P> {
-    fn new(value: T, permit: P) -> Self {
-        Self { value, permit }
-    }
-
-    fn try_map<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<Held<U, P>> {
-        let permit = self.permit;
-        let value = f(self.value)?;
-        Ok(Held { value, permit })
-    }
-
-    fn finish<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<U> {
-        let _permit = self.permit;
-        f(self.value)
-    }
-}
 
 fn invalid_input(path: impl Into<String>) -> ApiError {
     ApiError::bad_input().with_extension("path", path.into().into())

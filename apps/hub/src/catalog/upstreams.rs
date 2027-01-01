@@ -352,24 +352,14 @@ pub(super) fn parse_canonical_headers(raw: &str) -> ApiResult<BTreeMap<String, S
 }
 
 impl RawRegistration {
-    fn normalize_request(&self) -> ApiResult<UpstreamPutRequest> {
-        let headers = parse_canonical_headers(&self.raw_headers)?;
-        let mut request = UpstreamPutRequest {
-            expected: UpstreamExpected::Existing {
-                upstream_id: self.upstream_id,
-                config_version: self.proof.config_version,
-            },
-            url: self.url.clone(),
-            registration_mode: self.registration_mode,
-            context_approved: self.proof.context_approved,
-            headers,
-        };
-        request.normalize().map_err(|_| ApiError::internal())?;
-        Ok(request)
-    }
-
     fn into_registration_with_address(self, address: String) -> ApiResult<Registration> {
-        let request = self.normalize_request()?;
+        let headers = parse_canonical_headers(&self.raw_headers)?;
+        let destination_digest = efferian_protocol::upstream_destination_digest(
+            self.registration_mode,
+            &self.url,
+            &headers,
+        )
+        .map_err(|_| ApiError::internal())?;
         let public = Upstream {
             slug: self.slug,
             upstream_id: self.upstream_id,
@@ -378,14 +368,12 @@ impl RawRegistration {
             context_approved: self.proof.context_approved,
             available: self.available,
             address,
-            destination_digest: request
-                .destination_digest()
-                .map_err(|_| ApiError::internal())?,
+            destination_digest,
         };
         Ok(Registration {
             public,
-            url: request.url,
-            headers: request.headers,
+            url: self.url,
+            headers,
             proof: self.proof,
         })
     }
@@ -413,13 +401,16 @@ impl RawRegistration {
         let public = if preview {
             Some(self.into_registration_with_address(address)?.public)
         } else {
-            self.normalize_request()?;
+            parse_canonical_headers(&self.raw_headers)?;
             None
         };
         Ok((live_ok, public))
     }
 
     pub(super) fn into_public(self) -> ApiResult<Upstream> {
+        if self.url.len() > MAX_HTTP_URL_BYTES {
+            return Err(ApiError::internal());
+        }
         let mut parsed = validate_egress_url_syntax(&self.url).map_err(|_| ApiError::internal())?;
         if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
             return Err(ApiError::internal());

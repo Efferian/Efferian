@@ -36,6 +36,7 @@ impl TestArgs {
                 "selected node is outside the prepared revision",
             ));
         }
+        runtime.client.verify_identity().await?;
         let spec = &operation.definition.spec;
         if let Some(name) = &entry.account {
             let pin = SharedAccounts::default()
@@ -52,7 +53,6 @@ impl TestArgs {
                 ));
             }
         }
-        runtime.client.verify_identity().await?;
         let caller_principal_id = runtime.client.me().await?.principal.principal_id;
         let request = ToolTestRequest {
             hub_id: runtime.context.hub_id,

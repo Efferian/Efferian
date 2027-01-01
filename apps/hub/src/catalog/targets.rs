@@ -144,6 +144,11 @@ pub(super) fn check_nodes(
     for id in ids {
         let active: bool = query.query_row(params![id.to_string(), tag], |row| row.get(0))?;
         if !active {
+            // Without a tag filter SQLite never parses `tags_json`, so an
+            // early exit cannot mask a 500 corruption error on a later node.
+            if tag.is_none() {
+                return Err(WriteTxError::Domain(conflict()));
+            }
             missing = true;
         }
     }

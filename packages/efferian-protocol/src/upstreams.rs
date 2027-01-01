@@ -129,25 +129,36 @@ impl UpstreamPutRequest {
     /// The exact URL, including its query, and header values are part of the
     /// recipient's identity. Operator approval is a separate mutable decision.
     pub fn destination_digest(&self) -> Result<String, ValidationError> {
-        // Emit the object directly in canonical key order straight into SHA-256
-        // without materializing an unzeroized JSON buffer of query/header values.
-        #[derive(serde::Serialize)]
-        struct Destination<'a> {
-            headers: Cow<'a, BTreeMap<String, String>>,
-            registration_mode: RegistrationMode,
-            url: &'a str,
-        }
-        let destination = Destination {
-            headers: self.canonical_headers()?,
-            registration_mode: self.registration_mode,
-            url: &self.url,
-        };
-        let mut hasher = crate::CanonicalHasher::new();
-        hasher
-            .update_serialized(&destination)
-            .map_err(|_| ValidationError::InvalidJson)?;
-        Ok(hasher.finish())
+        let headers = self.canonical_headers()?;
+        upstream_destination_digest(self.registration_mode, &self.url, headers.as_ref())
     }
+}
+
+/// Compute the canonical destination digest from already-canonicalized
+/// lowercase headers without cloning the URL or re-running header validation.
+pub fn upstream_destination_digest(
+    registration_mode: RegistrationMode,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<String, ValidationError> {
+    // Emit the object directly in canonical key order straight into SHA-256
+    // without materializing an unzeroized JSON buffer of query/header values.
+    #[derive(serde::Serialize)]
+    struct Destination<'a> {
+        headers: &'a BTreeMap<String, String>,
+        registration_mode: RegistrationMode,
+        url: &'a str,
+    }
+    let destination = Destination {
+        headers,
+        registration_mode,
+        url,
+    };
+    let mut hasher = crate::CanonicalHasher::new();
+    hasher
+        .update_serialized(&destination)
+        .map_err(|_| ValidationError::InvalidJson)?;
+    Ok(hasher.finish())
 }
 
 strict_struct! {

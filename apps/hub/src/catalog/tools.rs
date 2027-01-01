@@ -655,8 +655,8 @@ impl PreparedTool {
             return Err(invalid_input("/candidate/definition/spec/account_id")
                 .with_validation_error(ValidationError::InvalidAccount));
         }
-        let checked = definition
-            .validate_managed_policy(checked, max_runtime_ms, egress_policy)
+        let checked = checked
+            .validate_managed_policy(max_runtime_ms, egress_policy)
             .map_err(definition_issue)?;
         pinned_valid?;
 
@@ -687,8 +687,8 @@ impl PreparedTool {
                     upstream_id: None,
                     payload,
                 });
-            definition
-                .validate_managed_example_after_source(checked, managed)
+            checked
+                .validate_managed_example_after_source(managed)
                 .map_err(|issue| match issue.error {
                     ValidationError::ActionLimit => {
                         ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)

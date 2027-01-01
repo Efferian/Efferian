@@ -279,3 +279,61 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_head_fails_closed_on_corrupt_active_and_deleted_invariants() -> TestResult {
+    let fixture = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = fixture.start()?;
+    let profile_id = ProfileId::new();
+    let ed1 = EditionId::new();
+    let ed2 = EditionId::new();
+    let admin = fixture.principal;
+    let history = fixture.history_id;
+    handle
+        .execute_work(0, move |tx| {
+            let conn = tx.conn();
+            conn.execute(
+                "INSERT INTO profiles (profile_id, slug, active_edition_id, last_edition_id,
+                                       last_version, disabled_at_ms, deleted_at_ms,
+                                       created_at_ms, updated_at_ms)
+                 VALUES (?1, 'corrupt-head', ?2, ?2, 1, NULL, NULL, 1, 1)",
+                params![profile_id.to_string(), ed1.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO profile_editions (edition_id, profile_id, history_id, version,
+                                               discovery_mode, bindings_json, dependencies_json,
+                                               published_by, published_at_ms, archive_expires_at_ms)
+                 VALUES (?1, ?2, ?3, 1, 'full', '[]', '{}', ?4, 1, NULL),
+                        (?5, ?2, ?3, 2, 'full', '[]', '{}', ?4, 2, 999999)",
+                params![
+                    ed1.to_string(),
+                    profile_id.to_string(),
+                    history.to_string(),
+                    admin.to_string(),
+                    ed2.to_string(),
+                ],
+            )?;
+            assert!(ProfileHead::read(conn, "corrupt-head")?.is_some());
+
+            // Corrupt 1: enabled profile with active_edition_id != last_edition_id.
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            conn.execute(
+                "UPDATE profiles SET active_edition_id = ?1 WHERE profile_id = ?2",
+                params![ed2.to_string(), profile_id.to_string()],
+            )?;
+            assert!(ProfileHead::read(conn, "corrupt-head").is_err());
+
+            // Corrupt 2: deleted profile with disabled_at_ms IS NULL.
+            conn.execute(
+                "UPDATE profiles SET active_edition_id = ?1, disabled_at_ms = NULL, deleted_at_ms = 5
+                 WHERE profile_id = ?2",
+                params![ed1.to_string(), profile_id.to_string()],
+            )?;
+            assert!(ProfileHead::read(conn, "corrupt-head").is_err());
+            conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}

@@ -34,6 +34,7 @@ pub(super) fn routes() -> RouteGroups {
     request_body = ProfilePlanRequest,
     responses(
         (status = 200, description = "Exact publication, predicted outcome, diff and target-specific grant impact", body = ProfilePlan),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for a reserved name or a stale or unavailable dependency", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 413, description = "body_too_large for an oversized normalized publication or impact report", body = ProblemDetails, content_type = "application/problem+json")
     ),
@@ -59,6 +60,7 @@ async fn plan_profile(
     responses(
         (status = 200, description = "Unchanged active edition", body = PublishResponse),
         (status = 201, description = "New edition on first publication or replacement", body = PublishResponse),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for a stale base, access revision or dependency", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 413, description = "body_too_large for an oversized normalized publication or impact report", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure or overloaded", body = ProblemDetails, content_type = "application/problem+json")
@@ -96,6 +98,7 @@ struct ProfileQuery {
     ),
     responses(
         (status = 200, description = "Profile state and requested edition, or null when disabled and no ID was requested", body = ProfileState),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The profile does not exist or the requested edition is not retained under it", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -118,6 +121,7 @@ async fn get_profile(
     request_body = DisableProfileRequest,
     responses(
         (status = 200, description = "Disabled profile and new access revision", body = DisableProfileResponse),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "Profile not found", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for stale expectations or an already disabled profile", body = ProblemDetails, content_type = "application/problem+json")
     ),

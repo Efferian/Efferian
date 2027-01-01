@@ -86,6 +86,5 @@ pub use validation_error::{
 };
 pub use wire::{
     KindFirstValue, ZeroizingBytes, deserialize_nonneg_i64, deserialize_object,
-    deserialize_optional_nonneg_i64, deserialize_version, json_byte_len, json_fits_byte_limit,
-    zeroize_string,
+    deserialize_version, json_byte_len, json_fits_byte_limit, zeroize_string,
 };

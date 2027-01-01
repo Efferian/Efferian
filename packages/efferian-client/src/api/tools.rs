@@ -120,24 +120,30 @@ impl HubClient {
                 .expected
                 .predicts(Outcome::Unchanged, body.proposed_version);
         let pins_ok = match (&body.candidate, &body.pins) {
-            (ToolCandidate::Managed { .. }, ToolPins::Managed { node_ids, account }) => {
+            (ToolCandidate::Managed { .. }, ToolPins::Managed { node_ids, .. }) => {
                 (1..=efferian_protocol::MAX_FIXED_TARGET_NODES).contains(&node_ids.len())
                     && node_ids.windows(2).all(|pair| pair[0] < pair[1])
-                    && account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
             }
             (
-                ToolCandidate::Upstream { .. },
+                ToolCandidate::Upstream {
+                    definition,
+                    contract_digest: candidate_digest,
+                    ..
+                },
                 ToolPins::Upstream {
+                    upstream_id,
                     contract_digest,
-                    account,
                     ..
                 },
             ) => {
-                is_sha256_hex(contract_digest)
-                    && account.is_none_or(|pin| {
-                        pin.kind == efferian_protocol::AccountKind::HttpAuth
-                            && i64::try_from(pin.secret_version.get()).is_ok()
-                    })
+                contract_digest == candidate_digest
+                    && matches!(
+                        &definition.spec,
+                        ToolSpec::UpstreamRef {
+                            upstream_id: spec_id,
+                            ..
+                        } if spec_id == upstream_id
+                    )
             }
             _ => false,
         };

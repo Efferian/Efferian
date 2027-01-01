@@ -10,19 +10,19 @@ use efferian_protocol::{
     AccountId, AccountKind, ExecutionDetail, ExecutionId, ExecutionState, ExecutionSummary,
     HistoryId, HubId, InvokeKind, MAX_API_BODY_BYTES, MAX_TOOL_DEFINITION_BYTES, MAX_WAIT_MS,
     NodeId, PrincipalId, RequestId, ResultAccess, ResultStatus, TokenId, ToolId, ToolKind,
-    ValidationError,
+    ValidationError, ZeroizingBytes,
 };
 use http::{StatusCode, header::CONTENT_TYPE};
 use rusqlite::{OptionalExtension, Row, params};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Semaphore, watch},
     time::{Instant, sleep_until},
 };
 
 use super::results::{OutputSpec, serialize_detail_with_payload};
 use crate::{
     config::Config,
-    http::{ApiError, ApiResult, AppState, SlotMap, refresh_admin},
+    http::{ApiError, ApiResult, AppState, Held, SlotMap, refresh_admin},
     storage::{
         ExecutionSnapshot, InvokeOutcome, MAX_WORK_BYTES, id, opt_id, optional_scalar, scalar,
     },
@@ -278,9 +278,51 @@ impl RawDetail {
     }
 }
 
-struct HeldDetail<T> {
-    value: T,
-    _permit: Option<OwnedSemaphorePermit>,
+async fn recheck_disclosure(
+    state: &AppState,
+    credential: &Credential,
+    execution_id: ExecutionId,
+    expected_revision: u64,
+) -> ApiResult<(u64, Option<String>, ResultAccess)> {
+    let proof = credential.clone();
+    let clock = Arc::clone(&state.clock);
+    state
+        .storage
+        .read_snapshot(move |conn| {
+            let now = clock.wall_now_ms();
+            refresh_admin(conn, &proof, now)?;
+            let (revision, current, raw_summary): (u64, ResultAccess, Option<String>) = conn
+                .prepare_cached(
+                    "SELECT revision, result_status, result_expires_at_ms,
+                            CASE WHEN revision != ?2 OR result_status != 'available'
+                                   OR result_expires_at_ms <= ?3
+                                 THEN CASE WHEN octet_length(summary_json) <= ?4
+                                           THEN summary_json END
+                            END
+                     FROM executions
+                     WHERE execution_id = ?1 AND invoke_kind = 'tool_test'
+                       AND executor_kind = 'node'",
+                )?
+                .query_row(
+                    params![
+                        execution_id.to_string(),
+                        expected_revision,
+                        now,
+                        MAX_API_BODY_BYTES,
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, u64>(0)?,
+                            access(scalar(row, 1)?, row.get::<_, i64>(2)? <= now, true),
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(ApiError::not_found)?;
+            Ok::<_, ApiError>((revision, raw_summary, current))
+        })
+        .await
 }
 
 async fn read(
@@ -289,18 +331,13 @@ async fn read(
     execution_id: ExecutionId,
     sensitive: bool,
 ) -> ApiResult<DetailResponse> {
-    // Bound concurrent sensitive payload reads without aborting graceful-shutdown
+    // Bound all detail reads (up to 256 KiB definition + up to 4 MiB sealed
+    // result blob) via `catalog_reads` without aborting graceful-shutdown
     // drains of already-admitted executions or active long-poll waiters.
-    let permit = if sensitive {
-        Some(
-            Arc::clone(&state.catalog_reads)
-                .acquire_owned()
-                .await
-                .map_err(|_| ApiError::internal())?,
-        )
-    } else {
-        None
-    };
+    let permit = Arc::clone(&state.catalog_reads)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal())?;
     let proof = credential.clone();
     let clock = Arc::clone(&state.clock);
     let hub_id = *state.storage.hub_id();
@@ -311,7 +348,7 @@ async fn read(
             let now = clock.wall_now_ms();
             refresh_admin(conn, &proof, now)?;
             let key = execution_id.to_string();
-            let (raw_detail, raw_summary, raw_definition) = conn.prepare_cached(
+            let raw_detail = conn.prepare_cached(
             "SELECT e.origin_history_id, e.caller_principal_id, e.request_id, e.tool_id,
                     e.tool_version, r.definition_digest, e.public_name, e.node_id, e.account_id,
                     a.kind, e.credential_version, e.revision, e.state, e.cancel_requested_at_ms,
@@ -325,9 +362,7 @@ async fn read(
              WHERE e.execution_id = ?1 AND e.invoke_kind = 'tool_test' AND e.executor_kind = 'node'"
         )?.query_row(params![&key, MAX_API_BODY_BYTES, MAX_TOOL_DEFINITION_BYTES], |row| {
             let account_id = opt_id(row, 8)?;
-            let raw_summary: Option<String> = row.get(14)?;
-            let raw_definition: Option<String> = row.get(18)?;
-            let raw = RawDetail {
+            Ok(RawDetail {
                 hub_id,
                 history_id,
                 origin_history_id: id(row, 0)?,
@@ -345,18 +380,12 @@ async fn read(
                 revision: row.get(11)?,
                 state: scalar(row, 12)?,
                 cancel_requested_at_ms: row.get(13)?,
-                raw_summary: String::new(),
+                raw_summary: row.get(14)?,
                 access: access(scalar(row, 15)?, row.get::<_, i64>(16)? <= now, sensitive),
                 tool_kind: scalar(row, 17)?,
-                raw_definition: String::new(),
-            };
-            Ok((raw, raw_summary, raw_definition))
+                raw_definition: row.get(18)?,
+            })
         }).optional()?.ok_or_else(ApiError::not_found)?;
-            let raw_detail = RawDetail {
-                raw_summary: raw_summary.ok_or_else(ApiError::internal)?,
-                raw_definition: raw_definition.ok_or_else(ApiError::internal)?,
-                ..raw_detail
-            };
 
             // This is a separate statement so metadata reads never select the blob.
             let sealed = if raw_detail.access == ResultAccess::Available {
@@ -372,46 +401,32 @@ async fn read(
             } else {
                 None
             };
-            Ok::<_, ApiError>(HeldDetail {
-                value: (raw_detail, sealed),
-                _permit: permit,
-            })
+            Ok::<_, ApiError>(Held::new((raw_detail, sealed), permit))
         })
         .await?;
 
-    let HeldDetail {
-        value: (raw_detail, sealed),
-        _permit: permit,
-    } = held;
-    let parse_bytes = raw_detail
+    let parse_bytes = held
+        .value
+        .0
         .raw_definition
         .len()
-        .saturating_add(raw_detail.raw_summary.len());
+        .saturating_add(held.value.0.raw_summary.len());
     let held_parsed = if parse_bytes >= crate::http::JSON_OFFLOAD_BYTES {
-        let held_raw = HeldDetail {
-            value: (raw_detail, sealed),
-            _permit: permit,
-        };
         state
             .run_cpu(move || {
-                let permit = held_raw._permit;
-                let (raw_detail, sealed) = held_raw.value;
-                let (detail, output) = raw_detail.parse()?;
-                Ok::<_, ApiError>(HeldDetail {
-                    value: (detail, output, sealed),
-                    _permit: permit,
+                held.try_map(|(raw_detail, sealed)| {
+                    let (detail, output) = raw_detail.parse()?;
+                    Ok((detail, output, sealed))
                 })
             })
             .await??
     } else {
-        let (detail, output) = raw_detail.parse()?;
-        HeldDetail {
-            value: (detail, output, sealed),
-            _permit: permit,
-        }
+        held.try_map(|(raw_detail, sealed)| {
+            let (detail, output) = raw_detail.parse()?;
+            Ok((detail, output, sealed))
+        })?
     };
-    let _permit = held_parsed._permit;
-    let (detail, output, sealed) = held_parsed.value;
+    let (permit, (detail, output, sealed)) = held_parsed.into_parts();
 
     if let Some(sealed) = sealed {
         let aad = ExecutionAad {
@@ -419,55 +434,32 @@ async fn read(
             caller_principal_id: detail.caller_principal_id,
         };
         let state_flag = detail.state;
-        let recheck = || {
-            let proof = credential.clone();
-            let clock = Arc::clone(&state.clock);
-            state.storage.read_snapshot(move |conn| {
-                let now = clock.wall_now_ms();
-                refresh_admin(conn, &proof, now)?;
-                let (revision, raw_summary, current): (u64, Option<String>, ResultAccess) = conn
-                    .prepare_cached(
-                        "SELECT revision,
-                                CASE WHEN octet_length(summary_json) <= ?2 THEN summary_json END,
-                                result_status, result_expires_at_ms
-                         FROM executions
-                         WHERE execution_id = ?1 AND invoke_kind = 'tool_test' AND executor_kind = 'node'",
-                    )?
-                    .query_row(params![execution_id.to_string(), MAX_API_BODY_BYTES], |row| {
-                        Ok((
-                            row.get::<_, u64>(0)?,
-                            row.get(1)?,
-                            access(scalar(row, 2)?, row.get::<_, i64>(3)? <= now, true),
-                        ))
-                    })
-                    .optional()?
-                    .ok_or_else(ApiError::not_found)?;
-                let raw_summary = raw_summary.ok_or_else(ApiError::internal)?;
-                Ok::<_, ApiError>((revision, raw_summary, current))
-            })
-        };
-
         // Decrypt, validate/serialize directly into a `ZeroizingBytes` buffer
         // (avoiding a multi-megabyte `serde_json::Value` AST for JSON outputs),
-        // and drop plaintext before the post-decrypt recheck on BOTH inline
-        // (< 4 KiB) and CPU-offloaded (>= 4 KiB) paths.
+        // drop plaintext before the post-decrypt recheck, and keep `catalog_reads`
+        // inside `Held` across `run_cpu(build)` so client cancellation never
+        // releases the bulkhead slot before heavy buffers are scrubbed and freed.
         let offload = sealed.len() >= crate::http::JSON_OFFLOAD_BYTES;
-        let sealed = Arc::new(sealed);
         let mut metadata = detail.clone();
-        let mut candidate = detail;
+        let mut held_loop = Held::new((sealed, detail, None::<ZeroizingBytes>), permit);
         for attempt in 0..2 {
-            let expected_revision = candidate.revision;
+            let expected_revision = held_loop.value.1.revision;
+            let keep_sealed = attempt == 0;
             let vault = Arc::clone(&state.vault);
-            let sealed_ref = Arc::clone(&sealed);
             let build = move || {
-                let plaintext = vault.open_execution(&aad, &sealed_ref)?;
-                let bytes =
-                    serialize_detail_with_payload(&candidate, &plaintext, output, state_flag)
-                        .map_err(|_| ApiError::internal())?;
-                drop(plaintext);
-                Ok::<_, ApiError>(bytes)
+                held_loop.try_map(|(sealed, candidate, prior_bytes)| {
+                    // Scrub any discarded pre-serialized buffer from attempt 0
+                    // off Tokio before opening the next plaintext copy.
+                    drop(prior_bytes);
+                    let plaintext = vault.open_execution(&aad, &sealed)?;
+                    let bytes =
+                        serialize_detail_with_payload(&candidate, &plaintext, output, state_flag)
+                            .map_err(|_| ApiError::internal())?;
+                    drop(plaintext);
+                    Ok((keep_sealed.then_some(sealed), bytes))
+                })
             };
-            let pre_serialized = if offload {
+            let held_built = if offload {
                 #[cfg(test)]
                 state
                     .waiters
@@ -481,16 +473,20 @@ async fn read(
             // Opening and parsing can yield. Recheck both the caller and
             // retention after every attempt before disclosure, including TTL
             // expiry before the next GC pass.
-            let (revision, raw_summary, current) = recheck().await?;
-            let summary: ExecutionSummary = if raw_summary.len() >= crate::http::JSON_OFFLOAD_BYTES
+            let (revision, raw_summary, current) = match recheck_disclosure(
+                state,
+                credential,
+                execution_id,
+                expected_revision,
+            )
+            .await
             {
-                state
-                    .run_cpu(move || {
-                        serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())
-                    })
-                    .await??
-            } else {
-                serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())?
+                Ok(checked) => checked,
+                Err(err) => {
+                    let size = held_built.value.1.len();
+                    state.drop_cpu(held_built, size).await;
+                    return Err(err);
+                }
             };
             #[cfg(test)]
             if offload {
@@ -500,18 +496,44 @@ async fn read(
                     .send_modify(|(_, rechecks)| *rechecks += 1);
             }
             if current == ResultAccess::Available && revision == expected_revision {
+                let (_permit, (sealed_opt, pre_serialized)) = held_built.into_parts();
+                drop(sealed_opt);
                 return Ok(DetailResponse {
                     state: state_flag,
                     body: Bytes::from_owner(pre_serialized),
                 });
             }
-            drop(pre_serialized);
+            let Some(raw_summary) = raw_summary else {
+                let size = held_built.value.1.len();
+                state.drop_cpu(held_built, size).await;
+                return Err(ApiError::internal());
+            };
+            let summary_res: ApiResult<ExecutionSummary> =
+                if raw_summary.len() >= crate::http::JSON_OFFLOAD_BYTES {
+                    state
+                        .run_cpu(move || {
+                            serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())
+                        })
+                        .await?
+                } else {
+                    serde_json::from_str(&raw_summary).map_err(|_| ApiError::internal())
+                };
+            let summary = match summary_res {
+                Ok(summary) => summary,
+                Err(err) => {
+                    let size = held_built.value.1.len();
+                    state.drop_cpu(held_built, size).await;
+                    return Err(err);
+                }
+            };
             metadata.access = current;
             metadata.revision = revision;
             metadata.error_code = summary.error_code.clone();
             metadata.effect_may_have_occurred = summary.effect_may_have_occurred;
             metadata.summary = summary;
             if current != ResultAccess::Available {
+                let size = held_built.value.1.len();
+                state.drop_cpu(held_built, size).await;
                 let body = serde_json::to_vec(&metadata).map_err(|_| ApiError::internal())?;
                 return Ok(DetailResponse {
                     state: state_flag,
@@ -519,16 +541,29 @@ async fn read(
                 });
             }
             if attempt == 0 {
-                candidate = metadata.clone();
+                let (permit, (sealed_opt, pre_serialized)) = held_built.into_parts();
+                let Some(sealed) = sealed_opt else {
+                    let size = pre_serialized.len();
+                    state
+                        .drop_cpu(Held::new(pre_serialized, permit), size)
+                        .await;
+                    return Err(ApiError::internal());
+                };
+                held_loop = Held::new((sealed, metadata.clone(), Some(pre_serialized)), permit);
             } else {
+                let size = held_built.value.1.len();
+                state.drop_cpu(held_built, size).await;
                 break;
             }
         }
         return Err(ApiError::overloaded());
     }
+    let state_flag = detail.state;
     let body = serde_json::to_vec(&detail).map_err(|_| ApiError::internal())?;
+    drop(detail);
+    drop(permit);
     Ok(DetailResponse {
-        state: detail.state,
+        state: state_flag,
         body: Bytes::from(body),
     })
 }

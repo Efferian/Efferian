@@ -563,3 +563,116 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let target = enroll(&hub, "target-node").await?;
+    let other = enroll(&hub, "other-node").await?;
+    let admin = hub.hub.admin_id;
+    let pad = "p".repeat(200 * 1024);
+
+    // 1. Insert 4 x ~200 KiB revisions (800 KiB total > 512 KiB PAGE_BYTES),
+    //    with the 4th (second page) referencing `target`, proving boundary rows
+    //    are never skipped across PAGE_BYTES page breaks.
+    let tool_ids: Vec<String> = (0..4).map(|_| ToolId::new().to_string()).collect();
+    let tids = tool_ids.clone();
+    hub.write(move |conn| {
+        for (i, tid) in tids.iter().enumerate() {
+            let node = if i == 3 { target } else { other };
+            let def = json!({
+                "description": pad,
+                "spec": {
+                    "kind": "command",
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                }
+            });
+            conn.execute(
+                "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'command', ?3, 1, 1, 1)",
+                params![tid, format!("big-ref-{i}"), admin.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                             created_at_ms, stage_expires_at_ms, definition_json)
+                 VALUES (?1, 1, 'digest', 'schema', 1, 50000, ?2)",
+                params![tid, def.to_string()],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.revoke(target, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_resource_in_use(hub.delete(target).await?);
+
+    // 2. Oversized `definition_json` (> MAX_TOOL_DEFINITION_BYTES) must return
+    //    NULL from SQL guard and fail closed with 409 `resource_in_use`.
+    let oversized_tid = tool_ids[3].clone();
+    hub.write(move |conn| {
+        let huge = json!({
+            "description": "x".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 128),
+            "spec": {
+                "kind": "command",
+                "target_selector": {"kind": "fixed", "node_ids": [other]},
+            }
+        });
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+            params![huge.to_string(), oversized_tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert_resource_in_use(hub.delete(target).await?);
+
+    // 3. Replace the 4th revision with a valid 200 KiB revision targeting `other`,
+    //    then trigger mid-pagination `access_revision` drift while `delete_node`
+    //    waits on `cpu_offload` for page 1; it must retry and return 204.
+    let valid_tid = tool_ids[3].clone();
+    hub.write(move |conn| {
+        let valid = json!({
+            "description": "y".repeat(200 * 1024),
+            "spec": {
+                "kind": "command",
+                "target_selector": {"kind": "fixed", "node_ids": [other]},
+            }
+        });
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+            params![valid.to_string(), valid_tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    let cpu_total = hub.hub.state.cpu_offload.available_permits();
+    let cpu_held = std::sync::Arc::clone(&hub.hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut del_fut = Box::pin(hub.delete(target));
+    tokio::select! {
+        res = &mut del_fut => return Err(format!("delete finished early: {res:?}").into()),
+        res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while hub.hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    hub.hub
+        .state
+        .storage
+        .execute_work(64, |tx| {
+            tx.bump_access_revision()?;
+            Ok::<_, crate::storage::WriteTxError<crate::http::ApiError>>(())
+        })
+        .await?;
+    drop(cpu_held);
+    let (status, body) = del_fut.await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    hub.shutdown().await;
+    Ok(())
+}

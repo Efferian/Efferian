@@ -32,6 +32,7 @@ pub(super) fn routes() -> RouteGroups {
     responses(
         (status = 200, description = "Updated or unchanged registration", body = UpstreamPutResponse),
         (status = 201, description = "New registration", body = UpstreamPutResponse),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for a different destination, unavailable upstream or stale expectation", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure or overloaded", body = ProblemDetails, content_type = "application/problem+json")
     ),
@@ -54,6 +55,7 @@ async fn put_upstream(
     params(("slug" = String, Path, pattern = "^[a-z0-9][a-z0-9_-]{0,63}$")),
     responses(
         (status = 200, description = "Upstream metadata and stored tool contracts", body = UpstreamDetail),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "Upstream not found", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
@@ -77,6 +79,7 @@ async fn get_upstream(
     request_body = UpstreamDiscoverRequest,
     responses(
         (status = 200, description = "Newly discovered catalog", body = UpstreamDetail),
+        (status = 400, description = "invalid_input with a JSON pointer in extensions.path when applicable.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict for a stale destination, credential or concurrent discovery", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 502, description = "upstream_auth_failed, upstream_invalid_response or upstream_unavailable", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "storage_pressure or overloaded", body = ProblemDetails, content_type = "application/problem+json"),

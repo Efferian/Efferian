@@ -709,8 +709,10 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     })
     .await?;
     // Mid-stream cancellation drops Held<InspectionStream> cleanly and releases
-    // the profile_reviews permit without leaking or panicking.
-    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+    // the profile_reviews permit without leaking or panicking: let verify_inline
+    // finish via one released slot so `cancel_fut` parks specifically at the
+    // upstream streaming step (`verify_next_upstream`), then drop it.
+    let mut cpu_held = Arc::clone(&hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
         .await?;
     let mut cancel_fut = Box::pin(plan_profile(
@@ -722,6 +724,22 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     ));
     tokio::select! {
         res = &mut cancel_fut => return Err(format!("cancelled plan finished early: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    let reacquire = Arc::clone(&hub.state.cpu_offload).acquire_owned();
+    tokio::pin!(reacquire);
+    drop(cpu_held.split(1).ok_or("missing cpu permit")?);
+    let regained = tokio::select! {
+        res = &mut cancel_fut => return Err(format!("cancelled plan finished after verify_inline: {res:?}").into()),
+        permit = tokio::time::timeout(Duration::from_secs(3), &mut reacquire) => permit??,
+    };
+    cpu_held.merge(regained);
+    tokio::select! {
+        res = &mut cancel_fut => return Err(format!("cancelled plan finished before stream: {res:?}").into()),
         res = tokio::time::timeout(Duration::from_secs(3), async {
             while hub.state.cpu_offload_waiters() < 1 {
                 tokio::task::yield_now().await;
@@ -988,8 +1006,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
             // 5a. Clean grants_too_large -> 413 body_too_large.
             let raw = revisions::read_raw(conn, &plan_bindings, &plan_deps, Some(&prev), false)?;
             let mut budget = review::Budget::default();
-            let mut checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
-            checked.prepare_upstreams()?;
+            let checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
             let err = checked
                 .finish(&plan_deps)
                 .err()
@@ -1003,8 +1020,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
             stale[0].definition_digest = "0".repeat(64);
             let raw = revisions::read_raw(conn, &stale, &plan_deps, Some(&prev), false)?;
             let mut budget = review::Budget::default();
-            let mut checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
-            checked.prepare_upstreams()?;
+            let checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
             let err = checked
                 .finish(&plan_deps)
                 .err()
@@ -1031,6 +1047,276 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
             Ok::<_, ApiError>(())
         })
         .await?;
+
+    // 6. End-to-end `publish_profile` on a 0-grant profile MUST still verify
+    //    `previous.dependencies` and historical `tool_revisions` for 500
+    //    corruption on BOTH unchanged retries and new-edition updates.
+    let (live_rev, active_profile_id, active_ed_id, saved_deps): (
+        u64,
+        efferian_protocol::ProfileId,
+        EditionId,
+        String,
+    ) = hub
+        .state
+        .storage
+        .read_snapshot({
+            let slug = plan.slug.clone();
+            move |conn| {
+                let rev = access_revision(conn)?;
+                let head = ProfileHead::read(conn, &slug)?.ok_or_else(ApiError::internal)?;
+                let deps: String = conn.query_row(
+                    "SELECT dependencies_json FROM profile_editions WHERE edition_id = ?1",
+                    [head.last_edition_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                Ok::<_, ApiError>((rev, head.profile_id, head.last_edition_id, deps))
+            }
+        })
+        .await?;
+    let bogus_account = efferian_protocol::StaticAccountDependency {
+        account_id: efferian_protocol::AccountId::new(),
+        secret_version: NonZeroU64::MIN,
+    };
+    let corrupt_deps = PublicationDependencies {
+        static_accounts: vec![bogus_account],
+        selected_upstreams: Vec::new(),
+    };
+    let corrupt_deps_json = serde_json::to_string(&corrupt_deps)?;
+    hub.write({
+        let ed = active_ed_id.to_string();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET dependencies_json = ?1 WHERE edition_id = ?2",
+                params![corrupt_deps_json, ed],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut unchanged_pub = plan.clone();
+    unchanged_pub.expected = ProfileExpected::Existing {
+        profile_id: active_profile_id,
+        edition_id: active_ed_id,
+    };
+    unchanged_pub.access_revision = live_rev;
+    unchanged_pub.dependencies = corrupt_deps;
+    let mut updated_pub = plan.clone();
+    updated_pub.expected = ProfileExpected::Existing {
+        profile_id: active_profile_id,
+        edition_id: active_ed_id,
+    };
+    updated_pub.access_revision = live_rev;
+    updated_pub.discovery_mode = DiscoveryMode::Curated;
+    for candidate in [unchanged_pub, updated_pub] {
+        let err = publish_profile(&hub.state, &proof, plan.slug.clone(), candidate, 0)
+            .await
+            .err()
+            .ok_or("expected 500 on 0-grant publish with corrupt previous.dependencies")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    hub.write({
+        let ed = active_ed_id.to_string();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET dependencies_json = ?1 WHERE edition_id = ?2",
+                params![saved_deps, ed],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+
+    // 7. `read_row_chunk` when a deferred previous revision disappears:
+    //    - if `profile_editions` still retains `previous_edition_id` -> 500;
+    //    - if the 0-grant historical edition was archive-GC'd -> Ok(None) drift.
+    let big_head = hub
+        .state
+        .storage
+        .read_snapshot(|conn| Ok::<_, ApiError>(ProfileHead::read(conn, "big-profile")?))
+        .await?
+        .ok_or("missing big-profile head")?;
+    let big_prev = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| RawEdition::read(conn, big_head, big_head.last_edition_id))
+        .await?
+        .decode()?;
+    let dropped_binding = big_prev.ordered_bindings[9].clone();
+    let reduced_bindings = vec![big_prev.ordered_bindings[0].clone()];
+    let reduced_deps = big_prev.dependencies.clone();
+    let checked_gc = hub
+        .state
+        .storage
+        .read_snapshot({
+            let prev_clone = big_prev.clone();
+            let rb = reduced_bindings.clone();
+            let rd = reduced_deps.clone();
+            let policy = hub.state.config.egress_policy();
+            move |conn| {
+                let raw = revisions::read_raw(conn, &rb, &rd, Some(&prev_clone), false)?;
+                let mut budget = review::Budget::default();
+                raw.verify_inline(max_rt, &policy, &mut budget, false)
+            }
+        })
+        .await?;
+    assert!(checked_gc.has_deferred_rows());
+    // Delete the deferred historical tool revision while `big_head.last_edition_id`
+    // is still in `profile_editions` -> `read_row_chunk` must fail closed with 500.
+    let saved_rev_row: (String, String, i64, Option<i64>, String) = hub
+        .state
+        .storage
+        .read_snapshot({
+            let tid = dropped_binding.tool_id.to_string();
+            let ver = dropped_binding.tool_version.get();
+            move |conn| {
+                Ok::<_, ApiError>(conn.query_row(
+                    "SELECT definition_digest, input_schema_sha256, created_at_ms,
+                            stage_expires_at_ms, definition_json
+                     FROM tool_revisions WHERE tool_id = ?1 AND version = ?2",
+                    params![tid, ver],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?)
+            }
+        })
+        .await?;
+    hub.write({
+        let tid = dropped_binding.tool_id.to_string();
+        let ver = dropped_binding.tool_version.get();
+        move |conn| {
+            conn.execute(
+                "DELETE FROM tool_revisions WHERE tool_id = ?1 AND version = ?2",
+                params![tid, ver],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut err_status = None;
+    let mut checked_gc_loop = checked_gc;
+    while checked_gc_loop.has_deferred_rows() {
+        let step = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                let res = checked_gc_loop.read_row_chunk(conn);
+                Ok::<_, ApiError>((checked_gc_loop, res))
+            })
+            .await?;
+        checked_gc_loop = step.0;
+        if let Err(err) = step.1 {
+            err_status = Some(axum::response::IntoResponse::into_response(err).status());
+            break;
+        }
+    }
+    assert_eq!(err_status, Some(http::StatusCode::INTERNAL_SERVER_ERROR));
+
+    // Restore the revision, build `checked_gc2` pinned to `ed1`, then advance
+    // `big-profile` to `ed2` (using only the upstream tool `big_up_ping`) and
+    // delete archived `ed1` + the unreferenced revision under full FK checks ->
+    // `read_row_chunk` must treat the GC'd 0-grant historical edition as `Ok(None)` drift.
+    hub.write({
+        let tid = dropped_binding.tool_id.to_string();
+        let ver = dropped_binding.tool_version.get();
+        move |conn| {
+            conn.execute(
+                "INSERT INTO tool_revisions (tool_id, version, definition_digest,
+                     input_schema_sha256, created_at_ms, stage_expires_at_ms, definition_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    tid,
+                    ver,
+                    saved_rev_row.0,
+                    saved_rev_row.1,
+                    saved_rev_row.2,
+                    saved_rev_row.3,
+                    saved_rev_row.4
+                ],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut checked_gc2 = hub
+        .state
+        .storage
+        .read_snapshot({
+            let policy = hub.state.config.egress_policy();
+            let rb = reduced_bindings.clone();
+            let rd = reduced_deps.clone();
+            move |conn| {
+                let raw = revisions::read_raw(conn, &rb, &rd, Some(&big_prev), false)?;
+                let mut budget = review::Budget::default();
+                raw.verify_inline(max_rt, &policy, &mut budget, false)
+            }
+        })
+        .await?;
+    let big_ed2_plan_bytes = plan_profile(
+        &hub.state,
+        &proof,
+        "big-profile".into(),
+        ProfilePlanRequest {
+            discovery_mode: DiscoveryMode::Full,
+            ordered_bindings: reduced_bindings,
+            dependencies: reduced_deps,
+        },
+        0,
+    )
+    .await?;
+    let big_ed2_plan: ProfilePlan = serde_json::from_slice(&big_ed2_plan_bytes)?;
+    let (ed2_outcome, _) = publish_profile(
+        &hub.state,
+        &proof,
+        "big-profile".into(),
+        big_ed2_plan.publication,
+        0,
+    )
+    .await?;
+    assert_eq!(ed2_outcome, Outcome::Updated);
+    hub.write({
+        let tid = dropped_binding.tool_id.to_string();
+        let ver = dropped_binding.tool_version.get();
+        let ed = big_head.last_edition_id.to_string();
+        move |conn| {
+            conn.execute("DELETE FROM profile_editions WHERE edition_id = ?1", [ed])?;
+            conn.execute(
+                "DELETE FROM tool_revisions WHERE tool_id = ?1 AND version = ?2",
+                params![tid, ver],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut saw_drift = false;
+    while checked_gc2.has_deferred_rows() {
+        let (next_checked, res) = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                let res = checked_gc2.read_row_chunk(conn);
+                Ok::<_, ApiError>((checked_gc2, res))
+            })
+            .await?;
+        checked_gc2 = next_checked;
+        if res?.is_none() {
+            saw_drift = true;
+            break;
+        }
+    }
+    assert!(
+        saw_drift,
+        "expected Ok(None) drift when 0-grant historical edition was GC'd"
+    );
 
     hub.shutdown().await;
     Ok(())

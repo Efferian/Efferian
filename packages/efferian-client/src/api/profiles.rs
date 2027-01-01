@@ -80,8 +80,11 @@ impl HubClient {
             Outcome::Updated => {
                 base.is_some_and(|id| id != result.edition_id) && result.version > NonZeroU64::MIN
             }
-            // An equal retry can name an older base or be a repeated creation.
-            Outcome::Unchanged => true,
+            // An equal retry can name an older base or be a repeated creation,
+            // but switching to a different edition ID always requires version > 1.
+            Outcome::Unchanged => {
+                base.is_none_or(|id| id == result.edition_id || result.version > NonZeroU64::MIN)
+            }
         };
         let active_before = if result.outcome == Outcome::Unchanged {
             Some(result.edition_id)
@@ -138,8 +141,19 @@ impl HubClient {
         {
             return Err(ClientError::ResponseMismatch("profile state"));
         }
-        if let Some(edition) = &state.edition
-            && (edition.profile_id != state.profile_id
+        if let Some(edition) = &state.edition {
+            #[derive(serde::Serialize)]
+            struct BorrowedComposition<'a> {
+                discovery_mode: efferian_protocol::DiscoveryMode,
+                ordered_bindings: &'a [PublicationBinding],
+                dependencies: &'a efferian_protocol::PublicationDependencies,
+            }
+            let composition = BorrowedComposition {
+                discovery_mode: edition.discovery_mode,
+                ordered_bindings: &edition.ordered_bindings,
+                dependencies: &edition.dependencies,
+            };
+            if edition.profile_id != state.profile_id
                 || !edition.published_by.matches_kind(PrincipalKind::Admin)
                 || edition.version > state.last_version
                 || (edition.edition_id == state.last_edition_id)
@@ -147,9 +161,10 @@ impl HubClient {
                 || (Some(edition.edition_id) == state.active_edition_id)
                     != edition.archive_expires_at_ms.is_none()
                 || !edition.is_normalized()
-                || !json_fits_byte_limit(&edition.composition(), MAX_API_BODY_BYTES))
-        {
-            return Err(ClientError::ResponseMismatch("profile edition"));
+                || !json_fits_byte_limit(&composition, MAX_API_BODY_BYTES)
+            {
+                return Err(ClientError::ResponseMismatch("profile edition"));
+            }
         }
         Ok(state)
     }

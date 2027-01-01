@@ -363,6 +363,55 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
     assert_eq!(replay_v2_to_v3["outcome"], "unchanged");
     assert_eq!(replay_v2_to_v3["tool_version"], 3);
 
+    // Managed `PreparedTool::finish` runs 400 `validate_managed_example_after_source`
+    // (missing secret key) BEFORE `current` (500) and `resolved_targets` (409).
+    let (status, acc) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/stage-kv?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
+                "secret": {"kind": "secret_kv", "entries": {"OTHER": "val"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{acc}");
+    let acc_id: efferian_protocol::AccountId =
+        serde_json::from_value(acc["account"]["account_id"].clone())?;
+    let mut bad_secret_cand = script("body-a");
+    bad_secret_cand["account"] = json!({
+        "account_id": acc_id,
+        "kind": "secret_kv",
+        "secret_version": 1,
+    });
+    bad_secret_cand["definition"]["spec"]["account_id"] = json!(acc_id);
+    bad_secret_cand["definition"]["spec"]["env"] =
+        json!({"NEEDED": {"kind": "secret", "key": "MISSING_KEY"}});
+    // Corrupt current revision AND revoke all nodes to prove 400 still wins.
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = 'not-json' WHERE version = 3",
+            [],
+        )?;
+        conn.execute("UPDATE nodes SET revoked_at_ms = 1", [])?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({"candidate": bad_secret_cand})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], error_codes::INVALID_INPUT);
+    assert_eq!(
+        err["extensions"]["path"],
+        "/candidate/definition/spec/env/NEEDED"
+    );
+
     hub.shutdown().await;
     Ok(())
 }

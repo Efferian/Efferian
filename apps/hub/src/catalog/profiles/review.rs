@@ -175,7 +175,6 @@ pub(in crate::catalog) const GRANTS_FOLLOW_SQL: &str =
 
 pub(super) struct GrantScan {
     pub groups: BTreeMap<Target, TargetImpact>,
-    pub has_grants: bool,
     pub too_large: bool,
 }
 
@@ -186,14 +185,9 @@ pub(super) fn grants(
     budget: &mut Budget,
 ) -> ApiResult<GrantScan> {
     let mut groups: BTreeMap<Target, TargetImpact> = BTreeMap::new();
-    let mut has_grants = false;
     let mut too_large = false;
     let Some(head) = head else {
-        return Ok(GrantScan {
-            groups,
-            has_grants,
-            too_large,
-        });
+        return Ok(GrantScan { groups, too_large });
     };
     // A pin that was already historical is outside this transition, and an
     // agent claimed for GC is logically deleted across all Hub read views.
@@ -218,7 +212,6 @@ pub(super) fn grants(
             selector,
             stays_active,
         };
-        has_grants = true;
         if too_large {
             return Ok(());
         }
@@ -256,11 +249,7 @@ pub(super) fn grants(
     for group in groups.values_mut() {
         group.grants.sort_unstable_by_key(|g| g.grant_id);
     }
-    Ok(GrantScan {
-        groups,
-        has_grants,
-        too_large,
-    })
+    Ok(GrantScan { groups, too_large })
 }
 
 impl Targets {
@@ -505,26 +494,29 @@ mod tests {
         let node = NodeId::new().to_string();
         let g1 = GrantId::new().to_string();
         let g2 = GrantId::new().to_string();
+        let g3 = GrantId::new().to_string();
         conn.execute(
             "INSERT INTO grants (grant_id, profile_id, principal_id, capability, edition_id, node_id, upstream_id, follow)
              VALUES (?1, ?2, ?3, 'discover', NULL, ?4, NULL, 1),
-                    (?5, ?2, ?3, 'invoke', NULL, ?4, NULL, 1)",
-            params![g1, profile_id.to_string(), principal, node, g2],
+                    (?5, ?2, ?3, 'invoke', NULL, ?4, NULL, 1),
+                    (?6, ?2, ?3, 'discover', NULL, ?4, NULL, 1)",
+            params![g1, profile_id.to_string(), principal, node, g2, g3],
         )?;
 
-        let mut budget = Budget(RESPONSE_BYTES - 10);
+        // Budget fits g1 (~182 B, populating `groups`), overflows on g2
+        // (clearing `groups`), and still validates g3.
+        let mut budget = Budget(RESPONSE_BYTES - 200);
         let scan = grants(&conn, Some(head), false, &mut budget)?;
         assert!(scan.too_large);
-        assert!(scan.has_grants);
         assert!(scan.groups.is_empty());
 
         // Corrupt trailing row after overflow: must still fail closed with 500
         // rather than letting 413 mask catalog corruption.
         conn.execute(
             "UPDATE grants SET follow = 0 WHERE grant_id = ?1",
-            params![g2],
+            params![g3],
         )?;
-        let mut budget = Budget(RESPONSE_BYTES - 10);
+        let mut budget = Budget(RESPONSE_BYTES - 200);
         let err = grants(&conn, Some(head), false, &mut budget)
             .err()
             .ok_or("expected 500 on corrupt trailing grant row")?;

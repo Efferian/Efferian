@@ -595,5 +595,136 @@ fn pure_upstream_deployment_without_node_ids_and_two_upstreams_mixed_work_end_to
     assert_eq!(prep2["entries"][0]["pins"]["upstream_id"], json!(alpha.id));
     assert_eq!(prep2["entries"][1]["pins"]["kind"], "managed");
     assert_eq!(prep2["entries"][2]["pins"]["upstream_id"], json!(beta.id));
+
+    // 3. Duplicate upstream_id across two upstream slugs and upstream/shared-account
+    //    lookup errors include slug context without leaking 400 detail/path.
+    let dup_id = alpha.id;
+    let dup_tool = alpha.tool("status")?;
+    let dup_digest = dup_tool.contract_digest()?;
+    let (dup_out, _) = f2.run(
+        &[
+            "plan",
+            "-f",
+            &f2.path("inputs/deploy.yaml"),
+            "--out",
+            &f2.path("review/dup.json"),
+        ],
+        move |r: &Request| match r.url.path() {
+            "/v1/upstreams/svc-alpha" | "/v1/upstreams/svc-beta" => Reply::json(
+                "200 OK",
+                &json!({
+                    "upstream": {
+                        "slug": r.url.path().trim_start_matches("/v1/upstreams/"),
+                        "upstream_id": dup_id, "config_version": 1,
+                        "registration_mode": "streamable_http", "context_approved": true,
+                        "available": true, "address": "https://dup.example.test/mcp",
+                        "destination_digest": "3".repeat(64)
+                    },
+                    "discovered_at_ms": 42,
+                    "tools": [{"tool": dup_tool, "contract_digest": dup_digest}]
+                }),
+            ),
+            "/v1/tools/alpha/plan" => {
+                let body = r.json()?;
+                let def: ToolDefinition =
+                    serde_json::from_value(body["candidate"]["definition"].clone())?;
+                let frozen = def
+                    .freeze_revision(
+                        Some((dup_id, &dup_tool)),
+                        300_000,
+                        300_000,
+                        &EgressPolicy::default(),
+                    )
+                    .map_err(|issue| issue.error)?;
+                let digest = sha256_hex(&frozen.canonical_bytes()?);
+                let pins = json!({"kind":"upstream","upstream_id":dup_id,"contract_digest":dup_digest});
+                Reply::json(
+                    "200 OK",
+                    &json!({"slug":"alpha","expected":{"kind":"absent"},"change":"created","proposed_version":1,"pins":pins,"definition_digest":digest,"runtime_ms":1000,"summary":{"kind":"upstream","tool_name":"status","context_approved":true,"account_mode":"none"}}),
+                )
+            }
+            _ => alpha.reply(r),
+        },
+    )?;
+    assert!(!dup_out.status.success());
+    let dup_err = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(
+        dup_err.contains("upstream svc-beta:") && dup_err.contains("duplicate upstream_id"),
+        "{dup_err}"
+    );
+
+    let (up_err_out, _) = f2.run(
+        &[
+            "plan",
+            "-f",
+            &f2.path("inputs/deploy.yaml"),
+            "--out",
+            &f2.path("review/up-err.json"),
+        ],
+        move |r: &Request| match r.url.path() {
+            "/v1/tools/summary/plan" => alpha.reply(r),
+            "/v1/upstreams/svc-alpha" => {
+                let problem: efferian_protocol::ProblemDetails = serde_json::from_value(json!({
+                    "type": "urn:efferian:problem:invalid_input",
+                    "title": "Bad Request",
+                    "status": 400,
+                    "code": "invalid_input",
+                    "detail": "hidden-upstream-detail",
+                    "path": "/hidden-upstream-path",
+                    "retryable": false,
+                    "trace_id": efferian_protocol::TraceId::new(),
+                }))?;
+                Reply::problem("400 Bad Request", &problem)
+            }
+            _ => Err(format!("unexpected request: {}", r.url.path()).into()),
+        },
+    )?;
+    assert!(!up_err_out.status.success());
+    let up_err = String::from_utf8_lossy(&up_err_out.stderr);
+    assert!(up_err.contains("upstream svc-alpha:"), "{up_err}");
+    assert!(!up_err.contains("hidden-upstream-detail"), "{up_err}");
+    assert!(!up_err.contains("hidden-upstream-path"), "{up_err}");
+
+    let f3 = Files::new(&["summary"])?;
+    let mut dep3 = f3.read("inputs/deploy.yaml")?;
+    dep3["bindings"]["acct"] = json!("shared-acct-slug");
+    f3.write("inputs/deploy.yaml", &dep3)?;
+    let mut sum3 = f3.read("inputs/summary.yaml")?;
+    sum3["account"] = json!("acct");
+    sum3["env"] = json!({"TOK": {"kind": "secret", "key": "k"}});
+    f3.write("inputs/summary.yaml", &sum3)?;
+    let (acc_err_out, _) = f3.run(
+        &[
+            "plan",
+            "-f",
+            &f3.path("inputs/deploy.yaml"),
+            "--out",
+            &f3.path("review/acc-err.json"),
+        ],
+        |r: &Request| match r.url.path() {
+            "/v1/accounts/shared-acct-slug" => {
+                let problem: efferian_protocol::ProblemDetails = serde_json::from_value(json!({
+                    "type": "urn:efferian:problem:invalid_input",
+                    "title": "Bad Request",
+                    "status": 400,
+                    "code": "invalid_input",
+                    "detail": "hidden-account-detail",
+                    "path": "/hidden-account-path",
+                    "retryable": false,
+                    "trace_id": efferian_protocol::TraceId::new(),
+                }))?;
+                Reply::problem("400 Bad Request", &problem)
+            }
+            _ => Err(format!("unexpected request: {}", r.url.path()).into()),
+        },
+    )?;
+    assert!(!acc_err_out.status.success());
+    let acc_err = String::from_utf8_lossy(&acc_err_out.stderr);
+    assert!(
+        acc_err.contains("shared account shared-acct-slug:"),
+        "{acc_err}"
+    );
+    assert!(!acc_err.contains("hidden-account-detail"), "{acc_err}");
+    assert!(!acc_err.contains("hidden-account-path"), "{acc_err}");
     Ok(())
 }

@@ -722,7 +722,9 @@ where
     Ok(value)
 }
 
-pub fn deserialize_optional_nonneg_i64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+pub(crate) fn deserialize_optional_nonneg_i64<'de, D>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {

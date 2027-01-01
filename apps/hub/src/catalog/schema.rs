@@ -2236,4 +2236,34 @@ mod tests {
         assert!(cache.get(tool_b, version, "b", &digest_b).is_some());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn compile_revision_rejects_lossy_json_numbers_without_caching() -> TestResult {
+        let cache = SchemaCache::with_limits(MAX_SCHEMAS, MAX_CACHE_BYTES);
+        let tool_id = ToolId::new();
+        let version = NonZeroU64::MIN;
+        let node = NodeId::new();
+        let (mut req, digest) = make_compile_request(
+            tool_id,
+            version,
+            "lossy-def",
+            node,
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        )?;
+        req.raw = req.raw.replace(
+            r#""type":"object""#,
+            r#""minimum":1.0000000000000001e18,"type":"object""#,
+        );
+        let err = cache
+            .compile_revision(req)
+            .await
+            .err()
+            .ok_or("expected 409 on lossy JSON number in raw revision")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::CONFLICT
+        );
+        assert!(cache.get(tool_id, version, "lossy-def", &digest).is_none());
+        Ok(())
+    }
 }

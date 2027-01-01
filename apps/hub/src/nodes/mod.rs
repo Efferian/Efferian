@@ -288,12 +288,21 @@ async fn delete_node(
     ApiPath(node_id): ApiPath<NodeId>,
     _body: EmptyBody,
 ) -> ApiResult<StatusCode> {
+    enum NextPage {
+        Page(
+            crate::http::Held<Vec<references::RevisionPageRow>>,
+            Option<i64>,
+        ),
+        Drifted,
+    }
+
     let history_id = *state.storage.history_id();
     for _ in 0..=MAX_DELETE_RECHECKS {
+        let permit = state.acquire_permit(&state.catalog_reads).await?;
         let credential = caller_credential.clone();
         let clock = Arc::clone(&state.clock);
         let bridge = Arc::clone(&state.bridge);
-        let (proof, mut page, mut next_rowid) = state
+        let (proof, mut held_page, mut next_rowid) = state
             .storage
             .read_snapshot(move |conn| -> ApiResult<_> {
                 let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
@@ -305,26 +314,35 @@ async fn delete_node(
                     history_id,
                 )?;
                 let (page, next) = references::Revocation::read_revision_page(conn, 0)?;
-                Ok((proof, page, next))
+                Ok((proof, crate::http::Held::new(page, permit), next))
             })
             .await?;
 
-        let mut drifted = false;
-        loop {
-            if !page.is_empty() {
+        let drifted = loop {
+            let permit = if !held_page.value.is_empty() {
                 state
-                    .run_cpu(move || references::Revocation::check_revision_page(node_id, page))
-                    .await??;
-            }
-            let Some(after) = next_rowid else {
-                break;
+                    .run_cpu(move || {
+                        let (permit, page) = held_page.into_parts();
+                        references::Revocation::check_revision_page(node_id, page)?;
+                        Ok::<_, ApiError>(permit)
+                    })
+                    .await??
+            } else {
+                held_page.permit
             };
+            let Some(after) = next_rowid else {
+                drop(permit);
+                break false;
+            };
+            if !state.is_accepting() {
+                return Err(ApiError::overloaded());
+            }
             let credential = caller_credential.clone();
             let clock = Arc::clone(&state.clock);
             let bridge = Arc::clone(&state.bridge);
             let step = state
                 .storage
-                .read_snapshot(move |conn| -> ApiResult<_> {
+                .read_snapshot(move |conn| -> ApiResult<NextPage> {
                     let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
                     let current = references::Revocation::check(
                         conn,
@@ -334,24 +352,24 @@ async fn delete_node(
                         history_id,
                     )?;
                     if current != proof {
-                        return Ok(None);
+                        return Ok(NextPage::Drifted);
                     }
-                    Ok(Some(references::Revocation::read_revision_page(
-                        conn, after,
-                    )?))
+                    let (next_page, next) =
+                        references::Revocation::read_revision_page(conn, after)?;
+                    Ok(NextPage::Page(
+                        crate::http::Held::new(next_page, permit),
+                        next,
+                    ))
                 })
                 .await?;
             match step {
-                Some((next_page, next)) => {
-                    page = next_page;
+                NextPage::Page(next_held, next) => {
+                    held_page = next_held;
                     next_rowid = next;
                 }
-                None => {
-                    drifted = true;
-                    break;
-                }
+                NextPage::Drifted => break true,
             }
-        }
+        };
         if drifted {
             continue;
         }

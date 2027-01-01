@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{
-    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, IoMode, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
-    MAX_RUNTIME_MS, MAX_TOOL_DEFINITION_BYTES, RevisionDetails, RevisionReview, Target,
-    ToolDefinition, ToolRevisionDefinition, ToolSpec, Upstream, UpstreamAccountMode,
-    ValidationError, canonical_json_sha256, is_sha256_hex, sha256_hex,
+    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, IoMode, MAX_FIXED_TARGET_NODES,
+    MAX_HTTP_URL_BYTES, MAX_OUTPUT_BYTES, MAX_RUNTIME_MS, MAX_TOOL_DEFINITION_BYTES,
+    RevisionDetails, RevisionReview, Target, ToolDefinition, ToolRevisionDefinition, ToolSpec,
+    Upstream, UpstreamAccountMode, ValidationError, canonical_json_sha256, is_sha256_hex,
+    sha256_hex,
     validate::{
         check_http_base_url, resolve_http_url, validate_absolute_path_syntax,
         validate_command_program, validate_script_interpreter, validate_ssh_host,
@@ -268,7 +269,9 @@ impl RevisionReview {
                         path_segments,
                         ..
                     } => {
-                        if base_url.len() > MAX_TOOL_DEFINITION_BYTES {
+                        if base_url.len() > MAX_TOOL_DEFINITION_BYTES
+                            || path_segments.len() > MAX_HTTP_URL_BYTES / 2
+                        {
                             return Err(invalid);
                         }
                         let parsed = validate_egress_url_syntax(base_url)?;

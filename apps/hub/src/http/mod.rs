@@ -275,6 +275,43 @@ impl AppState {
     }
 }
 
+/// Owns a value alongside its bulkhead permit so `value` is always dropped
+/// strictly before `permit` is released — including on `?` errors, panics,
+/// drift retries, and `.await` cancellations.
+pub(crate) struct Held<T, P = tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) value: T,
+    pub(crate) permit: P,
+}
+
+impl<T, P> Held<T, P> {
+    pub(crate) fn new(value: T, permit: P) -> Self {
+        Self { value, permit }
+    }
+
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Held<U, P> {
+        let permit = self.permit;
+        let value = f(self.value);
+        Held { value, permit }
+    }
+
+    pub(crate) fn try_map<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<Held<U, P>> {
+        let permit = self.permit;
+        let value = f(self.value)?;
+        Ok(Held { value, permit })
+    }
+
+    pub(crate) fn finish<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<U> {
+        let _permit = self.permit;
+        f(self.value)
+    }
+
+    /// Return `(permit, value)` so destructuring `let (permit, value) = ...`
+    /// still drops `value` before `permit` under Rust's reverse local drop order.
+    pub(crate) fn into_parts(self) -> (P, T) {
+        (self.permit, self.value)
+    }
+}
+
 fn catalog_json(status: StatusCode, bytes: Vec<u8>) -> Response {
     (status, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }

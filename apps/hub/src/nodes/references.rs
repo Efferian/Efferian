@@ -3,10 +3,7 @@ use efferian_protocol::{
     HistoryId, MAX_TOOL_DEFINITION_BYTES, NodeId, TargetSelector, ToolKind, error_codes,
 };
 use rusqlite::{Connection, params, types::ValueRef};
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, IgnoredAny, MapAccess, Visitor},
-};
+use serde::{Deserialize, Deserializer};
 
 use crate::http::{
     ApiError, ApiResult, OperatorScope, point_missing, require_unrestricted_operator,
@@ -20,102 +17,35 @@ fn in_use() -> ApiError {
     ApiError::conflict(error_codes::RESOURCE_IN_USE)
 }
 
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Narrow strict projection of a stored `tool_revisions.definition_json` row.
-/// Rejects duplicate `spec`, `kind`, and `target_selector` members while
-/// skipping unrelated fields (`input_schema`, `args`, etc.) via `IgnoredAny`.
+/// Rejects JSON arrays, explicit `null` `target_selector`, and duplicate
+/// `spec`/`kind`/`target_selector` keys while ignoring unrelated fields.
+#[derive(Deserialize)]
 struct RevisionSpecProjection {
     kind: ToolKind,
+    #[serde(default, deserialize_with = "deserialize_present")]
     target_selector: Option<TargetSelector>,
 }
 
-impl<'de> Deserialize<'de> for RevisionSpecProjection {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SpecVisitor;
-
-        impl<'de> Visitor<'de> for SpecVisitor {
-            type Value = RevisionSpecProjection;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a tool spec object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind: Option<ToolKind> = None;
-                let mut target_selector: Option<TargetSelector> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "kind" => {
-                            if kind.is_some() {
-                                return Err(de::Error::duplicate_field("kind"));
-                            }
-                            kind = Some(map.next_value()?);
-                        }
-                        "target_selector" => {
-                            if target_selector.is_some() {
-                                return Err(de::Error::duplicate_field("target_selector"));
-                            }
-                            target_selector = Some(map.next_value()?);
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                let kind = kind.ok_or_else(|| de::Error::missing_field("kind"))?;
-                Ok(RevisionSpecProjection {
-                    kind,
-                    target_selector,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(SpecVisitor)
-    }
-}
-
+#[derive(Deserialize)]
 struct RevisionDefinitionProjection {
+    #[serde(deserialize_with = "efferian_protocol::deserialize_object")]
     spec: RevisionSpecProjection,
-}
-
-impl<'de> Deserialize<'de> for RevisionDefinitionProjection {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RootVisitor;
-
-        impl<'de> Visitor<'de> for RootVisitor {
-            type Value = RevisionDefinitionProjection;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a tool definition object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut spec: Option<RevisionSpecProjection> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "spec" => {
-                            if spec.is_some() {
-                                return Err(de::Error::duplicate_field("spec"));
-                            }
-                            spec = Some(map.next_value()?);
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                let spec = spec.ok_or_else(|| de::Error::missing_field("spec"))?;
-                Ok(RevisionDefinitionProjection { spec })
-            }
-        }
-
-        deserializer.deserialize_map(RootVisitor)
-    }
 }
 
 fn parse_revision_spec(raw: &[u8]) -> Result<RevisionSpecProjection, ()> {
     let text = std::str::from_utf8(raw).map_err(|_| ())?;
     let mut decoder = serde_json::Deserializer::from_str(text);
-    let projected = RevisionDefinitionProjection::deserialize(&mut decoder).map_err(|_| ())?;
+    let projected: RevisionDefinitionProjection =
+        efferian_protocol::deserialize_object(&mut decoder).map_err(|_| ())?;
     decoder.end().map_err(|_| ())?;
     Ok(projected.spec)
 }
@@ -201,19 +131,21 @@ impl Revocation {
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
             let is_upstream: bool = row.get(1)?;
-            let raw = match row.get_ref(2)? {
-                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(bytes.to_vec()),
-                ValueRef::Null => None,
+            let raw_slice = match row.get_ref(2)? {
+                ValueRef::Text(bytes) => Some(bytes),
                 _ => None,
             };
-            let len = raw.as_ref().map_or(0, Vec::len);
+            let len = raw_slice.map_or(0, <[u8]>::len);
             if !page.is_empty() && page_bytes.saturating_add(len) > PAGE_BYTES {
                 reached_limit = true;
                 break;
             }
             page_bytes = page_bytes.saturating_add(len);
             last_rowid = Some(rowid);
-            page.push(RevisionPageRow { is_upstream, raw });
+            page.push(RevisionPageRow {
+                is_upstream,
+                raw: raw_slice.map(<[u8]>::to_vec),
+            });
         }
         let next = if reached_limit || page.len() == PAGE_ROWS as usize {
             last_rowid
