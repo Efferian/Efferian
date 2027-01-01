@@ -727,6 +727,33 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
             Err(ClientError::ResponseMismatch)
         ));
     }
+    // Two tools share an unseen definition in one version each. If "one"
+    // reaches a Node, neither tool can supply the selected external contract.
+    let mut linked = versions.clone();
+    let other_tool = ToolId::new();
+    let mut bridge = linked.ordered_bindings[1].clone();
+    bridge.tool_id = other_tool;
+    bridge.public_name = "three".into();
+    let mut last = linked.ordered_bindings[0].clone();
+    last.tool_id = other_tool;
+    last.public_name = "four".into();
+    last.definition_digest = "d".repeat(64);
+    linked.ordered_bindings.extend([bridge, last]);
+    response["impact"] = json!([impact(node(), json!(["one"]))]);
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &linked)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    // No grants on the provider, or an independent second tool.
+    let mut unlinked = linked.clone();
+    unlinked.ordered_bindings[2].definition_digest = "f".repeat(64);
+    for (request, names) in [(&linked, json!([])), (&unlinked, json!(["one"]))] {
+        response["impact"] = json!([impact(node(), names)]);
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        exchange(serve, client.publish_profile("reports", request)).await??;
+    }
+
     // Different revisions may legitimately refer to different providers.
     versions
         .dependencies
@@ -735,6 +762,18 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
             upstream_id: other,
             contract_digest: "e".repeat(64),
         });
+    // Even with a provider outside the report, a chain of shared
+    // definitions cannot connect a visible Node to a visible provider.
+    linked.dependencies = versions.dependencies.clone();
+    response["impact"] = json!([remote, impact(node(), json!(["four"]))]);
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &linked)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    response["impact"] = json!([remote]);
+    let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+    exchange(serve, client.publish_profile("reports", &linked)).await??;
     for groups in [
         json!([remote]),
         json!([remote, impact(target(other), json!(["two"]))]),

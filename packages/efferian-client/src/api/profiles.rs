@@ -650,16 +650,18 @@ fn published_names_match(
         return true;
     }
     let mut order = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
+    let mut aliases = BTreeMap::<_, Vec<_>>::new();
     for (index, binding) in publication.ordered_bindings.iter().enumerate() {
         order.insert(&binding.public_name, (index, binding));
-        *aliases.entry(&binding.definition_digest).or_insert(0usize) += 1;
+        aliases
+            .entry(&binding.definition_digest)
+            .or_default()
+            .push(binding.tool_id);
     }
     let mut contracts = BTreeMap::new();
     for selection in &publication.dependencies.selected_upstreams {
         *contracts.entry(selection.upstream_id).or_insert(0usize) += 1;
     }
-    let mut kinds = BTreeMap::new();
     let mut previous_targets = BTreeMap::<_, Coverage>::new();
     let mut current_targets = BTreeMap::<_, Coverage>::new();
     // An unchanged name keeps its global position on every visible target.
@@ -701,7 +703,6 @@ fn published_names_match(
             let retained = before.remove(name);
             let position = (retained && !marked).then_some(index);
             if previous.replace(index).is_some_and(|last| last >= index)
-                || !record(&mut kinds, binding.tool_id, upstream.is_some())
                 || (marked && !retained)
                 || !record(&mut retained_positions, name, position)
             {
@@ -717,7 +718,7 @@ fn published_names_match(
         // Every alias of the same frozen definition travels together, even
         // if the bytes were staged under different IDs or versions.
         if changed.next().is_some()
-            || covered.iter().map(|key| aliases[key]).sum::<usize>() != group.after.len()
+            || covered.iter().map(|key| aliases[key].len()).sum::<usize>() != group.after.len()
             || covered
                 .iter()
                 .any(|&digest| !current_targets.entry(digest).or_default().add(group.target))
@@ -731,23 +732,7 @@ fn published_names_match(
             }
         }
     }
-    // A provider with no group still needs a distinct definition per
-    // contract. A tool known to be managed cannot supply one.
-    let mut available = aliases;
-    available.retain(|digest, _| !current_targets.contains_key(*digest));
-    for binding in &publication.ordered_bindings {
-        let digest = &binding.definition_digest;
-        match kinds.get(&binding.tool_id) {
-            Some(false) => {
-                available.remove(digest);
-            }
-            Some(true) if contracts.is_empty() && !current_targets.contains_key(digest) => {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    contracts.values().sum::<usize>() <= available.len()
+    target_kinds_match(aliases, &current_targets, contracts.values().sum())
         && (outcome == Outcome::Unchanged
             || previous_targets.is_empty()
             || order::previous_order_fits(
@@ -755,4 +740,53 @@ fn published_names_match(
                 previous_targets.into_keys(),
                 &retained_positions,
             ))
+}
+
+// All versions of a tool have one kind. Two tools sharing a definition
+// must therefore agree even when that definition has no visible targets.
+fn target_kinds_match(
+    mut aliases: BTreeMap<&String, Vec<ToolId>>,
+    visible: &BTreeMap<&String, Coverage>,
+    hidden_contracts: usize,
+) -> bool {
+    let mut tools = BTreeMap::<_, Vec<_>>::new();
+    for (&digest, ids) in &aliases {
+        for &id in ids {
+            tools.entry(id).or_default().push(digest);
+        }
+    }
+    let mut available = 0;
+    // Visit each connected set once, consuming both indexes as we go.
+    while let Some((_, mut pending)) = tools.pop_first() {
+        let mut upstream = None;
+        let mut hidden = 0;
+        while let Some(digest) = pending.pop() {
+            let Some(ids) = aliases.remove(digest) else {
+                continue;
+            };
+            if let Some(targets) = visible.get(digest) {
+                if upstream
+                    .replace(targets.upstream)
+                    .is_some_and(|was| was != targets.upstream)
+                {
+                    return false;
+                }
+            } else {
+                hidden += 1;
+            }
+            for id in ids {
+                if let Some(others) = tools.remove(&id) {
+                    pending.extend(others);
+                }
+            }
+        }
+        // A hidden upstream definition needs a provider outside the report.
+        // Each contract there needs at least one distinct external definition.
+        match upstream {
+            Some(false) => {}
+            Some(true) if hidden > 0 && hidden_contracts == 0 => return false,
+            _ => available += hidden,
+        }
+    }
+    available >= hidden_contracts
 }
