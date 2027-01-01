@@ -4,11 +4,14 @@ use std::{
 };
 
 use efferian_protocol::{
-    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector, MAX_API_BODY_BYTES,
-    MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
-    ProfileTarget, PublicationBinding, RevisionDetails, RevisionReview, Target, TargetImpact,
-    ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit,
-    validate_egress_url_syntax, validate_public_tool_name, validate_publication_bindings,
+    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector,
+    ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
+    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget, PublicationBinding,
+    RevisionDetails, RevisionReview, Target, TargetImpact, ToolId, UpstreamAccountMode,
+    ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
+    validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
+    validate_public_tool_name, validate_publication_bindings, validate_script_interpreter,
+    validate_ssh_host, validate_ssh_path, validate_ssh_port, validate_ssh_user,
     validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
@@ -194,34 +197,85 @@ fn valid_review(review: &RevisionReview) -> bool {
     {
         return false;
     }
-    if let RevisionDetails::UpstreamRef {
-        address,
-        destination_digest,
-        tool_name,
-        contract_digest,
-        account_mode,
-        output_schema_sha256,
-        ..
-    } = &review.details
-    {
-        return review.node_ids.is_empty()
-            && review.max_output_bytes.is_none()
-            && review.runtime_ms <= DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
-            && review.account_id.is_some()
-                == (*account_mode == UpstreamAccountMode::SharedAccount)
-            && validate_egress_url_syntax(address)
-                .is_ok_and(|url| url.query().is_none() && url.as_str() == address)
-            && validate_upstream_tool_name(tool_name).is_ok()
-            && is_sha256_hex(destination_digest)
-            && is_sha256_hex(contract_digest)
-            && output_schema_sha256.as_deref().is_none_or(is_sha256_hex);
-    }
-    (1..=MAX_FIXED_TARGET_NODES).contains(&review.node_ids.len())
+    let valid_details = match &review.details {
+        RevisionDetails::Command { program, cwd, io } => {
+            validate_command_program(program).is_ok()
+                && validate_absolute_path_syntax(cwd).is_ok()
+                && (*io != IoMode::Json || review.max_output_bytes != Some(0))
+        }
+        RevisionDetails::Script {
+            interpreter,
+            cwd,
+            io,
+            code_sha256,
+        } => {
+            validate_script_interpreter(interpreter).is_ok()
+                && validate_absolute_path_syntax(cwd).is_ok()
+                && (*io != IoMode::Json || review.max_output_bytes != Some(0))
+                && is_sha256_hex(code_sha256)
+        }
+        RevisionDetails::Ssh {
+            host,
+            port,
+            user,
+            known_hosts_file,
+            identity_file,
+        } => {
+            validate_ssh_host(host).is_ok()
+                && validate_ssh_port(*port).is_ok()
+                && validate_ssh_user(user).is_ok()
+                && validate_ssh_path(known_hosts_file).is_ok()
+                && identity_file.is_some() != review.account_id.is_some()
+                && identity_file
+                    .as_ref()
+                    .is_none_or(|path| validate_ssh_path(path).is_ok())
+        }
+        RevisionDetails::Http {
+            base_url,
+            path_segments,
+            ..
+        } => {
+            // The Hub's egress policy is unknown here. Each argument must
+            // contribute at least one path byte, as in source validation.
+            validate_egress_url_syntax(base_url).is_ok_and(|base| {
+                let parts: Vec<_> = path_segments
+                    .iter()
+                    .map(|part| match part {
+                        ArgBinding::Literal { value } => value.clone(),
+                        ArgBinding::Arg { .. } => "x".to_owned(),
+                    })
+                    .collect();
+                resolve_http_url(&base, &parts, &BTreeMap::new()).is_ok()
+            })
+        }
+        RevisionDetails::UpstreamRef {
+            address,
+            destination_digest,
+            tool_name,
+            contract_digest,
+            account_mode,
+            output_schema_sha256,
+            ..
+        } => {
+            return review.node_ids.is_empty()
+                && review.max_output_bytes.is_none()
+                && review.runtime_ms <= DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
+                && review.account_id.is_some()
+                    == (*account_mode == UpstreamAccountMode::SharedAccount)
+                && validate_egress_url_syntax(address)
+                    .is_ok_and(|url| url.query().is_none() && url.as_str() == address)
+                && validate_upstream_tool_name(tool_name).is_ok()
+                && is_sha256_hex(destination_digest)
+                && is_sha256_hex(contract_digest)
+                && output_schema_sha256.as_deref().is_none_or(is_sha256_hex);
+        }
+    };
+    valid_details
+        && (1..=MAX_FIXED_TARGET_NODES).contains(&review.node_ids.len())
         && review.node_ids.windows(2).all(|pair| pair[0] < pair[1])
         && review
             .max_output_bytes
             .is_some_and(|n| n <= MAX_OUTPUT_BYTES)
-        && !matches!(&review.details, RevisionDetails::Script {code_sha256, ..} if !is_sha256_hex(code_sha256))
 }
 
 // Bind the information an operator sees to the exact references the client
@@ -265,6 +319,13 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         }
     }
     let dependencies = &publication.dependencies;
+    let current_account = |id| {
+        dependencies
+            .static_accounts
+            .binary_search_by_key(&id, |a| a.account_id)
+            .ok()
+            .map(|i| dependencies.static_accounts[i])
+    };
     let mut used = BTreeSet::new();
     let mut selected = BTreeMap::new();
     let mut accounts = BTreeSet::new();
@@ -276,11 +337,7 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         };
         let account = review.account_id.and_then(|id| {
             accounts.insert(id);
-            dependencies
-                .static_accounts
-                .binary_search_by_key(&id, |a| a.account_id)
-                .ok()
-                .map(|i| dependencies.static_accounts[i])
+            current_account(id)
         });
         if review.definition_digest != binding.definition_digest
             || review.account_id.is_some() != account.is_some()
@@ -316,8 +373,12 @@ fn review_matches(plan: &ProfilePlan) -> bool {
             if !active
                 || binding.public_name != change.public_name
                 || !(1..=MAX_PROFILE_BINDINGS).contains(&(before.position as usize))
-                || old.insert(before.position as usize, binding).is_some()
+                || old
+                    .insert(before.position as usize, (binding, before.account))
+                    .is_some()
                 || validate_publication_bindings(std::slice::from_ref(binding)).is_err()
+                || (binding.execution_mode == ExecutionMode::Auto
+                    && binding.inline_wait_ms.is_none())
                 || review.definition_digest != binding.definition_digest
                 || review.account_id != before.account.map(|a| a.account_id)
             {
@@ -337,8 +398,8 @@ fn review_matches(plan: &ProfilePlan) -> bool {
         }
     }
     // Unchanged bindings keep their positions and are omitted from the diff.
-    for (name, (position, binding, _)) in selected {
-        if !names.contains(name) && old.insert(position, binding).is_some() {
+    for (name, (position, binding, account)) in selected {
+        if !names.contains(name) && old.insert(position, (binding, account)).is_some() {
             return false;
         }
     }
@@ -348,26 +409,40 @@ fn review_matches(plan: &ProfilePlan) -> bool {
     {
         return false;
     }
+    // Every alias in an edition uses the same version of a given account.
+    // A later publication may skip rotations but cannot undo them.
+    let mut previous_accounts = BTreeMap::new();
+    for pin in old.values().filter_map(|(_, account)| *account) {
+        if previous_accounts
+            .insert(pin.account_id, pin.secret_version)
+            .is_some_and(|version| version != pin.secret_version)
+            || current_account(pin.account_id)
+                .is_some_and(|now| pin.secret_version > now.secret_version)
+        {
+            return false;
+        }
+    }
     if plan.impact.is_empty() {
         return true;
     }
-    coverage_matches(&plan.impact, |g| &g.before, old.into_values(), &reviews)
-        && coverage_matches(
-            &plan.impact,
-            |g| &g.after,
-            publication.ordered_bindings.iter(),
-            &reviews,
-        )
-        && plan.impact.iter().all(|group| {
-            let before: BTreeSet<_> = group.before.iter().collect();
-            let mode_changed = diff.previous_mode != Some(publication.discovery_mode);
-            group
-                .changed
-                .iter()
-                .eq(group.after.iter().filter(|name| {
-                    before.contains(*name) && (mode_changed || names.contains(*name))
-                }))
-        })
+    coverage_matches(
+        &plan.impact,
+        |g| &g.before,
+        old.into_values().map(|(binding, _)| binding),
+        &reviews,
+    ) && coverage_matches(
+        &plan.impact,
+        |g| &g.after,
+        publication.ordered_bindings.iter(),
+        &reviews,
+    ) && plan.impact.iter().all(|group| {
+        let before: BTreeSet<_> = group.before.iter().collect();
+        let mode_changed = diff.previous_mode != Some(publication.discovery_mode);
+        group.changed.iter().eq(group
+            .after
+            .iter()
+            .filter(|name| before.contains(*name) && (mode_changed || names.contains(*name))))
+    })
 }
 
 // Only pinned destinations matter. Targets without grants have no impact
@@ -443,13 +518,19 @@ fn published_names_match(
     if groups.is_empty() {
         return true;
     }
-    let order: BTreeMap<_, _> = publication
-        .ordered_bindings
-        .iter()
-        .enumerate()
-        .map(|(index, binding)| (&binding.public_name, index))
-        .collect();
-    groups.iter().all(|group| {
+    let mut order = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for (index, binding) in publication.ordered_bindings.iter().enumerate() {
+        let revision = (binding.tool_id, binding.tool_version);
+        order.insert(&binding.public_name, (index, revision));
+        *aliases.entry(revision).or_insert(0usize) += 1;
+    }
+    let mut contracts = BTreeMap::new();
+    for selection in &publication.dependencies.selected_upstreams {
+        *contracts.entry(selection.upstream_id).or_insert(0usize) += 1;
+    }
+    let mut destinations = BTreeMap::new();
+    for group in groups {
         if group.before.len() > MAX_PROFILE_BINDINGS
             || group.after.len() > order.len()
             || group.changed.len() > group.after.len()
@@ -458,22 +539,50 @@ fn published_names_match(
         {
             return false;
         }
+        let upstream = match group.target {
+            Target::Node { .. } => None,
+            Target::Upstream { upstream_id } => Some(upstream_id),
+        };
         let before: BTreeSet<_> = group.before.iter().collect();
+        if before.len() != group.before.len()
+            || before
+                .iter()
+                .any(|name| validate_public_tool_name(name).is_err())
+        {
+            return false;
+        }
         let mut previous = None;
         let mut changed = group.changed.iter().peekable();
-        before.len() == group.before.len()
-            && before
-                .iter()
-                .all(|name| validate_public_tool_name(name).is_ok())
-            && group.after.iter().all(|name| {
-                let Some(&index) = order.get(name) else {
-                    return false;
-                };
-                if previous.replace(index).is_some_and(|last| last >= index) {
-                    return false;
-                }
-                changed.next_if_eq(&name).is_none() || before.contains(name)
-            })
-            && changed.next().is_none()
-    })
+        let mut covered = BTreeSet::new();
+        for name in &group.after {
+            let Some(&(index, revision)) = order.get(name) else {
+                return false;
+            };
+            if previous.replace(index).is_some_and(|last| last >= index)
+                || (changed.next_if_eq(&name).is_some() && !before.contains(name))
+                || destinations
+                    .insert(revision, upstream)
+                    .is_some_and(|prior| prior != upstream)
+            {
+                return false;
+            }
+            covered.insert(revision);
+        }
+        // A revision is pinned to one upstream or a set of Nodes. Every
+        // alias travels with that revision on each covered target.
+        if changed.next().is_some()
+            || covered.iter().map(|key| aliases[key]).sum::<usize>() != group.after.len()
+        {
+            return false;
+        }
+        if let Some(id) = upstream {
+            let count = contracts.remove(&id).unwrap_or_default();
+            if (count == 0) != covered.is_empty() || count > covered.len() {
+                return false;
+            }
+        }
+    }
+    // Targets without grants have no group. Their selected contracts still
+    // require at least one distinct revision each.
+    destinations.len() + contracts.values().sum::<usize>() <= aliases.len()
 }

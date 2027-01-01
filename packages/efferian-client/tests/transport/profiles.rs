@@ -1,7 +1,7 @@
 use efferian_client::{DisableProfileRequest, Publication};
 use efferian_protocol::{
     AccountId, EditionBase, EditionId, GrantId, MAX_API_BODY_BYTES, ProfileId, ProfileTarget,
-    UpstreamId,
+    UpstreamContractDependency, UpstreamId,
 };
 
 use super::{
@@ -29,14 +29,10 @@ fn sample(pins: Pins, profile: ProfileId, base: EditionId) -> TestResult<Publica
     }))?)
 }
 
-#[tokio::test]
-async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestResult {
-    let pins = Pins::new();
-    let (listener, client) = setup(pins).await?;
+fn managed_plan(pins: Pins) -> TestResult<(Publication, Value)> {
     let base = EditionId::new();
     let publication = sample(pins, ProfileId::new(), base)?;
-    let request = publication.composition();
-    let binding = &request.ordered_bindings[0];
+    let binding = &publication.ordered_bindings[0];
     let node = NodeId::new();
     let response = json!({
         "publication":publication, "outcome":"unchanged",
@@ -53,6 +49,16 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
                 "selector":{"kind":"edition","edition_id":base},"stays_active":true
             }]}]
     });
+    Ok((publication, response))
+}
+
+#[tokio::test]
+async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, response) = managed_plan(pins)?;
+    let request = publication.composition();
+    let binding = &request.ordered_bindings[0];
     let serve = async {
         preflight(&listener, &pins.info()).await?;
         respond(&listener, "200 OK", PLAN, response.clone()).await
@@ -112,6 +118,88 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
 }
 
 #[tokio::test]
+async fn plan_rejects_impossible_managed_destinations_without_echoing_them() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, mut response) = managed_plan(pins)?;
+    let request = publication.composition();
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    let command = response["diff"]["revisions"][0]["details"].clone();
+    let script = json!({"kind":"script","interpreter":"/bin/sh","cwd":"/srv","io":"text",
+        "code_sha256":"a".repeat(64)});
+    let ssh = json!({"kind":"ssh","host":"a.test","port":22,"user":"u",
+        "known_hosts_file":"/hosts","identity_file":"/key"});
+    let http = json!({"kind":"http","method":"GET","base_url":"http://127.0.0.1",
+        "path_segments":[{"kind":"literal","value":"tasks"},{"kind":"arg","name":"id"}]});
+    for details in [&command, &script, &ssh, &http] {
+        response["diff"]["revisions"][0]["details"] = details.clone();
+        let serve = respond(&listener, "200 OK", PLAN, response.clone());
+        exchange(serve, client.plan_profile("reports", &request)).await??;
+    }
+    for (details, field, wrong) in [
+        (&command, "program", json!("")),
+        (&command, "cwd", json!("relative")),
+        (&script, "interpreter", json!("sh")),
+        (&script, "cwd", json!("/var/../srv")),
+        (&ssh, "host", json!("user@a.test")),
+        (&ssh, "port", json!(0)),
+        (&ssh, "user", json!("-u")),
+        (&ssh, "known_hosts_file", json!("hosts")),
+        (&ssh, "identity_file", json!("key")),
+        (&ssh, "identity_file", Value::Null),
+        (
+            &http,
+            "base_url",
+            json!("https://provider.example/tasks?param=private-marker"),
+        ),
+        (
+            &http,
+            "path_segments",
+            json!([{"kind":"literal","value":".."}]),
+        ),
+    ] {
+        let mut bad = details.clone();
+        bad[field] = wrong;
+        response["diff"]["revisions"][0]["details"] = bad;
+        let serve = respond(&listener, "200 OK", PLAN, response.clone());
+        let error = exchange(serve, client.plan_profile("reports", &request))
+            .await?
+            .err()
+            .ok_or_else(|| format!("accepted invalid {field}"))?;
+        assert!(matches!(error, ClientError::ResponseMismatch), "{field}");
+        assert!(!format!("{error} {error:?}").contains("private-marker"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_default_wait_cannot_turn_an_unchanged_edition_into_an_update() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let (publication, mut response) = managed_plan(pins)?;
+    let request = publication.composition();
+    let mut before = request.ordered_bindings[0].clone();
+    before.inline_wait_ms = None;
+    response["outcome"] = json!("updated");
+    response["diff"]["bindings"] = json!([{
+        "public_name":"one",
+        "before":{"position":1,"binding":before,"account":null},
+        "after":{"position":1,"binding":request.ordered_bindings[0],"account":null}
+    }]);
+    response["impact"][0]["changed"] = json!(["one"]);
+    response["impact"][0]["grants"][0]["stays_active"] = json!(false);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "200 OK", PLAN, response).await
+    };
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alias() -> TestResult {
     let pins = Pins::new();
     let (listener, client) = setup(pins).await?;
@@ -122,7 +210,7 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
     let digest = "d".repeat(64);
     let version = |number| json!({"account_id":account,"secret_version":number});
     publication.dependencies = serde_json::from_value(json!({
-        "static_accounts":[version(2)],
+        "static_accounts":[version(4)],
         "selected_upstreams":[{"upstream_id":upstream,"contract_digest":digest}]
     }))?;
     let request = publication.composition();
@@ -134,7 +222,7 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
             json!({
                 "public_name":binding.public_name,
                 "before":{"position":i+1,"binding":binding,"account":version(1)},
-                "after":{"position":i+1,"binding":binding,"account":version(2)}
+                "after":{"position":i+1,"binding":binding,"account":version(4)}
             })
         })
         .collect();
@@ -162,7 +250,32 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
         respond(&listener, "200 OK", PLAN, response.clone()).await
     };
     exchange(serve, client.plan_profile("reports", &request)).await??;
+    let mut partial = response.clone();
+    partial["diff"]["bindings"] = json!([changes[0]]);
+    partial["impact"][0]["changed"] = json!(["one"]);
+    let serve = respond(&listener, "200 OK", PLAN, partial.clone());
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
+    // One alias can change independently when its credential stays the same.
+    partial["diff"]["bindings"][0]["before"]["account"] = version(4);
+    partial["diff"]["bindings"][0]["before"]["binding"]["inline_wait_ms"] = json!(1000);
+    let serve = respond(&listener, "200 OK", PLAN, partial);
+    exchange(serve, client.plan_profile("reports", &request)).await??;
+    let mut rollback = changes.clone();
+    for change in &mut rollback {
+        change["before"]["account"] = version(5);
+    }
+    let mut missing_wait = changes.clone();
+    missing_wait[0]["before"]["binding"]
+        .as_object_mut()
+        .ok_or("binding")?
+        .remove("inline_wait_ms");
     for (field, wrong) in [
+        ("/diff/bindings/1/before/account", version(2)),
+        ("/diff/bindings", json!(rollback)),
+        ("/diff/bindings", json!(missing_wait)),
         ("/impact/0/after", json!(["two", "one"])),
         ("/impact/0/before", json!(["two", "one"])),
         ("/impact/0/changed", json!(["one"])),
@@ -196,6 +309,85 @@ async fn review_binds_rotated_credentials_and_the_selected_contract_to_each_alia
             "{field}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestResult {
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let profile = ProfileId::new();
+    let mut body = sample(pins, profile, EditionId::new())?;
+    let upstream = UpstreamId::new();
+    let other = UpstreamId::new();
+    let impact = |target, names| {
+        json!({
+            "target":target, "before":[], "after":names, "changed":[],
+            "grants":[{"grant_id":GrantId::new(),"principal_id":PrincipalId::new_user(),
+                "capability":"discover", "selector":{"kind":"follow"},"stays_active":true}]
+        })
+    };
+    let target = |id| json!({"kind":"upstream","upstream_id":id});
+    let node = || json!({"kind":"node","node_id":NodeId::new()});
+    let contract = UpstreamContractDependency {
+        upstream_id: upstream,
+        contract_digest: "c".repeat(64),
+    };
+    let both = json!(["one", "two"]);
+    let mut response = json!({
+        "hub_id":pins.hub,"history_id":pins.history,"slug":"reports","profile_id":profile,
+        "edition_id":EditionId::new(),"version":2,"access_revision":8,"outcome":"updated"
+    });
+    exchange(preflight(&listener, &pins.info()), client.verify_identity()).await??;
+    for (selected, group, valid) in [
+        (false, impact(target(other), json!([])), true),
+        (false, impact(target(other), both.clone()), false),
+        (false, impact(node(), json!(["one"])), false),
+        (true, impact(target(upstream), both.clone()), true),
+        (true, impact(target(upstream), json!([])), false),
+        (true, impact(target(upstream), json!(["two"])), false),
+        (true, impact(target(other), both.clone()), false),
+        (true, impact(node(), both.clone()), false),
+    ] {
+        body.dependencies.selected_upstreams = if selected {
+            vec![contract.clone()]
+        } else {
+            vec![]
+        };
+        response["impact"] = json!([group]);
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        let result = exchange(serve, client.publish_profile("reports", &body)).await?;
+        if valid {
+            result?;
+        } else {
+            assert!(
+                matches!(result, Err(ClientError::ResponseMismatch)),
+                "{group}"
+            );
+        }
+    }
+    // Both aliases reach the provider. A separate revision can cover several
+    // Nodes, including when there is no grant on the provider itself.
+    let mut managed = body.ordered_bindings[0].clone();
+    managed.public_name = "local".into();
+    managed.tool_id = ToolId::new();
+    managed.definition_digest = "d".repeat(64);
+    body.ordered_bindings.insert(1, managed);
+    body.dependencies.selected_upstreams = vec![contract];
+    let first = impact(node(), json!(["local"]));
+    let second = impact(node(), json!(["local"]));
+    let provider = impact(target(upstream), both);
+    for groups in [json!([first, second]), json!([first, second, provider])] {
+        response["impact"] = groups;
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        exchange(serve, client.publish_profile("reports", &body)).await??;
+    }
+    response["impact"][0]["after"] = json!(["one", "two"]);
+    let serve = respond(&listener, "201 Created", PUBLISH, response);
+    assert!(matches!(
+        exchange(serve, client.publish_profile("reports", &body)).await?,
+        Err(ClientError::ResponseMismatch)
+    ));
     Ok(())
 }
 
