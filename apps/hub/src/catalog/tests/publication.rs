@@ -1255,28 +1255,99 @@ async fn stale_digest_on_active_tool_returns_409_while_historical_and_upstream_c
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{up_plan}");
-    hub.write(|conn| {
-        conn.execute(
-            "UPDATE upstreams SET url = 'ftp://bad/mcp' WHERE slug = 'ci'",
-            [],
-        )?;
-        Ok(())
-    })
-    .await?;
-    let (status, problem) = hub
-        .request_admin(Method::POST, "/v1/profiles/up_check/plan", Some(up_comp))
+
+    let original_discovered = String::from_utf8(canonical_json_bytes(&json!([method]))?)?;
+    let percent_oversized_url = format!("https://ci.example/{}", "é".repeat(25_000));
+    let raw_oversized_url = format!("https://ci.example/{}", "a".repeat(70_000));
+    for (label, url, approved, disabled, headers, discovered) in [
+        (
+            "bad scheme while active",
+            "ftp://bad/mcp",
+            true,
+            None,
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "bad scheme while unapproved and disabled",
+            "ftp://bad/mcp",
+            false,
+            Some(1_i64),
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "percent-encoded oversized url",
+            percent_oversized_url.as_str(),
+            true,
+            None,
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "raw oversized url",
+            raw_oversized_url.as_str(),
+            false,
+            None,
+            "{}",
+            original_discovered.as_str(),
+        ),
+        (
+            "corrupt headers_template_json on both plan and publish",
+            "https://ci.example/mcp",
+            true,
+            None,
+            "{bad",
+            original_discovered.as_str(),
+        ),
+        (
+            "corrupt discovered_tools_json while unapproved",
+            "https://ci.example/mcp",
+            false,
+            None,
+            "{}",
+            "{bad",
+        ),
+    ] {
+        let (url, headers, discovered) =
+            (url.to_owned(), headers.to_owned(), discovered.to_owned());
+        hub.write(move |conn| {
+            conn.execute(
+                "UPDATE upstreams SET url = ?1, context_approved = ?2, disabled_at_ms = ?3,
+                        headers_template_json = ?4, discovered_tools_json = ?5
+                 WHERE slug = 'ci'",
+                params![url, approved, disabled, headers, discovered],
+            )?;
+            Ok(())
+        })
         .await?;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
-    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
-    let (status, problem) = hub
-        .request_admin(
-            Method::POST,
-            "/v1/profiles/up_check/publish",
-            Some(up_plan["publication"].clone()),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
-    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/profiles/up_check/plan",
+                Some(up_comp.clone()),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{label}: {problem}"
+        );
+        assert_eq!(problem["code"], error_codes::INTERNAL_ERROR, "{label}");
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/profiles/up_check/publish",
+                Some(up_plan["publication"].clone()),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{label}: {problem}"
+        );
+        assert_eq!(problem["code"], error_codes::INTERNAL_ERROR, "{label}");
+    }
 
     hub.shutdown().await;
     Ok(())

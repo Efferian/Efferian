@@ -116,7 +116,7 @@ pub(crate) async fn discover_upstream(
     let policy = state.config.egress_policy();
     let clock = state.clock.clone();
     let caller = credential.clone();
-    let (raw_reg, sealed) = state
+    let (raw_reg, live_ok, sealed) = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &caller, clock.wall_now_ms())?;
@@ -125,19 +125,17 @@ pub(crate) async fn discover_upstream(
                 return Err(conflict());
             }
             let raw_reg = RawRegistration::read_opt(conn, upstream_id)?.ok_or_else(conflict)?;
-            if raw_reg.proof.config_version != request.config_version {
-                return Err(conflict());
-            }
-            raw_reg.check_live(&policy)?;
-            let sealed = request
-                .account
-                .map(|pin| {
-                    let bytes =
-                        read_sealed_for(conn, AccountTarget::Upstream { upstream_id }, &pin)?;
-                    Ok::<_, ApiError>((pin, bytes))
+            let live_ok =
+                raw_reg.is_live(&policy)? && raw_reg.proof.config_version == request.config_version;
+            let sealed = if live_ok {
+                request.account.map(|pin| {
+                    read_sealed_for(conn, AccountTarget::Upstream { upstream_id }, &pin)
+                        .map(|bytes| (pin, bytes))
                 })
-                .transpose()?;
-            Ok((raw_reg, sealed))
+            } else {
+                None
+            };
+            Ok((raw_reg, live_ok, sealed))
         })
         .await?;
     let vault = state.vault.clone();
@@ -147,7 +145,10 @@ pub(crate) async fn discover_upstream(
     let (source, auth) = state
         .run_cpu(move || {
             let source = raw_reg.into_registration()?;
-            let auth = if let Some((pin, sealed)) = sealed {
+            if !live_ok {
+                return Err(conflict());
+            }
+            let auth = if let Some((pin, sealed)) = sealed.transpose()? {
                 let AccountSecretPayload::HttpAuth { auth } =
                     decrypt_account(&vault, target, &pin, &sealed)?
                 else {

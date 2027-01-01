@@ -108,7 +108,7 @@ async fn get_profile(
     _: EmptyBody,
 ) -> ApiResult<Response> {
     let profile = catalog::get_profile(&state, &credential, slug, query.edition_id).await?;
-    state.catalog_response(StatusCode::OK, profile).await
+    Ok(super::catalog_json(StatusCode::OK, profile))
 }
 
 /// Disable exactly the named active edition while retaining its audit history.

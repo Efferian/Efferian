@@ -4,10 +4,10 @@ use std::{
 };
 
 use efferian_protocol::{
-    EditionId, EditionSelector, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES,
-    MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, PrincipalKind,
-    ProfileExpected, RevisionDetails, RevisionReview, TargetImpact, ValidationError, is_sha256_hex,
-    json_fits_byte_limit,
+    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId, EditionSelector, IoMode, MAX_API_BODY_BYTES,
+    MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome,
+    PrincipalKind, ProfileExpected, RevisionDetails, RevisionReview, TargetImpact,
+    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -202,10 +202,14 @@ fn valid_revision_review(review: &RevisionReview) -> bool {
         RevisionDetails::UpstreamRef {
             destination_digest,
             contract_digest,
+            account_mode,
             output_schema_sha256,
             ..
         } => {
-            review.max_output_bytes.is_none()
+            review.runtime_ms <= DEFAULT_UPSTREAM_HARD_TIMEOUT_MS
+                && (*account_mode == UpstreamAccountMode::SharedAccount)
+                    == review.account_id.is_some()
+                && review.max_output_bytes.is_none()
                 && review.node_ids.is_empty()
                 && is_sha256_hex(destination_digest)
                 && is_sha256_hex(contract_digest)
@@ -227,7 +231,11 @@ fn valid_revision_review(review: &RevisionReview) -> bool {
                     io, code_sha256, ..
                 } => (*io != IoMode::Json || output_bytes >= 1) && is_sha256_hex(code_sha256),
                 RevisionDetails::Http { .. } => true,
-                RevisionDetails::Ssh { port, .. } => *port >= 1,
+                RevisionDetails::Ssh {
+                    port,
+                    identity_file,
+                    ..
+                } => *port >= 1 && review.account_id.is_some() != identity_file.is_some(),
                 RevisionDetails::UpstreamRef { .. } => false,
             }
         }

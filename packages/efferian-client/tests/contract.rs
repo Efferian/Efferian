@@ -433,7 +433,8 @@ fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> 
     use efferian_client::{
         ActorId, AdminStatus, BodyTruncationReason, EnvBinding, Event, EventId, EventsPage,
         ExecutionEventPayload, HttpBodyBinding, HttpMethod, OutputBudget, ProblemDetails,
-        ResultLossReason, SecretString, SshKeyError, SsrfError, TraceId, ValidationError,
+        ResultLossReason, SecretString, SshKeyError, SsrfError, ToolValidationError, TraceId,
+        ValidationError,
     };
 
     let _secret = SecretString::new("token");
@@ -446,13 +447,16 @@ fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> 
     let _problem = ProblemDetails::new(400, "invalid_input", "Bad Request", false, _trace_id);
     let _val_err = ValidationError::RuntimeLimit;
     fn _accepts_closure(
-        _: &OutputBudget,
-        _: &BodyTruncationReason,
-        _: &ResultLossReason,
-        _: &Event,
-        _: &ExecutionEventPayload,
-        _: &SshKeyError,
-        _: &SsrfError,
+        _: (
+            &OutputBudget,
+            &BodyTruncationReason,
+            &ResultLossReason,
+            &Event,
+            &ExecutionEventPayload,
+            &SshKeyError,
+            &SsrfError,
+            &ToolValidationError,
+        ),
     ) {
     }
 

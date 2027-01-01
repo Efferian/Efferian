@@ -319,7 +319,7 @@ async fn delete_node(
                 require_live(tx)?;
                 let conn = tx.conn();
                 let ctx = refresh_api(conn, &credential, tx.now_ms())?;
-                let current = references::Revocation::check_tx(
+                let current = references::Revocation::check(
                     conn,
                     &ctx,
                     bridge.as_ref(),

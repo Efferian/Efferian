@@ -127,6 +127,13 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
                 "known_hosts_file":"/etc/known_hosts","identity_file":null
             }),
         ),
+        (
+            "/diff/revisions/0/details",
+            json!({
+                "kind":"ssh","host":"box.example","port":22,"user":"ops",
+                "known_hosts_file":"/etc/known_hosts","identity_file":null
+            }),
+        ),
         ("/diff/revisions/0/field_digests", field_digests("ssh")?),
         ("/diff/revisions/0/field_digests/env", json!("raw-data")),
         ("/diff/revisions", json!([])),
@@ -154,6 +161,27 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
             "{field}: {err}"
         );
     }
+    let mut json_zero = response.clone();
+    json_zero["diff"]["revisions"][0]["details"]["io"] = json!("json");
+    json_zero["diff"]["revisions"][0]["max_output_bytes"] = json!(0);
+    let serve = respond(&listener, "200 OK", PLAN, json_zero);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
+
+    let mut ssh_both_auth = response.clone();
+    ssh_both_auth["diff"]["revisions"][0]["account_id"] = json!(AccountId::new());
+    ssh_both_auth["diff"]["revisions"][0]["details"] = json!({
+        "kind":"ssh","host":"box.example","port":22,"user":"ops",
+        "known_hosts_file":"/etc/known_hosts","identity_file":"/etc/ssh/id_ed25519"
+    });
+    ssh_both_auth["diff"]["revisions"][0]["field_digests"] = field_digests("ssh")?;
+    let serve = respond(&listener, "200 OK", PLAN, ssh_both_auth);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
     Ok(())
 }
 
@@ -211,6 +239,8 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
     for (field, wrong) in [
         ("/diff/revisions/0/field_digests", json!({})),
         ("/diff/revisions/0/account_id", Value::Null),
+        ("/diff/revisions/0/details/account_mode", json!("none")),
+        ("/diff/revisions/0/runtime_ms", json!(300_001)),
         ("/diff/revisions/0/max_output_bytes", json!(1024)),
         ("/diff/revisions/0/node_ids", json!([NodeId::new()])),
         (

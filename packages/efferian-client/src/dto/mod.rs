@@ -19,7 +19,7 @@ pub use efferian_protocol::{
     SsrfError, StaticAccountDependency, StoredResult, Target, TargetImpact, TargetSelector,
     TokenId, ToolAnnotations, ToolCandidate, ToolDefinition, ToolExpected, ToolId, ToolKind,
     ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec, ToolSummary,
-    ToolTestRequest, TraceId, Upstream, UpstreamAccountMode, UpstreamContract,
+    ToolTestRequest, ToolValidationError, TraceId, Upstream, UpstreamAccountMode, UpstreamContract,
     UpstreamContractDependency, UpstreamDetail, UpstreamDiscoverRequest, UpstreamExpected,
     UpstreamId, UpstreamPutRequest, UpstreamPutResponse, ValidationError,
 };

@@ -173,11 +173,11 @@ impl ToolRevisionDefinition {
         &self,
         upstream: Option<&Upstream>,
     ) -> Result<RevisionFields, ValidationError> {
-        let external = match (upstream, self.upstream.as_ref(), self.contract_digest()) {
+        let external = match (upstream, self.upstream(), self.contract_digest()) {
             (Some(service), Some(tool), Some(digest)) => Some((service, tool, digest)),
             (None, None, None) => None,
             _ => return Err(ValidationError::MissingUpstreamTool),
         };
-        RevisionFields::project_inner(&self.definition, external)
+        RevisionFields::project_inner(self.definition(), external)
     }
 }

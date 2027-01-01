@@ -355,7 +355,7 @@ impl Test {
             })
     }
 
-    fn ready_tx(
+    fn ready(
         &self,
         conn: &Connection,
         ctx: &CommitContext,
@@ -643,7 +643,7 @@ impl Test {
         if let Some(pin) = &self.account {
             catalog::check_account(tx.conn(), pin)?;
         }
-        let ready = self.ready_tx(tx.conn(), ctx)?;
+        let ready = self.ready(tx.conn(), ctx)?;
         if ready.epoch != prepared.epoch {
             return Err(WriteTxError::Domain(node_offline()));
         }

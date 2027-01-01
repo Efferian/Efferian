@@ -105,9 +105,11 @@ impl DecodeBulkhead {
 /// saturate all 6 `GENERAL_READERS` and starve execution/event/GC reads.
 pub(crate) const MAX_CONCURRENT_PROFILE_REVIEWS: usize = 4;
 
-/// Maximum concurrent upstream detail reads (`GET /v1/upstreams/{slug}`) so
-/// bursts cannot queue up to 1 GiB of cached tool JSON ahead of `cpu_offload`.
-pub(crate) const MAX_CONCURRENT_UPSTREAM_READS: usize = 4;
+/// Maximum concurrent heavy catalog detail reads (`GET /v1/upstreams/{slug}`,
+/// `GET /v1/profiles/{slug}`, and upstream tool-refresh snapshots) so bursts
+/// cannot saturate `GENERAL_READERS` or queue large raw blobs ahead of
+/// `cpu_offload`.
+pub(crate) const MAX_CONCURRENT_CATALOG_READS: usize = 4;
 
 /// Maximum concurrent active upstream discoveries per Hub instance (within the
 /// v0 physical-client cap of 512, bounded to keep resident buffers predictable).
@@ -123,8 +125,10 @@ pub(crate) struct AppState {
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
+    #[cfg(test)]
+    cpu_offload_waiters: Arc<std::sync::atomic::AtomicUsize>,
     pub profile_reviews: Arc<Semaphore>,
-    pub upstream_reads: Arc<Semaphore>,
+    pub catalog_reads: Arc<Semaphore>,
     pub discovery_slots: Arc<Semaphore>,
     egress: Arc<std::sync::OnceLock<crate::egress::EgressClient>>,
     pub large_json_decodes: DecodeBulkhead,
@@ -144,8 +148,10 @@ impl AppState {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
+            #[cfg(test)]
+            cpu_offload_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             profile_reviews: Arc::new(Semaphore::new(MAX_CONCURRENT_PROFILE_REVIEWS)),
-            upstream_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_READS)),
+            catalog_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_CATALOG_READS)),
             discovery_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERIES)),
             egress: Arc::new(std::sync::OnceLock::new()),
             large_json_decodes: DecodeBulkhead::new(
@@ -211,16 +217,38 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        #[cfg(test)]
+        struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+        #[cfg(test)]
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        #[cfg(test)]
+        let _waiter = {
+            self.cpu_offload_waiters
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            WaiterGuard(Arc::clone(&self.cpu_offload_waiters))
+        };
         let permit = Arc::clone(&self.cpu_offload)
             .acquire_owned()
             .await
             .map_err(|_| ApiError::internal())?;
+        #[cfg(test)]
+        drop(_waiter);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
         })
         .await
         .map_err(|_| ApiError::internal())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_offload_waiters(&self) -> usize {
+        self.cpu_offload_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Drops heavy JSON ASTs on the bounded CPU-offload pool when `size_hint`

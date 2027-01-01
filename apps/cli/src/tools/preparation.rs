@@ -133,12 +133,9 @@ async fn inspect_deployment<T>(
                 return Err(CliError::message("Hub returned a duplicate upstream_id"));
             }
             if !detail.upstream.context_approved {
-                efferian_platform::stderr::write_stderr_bounded(
-                    &format!(
-                        "Publication is blocked for upstream {slug} (context_approved=false). {CONTEXT_APPROVAL}\n"
-                    ),
-                    std::time::Duration::from_millis(100),
-                );
+                crate::support::write_stderr_safe(&format!(
+                    "Publication is blocked for upstream {slug} (context_approved=false). {CONTEXT_APPROVAL}\n"
+                ));
             }
             Some(detail)
         } else {
@@ -263,9 +260,9 @@ async fn inspect(
                 .review_fields(Some(service))
                 .map_err(|_| inconsistent())?;
             let digest = review_digest(
-                &frozen.input_schema_sha256,
-                frozen.definition.spec.runtime_ms(),
-                frozen.definition.spec.max_output_bytes(),
+                frozen.input_schema_sha256(),
+                frozen.definition().spec.runtime_ms(),
+                frozen.definition().spec.max_output_bytes(),
                 &fields.details,
                 &fields.field_digests,
             )?;
@@ -515,5 +512,5 @@ fn report_saved(entries: &[Prepared]) {
             entry.slug, entry.tool_id, entry.tool_version, entry.definition_digest
         );
     }
-    efferian_platform::stderr::write_stderr_bounded(&notice, std::time::Duration::from_millis(100));
+    crate::support::write_stderr_safe(&notice);
 }

@@ -47,6 +47,37 @@ pub(crate) fn write_terminal_safe(out: &mut impl Write, text: &str) -> io::Resul
     out.write_all(&text.as_bytes()[start..])
 }
 
+pub(crate) fn write_stderr_safe(text: &str) {
+    let mut safe = Zeroizing::new(Vec::with_capacity(text.len()));
+    let _ = write_terminal_safe(&mut *safe, text);
+    if let Ok(escaped) = std::str::from_utf8(&safe) {
+        efferian_platform::stderr::write_stderr_bounded(
+            escaped,
+            std::time::Duration::from_millis(100),
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::write_terminal_safe;
+
+    #[test]
+    fn write_terminal_safe_escapes_c0_del_c1_bidi_and_line_separators()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        write_terminal_safe(
+            &mut out,
+            "ok\n\x1b\x07\x7f\u{009b}\u{202e}\u{2028}\u{2029}end",
+        )?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "ok\n\\u001b\\u0007\\u007f\\u009b\\u202e\\u2028\\u2029end"
+        );
+        Ok(())
+    }
+}
+
 impl Output {
     // Escape terminal controls and direction overrides in both text and JSON
     // output even when the serializer permits them as literal Unicode. Keep

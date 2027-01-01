@@ -467,7 +467,7 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
             params![
                 upstream_tool,
                 frozen_digest,
-                frozen_upstream.input_schema_sha256,
+                frozen_upstream.input_schema_sha256(),
                 upstream_id,
                 contract_digest,
                 frozen_json

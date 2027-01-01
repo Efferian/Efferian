@@ -166,15 +166,15 @@ async fn selected_contract_is_rechecked_after_discovery_in_the_same_batch() -> T
     }).await?;
     assert_eq!(sha256_hex(read.0.as_bytes()), created["definition_digest"]);
     let frozen = ToolRevisionDefinition::decode(read.0.as_bytes(), ToolKind::UpstreamRef)?;
-    assert_eq!(frozen.upstream.as_ref(), Some(&jobs));
+    assert_eq!(frozen.upstream(), Some(&jobs));
     assert_eq!(
-        frozen.definition.description.as_deref(),
+        frozen.definition().description.as_deref(),
         Some("Local description")
     );
     assert_eq!(read.1, id.to_string());
     assert_eq!(read.2, jobs.contract_digest()?);
     assert_eq!(read.3, None);
-    assert_eq!(read.4, frozen.input_schema_sha256);
+    assert_eq!(read.4, frozen.input_schema_sha256());
 
     let before = counts(&hub).await?;
     let test = json!({

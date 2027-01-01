@@ -3,10 +3,10 @@
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use efferian_protocol::{
-    DiscoveredUpstreamTool, EgressPolicy, EgressUrlMode, MAX_DISCOVERED_BYTES,
+    DiscoveredUpstreamTool, EgressPolicy, EgressUrlMode, MAX_API_BODY_BYTES, MAX_DISCOVERED_BYTES,
     MAX_DISCOVERED_TOOLS, MAX_HTTP_URL_BYTES, Outcome, RegistrationMode, SsrfError, Upstream,
     UpstreamContract, UpstreamDetail, UpstreamExpected, UpstreamId, UpstreamPutRequest,
-    UpstreamPutResponse, ValidationError, validate_egress_url,
+    UpstreamPutResponse, ValidationError, validate_egress_url, validate_egress_url_syntax,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::OwnedSemaphorePermit;
@@ -277,15 +277,22 @@ impl DiscoveryProof {
     }
 }
 
-/// Separate live egress-policy rejections (`409`) from corrupted persisted URLs
-/// (`500`) across all read paths.
-fn check_stored_url(url: &str, policy: &EgressPolicy) -> ApiResult<()> {
+/// Validate a persisted upstream URL and classify live egress policy.
+///
+/// Returns `Err(500)` on syntax or length corruption (both raw and
+/// percent-encoded URI length) and `Ok(false)` when live egress policy rejects
+/// an otherwise well-formed URL (`409`).
+fn check_stored_url(url: &str, policy: &EgressPolicy) -> ApiResult<bool> {
     if url.len() > MAX_HTTP_URL_BYTES {
         return Err(ApiError::internal());
     }
+    let parsed = validate_egress_url_syntax(url).map_err(|_| ApiError::internal())?;
+    if parsed.as_str().len() > MAX_HTTP_URL_BYTES {
+        return Err(ApiError::internal());
+    }
     match validate_egress_url(url, policy, EgressUrlMode::RequireHttpsByDefault) {
-        Ok(_) => Ok(()),
-        Err(SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden) => Err(conflict()),
+        Ok(_) => Ok(true),
+        Err(SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden) => Ok(false),
         Err(_) => Err(ApiError::internal()),
     }
 }
@@ -298,8 +305,8 @@ pub(super) struct Registration {
 }
 
 /// Raw persisted upstream row read on `ReadPool` without JSON-parsing or
-/// hashing `headers_template_json`. Call [`Self::into_registration`] or
-/// [`Self::into_public`] on `cpu_offload`.
+/// hashing `headers_template_json`. Call [`Self::into_registration`],
+/// [`Self::into_public`], or [`Self::verify_stored`] on `cpu_offload`.
 pub(super) struct RawRegistration {
     slug: String,
     upstream_id: UpstreamId,
@@ -312,46 +319,80 @@ pub(super) struct RawRegistration {
 
 impl RawRegistration {
     pub(super) fn read_opt(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Option<Self>> {
-        conn.prepare_cached(
-            "SELECT slug, disabled_at_ms IS NULL, url, registration_mode, headers_template_json,
-                    config_version, context_approved, discovery_revision
-             FROM upstreams WHERE upstream_id = ?1",
-        )?
-        .query_row([upstream_id.to_string()], |row| {
-            let proof = DiscoveryProof {
-                upstream_id,
-                config_version: version(row, 5)?,
-                context_approved: row.get(6)?,
-                discovery_revision: row.get(7)?,
-            };
-            Ok(Self {
-                slug: row.get(0)?,
-                upstream_id,
-                available: row.get(1)?,
-                url: row.get(2)?,
-                registration_mode: scalar(row, 3)?,
-                raw_headers: row.get(4)?,
-                proof,
-            })
-        })
-        .optional()
-        .map_err(ApiError::from)
+        let Some((
+            slug,
+            available,
+            url,
+            registration_mode,
+            raw_headers,
+            config_version,
+            context_approved,
+            discovery_revision,
+        )) = conn
+            .prepare_cached(
+                "SELECT slug, disabled_at_ms IS NULL,
+                        CASE WHEN octet_length(url) <= ?2 THEN url END,
+                        registration_mode,
+                        CASE WHEN octet_length(headers_template_json) <= ?3 THEN headers_template_json END,
+                        config_version, context_approved, discovery_revision
+                 FROM upstreams WHERE upstream_id = ?1",
+            )?
+            .query_row(
+                params![
+                    upstream_id.to_string(),
+                    MAX_HTTP_URL_BYTES,
+                    MAX_API_BODY_BYTES,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        scalar::<RegistrationMode>(row, 3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        version(row, 5)?,
+                        row.get::<_, bool>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let url = url.ok_or_else(ApiError::internal)?;
+        let raw_headers = raw_headers.ok_or_else(ApiError::internal)?;
+        let proof = DiscoveryProof {
+            upstream_id,
+            config_version,
+            context_approved,
+            discovery_revision,
+        };
+        Ok(Some(Self {
+            slug,
+            upstream_id,
+            available,
+            url,
+            registration_mode,
+            raw_headers,
+            proof,
+        }))
     }
 
-    pub(super) fn check_live(&self, policy: &EgressPolicy) -> ApiResult<()> {
-        if !self.available {
-            return Err(conflict());
-        }
-        check_stored_url(&self.url, policy)
+    /// Check stored URL integrity (`500` first) and live availability + egress
+    /// policy (`Ok(false)` for `409`).
+    pub(super) fn is_live(&self, policy: &EgressPolicy) -> ApiResult<bool> {
+        let policy_ok = check_stored_url(&self.url, policy)?;
+        Ok(self.available && policy_ok)
     }
 
-    pub(super) fn into_registration(self) -> ApiResult<Registration> {
+    fn normalize_request(&self) -> ApiResult<UpstreamPutRequest> {
         let mut request = UpstreamPutRequest {
             expected: UpstreamExpected::Existing {
                 upstream_id: self.upstream_id,
                 config_version: self.proof.config_version,
             },
-            url: self.url,
+            url: self.url.clone(),
             registration_mode: self.registration_mode,
             context_approved: self.proof.context_approved,
             headers: serde_json::from_str(&self.raw_headers).map_err(|_| ApiError::internal())?,
@@ -362,6 +403,18 @@ impl RawRegistration {
         {
             return Err(ApiError::internal());
         }
+        Ok(request)
+    }
+
+    /// Verify persisted URL and canonical `headers_template_json` without
+    /// computing `address` or `destination_digest` SHA-256.
+    pub(super) fn verify_stored(self) -> ApiResult<()> {
+        self.normalize_request()?;
+        Ok(())
+    }
+
+    pub(super) fn into_registration(self) -> ApiResult<Registration> {
+        let request = self.normalize_request()?;
         let public = Upstream {
             slug: self.slug,
             upstream_id: self.upstream_id,
@@ -461,7 +514,7 @@ pub(crate) async fn get_upstream(
     credential: &Credential,
     slug: String,
 ) -> ApiResult<Vec<u8>> {
-    let permit = state.acquire_permit(&state.upstream_reads).await?;
+    let permit = state.acquire_permit(&state.catalog_reads).await?;
     let credential = credential.clone();
     let clock = state.clock.clone();
     let held = state
@@ -482,7 +535,6 @@ pub(crate) async fn get_upstream(
     state
         .run_cpu(move || {
             let held = held;
-            let _permit = held._permit;
             let upstream = held.raw_reg.into_public()?;
             encode_detail(upstream, held.discovered_at_ms, &held.raw_catalog)
         })
@@ -524,84 +576,118 @@ fn encode_detail_canonical(
 /// Keep the observation compact until the blocking job that consumes it.
 pub(super) struct DiscoverySnapshot {
     raw: String,
+    observed: bool,
+    live_ok: bool,
+    proof: DiscoveryProof,
+}
+
+/// Decoded and integrity-checked discovery catalog. Constructed on
+/// `cpu_offload` before checking live conflicts so database corruption always
+/// surfaces as `500` ahead of `409`.
+pub(super) struct VerifiedDiscovery {
+    tools: Vec<DiscoveredUpstreamTool>,
+    live_ok: bool,
     proof: DiscoveryProof,
 }
 
 impl DiscoverySnapshot {
-    pub(super) fn proof(&self) -> DiscoveryProof {
-        self.proof
-    }
-
     /// Lightweight snapshot read for client-supplied `upstream_id` (tool
-    /// staging/refresh): missing rows are `409 revision_conflict`, while
-    /// syntactically corrupt stored URLs are `500 internal_error`.
+    /// staging/refresh): missing rows return `Ok(None)` (deferred `409`), while
+    /// syntactically corrupt/oversized stored URLs or oversized caches return
+    /// `Err(500)` immediately before availability or policy checks.
     pub(super) fn read(
         conn: &Connection,
         upstream_id: UpstreamId,
         policy: &EgressPolicy,
-    ) -> ApiResult<Self> {
+    ) -> ApiResult<Option<Self>> {
         let Some((available, url, proof)) = conn
             .prepare_cached(
-                "SELECT disabled_at_ms IS NULL, url, config_version, context_approved,
-                        discovery_revision
+                "SELECT disabled_at_ms IS NULL,
+                        CASE WHEN octet_length(url) <= ?2 THEN url END,
+                        config_version, context_approved, discovery_revision
                  FROM upstreams WHERE upstream_id = ?1",
             )?
-            .query_row([upstream_id.to_string()], |row| {
-                let proof = DiscoveryProof {
-                    upstream_id,
-                    config_version: version(row, 2)?,
-                    context_approved: row.get(3)?,
-                    discovery_revision: row.get(4)?,
-                };
-                Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, proof))
-            })
+            .query_row(
+                params![upstream_id.to_string(), MAX_HTTP_URL_BYTES],
+                |row| {
+                    let proof = DiscoveryProof {
+                        upstream_id,
+                        config_version: version(row, 2)?,
+                        context_approved: row.get(3)?,
+                        discovery_revision: row.get(4)?,
+                    };
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        proof,
+                    ))
+                },
+            )
             .optional()?
         else {
-            return Err(conflict());
+            return Ok(None);
         };
-        if !available {
-            return Err(conflict());
-        }
-        check_stored_url(&url, policy)?;
+        let url = url.ok_or_else(ApiError::internal)?;
+        let policy_ok = check_stored_url(&url, policy)?;
         let (observed, raw) = cache_bytes(conn, upstream_id)?;
-        if observed.is_none() {
-            return Err(conflict());
-        }
-        Ok(Self { raw, proof })
+        let live_ok = available && policy_ok && observed.is_some();
+        Ok(Some(Self {
+            raw,
+            observed: observed.is_some(),
+            live_ok,
+            proof,
+        }))
     }
 
     /// Read an FK-referenced upstream for profile inspection (`plan`/`publish`)
     /// without JSON-parsing or hashing `headers_template_json` on `ReadPool`.
     ///
-    /// Outer `Err` reports database corruption (`500`, including a missing
-    /// FK-referenced row or syntactically corrupt stored URL); inner `Err`
-    /// reports live availability/policy/approval/discovery conflicts (`409`).
+    /// Missing FK rows, corrupt/oversized URLs, and oversized headers or
+    /// discovery caches fail closed immediately with `500`; live availability,
+    /// approval, egress policy, and discovery status are recorded in `live_ok`
+    /// so `cpu_offload` checks stored JSON integrity before returning `409`.
     pub(super) fn read_for_profile(
         conn: &Connection,
         upstream_id: UpstreamId,
         policy: &EgressPolicy,
-        with_metadata: bool,
-    ) -> ApiResult<Result<(Option<RawRegistration>, Self), ApiError>> {
+    ) -> ApiResult<(RawRegistration, Self)> {
         let raw_reg = raw_metadata(conn, upstream_id)?;
-        if !raw_reg.available || !raw_reg.proof.context_approved {
-            return Ok(Err(conflict()));
-        }
-        match validate_egress_url(&raw_reg.url, policy, EgressUrlMode::RequireHttpsByDefault) {
-            Ok(_) if raw_reg.url.len() <= MAX_HTTP_URL_BYTES => {}
-            Err(SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden)
-                if raw_reg.url.len() <= MAX_HTTP_URL_BYTES =>
-            {
-                return Ok(Err(conflict()));
-            }
-            _ => return Err(ApiError::internal()),
-        }
+        let policy_ok = check_stored_url(&raw_reg.url, policy)?;
         let (observed, raw) = cache_bytes(conn, upstream_id)?;
-        if observed.is_none() {
-            return Ok(Err(conflict()));
-        }
+        let live_ok =
+            raw_reg.available && raw_reg.proof.context_approved && policy_ok && observed.is_some();
         let proof = raw_reg.proof;
-        let meta = with_metadata.then_some(raw_reg);
-        Ok(Ok((meta, Self { raw, proof })))
+        Ok((
+            raw_reg,
+            Self {
+                raw,
+                observed: observed.is_some(),
+                live_ok,
+                proof,
+            },
+        ))
+    }
+
+    pub(super) fn decode_verified(self) -> ApiResult<VerifiedDiscovery> {
+        let tools = decode_cache(&self.raw)?;
+        if !self.observed && !tools.is_empty() {
+            return Err(ApiError::internal());
+        }
+        Ok(VerifiedDiscovery {
+            tools,
+            live_ok: self.live_ok,
+            proof: self.proof,
+        })
+    }
+}
+
+impl VerifiedDiscovery {
+    pub(super) fn proof(&self) -> DiscoveryProof {
+        self.proof
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.live_ok
     }
 
     pub(super) fn select(
@@ -609,7 +695,11 @@ impl DiscoverySnapshot {
         tool_name: &str,
         digest: &str,
     ) -> ApiResult<(DiscoveredUpstreamTool, DiscoveryProof)> {
-        let tool = decode_cache(&self.raw)?
+        if !self.live_ok {
+            return Err(conflict());
+        }
+        let tool = self
+            .tools
             .into_iter()
             .find(|t| t.name == tool_name)
             .ok_or_else(conflict)?;
@@ -620,15 +710,14 @@ impl DiscoverySnapshot {
     }
 
     /// Verify all selected `(tool_name, contract_digest)` pairs against the
-    /// raw catalog outside `ReadPool` (on the CPU offload pool).
+    /// already-decoded catalog on `cpu_offload`.
     pub(super) fn check_contracts<'a>(
         self,
         contracts: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> ApiResult<DiscoveryProof> {
-        if !self.proof.context_approved {
+        if !self.live_ok || !self.proof.context_approved {
             return Err(conflict());
         }
-        let tools = decode_cache(&self.raw)?;
         let mut selected = BTreeMap::new();
         for (name, digest) in contracts {
             if selected
@@ -638,7 +727,7 @@ impl DiscoverySnapshot {
                 return Err(conflict());
             }
         }
-        for tool in tools {
+        for tool in self.tools {
             if let Some(expected) = selected.remove(tool.name.as_str())
                 && tool.contract_digest().map_err(|_| ApiError::internal())? != expected
             {

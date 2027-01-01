@@ -620,8 +620,9 @@ async fn publication_proof_respects_current_policy_and_selected_contracts() -> T
                     current.tools[1].contract_digest.as_str(),
                 );
                 let check = |pairs: &[(&str, &str)], pol: &efferian_protocol::EgressPolicy| {
-                    super::DiscoverySnapshot::read_for_profile(conn, id, pol, true)?
-                        .and_then(|(_, snap)| snap.check_contracts(pairs.iter().copied()))
+                    let (_, snap) = super::DiscoverySnapshot::read_for_profile(conn, id, pol)?;
+                    snap.decode_verified()?
+                        .check_contracts(pairs.iter().copied())
                 };
                 let proof = check(&[jobs, jobs, other], &policy)?;
                 assert!(proof.confirm(conn)?);

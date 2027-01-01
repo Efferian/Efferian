@@ -60,6 +60,20 @@ fn url_limit_applies_to_the_encoded_http_uri() -> TestResult {
     assert_eq!(registration.address()?.len(), MAX_HTTP_URL_BYTES);
     registration.url.push('b');
     assert!(registration.normalize().is_err());
+
+    // Raw URLs exceeding MAX_HTTP_URL_BYTES are also rejected even when
+    // stripping a default port or dot-segments would normalize shorter.
+    let mut with_default_port = "https://example.org:443/".to_owned();
+    with_default_port.push_str(&"a".repeat(MAX_HTTP_URL_BYTES - "https://example.org/".len()));
+    assert!(with_default_port.len() > MAX_HTTP_URL_BYTES);
+    registration.url = with_default_port;
+    assert!(registration.normalize().is_err());
+
+    let mut with_dot_segments = "https://example.org/".to_owned();
+    with_dot_segments.push_str(&"../".repeat(MAX_HTTP_URL_BYTES / 3 + 1));
+    assert!(with_dot_segments.len() > MAX_HTTP_URL_BYTES);
+    registration.url = with_dot_segments;
+    assert!(registration.normalize().is_err());
     Ok(())
 }
 

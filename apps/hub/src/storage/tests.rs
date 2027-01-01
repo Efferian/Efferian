@@ -298,7 +298,19 @@ pub(super) fn seed_revision(
             upstream_id, contract_digest, account_id, created_at_ms, stage_expires_at_ms, definition_json)
          VALUES (?1, ?2, ?3, ?4, json_extract(?5, '$.spec.upstream_id'), ?6,
             ?7, 0, 100000, ?5)",
-        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data, contract_digest, frozen.definition.spec.account_id().map(|id| id.to_string())],
+        params![
+            tool.to_string(),
+            version,
+            digest,
+            frozen.input_schema_sha256(),
+            data,
+            contract_digest,
+            frozen
+                .definition()
+                .spec
+                .account_id()
+                .map(|id| id.to_string()),
+        ],
     )?;
     Ok(digest)
 }

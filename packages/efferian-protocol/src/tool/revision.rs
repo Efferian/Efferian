@@ -122,7 +122,7 @@ struct FrozenUpstream<'a> {
 }
 
 impl<'a> FrozenUpstream<'a> {
-    fn from_parts_with_digest(
+    fn from_parts(
         definition: &'a ToolDefinition,
         upstream: &'a DiscoveredUpstreamTool,
         contract_digest: String,
@@ -144,21 +144,13 @@ impl<'a> FrozenUpstream<'a> {
                 .map(Cow::Borrowed),
         })
     }
-
-    fn from_parts(
-        definition: &'a ToolDefinition,
-        upstream: &'a DiscoveredUpstreamTool,
-    ) -> Result<Self, ValidationError> {
-        Self::from_parts_with_digest(definition, upstream, upstream.contract_digest()?)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolRevisionDefinition {
-    pub definition: ToolDefinition,
-    pub input_schema_sha256: String,
-    pub upstream: Option<DiscoveredUpstreamTool>,
-    contract_digest: Option<String>,
+    definition: ToolDefinition,
+    input_schema_sha256: String,
+    upstream: Option<(DiscoveredUpstreamTool, String)>,
 }
 
 impl ToolDefinition {
@@ -196,9 +188,8 @@ impl ToolDefinition {
             ) if *upstream_id == id && *upstream_tool_name == tool.name => {
                 tool.validate_shape().map_err(at("/upstream"))?;
                 let contract_digest = tool.contract_digest().map_err(at("/upstream"))?;
-                let snapshot =
-                    FrozenUpstream::from_parts_with_digest(self, tool, contract_digest.clone())
-                        .map_err(at(""))?;
+                let snapshot = FrozenUpstream::from_parts(self, tool, contract_digest.clone())
+                    .map_err(at(""))?;
                 validate_definition_size(&snapshot).map_err(at(""))?;
                 // Only report which provider schema failed. Its property
                 // names are external input, outside the authored definition.
@@ -222,21 +213,16 @@ impl ToolDefinition {
             }
             (_, None) => None,
         };
-        let (upstream, contract_digest) = match upstream {
-            Some((tool, digest)) => (Some(tool), Some(digest)),
-            None => (None, None),
-        };
-        ToolRevisionDefinition::new(self.clone(), upstream, contract_digest).map_err(at(""))
+        ToolRevisionDefinition::new(self.clone(), upstream).map_err(at(""))
     }
 }
 
 impl ToolRevisionDefinition {
     fn new(
         mut definition: ToolDefinition,
-        upstream: Option<DiscoveredUpstreamTool>,
-        contract_digest: Option<String>,
+        upstream: Option<(DiscoveredUpstreamTool, String)>,
     ) -> Result<Self, ValidationError> {
-        if let Some(tool) = &upstream {
+        if let Some((tool, _)) = &upstream {
             definition.input_schema = Some(tool.input_schema.clone());
             if definition.description.is_none() {
                 definition.description.clone_from(&tool.description);
@@ -255,25 +241,35 @@ impl ToolRevisionDefinition {
             definition,
             input_schema_sha256,
             upstream,
-            contract_digest,
         })
+    }
+
+    pub fn definition(&self) -> &ToolDefinition {
+        &self.definition
+    }
+
+    pub fn input_schema_sha256(&self) -> &str {
+        &self.input_schema_sha256
+    }
+
+    pub fn upstream(&self) -> Option<&DiscoveredUpstreamTool> {
+        self.upstream.as_ref().map(|(tool, _)| tool)
     }
 
     /// Verified upstream contract digest for `UpstreamRef` revisions, or `None`
     /// for managed tools.
     pub fn contract_digest(&self) -> Option<&str> {
-        self.contract_digest.as_deref()
+        self.upstream.as_ref().map(|(_, digest)| digest.as_str())
     }
 
     fn canonical_value(&self) -> Result<serde_json::Value, ValidationError> {
-        let value = match (&self.upstream, self.contract_digest.as_deref()) {
-            (Some(tool), Some(digest)) => serde_json::to_value(
-                FrozenUpstream::from_parts_with_digest(&self.definition, tool, digest.to_owned())?,
-            ),
-            (Some(tool), None) => {
-                serde_json::to_value(FrozenUpstream::from_parts(&self.definition, tool)?)
-            }
-            (None, _) => serde_json::to_value(&self.definition),
+        let value = match &self.upstream {
+            Some((tool, digest)) => serde_json::to_value(FrozenUpstream::from_parts(
+                &self.definition,
+                tool,
+                digest.clone(),
+            )?),
+            None => serde_json::to_value(&self.definition),
         };
         value.map_err(|_| ValidationError::InvalidJson)
     }
@@ -319,7 +315,7 @@ impl ToolRevisionDefinition {
                 input_schema: None,
             };
             authored.validate_structure()?;
-            Self::new(authored, Some(stored.upstream.into_owned()), Some(computed))?
+            Self::new(authored, Some((stored.upstream.into_owned(), computed)))?
         } else {
             let definition: ToolDefinition = serde_json::from_slice(bytes).map_err(|_| invalid)?;
             definition.validate_managed_structure()?;
@@ -330,7 +326,7 @@ impl ToolRevisionDefinition {
             if !node_ids.windows(2).all(|pair| pair[0] < pair[1]) {
                 return Err(ValidationError::InvalidField("target node order"));
             }
-            Self::new(definition, None, None)?
+            Self::new(definition, None)?
         };
         // Re-encoding checks the embedded contract digest and excludes
         // alternative representations of the same immutable definition.

@@ -1,6 +1,6 @@
 use efferian_protocol::{
     EditionId, HistoryId, HubId, HubMode, InvokeRequest, PrincipalId, ProfileExpected, ProfileId,
-    Publication, RequestKey, ToolValidationError,
+    ProfilePlanRequest, Publication, RequestKey, ToolValidationError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::num::NonZeroU64;
@@ -81,17 +81,40 @@ pub(crate) struct PublicationGuard {
 }
 
 impl PublicationGuard {
-    pub fn normalize(plan: &mut Publication) -> Result<Self, PlanValidationError> {
-        plan.normalize()?;
-        Ok(Self::from_normalized(plan))
+    pub const fn new(
+        hub_id: HubId,
+        history_id: HistoryId,
+        access_revision: u64,
+        expected: ProfileExpected,
+    ) -> Self {
+        Self {
+            hub_id,
+            history_id,
+            access_revision,
+            expected,
+        }
     }
 
-    pub fn from_normalized(plan: &Publication) -> Self {
-        Self {
-            hub_id: plan.hub_id,
-            history_id: plan.history_id,
-            access_revision: plan.access_revision,
-            expected: plan.expected,
+    pub fn normalize(plan: &mut Publication) -> Result<Self, PlanValidationError> {
+        plan.normalize()?;
+        Ok(Self::new(
+            plan.hub_id,
+            plan.history_id,
+            plan.access_revision,
+            plan.expected,
+        ))
+    }
+
+    pub fn into_publication(self, slug: String, request: ProfilePlanRequest) -> Publication {
+        Publication {
+            hub_id: self.hub_id,
+            history_id: self.history_id,
+            access_revision: self.access_revision,
+            slug,
+            expected: self.expected,
+            discovery_mode: request.discovery_mode,
+            ordered_bindings: request.ordered_bindings,
+            dependencies: request.dependencies,
         }
     }
 

@@ -70,7 +70,7 @@ fn the_contract_fingerprint_covers_raw_metadata_even_under_overrides() -> Result
         },
     ] {
         let next = freeze(&changed)?;
-        assert_eq!(expected.definition, next.definition);
+        assert_eq!(expected.definition(), next.definition());
         assert_ne!(original.contract_digest()?, changed.contract_digest()?);
         assert_ne!(bytes, next.canonical_bytes()?);
     }

@@ -11,9 +11,10 @@ use std::{collections::BTreeMap, io, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
     ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionId, Event,
-    HistoryId, HubId, MAX_API_BODY_BYTES, NodeId, Outcome, ProfileEdition, ProfileExpected,
-    ProfileId, ProfilePlan, ProfilePlanRequest, ProfileState, Publication, PublishResponse, Target,
-    TargetImpact, ValidationError, canonical_json_bytes, error_codes, json_fits_byte_limit,
+    HistoryId, HubId, MAX_API_BODY_BYTES, NodeId, Outcome, PrincipalId, ProfileEdition,
+    ProfileExpected, ProfileId, ProfilePlan, ProfilePlanRequest, ProfileState, Publication,
+    PublishResponse, Target, TargetImpact, ValidationError, canonical_json_bytes, error_codes,
+    json_fits_byte_limit,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -26,7 +27,7 @@ use crate::{
         CatalogWrite, PriorityKind, RevocationReason, RevocationSignal, StorageError, WriteTx,
         WriteTxError, access_revision,
         cutover::{PlanValidationError, ProfileHead, PublicationGuard},
-        id, json, scalar, scalar_text,
+        id, scalar, scalar_text,
     },
 };
 
@@ -64,49 +65,114 @@ fn canonical(value: &impl Serialize) -> ApiResult<String> {
     String::from_utf8(bytes).map_err(|_| ApiError::internal())
 }
 
+struct RawEdition {
+    profile_id: ProfileId,
+    edition_id: EditionId,
+    history_id: HistoryId,
+    version: NonZeroU64,
+    discovery_mode: DiscoveryMode,
+    published_by: PrincipalId,
+    published_at_ms: i64,
+    archive_expires_at_ms: Option<i64>,
+    bytes: usize,
+    bindings_json: String,
+    dependencies_json: String,
+}
+
+impl RawEdition {
+    fn read(conn: &Connection, head: ProfileHead, edition_id: EditionId) -> ApiResult<Self> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT history_id, version, discovery_mode, published_by, published_at_ms,
+                    archive_expires_at_ms, octet_length(bindings_json) + octet_length(dependencies_json),
+                    CASE WHEN octet_length(bindings_json) + octet_length(dependencies_json) <= ?3
+                         THEN bindings_json END,
+                    CASE WHEN octet_length(bindings_json) + octet_length(dependencies_json) <= ?3
+                         THEN dependencies_json END
+             FROM profile_editions WHERE profile_id = ?1 AND edition_id = ?2",
+        )?;
+        let mut rows = stmt.query(params![
+            head.profile_id.to_string(),
+            edition_id.to_string(),
+            MAX_API_BODY_BYTES,
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Err(if head.active() == Some(edition_id) {
+                ApiError::internal()
+            } else {
+                ApiError::not_found()
+            });
+        };
+        let bytes: usize = row.get(6)?;
+        let version = NonZeroU64::new(row.get(1)?).ok_or_else(ApiError::internal)?;
+        let archive_expires_at_ms: Option<i64> = row.get(5)?;
+        let bindings_json = row
+            .get::<_, Option<String>>(7)?
+            .ok_or_else(ApiError::internal)?;
+        let dependencies_json = row
+            .get::<_, Option<String>>(8)?
+            .ok_or_else(ApiError::internal)?;
+        if bytes > MAX_API_BODY_BYTES
+            || (archive_expires_at_ms.is_none() != (head.active() == Some(edition_id)))
+            || (version == head.last_version) != (edition_id == head.last_edition_id)
+            || version > head.last_version
+        {
+            return Err(ApiError::internal());
+        }
+        Ok(Self {
+            profile_id: head.profile_id,
+            edition_id,
+            history_id: id(row, 0)?,
+            version,
+            discovery_mode: scalar(row, 2)?,
+            published_by: id(row, 3)?,
+            published_at_ms: row.get(4)?,
+            archive_expires_at_ms,
+            bytes,
+            bindings_json,
+            dependencies_json,
+        })
+    }
+
+    fn decode(self) -> ApiResult<ProfileEdition> {
+        let edition = ProfileEdition {
+            profile_id: self.profile_id,
+            edition_id: self.edition_id,
+            history_id: self.history_id,
+            version: self.version,
+            discovery_mode: self.discovery_mode,
+            published_by: self.published_by,
+            published_at_ms: self.published_at_ms,
+            archive_expires_at_ms: self.archive_expires_at_ms,
+            ordered_bindings: serde_json::from_str(&self.bindings_json)
+                .map_err(|_| ApiError::internal())?,
+            dependencies: serde_json::from_str(&self.dependencies_json)
+                .map_err(|_| ApiError::internal())?,
+        };
+        if !edition.is_normalized() {
+            return Err(ApiError::internal());
+        }
+        Ok(edition)
+    }
+}
+
 fn read_edition(
     conn: &Connection,
     head: ProfileHead,
     edition_id: EditionId,
 ) -> ApiResult<(ProfileEdition, usize)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT history_id, version, discovery_mode, published_by, published_at_ms,
-                archive_expires_at_ms, octet_length(bindings_json) + octet_length(dependencies_json),
-                bindings_json, dependencies_json
-         FROM profile_editions WHERE profile_id = ?1 AND edition_id = ?2",
-    )?;
-    let mut rows = stmt.query(params![head.profile_id.to_string(), edition_id.to_string()])?;
-    let Some(row) = rows.next()? else {
-        return Err(if head.active() == Some(edition_id) {
-            ApiError::internal()
-        } else {
-            ApiError::not_found()
-        });
-    };
-    let bytes = row.get(6)?;
-    if bytes > MAX_API_BODY_BYTES {
-        return Err(ApiError::internal());
-    }
-    let edition = ProfileEdition {
-        profile_id: head.profile_id,
-        edition_id,
-        history_id: id(row, 0)?,
-        version: NonZeroU64::new(row.get(1)?).ok_or_else(ApiError::internal)?,
-        discovery_mode: scalar(row, 2)?,
-        published_by: id(row, 3)?,
-        published_at_ms: row.get(4)?,
-        archive_expires_at_ms: row.get(5)?,
-        ordered_bindings: json(row, 7)?,
-        dependencies: json(row, 8)?,
-    };
-    if !edition.is_normalized()
-        || (edition.archive_expires_at_ms.is_none() != (head.active() == Some(edition_id)))
-        || (edition.version == head.last_version) != (edition_id == head.last_edition_id)
-        || edition.version > head.last_version
-    {
-        return Err(ApiError::internal());
-    }
-    Ok((edition, bytes))
+    let raw = RawEdition::read(conn, head, edition_id)?;
+    let bytes = raw.bytes;
+    Ok((raw.decode()?, bytes))
+}
+
+struct HeldProfileRead {
+    hub_id: HubId,
+    history_id: HistoryId,
+    slug: String,
+    head: ProfileHead,
+    access_revision: u64,
+    raw_edition: Option<RawEdition>,
+    _permit: OwnedSemaphorePermit,
 }
 
 pub(crate) async fn get_profile(
@@ -114,36 +180,53 @@ pub(crate) async fn get_profile(
     credential: &Credential,
     slug: String,
     requested: Option<EditionId>,
-) -> ApiResult<ProfileState> {
+) -> ApiResult<Vec<u8>> {
+    let permit = state.acquire_permit(&state.catalog_reads).await?;
     let proof = credential.clone();
     let clock = state.clock.clone();
     let hub_id = *state.storage.hub_id();
     let history_id = *state.storage.history_id();
-    state
+    let held = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
             let head = ProfileHead::read(conn, &slug)?
                 .filter(|h| !h.deleted)
                 .ok_or_else(ApiError::not_found)?;
-            let edition = requested
+            let raw_edition = requested
                 .or(head.active())
-                .map(|id| read_edition(conn, head, id).map(|(edition, _)| edition))
+                .map(|id| RawEdition::read(conn, head, id))
                 .transpose()?;
-            Ok(ProfileState {
+            Ok::<_, ApiError>(HeldProfileRead {
                 hub_id,
                 history_id,
                 slug,
-                profile_id: head.profile_id,
-                active_edition_id: head.active(),
-                last_edition_id: head.last_edition_id,
-                last_version: head.last_version,
-                disabled_at_ms: head.disabled_at_ms,
+                head,
                 access_revision: access_revision(conn)?,
-                edition,
+                raw_edition,
+                _permit: permit,
             })
         })
-        .await
+        .await?;
+    state
+        .run_cpu(move || {
+            let held = held;
+            let edition = held.raw_edition.map(RawEdition::decode).transpose()?;
+            let profile = ProfileState {
+                hub_id: held.hub_id,
+                history_id: held.history_id,
+                slug: held.slug,
+                profile_id: held.head.profile_id,
+                active_edition_id: held.head.active(),
+                last_edition_id: held.head.last_edition_id,
+                last_version: held.head.last_version,
+                disabled_at_ms: held.head.disabled_at_ms,
+                access_revision: held.access_revision,
+                edition,
+            };
+            serde_json::to_vec(&profile).map_err(|_| ApiError::internal())
+        })
+        .await?
 }
 
 /// SQLite can allocate a new overflow chain before releasing the old one
@@ -243,37 +326,23 @@ fn disable(
     })
 }
 
-struct PlanMeta {
-    hub_id: HubId,
-    history_id: HistoryId,
-    access_revision: u64,
-    slug: String,
-    expected: ProfileExpected,
-}
-
 enum RawTarget {
     Plan {
         request: Arc<ProfilePlanRequest>,
-        meta: PlanMeta,
+        slug: String,
     },
     Publish(Arc<Publication>),
 }
 
 impl RawTarget {
-    fn into_publication(self) -> Publication {
+    fn is_plan(&self) -> bool {
+        matches!(self, Self::Plan { .. })
+    }
+
+    fn into_publication(self, guard: PublicationGuard) -> Publication {
         match self {
-            Self::Plan { request, meta } => {
-                let request = Arc::unwrap_or_clone(request);
-                Publication {
-                    hub_id: meta.hub_id,
-                    history_id: meta.history_id,
-                    access_revision: meta.access_revision,
-                    slug: meta.slug,
-                    expected: meta.expected,
-                    discovery_mode: request.discovery_mode,
-                    ordered_bindings: request.ordered_bindings,
-                    dependencies: request.dependencies,
-                }
+            Self::Plan { request, slug } => {
+                guard.into_publication(slug, Arc::unwrap_or_clone(request))
             }
             Self::Publish(plan) => Arc::unwrap_or_clone(plan),
         }
@@ -287,7 +356,6 @@ enum PreparedIntent {
 
 struct RawInspection {
     target: RawTarget,
-    snapshot_access_revision: u64,
     outcome: Outcome,
     head: Option<ProfileHead>,
     previous: Option<ProfileEdition>,
@@ -297,7 +365,6 @@ struct RawInspection {
     revisions: revisions::RawRevisions,
     budget: review::Budget,
     archived_bytes: usize,
-    preview: bool,
 }
 
 struct HeldRawInspection {
@@ -317,31 +384,21 @@ fn read_inspection(
     let history_id = *state.storage.history_id();
     let snapshot_access_revision = access_revision(conn)?;
     let head = ProfileHead::read(conn, slug)?;
-    let preview = matches!(intent, PreparedIntent::Plan(_));
     let (target, guard) = match intent {
         PreparedIntent::Plan(request) => {
             let expected = head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
                 profile_id: h.profile_id,
                 edition_id: h.last_edition_id,
             });
-            let meta = PlanMeta {
-                hub_id,
-                history_id,
-                access_revision: snapshot_access_revision,
-                slug: slug.to_owned(),
-                expected,
-            };
-            let guard = PublicationGuard::from_normalized(&Publication {
-                hub_id,
-                history_id,
-                access_revision: snapshot_access_revision,
-                slug: String::new(),
-                expected,
-                discovery_mode: request.discovery_mode,
-                ordered_bindings: Vec::new(),
-                dependencies: Default::default(),
-            });
-            (RawTarget::Plan { request, meta }, guard)
+            let guard =
+                PublicationGuard::new(hub_id, history_id, snapshot_access_revision, expected);
+            (
+                RawTarget::Plan {
+                    request,
+                    slug: slug.to_owned(),
+                },
+                guard,
+            )
         }
         PreparedIntent::Publish(plan, guard) => (RawTarget::Publish(plan), guard),
     };
@@ -355,6 +412,7 @@ fn read_inspection(
         return Err(conflict());
     }
 
+    let preview = target.is_plan();
     let (discovery_mode, ordered_bindings, dependencies) = match &target {
         RawTarget::Plan { request, .. } => (
             request.discovery_mode,
@@ -403,7 +461,6 @@ fn read_inspection(
     )?;
     Ok(RawInspection {
         target,
-        snapshot_access_revision,
         outcome,
         head,
         previous,
@@ -413,7 +470,6 @@ fn read_inspection(
         revisions,
         budget,
         archived_bytes,
-        preview,
     })
 }
 
@@ -424,7 +480,6 @@ struct FinishedInspection {
     guard: PublicationGuard,
     archived_bytes: usize,
     current_nodes: Vec<NodeId>,
-    snapshot_access_revision: u64,
 }
 
 impl RawInspection {
@@ -433,8 +488,9 @@ impl RawInspection {
         max_runtime_ms: u64,
         policy: &efferian_protocol::EgressPolicy,
     ) -> ApiResult<FinishedInspection> {
-        let publication = self.target.into_publication();
-        if self.preview && !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
+        let preview = self.target.is_plan();
+        let publication = self.target.into_publication(self.guard);
+        if preview && !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
             return Err(ApiError::too_large());
         }
         let checked = self.revisions.verify(
@@ -465,7 +521,6 @@ impl RawInspection {
             guard: self.guard,
             archived_bytes: self.archived_bytes,
             current_nodes: checked.current_nodes,
-            snapshot_access_revision: self.snapshot_access_revision,
         })
     }
 }
@@ -556,7 +611,7 @@ pub(crate) async fn plan_profile(
                 Ok::<_, ApiError>((
                     bytes,
                     finished.current_nodes,
-                    finished.snapshot_access_revision,
+                    finished.guard.access_revision(),
                 ))
             })
             .await??;

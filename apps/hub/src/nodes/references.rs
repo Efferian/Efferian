@@ -135,21 +135,6 @@ impl Revocation {
         bridge: &dyn NodeDispatcher,
         node_id: NodeId,
         history_id: HistoryId,
-    ) -> ApiResult<Self> {
-        match Self::check_tx(conn, ctx, bridge, node_id, history_id) {
-            Ok(revocation) => Ok(revocation),
-            Err(WriteTxError::Domain(error)) => Err(error),
-            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-            Err(_) => Err(ApiError::internal()),
-        }
-    }
-
-    pub(super) fn check_tx(
-        conn: &Connection,
-        ctx: &AuthContext,
-        bridge: &dyn NodeDispatcher,
-        node_id: NodeId,
-        history_id: HistoryId,
     ) -> Result<Self, WriteTxError<ApiError>> {
         require_unrestricted_operator(ctx, OperatorScope::NodeOperator)
             .map_err(WriteTxError::Domain)?;

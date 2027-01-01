@@ -527,18 +527,39 @@ fn publish_checks_the_inputs_and_the_reviewed_composition_before_any_hub_request
 fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -> TestResult {
     let f = Files::new(&["other", "summary"])?;
     let prepared = f.prepare()?;
-    for bindings in [
-        "[]",
-        "[{tool: missing, public_name: daily}]",
-        "[{tool: summary, public_name: efferian_invoke}]",
-        "[{tool: summary, public_name: daily, public_name: jobs}]",
-        "[{tool: summary, public_name: daily}, {tool: summary, public_name: daily}]",
-        "[{tool: summary, public_name: daily, execution_mode: async, inline_wait_ms: 0}]",
-        "[{tool: summary, public_name: daily, inline_wait_ms: null}]",
-        "[{tool: summary, public_name: daily, inline_wait_ms: 123.0}]",
-        "[{tool: summary, public_name: daily, description_override: ' '}]",
-        "[{tool: summary, public_name: daily, version: 1}]",
-        "[[summary, daily, description, true, auto, 1]]",
+    for (bindings, expected_path) in [
+        ("[]", None),
+        ("[{tool: missing, public_name: daily}]", None),
+        (
+            "[{tool: summary, public_name: efferian_invoke}]",
+            Some("/bindings/0/public_name:"),
+        ),
+        (
+            "[{tool: summary, public_name: daily, public_name: jobs}]",
+            None,
+        ),
+        (
+            "[{tool: summary, public_name: daily}, {tool: summary, public_name: daily}]",
+            Some("/bindings/1/public_name:"),
+        ),
+        (
+            "[{tool: summary, public_name: daily, execution_mode: async, inline_wait_ms: 0}]",
+            Some("/bindings/0/inline_wait_ms:"),
+        ),
+        (
+            "[{tool: summary, public_name: daily, inline_wait_ms: null}]",
+            None,
+        ),
+        (
+            "[{tool: summary, public_name: daily, inline_wait_ms: 123.0}]",
+            None,
+        ),
+        (
+            "[{tool: summary, public_name: daily, description_override: ' '}]",
+            Some("/bindings/0/description_override:"),
+        ),
+        ("[{tool: summary, public_name: daily, version: 1}]", None),
+        ("[[summary, daily, description, true, auto, 1]]", None),
     ] {
         fs::write(
             f.path(PROFILE),
@@ -548,7 +569,40 @@ fn profile_plan_requires_bounded_named_bindings_and_successful_review_output() -
         assert!(!output.status.success(), "{bindings}");
         assert!(requests.is_empty(), "{bindings}");
         assert!(!Path::new(&f.path(RELEASE)).exists());
+        let err = stderr(&output);
+        assert!(!err.contains("/ordered_bindings"), "{bindings}: {err}");
+        if let Some(expected_path) = expected_path {
+            assert!(err.contains(expected_path), "{bindings}: {err}");
+        }
     }
+
+    // CLI stderr escapes C0/C1/DEL/bidi controls on both clap parse errors and CliError paths.
+    let bad_arg = "\x1b]0;pwn\x07\u{009b}31m\u{202e}x";
+    let clap_out = std::process::Command::new(env!("CARGO_BIN_EXE_efferian"))
+        .args(["profile", "get", "reports", "--edition-id", bad_arg])
+        .output()?;
+    assert!(!clap_out.status.success());
+    let clap_err = stderr(&clap_out);
+    assert!(
+        !clap_err
+            .chars()
+            .any(|ch| ch != '\n' && (ch.is_control() || ch == '\u{202e}')),
+        "{clap_err:?}"
+    );
+    assert!(clap_err.contains("\\u009b"), "{clap_err:?}");
+    assert!(clap_err.contains("\\u202e"), "{clap_err:?}");
+
+    let check_out = std::process::Command::new(env!("CARGO_BIN_EXE_efferian"))
+        .args(["check", &format!("/nonexistent/{bad_arg}")])
+        .output()?;
+    assert!(!check_out.status.success());
+    let check_err = stderr(&check_out);
+    assert!(
+        !check_err
+            .chars()
+            .any(|ch| ch != '\n' && (ch.is_control() || ch == '\u{202e}')),
+        "{check_err:?}"
+    );
     fs::write(
         f.path(PROFILE),
         format!("{YAML}#{}", "a".repeat(MAX_API_BODY_BYTES)),

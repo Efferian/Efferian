@@ -271,36 +271,36 @@ fn upstream_revision_captures_exact_discovery_schema_and_uses_both_deadlines() -
     );
     let snapshot = tool.freeze_revision(Some((upstream_id, &discovered)), 200, 200, &policy)?;
     assert_eq!(
-        snapshot.definition.description.as_deref(),
+        snapshot.definition().description.as_deref(),
         Some("Run remotely")
     );
     assert_eq!(
-        serde_json::from_slice::<ToolDefinition>(&serde_json::to_vec(&snapshot.definition)?)?,
-        snapshot.definition
+        serde_json::from_slice::<ToolDefinition>(&serde_json::to_vec(snapshot.definition())?)?,
+        *snapshot.definition()
     );
     assert_eq!(
-        snapshot.definition.annotations,
+        snapshot.definition().annotations,
         Some(ToolAnnotations {
             read_only_hint: Some(true),
             ..Default::default()
         })
     );
-    assert_eq!(snapshot.upstream.as_ref(), Some(&discovered));
+    assert_eq!(snapshot.upstream(), Some(&discovered));
     assert_eq!(
         ToolRevisionDefinition::decode(&snapshot.canonical_bytes()?, ToolKind::UpstreamRef)?,
         snapshot
     );
-    assert_eq!(snapshot.definition.input_schema.as_ref(), Some(&schema));
+    assert_eq!(snapshot.definition().input_schema.as_ref(), Some(&schema));
     assert_eq!(
-        snapshot.input_schema_sha256,
+        snapshot.input_schema_sha256(),
         "8ddb924cb6a3a84b7ec4ae24e099c457d0431637580a4055c6afdb165ff0a477"
     );
     discovered.input_schema = json!({"type":"object","additionalProperties":false});
     tool.description = Some("Override".into());
     let next = tool.freeze_revision(Some((upstream_id, &discovered)), 200, 200, &policy)?;
-    assert_eq!(next.definition.description.as_deref(), Some("Override"));
-    assert_ne!(next.input_schema_sha256, snapshot.input_schema_sha256);
-    assert_eq!(snapshot.definition.input_schema, Some(schema));
+    assert_eq!(next.definition().description.as_deref(), Some("Override"));
+    assert_ne!(next.input_schema_sha256(), snapshot.input_schema_sha256());
+    assert_eq!(snapshot.definition().input_schema, Some(schema));
     Ok(())
 }
 

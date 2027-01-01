@@ -21,6 +21,9 @@ pub const MAX_DISCOVERED_BYTES: usize = 1024 * 1024;
 pub const MAX_UPSTREAM_HEADERS: usize = 4096;
 
 fn parse_destination(raw: &str) -> Result<url::Url, SsrfError> {
+    if raw.len() > MAX_HTTP_URL_BYTES {
+        return Err(SsrfError::InvalidUrl);
+    }
     let url = validate_egress_url_syntax(raw)?;
     // The transport builds http::Uri from the percent-encoded URL.
     if url.as_str().len() > MAX_HTTP_URL_BYTES {

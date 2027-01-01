@@ -347,13 +347,75 @@ fn positive_version_fields() -> Result {
         "session_epoch": overflow,
     });
     assert!(serde_json::from_value::<HelloAckPayload>(ack_bad).is_err());
+
+    let frame_ok = serde_json::to_vec(&json!({
+        "v": 2,
+        "epoch": i64::MAX as u64,
+        "kind": "sync_complete",
+        "payload": {},
+    }))?;
+    assert_eq!(
+        decode_bridge_frame(&frame_ok, BridgeReceiver::Hub)?.epoch,
+        i64::MAX as u64
+    );
     let frame_bad = serde_json::to_vec(&json!({
         "v": 2,
         "epoch": overflow,
-        "kind": "ping",
-        "payload": {"ts_ms": 1},
+        "kind": "sync_complete",
+        "payload": {},
     }))?;
-    assert!(decode_bridge_frame(&frame_bad, BridgeReceiver::Hub).is_err());
+    assert_eq!(
+        decode_bridge_frame(&frame_bad, BridgeReceiver::Hub),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    assert!(
+        encode_bridge_frame(&BridgeEnvelope {
+            epoch: i64::MAX as u64,
+            message: BridgeMessage::SyncComplete(SyncCompletePayload {}),
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        encode_bridge_frame(&BridgeEnvelope {
+            epoch: overflow,
+            message: BridgeMessage::SyncComplete(SyncCompletePayload {}),
+        }),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    let receipt = ExecuteResPayload {
+        execution_id: ExecutionId::new(),
+        request_key: RequestKey {
+            origin_history_id: history_id,
+            caller_principal_id: PrincipalId::new_user(),
+            request_id: RequestId::new(),
+        },
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: 1,
+        stdout_b64: None,
+        stderr_b64: None,
+    };
+    assert!(encode_execute_res_frame(i64::MAX as u64, &receipt, None, None).is_ok());
+    assert_eq!(
+        encode_execute_res_frame(overflow, &receipt, None, None),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    for bad_hub in [
+        "https://hub.example/\u{202e}evil",
+        "https://hub.example/\u{200f}path",
+        "https://hub.example/\u{2028}line",
+    ] {
+        assert!(parse_hub_base_url(bad_hub, false).is_err(), "{bad_hub:?}");
+    }
     Ok(())
 }
 

@@ -477,10 +477,4 @@ impl ProfileEdition {
     pub fn is_normalized(&self) -> bool {
         is_normalized_composition(&self.ordered_bindings, &self.dependencies)
     }
-
-    pub fn matches_composition(&self, other: &Publication) -> bool {
-        self.discovery_mode == other.discovery_mode
-            && self.ordered_bindings == other.ordered_bindings
-            && self.dependencies == other.dependencies
-    }
 }

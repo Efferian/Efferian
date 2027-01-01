@@ -137,12 +137,12 @@ pub(super) fn revision(
     } = revision
         .review_fields(upstream)
         .map_err(|_| ApiError::internal())?;
-    let definition = &revision.definition;
+    let definition = revision.definition();
     Ok(RevisionReview {
         tool_id,
         tool_version,
         definition_digest,
-        input_schema_sha256: revision.input_schema_sha256,
+        input_schema_sha256: revision.input_schema_sha256().to_owned(),
         runtime_ms: definition.spec.runtime_ms(),
         max_output_bytes: definition.spec.max_output_bytes(),
         account_id: definition.spec.account_id(),

@@ -321,22 +321,35 @@ async fn refresh_target_proof(
             },
             ToolSummary::Upstream { tool_name, .. },
         ) => {
+            struct HeldUpstreamRefresh {
+                snapshot: DiscoverySnapshot,
+                _permit: tokio::sync::OwnedSemaphorePermit,
+            }
+            let permit = state.acquire_permit(&state.catalog_reads).await?;
             let upstream_id = *upstream_id;
-            let snapshot = state
+            let held = state
                 .storage
                 .read_snapshot(move |conn| {
                     refresh_admin(conn, &proof, clock.wall_now_ms())?;
-                    let snapshot = DiscoverySnapshot::read(conn, upstream_id, &policy)?;
-                    if !snapshot.proof().same_registration(prior_proof) {
-                        return Err(conflict());
-                    }
-                    Ok::<_, ApiError>(snapshot)
+                    let snapshot = DiscoverySnapshot::read(conn, upstream_id, &policy)?
+                        .ok_or_else(conflict)?;
+                    Ok::<_, ApiError>(HeldUpstreamRefresh {
+                        snapshot,
+                        _permit: permit,
+                    })
                 })
                 .await?;
             let tool_name = tool_name.clone();
             let contract_digest = contract_digest.clone();
             let (_, next_proof) = state
-                .run_cpu(move || snapshot.select(&tool_name, &contract_digest))
+                .run_cpu(move || {
+                    let held = held;
+                    let verified = held.snapshot.decode_verified()?;
+                    if !verified.proof().same_registration(prior_proof) {
+                        return Err(conflict());
+                    }
+                    verified.select(&tool_name, &contract_digest)
+                })
                 .await??;
             Ok(TargetProof::Upstream(next_proof))
         }
@@ -351,8 +364,8 @@ enum Source {
         sealed_account: Option<ApiResult<Vec<u8>>>,
     },
     Upstream {
-        account_check: Option<ApiResult<()>>,
-        discovery: ApiResult<DiscoverySnapshot>,
+        account_check: Option<Result<(), WriteTxError<ApiError>>>,
+        discovery: ApiResult<Option<DiscoverySnapshot>>,
         contract_digest: String,
     },
 }
@@ -428,10 +441,9 @@ impl ToolSnapshot {
                     return Err(invalid_input("/candidate/account")
                         .with_validation_error(ValidationError::InvalidAccount));
                 }
-                // Defer 409 DB conflicts until after authored-input 400 validation.
-                let account_check = account.map(|pin| {
-                    check_upstream_account(conn, *upstream_id, &pin).map_err(ApiError::from)
-                });
+                // Defer DB 500/409 checks until after authored-input 400 validation.
+                let account_check =
+                    account.map(|pin| check_upstream_account(conn, *upstream_id, &pin));
                 let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy);
                 Ok(Self {
                     definition,
@@ -463,11 +475,8 @@ async fn prepare_tool(
             let held = held;
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
             let source = ToolSnapshot::read(conn, held.value, &policy)?;
-            let current = if load_current {
-                load_current_revision(conn, &slug, None)?
-            } else {
-                None
-            };
+            // Defer existing-row corruption until after 400 input validation.
+            let current = load_current.then(|| load_current_revision(conn, &slug, None));
             Ok::<_, ApiError>((
                 HeldCandidate {
                     value: source,
@@ -490,6 +499,7 @@ async fn prepare_tool(
             let _compile_permit = held._permit;
             let (tool, selection) =
                 PreparedTool::finish(&vault, max_runtime_ms, &policy, slug, held.value)?;
+            let current = current.transpose()?.flatten();
             Ok((tool, selection, current))
         })
         .await?
@@ -550,10 +560,19 @@ impl PreparedTool {
                 definition
                     .validate_upstream_authored(max_runtime_ms, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS)
                     .map_err(definition_issue)?;
-                if let Some(check) = account_check {
-                    check?;
+                // Check database corruption (500) before any live 409 conflict.
+                let account_conflict = match account_check {
+                    None | Some(Ok(())) => false,
+                    Some(Err(WriteTxError::Domain(_))) => true,
+                    Some(Err(err)) => return Err(err.into()),
+                };
+                let verified = discovery?
+                    .map(DiscoverySnapshot::decode_verified)
+                    .transpose()?;
+                if account_conflict {
+                    return Err(conflict());
                 }
-                let discovery = discovery?;
+                let verified = verified.ok_or_else(conflict)?;
                 let ToolSpec::UpstreamRef {
                     upstream_id,
                     ref upstream_tool_name,
@@ -564,7 +583,7 @@ impl PreparedTool {
                 else {
                     return Err(ApiError::internal());
                 };
-                let (tool, proof) = discovery.select(upstream_tool_name, &contract_digest)?;
+                let (tool, proof) = verified.select(upstream_tool_name, &contract_digest)?;
                 let frozen = definition
                     .freeze_revision(
                         Some((upstream_id, &tool)),
@@ -584,7 +603,7 @@ impl PreparedTool {
                         digest: sha256_hex(&bytes),
                         definition_json: String::from_utf8(bytes)
                             .map_err(|_| ApiError::internal())?,
-                        schema_digest: frozen.input_schema_sha256,
+                        schema_digest: frozen.input_schema_sha256().to_owned(),
                         pins: ToolPins::Upstream {
                             upstream_id,
                             contract_digest,
@@ -1002,7 +1021,7 @@ mod tests {
             )
             .await?;
         assert_eq!(status, StatusCode::OK, "{resp}");
-        install(&hub, &[jobs, other]).await?;
+        install(&hub, &[jobs.clone(), other]).await?;
         let err = refresh_target_proof(&hub.state, &credential, refreshed, &prepared)
             .await
             .err()
@@ -1012,6 +1031,114 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
         let problem: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
+
+        // 3. plan_tool keeps 400 authored validation ahead of 500 existing-row
+        //    corruption, and 500 upstream catalog corruption ahead of 409
+        //    missing account.
+        let stage_candidate = json!({
+            "kind": "upstream",
+            "contract_digest": jobs.contract_digest()?,
+            "definition": {
+                "spec": {
+                    "kind": "upstream_ref",
+                    "upstream_id": upstream_id,
+                    "upstream_tool_name": "jobs",
+                    "account_mode": "none",
+                    "runtime_ms": 1_000,
+                }
+            }
+        });
+        let (status, planned_tool) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/ci_jobs/plan",
+                Some(json!({
+                    "candidate": stage_candidate,
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{planned_tool}");
+        let (status, created_tool) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/tools/ci_jobs",
+                Some(json!({
+                    "expected": {"kind": "absent"},
+                    "candidate": stage_candidate,
+                    "pins": planned_tool["pins"],
+                    "proposed_version": planned_tool["proposed_version"],
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created_tool}");
+        hub.write(|conn| {
+            conn.execute(
+                "UPDATE upstreams SET discovered_tools_json = '{corrupt' WHERE slug = 'ci'",
+                [],
+            )?;
+            conn.execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE tools SET kind = 'corrupt' WHERE slug = 'ci_jobs';
+                 PRAGMA ignore_check_constraints = OFF;",
+            )?;
+            Ok(())
+        })
+        .await?;
+        let missing_account = AccountId::new();
+        // Invalid authored runtime_ms=0 must still fail with 400 before 500.
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/ci_jobs/plan",
+                Some(json!({
+                    "candidate": {
+                        "kind": "upstream",
+                        "contract_digest": jobs.contract_digest()?,
+                        "account": {"account_id": missing_account, "kind": "http_auth", "secret_version": 1},
+                        "definition": {
+                            "spec": {
+                                "kind": "upstream_ref",
+                                "upstream_id": upstream_id,
+                                "upstream_tool_name": "jobs",
+                                "account_mode": "shared_account",
+                                "shared_account_id": missing_account,
+                                "runtime_ms": 0,
+                            }
+                        }
+                    }
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], error_codes::INVALID_INPUT);
+
+        // Valid authored input with missing account (409) + corrupt discovery
+        // catalog (500) must fail closed with 500 ahead of 409.
+        let (status, problem) = hub
+            .request_admin(
+                Method::POST,
+                "/v1/tools/other_ci_jobs/plan",
+                Some(json!({
+                    "candidate": {
+                        "kind": "upstream",
+                        "contract_digest": jobs.contract_digest()?,
+                        "account": {"account_id": missing_account, "kind": "http_auth", "secret_version": 1},
+                        "definition": {
+                            "spec": {
+                                "kind": "upstream_ref",
+                                "upstream_id": upstream_id,
+                                "upstream_tool_name": "jobs",
+                                "account_mode": "shared_account",
+                                "shared_account_id": missing_account,
+                                "runtime_ms": 1_000,
+                            }
+                        }
+                    }
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+        assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
 
         hub.shutdown().await;
         Ok(())

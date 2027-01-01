@@ -35,7 +35,14 @@ pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, V
         || authority.contains(['@', '%'])
         || location.contains("//")
         || raw.contains(['?', '#', '\\'])
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || raw.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
     {
         return Err(invalid);
     }

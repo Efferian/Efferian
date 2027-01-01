@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, process::ExitCode, time::Duration};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use efferian_client::{ClientError, HubClient};
@@ -156,10 +156,7 @@ fn main() -> ExitCode {
             };
         }
         Err(error) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &error.to_string(),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&error.to_string());
             return ExitCode::from(2);
         }
     };
@@ -167,10 +164,7 @@ fn main() -> ExitCode {
         return match source::check(&file, cli.output) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                efferian_platform::stderr::write_stderr_bounded(
-                    &format!("error: {error}\n"),
-                    Duration::from_millis(100),
-                );
+                support::write_stderr_safe(&format!("error: {error}\n"));
                 ExitCode::FAILURE
             }
         };
@@ -179,10 +173,7 @@ fn main() -> ExitCode {
         .install_default()
         .is_err()
     {
-        efferian_platform::stderr::write_stderr_bounded(
-            "error: a TLS provider was already installed at startup\n",
-            Duration::from_millis(100),
-        );
+        support::write_stderr_safe("error: a TLS provider was already installed at startup\n");
         return ExitCode::FAILURE;
     }
     let runtime = match std::panic::catch_unwind(|| {
@@ -192,17 +183,11 @@ fn main() -> ExitCode {
     }) {
         Ok(Ok(runtime)) => runtime,
         Ok(Err(error)) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &format!("error: {error}\n"),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&format!("error: {error}\n"));
             return ExitCode::FAILURE;
         }
         Err(_) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                "error: failed to start CLI async runtime\n",
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe("error: failed to start CLI async runtime\n");
             return ExitCode::FAILURE;
         }
     };
@@ -210,10 +195,7 @@ fn main() -> ExitCode {
     match runtime.block_on(cli.run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &format!("error: {error}\n"),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&format!("error: {error}\n"));
             ExitCode::FAILURE
         }
     }

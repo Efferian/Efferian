@@ -135,7 +135,7 @@ pub(super) struct RawRevisions {
     accounts_check: ApiResult<()>,
     account_proofs: Vec<Account>,
     raw_destinations: BTreeMap<UpstreamId, RawRegistration>,
-    snapshots: BTreeMap<UpstreamId, ApiResult<DiscoverySnapshot>>,
+    snapshots: BTreeMap<UpstreamId, DiscoverySnapshot>,
     preview: bool,
 }
 
@@ -308,32 +308,27 @@ pub(super) fn read_raw(
         accounts_check = Err(conflict());
     }
     let mut account_proofs = Vec::with_capacity(accounts.len());
-    if accounts_check.is_ok() {
-        for account in accounts.into_values() {
-            if let Err(err) = account.check(conn) {
-                accounts_check = Err(err.into());
-                break;
+    for account in accounts.into_values() {
+        match account.check(conn) {
+            Ok(()) => account_proofs.push(account),
+            Err(WriteTxError::Domain(conflict_err)) => {
+                if accounts_check.is_ok() {
+                    accounts_check = Err(conflict_err);
+                }
             }
-            account_proofs.push(account);
+            Err(err) => return Err(err.into()),
         }
     }
 
-    // Read each unique upstream strictly once (outer Err = 500 DB corruption,
-    // inner Err = deferred 409 conflict).
+    // Read each unique upstream strictly once; corruption fails closed with
+    // 500 immediately while live availability/approval/policy conflicts are
+    // carried on the snapshot so stored JSON integrity runs before any 409.
     let mut raw_destinations: BTreeMap<UpstreamId, RawRegistration> = BTreeMap::new();
-    let mut snapshots: BTreeMap<UpstreamId, ApiResult<DiscoverySnapshot>> = BTreeMap::new();
+    let mut snapshots: BTreeMap<UpstreamId, DiscoverySnapshot> = BTreeMap::new();
     for id in &current_upstreams {
-        match DiscoverySnapshot::read_for_profile(conn, *id, policy, preview)? {
-            Ok((meta, snapshot)) => {
-                if let Some(raw_reg) = meta {
-                    raw_destinations.insert(*id, raw_reg);
-                }
-                snapshots.insert(*id, Ok(snapshot));
-            }
-            Err(conflict_err) => {
-                snapshots.insert(*id, Err(conflict_err));
-            }
-        }
+        let (raw_reg, snapshot) = DiscoverySnapshot::read_for_profile(conn, *id, policy)?;
+        raw_destinations.insert(*id, raw_reg);
+        snapshots.insert(*id, snapshot);
     }
     if preview {
         for id in previous_upstreams {
@@ -358,7 +353,7 @@ impl RawRevisions {
     /// Run all CPU-bound cryptographic, structural, policy, header-metadata,
     /// catalog-decoding, and review-projection work outside `ReadPool`.
     pub(super) fn verify(
-        mut self,
+        self,
         dependencies: &PublicationDependencies,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
@@ -366,21 +361,34 @@ impl RawRevisions {
     ) -> ApiResult<Checked> {
         let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
         for (id, raw_reg) in self.raw_destinations {
-            destinations.insert(id, raw_reg.into_public()?);
+            if self.preview {
+                destinations.insert(id, raw_reg.into_public()?);
+            } else {
+                raw_reg.verify_stored()?;
+            }
+        }
+
+        let mut first_conflict: Option<ApiError> = self.plan_conflict.then(conflict);
+        let mut verified_snapshots = BTreeMap::new();
+        for (id, snapshot) in self.snapshots {
+            let verified = snapshot.decode_verified()?;
+            if !verified.is_live() {
+                first_conflict.get_or_insert_with(conflict);
+            }
+            verified_snapshots.insert(id, verified);
         }
 
         let mut proofs = Proofs::default();
         let mut facts = Facts::default();
         let mut current_nodes = BTreeSet::new();
         let mut methods: BTreeMap<UpstreamId, Vec<(String, String)>> = BTreeMap::new();
-        let mut first_conflict: Option<ApiError> = self.plan_conflict.then(conflict);
 
         for row in self.rows {
             let bytes = row.definition_json.as_bytes();
             let digest = sha256_hex(bytes);
             let revision = ToolRevisionDefinition::decode(bytes, row.kind)
                 .map_err(|_| ApiError::internal())?;
-            let spec = &revision.definition.spec;
+            let spec = &revision.definition().spec;
             let (nodes, upstream) = match spec {
                 ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
                 _ => {
@@ -392,7 +400,7 @@ impl RawRevisions {
             };
             let account = spec.account_id();
             if digest != row.definition_digest
-                || revision.input_schema_sha256 != row.input_schema_sha256
+                || revision.input_schema_sha256() != row.input_schema_sha256
                 || upstream != row.upstream_id
                 || revision.contract_digest() != row.contract_digest.as_deref()
                 || account != row.account_id
@@ -410,7 +418,7 @@ impl RawRevisions {
                 if !row.active {
                     first_conflict.get_or_insert_with(conflict);
                 }
-                if let Err(error) = revision.definition.validate_live_policy(
+                if let Err(error) = revision.definition().validate_live_policy(
                     max_runtime_ms,
                     DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
                     policy,
@@ -477,10 +485,9 @@ impl RawRevisions {
         let mut selected = BTreeSet::new();
         let mut pending = Vec::with_capacity(methods.len());
         for (upstream_id, list) in methods {
-            let snapshot = self
-                .snapshots
+            let snapshot = verified_snapshots
                 .remove(&upstream_id)
-                .ok_or_else(ApiError::internal)??;
+                .ok_or_else(ApiError::internal)?;
             selected.extend(
                 list.iter()
                     .map(|(_, contract_digest)| UpstreamContractDependency {
