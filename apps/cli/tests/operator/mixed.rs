@@ -283,6 +283,14 @@ fn mixed_snapshot_is_checked_once_per_service_and_staged_in_declaration_order() 
         ("/entries/2/summary/tool_name", json!("jobs")),
         ("/entries/0/pins/account/kind", json!("ssh_key")),
         ("/entries/0/pins/contract_digest", json!("INVALID")),
+        (
+            "/entries/2/pins/contract_digest",
+            doc["entries"][0]["pins"]["contract_digest"].clone(),
+        ),
+        (
+            "/entries/2/definition_digest",
+            doc["entries"][0]["definition_digest"].clone(),
+        ),
         ("/entries/1/definition_digest", json!("f".repeat(64))),
         ("/entries/2/pins", doc["entries"][1]["pins"].clone()),
     ] {

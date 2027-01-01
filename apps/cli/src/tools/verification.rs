@@ -87,11 +87,13 @@ impl Document<Prepared> {
 #[derive(Default)]
 struct Links<'a> {
     tools: BTreeSet<ToolId>,
+    definitions: BTreeMap<&'a str, (&'a ToolPins, &'a str)>,
     accounts: BTreeMap<&'a str, (AccountPin, AccountTarget)>,
     account_slugs: BTreeMap<AccountId, &'a str>,
     upstreams: BTreeMap<&'a str, UpstreamId>,
     upstream_slugs: BTreeMap<UpstreamId, &'a str>,
     contracts: BTreeMap<(UpstreamId, &'a str), &'a str>,
+    methods: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Links<'a> {
@@ -102,6 +104,13 @@ impl<'a> Links<'a> {
             || !is_sha256_hex(&entry.definition_digest)
             || !is_sha256_hex(&entry.review_digest)
             || !self.tools.insert(entry.tool_id)
+            || self
+                .definitions
+                .insert(
+                    &entry.definition_digest,
+                    (&entry.pins, &entry.review_digest),
+                )
+                .is_some_and(|(pins, digest)| pins != &entry.pins || digest != entry.review_digest)
         {
             return false;
         }
@@ -152,6 +161,10 @@ impl<'a> Links<'a> {
                         .contracts
                         .insert((*upstream_id, tool_name), contract_digest)
                         .is_some_and(|digest| digest != contract_digest)
+                    || self
+                        .methods
+                        .insert(contract_digest, tool_name)
+                        .is_some_and(|method| method != tool_name)
                 {
                     return false;
                 }

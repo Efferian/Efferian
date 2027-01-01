@@ -1,13 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
 use clap::{Args, Subcommand};
 use efferian_protocol::{
-    API_CONTRACT_VERSION, DisableProfileRequest, DiscoveryMode, EditionId, ExecutionMode,
-    MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
+    API_CONTRACT_VERSION, AccountTarget, DisableProfileRequest, DiscoveryMode, EditionId,
+    ExecutionMode, MAX_PROFILE_BINDINGS, ProfileId, ProfilePlan, ProfilePlanRequest, Publication,
     PublicationBinding, PublicationDependencies, RevisionDetails, StaticAccountDependency, Target,
     TargetImpact, ToolId, ToolPins, UpstreamContractDependency, canonical_json_sha256,
     deserialize_object, error_codes, sha256_hex, validate_slug,
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::{
     CliError, Context, Output, Result, Runtime,
-    source::{MAX_FILE_BYTES, resolve_relative, yaml},
+    source::{MAX_FILE_BYTES, SourceSummary, resolve_relative, yaml},
     support::{present, read_regular_file},
 };
 
@@ -99,7 +98,7 @@ struct Binding {
 struct Selection {
     slug: String,
     request: ProfilePlanRequest,
-    revisions: BTreeMap<(ToolId, NonZeroU64), Prepared>,
+    revisions: BTreeMap<ToolId, Prepared>,
     prepared_digest: String,
     profile_digest: String,
 }
@@ -147,7 +146,7 @@ impl Selection {
         let revisions: BTreeMap<_, _> = verified
             .entries
             .into_iter()
-            .map(|tool| ((tool.tool_id, tool.tool_version), tool))
+            .map(|tool| (tool.tool_id, tool))
             .collect();
         let mut accounts = BTreeSet::new();
         let mut contracts = BTreeSet::new();
@@ -195,17 +194,49 @@ impl Selection {
     }
 
     fn check_review(&self, plan: &ProfilePlan) -> Result<()> {
-        // A removed revision can share its frozen definition with a different
-        // local tool or version. An exact reference must also agree on the digest.
-        let definitions: BTreeMap<_, _> = self
-            .revisions
-            .values()
-            .map(|tool| (&tool.definition_digest, tool))
-            .collect();
+        let mut definitions = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
+        let mut methods = BTreeMap::new();
+        for tool in self.revisions.values() {
+            definitions.insert(&tool.definition_digest, tool);
+            let target = match &tool.pins {
+                ToolPins::Managed { .. } => AccountTarget::Managed {},
+                ToolPins::Upstream {
+                    upstream_id,
+                    contract_digest,
+                    ..
+                } => {
+                    if let SourceSummary::Upstream { tool_name, .. } = &tool.summary {
+                        methods.insert(contract_digest, tool_name);
+                    }
+                    AccountTarget::Upstream {
+                        upstream_id: *upstream_id,
+                    }
+                }
+            };
+            if let Some(pin) = tool.pins.account() {
+                accounts.insert(pin.account_id, (pin.kind, target));
+            }
+        }
         for revision in &plan.diff.revisions {
-            let Some(tool) = self
-                .revisions
-                .get(&(revision.tool_id, revision.tool_version))
+            // These facts survive changes to the definition and secret rotation.
+            let known = self.revisions.get(&revision.tool_id);
+            if known.is_some_and(|tool| tool.summary.kind() != revision.details.kind())
+                || revision
+                    .account_id
+                    .and_then(|id| accounts.get(&id))
+                    .is_some_and(|&account| account != revision.details.account_requirement())
+                || matches!(&revision.details, RevisionDetails::UpstreamRef { contract_digest, tool_name, .. }
+                    if methods.get(contract_digest).is_some_and(|&name| name != tool_name))
+            {
+                return Err(CliError::message(
+                    "profile review conflicts with the prepared deployment",
+                ));
+            }
+            // The same frozen definition may be present under a different
+            // tool or version. An exact reference must also agree on the digest.
+            let Some(tool) = known
+                .filter(|tool| tool.tool_version == revision.tool_version)
                 .or_else(|| definitions.get(&revision.definition_digest).copied())
             else {
                 // This deployment has no local copy of that old definition.
@@ -255,7 +286,7 @@ impl Selection {
             .map(|group| (group.target, group.after.iter()))
             .collect();
         for binding in &self.request.ordered_bindings {
-            let Some(entry) = self.revisions.get(&(binding.tool_id, binding.tool_version)) else {
+            let Some(entry) = self.revisions.get(&binding.tool_id) else {
                 return false;
             };
             let mut covered = |target| {

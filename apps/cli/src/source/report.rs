@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use efferian_protocol::{
-    HttpMethod, IoMode, NodeId, TargetSelector, ToolSpec, deserialize_object, sha256_hex,
+    HttpMethod, IoMode, NodeId, TargetSelector, ToolKind, ToolSpec, deserialize_object, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,18 @@ pub(crate) enum Action {
 }
 
 impl SourceSummary {
+    pub const fn kind(&self) -> ToolKind {
+        let Self::Managed { action, .. } = self else {
+            return ToolKind::UpstreamRef;
+        };
+        match action {
+            Action::Command { .. } => ToolKind::Command,
+            Action::Script { .. } => ToolKind::Script,
+            Action::Http { .. } => ToolKind::Http,
+            Action::Ssh { .. } => ToolKind::Ssh,
+        }
+    }
+
     pub(super) fn managed(spec: &ToolSpec) -> Result<Self> {
         let unsupported = || invalid("/spec/kind", "expected a managed action");
         let budget = spec.output_budget().ok_or_else(unsupported)?;

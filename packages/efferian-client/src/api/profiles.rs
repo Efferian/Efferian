@@ -6,15 +6,15 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountKind, AccountTarget, ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase,
-    EditionId, EditionSelector, ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES,
-    MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget,
-    PublicationBinding, PublicationDependencies, RevisionDetails, RevisionReview, Target,
-    TargetImpact, ToolId, UpstreamAccountMode, ValidationError, is_sha256_hex,
-    json_fits_byte_limit, resolve_http_url, validate_absolute_path_syntax,
-    validate_command_program, validate_egress_url_syntax, validate_public_tool_name,
-    validate_publication_bindings, validate_script_interpreter, validate_ssh_host,
-    validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
+    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionBase, EditionId, EditionSelector,
+    ExecutionMode, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
+    MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, ProfileTarget, PublicationBinding,
+    PublicationDependencies, RevisionDetails, RevisionReview, Target, TargetImpact, ToolId,
+    UpstreamAccountMode, ValidationError, is_sha256_hex, json_fits_byte_limit, resolve_http_url,
+    validate_absolute_path_syntax, validate_command_program, validate_egress_url_syntax,
+    validate_public_tool_name, validate_publication_bindings, validate_script_interpreter,
+    validate_ssh_host, validate_ssh_path, validate_ssh_port, validate_ssh_user,
+    validate_upstream_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -325,7 +325,6 @@ fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
     let mut addresses = BTreeMap::new();
     let mut contracts = BTreeMap::new();
     for review in revisions {
-        let kind = std::mem::discriminant(&review.details);
         // The same frozen bytes can be staged under several tool IDs and
         // versions. Compare their public projection without copying it.
         let definition = (
@@ -341,28 +340,15 @@ fn index_reviews(revisions: &[RevisionReview]) -> Option<ReviewIndex<'_>> {
             .insert((review.tool_id, review.tool_version), review)
             .is_some()
             || !valid_review(review)
-            || !record(&mut tools, review.tool_id, kind)
+            || !record(&mut tools, review.tool_id, review.details.kind())
             || !record(&mut definitions, &review.definition_digest, definition)
         {
             return None;
         }
-        if let Some(id) = review.account_id {
-            let identity = match &review.details {
-                RevisionDetails::Command { .. } | RevisionDetails::Script { .. } => {
-                    (AccountKind::SecretKv, AccountTarget::Managed {})
-                }
-                RevisionDetails::Ssh { .. } => (AccountKind::SshKey, AccountTarget::Managed {}),
-                RevisionDetails::Http { .. } => (AccountKind::HttpAuth, AccountTarget::Managed {}),
-                RevisionDetails::UpstreamRef { upstream_id, .. } => (
-                    AccountKind::HttpAuth,
-                    AccountTarget::Upstream {
-                        upstream_id: *upstream_id,
-                    },
-                ),
-            };
-            if !record(&mut accounts, id, identity) {
-                return None;
-            }
+        if let Some(id) = review.account_id
+            && !record(&mut accounts, id, review.details.account_requirement())
+        {
+            return None;
         }
         // A destination is immutable across editions. The contract binds
         // the method and its schemas before any local overrides.

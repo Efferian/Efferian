@@ -149,6 +149,23 @@ impl Files {
     }
 }
 
+fn reject_review(f: &Files, report: &Value, field: &str) -> TestResult<Value> {
+    let (output, requests) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", report)?],
+        Stdio::piped(),
+        "json",
+    )?;
+    check_preflight(&f.hub, &requests);
+    assert!(
+        !output.status.success(),
+        "accepted a substitution in {field}"
+    );
+    assert!(stderr(&output).contains("prepared"), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert!(!Path::new(&f.path(RELEASE)).exists());
+    requests[1].json()
+}
+
 // All substitutions are individually well-formed. The checked local source
 // is the only evidence that the Hub described a different revision.
 fn check_review(f: &Files, report: &Value, substitutions: &[(&str, Value)]) -> TestResult {
@@ -157,19 +174,7 @@ fn check_review(f: &Files, report: &Value, substitutions: &[(&str, Value)]) -> T
         *forged["diff"]["revisions"][0]
             .pointer_mut(field)
             .ok_or("missing field")? = value.clone();
-        let (output, requests) = f.profile_plan(
-            vec![f.hub.info()?, Reply::json("200 OK", &forged)?],
-            Stdio::piped(),
-            "json",
-        )?;
-        check_preflight(&f.hub, &requests);
-        assert!(
-            !output.status.success(),
-            "accepted a substitution in {field}"
-        );
-        assert!(stderr(&output).contains("prepared"), "{}", stderr(&output));
-        assert!(output.stdout.is_empty());
-        assert!(!Path::new(&f.path(RELEASE)).exists());
+        reject_review(f, &forged, field)?;
     }
     let (output, requests) = f.profile_plan(
         vec![f.hub.info()?, Reply::json("200 OK", report)?],
@@ -367,20 +372,8 @@ fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
     let mut wrong = report.clone();
     wrong["diff"]["revisions"][0]["definition_digest"] = json!("a".repeat(64));
     wrong["diff"]["bindings"][0]["before"]["binding"]["definition_digest"] = json!("a".repeat(64));
-    let (output, requests) = f.profile_plan(
-        vec![f.hub.info()?, Reply::json("200 OK", &wrong)?],
-        Stdio::piped(),
-        "json",
-    )?;
-    check_preflight(&f.hub, &requests);
-    assert_eq!(
-        requests[1].json()?["dependencies"]["selected_upstreams"],
-        json!([])
-    );
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("prepared"), "{}", stderr(&output));
-    assert!(output.stdout.is_empty());
-    assert!(!Path::new(&f.path(RELEASE)).exists());
+    let body = reject_review(&f, &wrong, "definition digest")?;
+    assert_eq!(body["dependencies"]["selected_upstreams"], json!([]));
     check_review(
         &f,
         &report,
@@ -392,13 +385,18 @@ fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
 }
 
 #[test]
-fn old_versions_are_checked_only_against_known_definitions() -> TestResult {
+fn old_versions_are_checked_against_known_definitions() -> TestResult {
     let (f, mut report) = status_removal()?;
     report["diff"]["bindings"][0]["before"]["binding"]["tool_version"] = json!(3);
     report["diff"]["revisions"][0]["tool_version"] = json!(3);
     check_review(&f, &report, &[("/runtime_ms", json!(2000))])?;
 
     // A genuinely different old definition need not be in the local deployment.
+    let (f, report) = unknown_status_version()?;
+    check_review(&f, &report, &[])
+}
+
+fn unknown_status_version() -> TestResult<(Files, Value)> {
     let (f, mut report) = status_removal()?;
     for item in ["/diff/bindings/0/before/binding", "/diff/revisions/0"] {
         let binding = report.pointer_mut(item).ok_or("missing prior reference")?;
@@ -406,7 +404,47 @@ fn old_versions_are_checked_only_against_known_definitions() -> TestResult {
         binding["definition_digest"] = json!("d".repeat(64));
     }
     report["diff"]["revisions"][0]["runtime_ms"] = json!(2000);
-    check_review(&f, &report, &[])
+    Ok((f, report))
+}
+
+#[test]
+fn old_versions_keep_the_tool_kind_even_when_another_definition_matches() -> TestResult {
+    let (f, mut report) = unknown_status_version()?;
+    let mut script = report["diff"]["revisions"][1].clone();
+    script["tool_id"] = report["diff"]["revisions"][0]["tool_id"].clone();
+    script["tool_version"] = json!(3);
+    report["diff"]["bindings"][0]["before"]["binding"]["definition_digest"] =
+        script["definition_digest"].clone();
+    report["diff"]["revisions"][0] = script;
+    reject_review(&f, &report, "tool kind")?;
+    Ok(())
+}
+
+#[test]
+fn old_versions_keep_known_account_destinations_across_rotations() -> TestResult {
+    let (f, mut report) = unknown_status_version()?;
+    // The local pin for jobs is at version 2. A previous version for the
+    // same upstream is fine even when jobs is absent from both editions.
+    let id = f.read(PREPARED)?["entries"][0]["pins"]["account"]["account_id"].clone();
+    report["diff"]["bindings"][0]["before"]["account"] =
+        json!({"account_id":id, "secret_version":1});
+    let old = &mut report["diff"]["revisions"][0];
+    old["account_id"] = id;
+    old["details"]["account_mode"] = json!("shared_account");
+    check_review(
+        &f,
+        &report,
+        &[(
+            "/details/upstream_id",
+            json!(efferian_protocol::UpstreamId::new()),
+        )],
+    )
+}
+
+#[test]
+fn old_versions_keep_the_method_bound_to_a_known_contract() -> TestResult {
+    let (f, report) = unknown_status_version()?;
+    check_review(&f, &report, &[("/details/tool_name", json!("jobs"))])
 }
 
 #[test]
