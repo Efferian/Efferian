@@ -38,10 +38,12 @@ impl Budget {
     }
 
     fn add(&mut self, bytes: usize) -> ApiResult<()> {
-        self.0 += bytes;
-        if self.0 > RESPONSE_BYTES {
-            return Err(ApiError::too_large());
-        }
+        let next = self
+            .0
+            .checked_add(bytes)
+            .filter(|&total| total <= RESPONSE_BYTES)
+            .ok_or_else(ApiError::too_large)?;
+        self.0 = next;
         Ok(())
     }
 
@@ -509,6 +511,7 @@ mod tests {
         let scan = grants(&conn, Some(head), false, &mut budget)?;
         assert!(scan.too_large);
         assert!(scan.groups.is_empty());
+        assert!(budget.used() <= RESPONSE_BYTES);
 
         // Corrupt trailing row after overflow: must still fail closed with 500
         // rather than letting 413 mask catalog corruption.

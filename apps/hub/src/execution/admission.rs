@@ -94,7 +94,7 @@ pub(crate) async fn admit(
         slot = state.schemas.acquire_test_prepare_slot() => slot?,
     };
     let body_bytes = raw.len();
-    let (bytes, pending) = raw.into_parts();
+    let (pending, bytes) = raw.into_parts();
     let held_raw = HeldWork::new(bytes, TestPreparePermit::new(active_slot, pending));
     let expected_hub_id = *state.storage.hub_id();
     let expected_history_id = *state.storage.history_id();

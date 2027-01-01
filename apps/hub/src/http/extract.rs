@@ -162,28 +162,22 @@ pub(crate) struct SizedApiJson<T>(pub T, pub usize);
 /// `PUT /tools`) that reserves a `candidate_pending` slot before reading body
 /// bytes so slow-trickle bursts fail fast with `503 overloaded` and zero bytes
 /// buffered, and `bytes` always drops before `pending` releases the queue slot.
-pub(crate) struct CandidateRawJson {
-    bytes: ZeroizingBytes,
-    pending: tokio::sync::OwnedSemaphorePermit,
-}
+pub(crate) struct CandidateRawJson(super::Held<ZeroizingBytes>);
 
 impl CandidateRawJson {
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.0.value.len()
     }
 
-    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
-        (self.bytes, self.pending)
+    pub(crate) fn into_parts(self) -> (tokio::sync::OwnedSemaphorePermit, ZeroizingBytes) {
+        self.0.into_parts()
     }
 
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8], pending: tokio::sync::OwnedSemaphorePermit) -> Self {
         let mut buf = ZeroizingBytes::with_capacity(bytes.len());
         let _ = buf.append_capped(bytes, bytes.len(), bytes.len());
-        Self {
-            bytes: buf,
-            pending,
-        }
+        Self(super::Held::new(buf, pending))
     }
 }
 
@@ -196,7 +190,7 @@ impl FromRequest<AppState> for CandidateRawJson {
         let declared = declared_length(request.headers(), limit)?;
         let pending = state.schemas.try_reserve_candidate_pending()?;
         let bytes = read_bounded_json_body(request, declared, limit).await?;
-        Ok(Self { bytes, pending })
+        Ok(Self(super::Held::new(bytes, pending)))
     }
 }
 
@@ -204,18 +198,15 @@ impl FromRequest<AppState> for CandidateRawJson {
 /// acceptance and reserves a `test_prepare_pending` slot before reading body
 /// bytes so slow-trickle bursts fail fast with `503` and zero bytes buffered,
 /// and `bytes` always drops before `pending` releases the queue slot.
-pub(crate) struct TestRawJson {
-    bytes: ZeroizingBytes,
-    pending: tokio::sync::OwnedSemaphorePermit,
-}
+pub(crate) struct TestRawJson(super::Held<ZeroizingBytes>);
 
 impl TestRawJson {
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.0.value.len()
     }
 
-    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
-        (self.bytes, self.pending)
+    pub(crate) fn into_parts(self) -> (tokio::sync::OwnedSemaphorePermit, ZeroizingBytes) {
+        self.0.into_parts()
     }
 }
 
@@ -231,7 +222,7 @@ impl FromRequest<AppState> for TestRawJson {
         }
         let pending = state.schemas.try_reserve_test_prepare_pending()?;
         let bytes = read_bounded_json_body(request, declared, limit).await?;
-        Ok(Self { bytes, pending })
+        Ok(Self(super::Held::new(bytes, pending)))
     }
 }
 

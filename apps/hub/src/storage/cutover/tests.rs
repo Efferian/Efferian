@@ -131,6 +131,30 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         assert!(PublicationGuard::normalize(&mut new).and_then(|guard| {
             guard.check_base(tx.publication_head(&guard, "demo")?, true)
         }).is_ok());
+        // On version 1, an equal-content Existing retry must name the exact v1
+        // edition ID; a different edition ID is only valid once version > 1.
+        let mut existing_same = existing.clone();
+        assert!(PublicationGuard::normalize(&mut existing_same).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
+        let mut existing_other = Publication {
+            expected: ProfileExpected::Existing {
+                profile_id,
+                edition_id: EditionId::new(),
+            },
+            ..existing.clone()
+        };
+        assert!(matches!(
+            PublicationGuard::normalize(&mut existing_other).and_then(|guard| {
+                guard.check_base(tx.publication_head(&guard, "demo")?, true)
+            }),
+            Err(PlanError::BaseEditionConflict)
+        ));
+        tx.conn().execute("UPDATE profiles SET last_version = 2", [])?;
+        assert!(PublicationGuard::normalize(&mut existing_other).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
+        tx.conn().execute("UPDATE profiles SET last_version = 1", [])?;
         let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
             tx.insert_execution(caller, NewExecutionWrite {
                 execution_id: ExecutionId::new(),

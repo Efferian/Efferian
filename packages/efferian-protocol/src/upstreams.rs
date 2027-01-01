@@ -1,7 +1,6 @@
 //! Administrative registration and explicit discovery of Streamable HTTP upstreams.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     num::NonZeroU64,
@@ -76,26 +75,6 @@ impl fmt::Debug for UpstreamPutRequest {
 }
 
 impl UpstreamPutRequest {
-    fn canonical_headers(&self) -> Result<Cow<'_, BTreeMap<String, String>>, ValidationError> {
-        if self
-            .headers
-            .keys()
-            .all(|key| !key.bytes().any(|b| b.is_ascii_uppercase()))
-        {
-            return Ok(Cow::Borrowed(&self.headers));
-        }
-        let mut headers = BTreeMap::new();
-        for (name, value) in &self.headers {
-            if headers
-                .insert(name.to_ascii_lowercase(), value.clone())
-                .is_some()
-            {
-                return Err(ValidationError::HeaderCollision);
-            }
-        }
-        Ok(Cow::Owned(headers))
-    }
-
     /// Validate local syntax without resolving DNS or assuming a Hub egress policy.
     pub fn normalize(&mut self) -> Result<(), ValidationError> {
         if let UpstreamExpected::Existing { config_version, .. } = self.expected
@@ -113,8 +92,21 @@ impl UpstreamPutRequest {
             validate_upstream_mcp_header_name(name)?;
             validate_http_header_value(value)?;
         }
-        if let Cow::Owned(headers) = self.canonical_headers()? {
-            self.headers = headers;
+        if self
+            .headers
+            .keys()
+            .any(|key| key.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            let mut seen = BTreeSet::new();
+            for name in self.headers.keys() {
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(ValidationError::HeaderCollision);
+                }
+            }
+            self.headers = std::mem::take(&mut self.headers)
+                .into_iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .collect();
         }
         Ok(())
     }

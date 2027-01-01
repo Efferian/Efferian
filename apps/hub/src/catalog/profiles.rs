@@ -150,7 +150,7 @@ impl RawEdition {
             dependencies: serde_json::from_str(&self.dependencies_json)
                 .map_err(|_| ApiError::internal())?,
         };
-        if !edition.is_normalized() {
+        if !edition.is_normalized() || !edition.composition_fits_byte_limit(MAX_API_BODY_BYTES) {
             return Err(ApiError::internal());
         }
         Ok(edition)

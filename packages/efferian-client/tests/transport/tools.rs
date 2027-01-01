@@ -788,19 +788,37 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
             },
             proposed_version: NonZeroU64::MIN,
         },
-        // account secret_version > i64::MAX
-        ToolPutRequest {
-            candidate: body.candidate.clone(),
-            expected: ToolExpected::Absent,
-            pins: ToolPins::Managed {
-                node_ids: vec![node],
-                account: Some(AccountPin {
-                    account_id: AccountId::new(),
-                    kind: AccountKind::SecretKv,
-                    secret_version: over_i64,
-                }),
-            },
-            proposed_version: NonZeroU64::MIN,
+        // account secret_version > i64::MAX (matched on both candidate and pins
+        // so `validate_candidate_wire` rejects it rather than account mismatch)
+        {
+            let over_pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            };
+            let over_candidate = match body.candidate.clone() {
+                ToolCandidate::Managed {
+                    definition,
+                    pinned_node_ids,
+                    example,
+                    ..
+                } => ToolCandidate::Managed {
+                    definition,
+                    pinned_node_ids,
+                    example,
+                    account: Some(over_pin),
+                },
+                other => other,
+            };
+            ToolPutRequest {
+                candidate: over_candidate,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(over_pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
         },
         // Upstream candidate + pins mismatch on upstream_id (rejected pre-network)
         {

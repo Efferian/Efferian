@@ -48,7 +48,7 @@ where
         slot = state.schemas.acquire_candidate_compile_slot() => slot?,
     };
     let body_bytes = raw.len();
-    let (bytes, pending) = raw.into_parts();
+    let (pending, bytes) = raw.into_parts();
     let held_raw = Held::new(bytes, CandidateCompilePermit::new(compile_slot, pending));
     if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
         let held = held_raw.try_map(decode_raw_api_json)?;

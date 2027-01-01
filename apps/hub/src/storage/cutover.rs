@@ -185,6 +185,8 @@ impl PublicationGuard {
                     && row.profile_id == profile_id
                     && if unchanged {
                         row.active().is_some()
+                            && (row.last_edition_id == edition_id
+                                || row.last_version > NonZeroU64::MIN)
                     } else {
                         row.last_edition_id == edition_id
                     }

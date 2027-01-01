@@ -767,6 +767,24 @@ async fn exact_profile_get_requires_the_selected_edition_even_when_disabled() ->
             "{field}"
         );
     }
+    // An edition whose serialized composition exceeds MAX_API_BODY_BYTES must
+    // be rejected even when `is_normalized()` holds.
+    let mut oversized = state.clone();
+    let template = body.ordered_bindings[0].clone();
+    let oversized_bindings: Vec<efferian_protocol::PublicationBinding> = (0..140)
+        .map(|i| efferian_protocol::PublicationBinding {
+            public_name: format!("tool-{i:03}"),
+            description_override: Some("d".repeat(1900)),
+            ..template.clone()
+        })
+        .collect();
+    assert!(serde_json::to_vec(&oversized_bindings)?.len() > MAX_API_BODY_BYTES);
+    oversized["edition"]["ordered_bindings"] = json!(oversized_bindings);
+    let serve = respond(&listener, "200 OK", &path, oversized);
+    assert!(matches!(
+        exchange(serve, client.get_profile("reports", Some(old))).await?,
+        Err(ClientError::ResponseMismatch("profile edition"))
+    ));
     let path = "GET /v1/profiles/reports ";
     let serve = respond(&listener, "200 OK", path, state.clone());
     assert!(matches!(

@@ -193,12 +193,15 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
             .ok_or("missing publication field")? = wrong;
         assert_conflict(publish(&hub, &bad).await?);
     }
-    let mut stale_base = existing.clone();
-    stale_base["publication"]["expected"]["edition_id"] = json!(EditionId::new());
-    let (status, same) = publish(&hub, &stale_base).await?;
+    // On version 1, an equal-content Existing retry must name v1's exact
+    // edition ID; a different base edition ID is impossible at version 1.
+    let (status, same) = publish(&hub, &existing).await?;
     assert_eq!(status, StatusCode::OK, "{same}");
     assert_eq!(same["edition_id"], written["edition_id"]);
     assert_eq!(counts(&hub).await?, before);
+    let mut stale_base = existing.clone();
+    stale_base["publication"]["expected"]["edition_id"] = json!(EditionId::new());
+    assert_conflict(publish(&hub, &stale_base).await?);
     let (status, _) = hub
         .request_admin(Method::POST, &format!("/v1/nodes/{node}/revoke"), None)
         .await?;
@@ -213,8 +216,18 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
     changed["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[other]});
     let fresh = staged(&hub, &changed).await?;
     let replacement = review(&hub, &composition(&fresh, &["day"])).await?;
-    assert_eq!(publish(&hub, &replacement).await?.0, StatusCode::CREATED);
-    assert_eq!(counts(&hub).await?[3], 2);
+    let (status, v2) = publish(&hub, &replacement).await?;
+    assert_eq!(status, StatusCode::CREATED, "{v2}");
+    let after_v2 = counts(&hub).await?;
+    assert_eq!(after_v2[3], 2);
+    // Once version > 1, retrying with the older v1 base edition ID resolves
+    // idempotently to 200 OK unchanged with the active v2 edition ID.
+    let (status, same_v2) = publish(&hub, &replacement).await?;
+    assert_eq!(status, StatusCode::OK, "{same_v2}");
+    assert_eq!(same_v2["outcome"], "unchanged");
+    assert_eq!(same_v2["edition_id"], v2["edition_id"]);
+    assert_eq!(same_v2["version"], 2);
+    assert_eq!(counts(&hub).await?, after_v2);
     hub.shutdown().await;
     Ok(())
 }

@@ -575,7 +575,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
 
     // 2a. discovery_revision drifts between Ready snapshot and DiscoverySnapshot stream:
     //     also update the upstream URL (without touching access_revision) so the
-    //     returned address proves the retry actually ran after StreamRead::Drifted.
+    //     returned address proves the retry actually ran after Ok(None) drift.
     let cpu_held = Arc::clone(&hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
         .await?;
@@ -708,7 +708,7 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         Ok(())
     })
     .await?;
-    // Mid-stream cancellation drops Held<InspectionStream> cleanly and releases
+    // Mid-stream cancellation drops Held<revisions::RowsChecked> cleanly and releases
     // the profile_reviews permit without leaking or panicking: let verify_inline
     // finish via one released slot so `cancel_fut` parks specifically at the
     // upstream streaming step (`verify_next_upstream`), then drop it.
@@ -1051,11 +1051,13 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     // 6. End-to-end `publish_profile` on a 0-grant profile MUST still verify
     //    `previous.dependencies` and historical `tool_revisions` for 500
     //    corruption on BOTH `unchanged == true` retries (built from active v2)
-    //    and `unchanged == false` new-edition updates.
-    let (live_rev, active_profile_id, active_ed_id, saved_deps): (
+    //    and `unchanged == false` new-edition updates, and `get_profile` MUST
+    //    fail closed with 500 when `composition()` exceeds MAX_API_BODY_BYTES.
+    let (live_rev, active_profile_id, active_ed_id, saved_deps, saved_bindings): (
         u64,
         efferian_protocol::ProfileId,
         EditionId,
+        String,
         String,
     ) = hub
         .state
@@ -1065,12 +1067,13 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
             move |conn| {
                 let rev = access_revision(conn)?;
                 let head = ProfileHead::read(conn, &slug)?.ok_or_else(ApiError::internal)?;
-                let deps: String = conn.query_row(
-                    "SELECT dependencies_json FROM profile_editions WHERE edition_id = ?1",
+                let (deps, bindings): (String, String) = conn.query_row(
+                    "SELECT dependencies_json, bindings_json FROM profile_editions
+                     WHERE edition_id = ?1",
                     [head.last_edition_id.to_string()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                Ok::<_, ApiError>((rev, head.profile_id, head.last_edition_id, deps))
+                Ok::<_, ApiError>((rev, head.profile_id, head.last_edition_id, deps, bindings))
             }
         })
         .await?;
@@ -1122,17 +1125,66 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     }
     hub.write({
         let ed = active_ed_id.to_string();
+        let deps = saved_deps.clone();
         move |conn| {
             conn.execute(
                 "UPDATE profile_editions SET dependencies_json = ?1 WHERE edition_id = ?2",
-                params![saved_deps, ed],
+                params![deps, ed],
             )?;
             Ok(())
         }
     })
     .await?;
-    // Also verify corrupted historical `tool_revisions.definition_digest`
-    // triggers 500 on 0-grant `publish_profile` with `unchanged == true`.
+    // 6b. Unmasked `unchanged == true` historical digest mismatch: keep
+    // `tool_revisions` intact and corrupt `definition_digest` in
+    // `profile_editions.bindings_json` + the matching retry payload. With
+    // `previous = Some(v2)` this fails closed with 500 on `previous_digest`
+    // (whereas omitting `previous` would return 409 on `current_digest`).
+    let mut corrupt_bindings: Vec<PublicationBinding> = serde_json::from_str(&saved_bindings)?;
+    corrupt_bindings[0].definition_digest = "0".repeat(64);
+    let corrupt_bindings_json = serde_json::to_string(&corrupt_bindings)?;
+    hub.write({
+        let ed = active_ed_id.to_string();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+                params![corrupt_bindings_json, ed],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let mut hist_unchanged = v2_plan.publication.clone();
+    hist_unchanged.expected = ProfileExpected::Existing {
+        profile_id: active_profile_id,
+        edition_id: active_ed_id,
+    };
+    hist_unchanged.access_revision = live_rev;
+    hist_unchanged.ordered_bindings[0].definition_digest = "0".repeat(64);
+    let err = publish_profile(&hub.state, &proof, plan.slug.clone(), hist_unchanged, 0)
+        .await
+        .err()
+        .ok_or("expected 500 on 0-grant unchanged publish with corrupt previous binding digest")?;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(err).status(),
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    hub.write({
+        let ed = active_ed_id.to_string();
+        let bindings = saved_bindings.clone();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+                params![bindings, ed],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    // 6c. Unmasked `unchanged == false` historical-only `tool_revisions`
+    // corruption: replace the active tool with `up_req`'s tool so the corrupt
+    // historical revision is absent from the new bindings and ONLY verified
+    // because `previous` is passed into `revisions::read_raw`.
     let hist_binding = &v2_plan.publication.ordered_bindings[0];
     let saved_hist_digest = hist_binding.definition_digest.clone();
     hub.write({
@@ -1147,16 +1199,18 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         }
     })
     .await?;
-    let mut hist_unchanged = v2_plan.publication.clone();
-    hist_unchanged.expected = ProfileExpected::Existing {
+    let mut swap_pub = v2_plan.publication.clone();
+    swap_pub.expected = ProfileExpected::Existing {
         profile_id: active_profile_id,
         edition_id: active_ed_id,
     };
-    hist_unchanged.access_revision = live_rev;
-    let err = publish_profile(&hub.state, &proof, plan.slug.clone(), hist_unchanged, 0)
+    swap_pub.access_revision = live_rev;
+    swap_pub.ordered_bindings = up_req.ordered_bindings.clone();
+    swap_pub.dependencies = up_req.dependencies.clone();
+    let err = publish_profile(&hub.state, &proof, plan.slug.clone(), swap_pub, 0)
         .await
         .err()
-        .ok_or("expected 500 on 0-grant publish with corrupt historical tool_revision")?;
+        .ok_or("expected 500 on 0-grant update with corrupt historical-only tool_revision")?;
     assert_eq!(
         axum::response::IntoResponse::into_response(err).status(),
         http::StatusCode::INTERNAL_SERVER_ERROR
@@ -1168,6 +1222,68 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
             conn.execute(
                 "UPDATE tool_revisions SET definition_digest = ?1 WHERE tool_id = ?2 AND version = ?3",
                 params![saved_hist_digest, tid, ver],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    // 6d. Unmasked `RawEdition::decode` `composition_fits_byte_limit` check:
+    // keep `octet_length(bindings_json) + octet_length(dependencies_json)`
+    // strictly `<= MAX_API_BODY_BYTES` while `composition()` exceeds
+    // `MAX_API_BODY_BYTES` due to the outer JSON wrapper, so `RawEdition::read`
+    // passes and `RawEdition::decode` fails closed with 500.
+    let mut oversized_bindings = Vec::new();
+    let mut idx = 0usize;
+    while serde_json::to_string(&oversized_bindings)?.len() + saved_deps.len() + 1500
+        < MAX_API_BODY_BYTES
+    {
+        oversized_bindings.push(PublicationBinding {
+            public_name: format!("b{idx:03}"),
+            description_override: Some("x".repeat(1000)),
+            ..hist_binding.clone()
+        });
+        idx += 1;
+    }
+    oversized_bindings.push(PublicationBinding {
+        public_name: format!("b{idx:03}"),
+        description_override: Some("x".into()),
+        ..hist_binding.clone()
+    });
+    let current_len = serde_json::to_string(&oversized_bindings)?.len() + saved_deps.len();
+    let pad_extra = (MAX_API_BODY_BYTES - 10) - current_len;
+    if let Some(last) = oversized_bindings.last_mut() {
+        last.description_override = Some("x".repeat(1 + pad_extra));
+    }
+    let oversized_bindings_json = serde_json::to_string(&oversized_bindings)?;
+    assert_eq!(
+        oversized_bindings_json.len() + saved_deps.len(),
+        MAX_API_BODY_BYTES - 10
+    );
+    hub.write({
+        let ed = active_ed_id.to_string();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+                params![oversized_bindings_json, ed],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+    let err = get_profile(&hub.state, &proof, plan.slug.clone(), None)
+        .await
+        .err()
+        .ok_or("expected 500 on get_profile with oversized decoded composition")?;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(err).status(),
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    hub.write({
+        let ed = active_ed_id.to_string();
+        move |conn| {
+            conn.execute(
+                "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+                params![saved_bindings, ed],
             )?;
             Ok(())
         }

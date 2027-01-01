@@ -246,6 +246,48 @@ fn publication_shape_validation() -> Result {
     Ok(())
 }
 
+#[test]
+fn profile_edition_composition_byte_limit_matches_serialized_composition() -> Result {
+    for (mode, deps) in [
+        (DiscoveryMode::Full, PublicationDependencies::default()),
+        (
+            DiscoveryMode::Curated,
+            PublicationDependencies {
+                static_accounts: vec![StaticAccountDependency {
+                    account_id: AccountId::new(),
+                    secret_version: NonZeroU64::MIN,
+                }],
+                selected_upstreams: vec![UpstreamContractDependency {
+                    upstream_id: UpstreamId::new(),
+                    contract_digest: "c0".repeat(32),
+                }],
+            },
+        ),
+    ] {
+        let edition = ProfileEdition {
+            profile_id: ProfileId::new(),
+            edition_id: EditionId::new(),
+            history_id: HistoryId::new(),
+            version: NonZeroU64::MIN,
+            discovery_mode: mode,
+            published_by: PrincipalId::new_user(),
+            published_at_ms: 1,
+            archive_expires_at_ms: None,
+            ordered_bindings: vec![PublicationBinding {
+                description_override: Some("Summary".into()),
+                curated_featured: true,
+                inline_wait_ms: Some(15_000),
+                ..binding()
+            }],
+            dependencies: deps,
+        };
+        let exact_len = serde_json::to_vec(&edition.composition())?.len();
+        assert!(edition.composition_fits_byte_limit(exact_len));
+        assert!(!edition.composition_fits_byte_limit(exact_len - 1));
+    }
+    Ok(())
+}
+
 fn fact() -> ExecutionFact {
     ExecutionFact {
         execution_id: ExecutionId::new(),
