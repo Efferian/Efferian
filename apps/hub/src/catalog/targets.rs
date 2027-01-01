@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 use super::{conflict, invalid_input};
 use crate::{
     http::{ApiError, ApiResult},
-    storage::{access_revision, id},
+    storage::{WriteTxError, access_revision, id},
 };
 
 /// A tag without an explicit pin depends on all registrations, including
@@ -71,7 +71,11 @@ impl Selection {
     }
 
     /// The writer only checks indexed members and the snapshot version.
-    pub(super) fn current(&self, conn: &Connection, ids: &[NodeId]) -> ApiResult<bool> {
+    pub(super) fn current(
+        &self,
+        conn: &Connection,
+        ids: &[NodeId],
+    ) -> Result<bool, WriteTxError<ApiError>> {
         let tag = match self {
             Self::Explicit { tag } => tag.as_deref(),
             Self::Expanded { tag, revision } => {
@@ -81,7 +85,7 @@ impl Selection {
                 Some(tag.as_str())
             }
         };
-        check_nodes(conn, ids, tag)?;
+        check_nodes_tx(conn, ids, tag)?;
         Ok(true)
     }
 
@@ -118,6 +122,19 @@ fn expand(conn: &Connection, tag: &str) -> ApiResult<Vec<NodeId>> {
 }
 
 pub(super) fn check_nodes(conn: &Connection, ids: &[NodeId], tag: Option<&str>) -> ApiResult<()> {
+    match check_nodes_tx(conn, ids, tag) {
+        Ok(()) => Ok(()),
+        Err(WriteTxError::Domain(error)) => Err(error),
+        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+        Err(_) => Err(ApiError::internal()),
+    }
+}
+
+pub(super) fn check_nodes_tx(
+    conn: &Connection,
+    ids: &[NodeId],
+    tag: Option<&str>,
+) -> Result<(), WriteTxError<ApiError>> {
     let mut query = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM nodes n JOIN hub_meta h ON h.id = 1
                        WHERE n.node_id = ?1 AND n.history_id = h.history_id
@@ -127,7 +144,7 @@ pub(super) fn check_nodes(conn: &Connection, ids: &[NodeId], tag: Option<&str>) 
     for id in ids {
         let active: bool = query.query_row(params![id.to_string(), tag], |row| row.get(0))?;
         if !active {
-            return Err(conflict());
+            return Err(WriteTxError::Domain(conflict()));
         }
     }
     Ok(())

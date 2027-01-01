@@ -70,6 +70,36 @@ impl ToolDefinition {
             .map(drop)
     }
 
+    /// Check Hub runtime and HTTP egress policy on a source- and example-checked
+    /// managed definition before any database target/account lookup, so 400
+    /// policy rejections precede 409 conflicts.
+    pub fn validate_managed_policy_before_db(
+        &self,
+        checked: &CheckedExample,
+        has_account: bool,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+    ) -> Result<(), ToolValidationError> {
+        if self.spec.runtime_ms() > max_runtime_ms {
+            return Err(ToolValidationError::new(
+                "/spec/runtime_ms",
+                ValidationError::RuntimeLimit,
+            ));
+        }
+        if matches!(self.spec, ToolSpec::Http { .. }) {
+            let url = checked.http_url.as_deref().ok_or_else(|| {
+                ToolValidationError::new(
+                    "/spec/base_url",
+                    ValidationError::InvalidField("HTTP URL"),
+                )
+            })?;
+            validate_egress_url(url, policy, http_egress_mode(has_account))
+                .map_err(ValidationError::from)
+                .map_err(at("/spec/base_url"))?;
+        }
+        Ok(())
+    }
+
     /// Apply selector, runtime, account-budget and egress checks after
     /// `validate_source` and [`ToolDefinition::check_example`] have already run.
     pub fn validate_managed_example_after_source(

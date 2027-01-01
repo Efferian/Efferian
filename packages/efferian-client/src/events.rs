@@ -21,6 +21,7 @@ pub struct EventsPage {
     pub next_cursor: String,
     /// Position of the latest event in the same read snapshot.
     pub head_cursor: String,
+    #[serde(deserialize_with = "efferian_protocol::deserialize_nonneg_i64")]
     pub access_revision: u64,
     pub oldest_available_seq: i64,
     pub latest_seq: i64,

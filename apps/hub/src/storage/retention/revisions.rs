@@ -5,7 +5,7 @@ use std::{
 };
 
 use efferian_protocol::{
-    HistoryId, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, ToolId, deserialize_version,
+    EditionId, HistoryId, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, ToolId, deserialize_version,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::IgnoredAny;
@@ -45,7 +45,7 @@ struct Candidates {
 
 // Advance past execution-held rows and full pages of edition-held revisions.
 // The expiry order and the full cursor use the same index.
-const CANDIDATES: &str =
+pub(super) const CANDIDATES: &str =
     "SELECT stage_expires_at_ms, tool_id, version, octet_length(definition_json),
             EXISTS(SELECT 1 FROM executions e
                    WHERE e.tool_id = r.tool_id AND e.tool_version = r.version)
@@ -160,51 +160,81 @@ fn scan_edition_bindings(
     Ok(())
 }
 
-fn pre_scan_referenced(conn: &Connection) -> Result<HashSet<Revision>, StorageError> {
+fn pre_scan_referenced(
+    conn: &Connection,
+) -> Result<(HashSet<EditionId>, HashSet<Revision>), StorageError> {
     let mut editions = conn.prepare_cached(
-        "SELECT octet_length(bindings_json), bindings_json FROM profile_editions",
+        "SELECT edition_id, octet_length(bindings_json), bindings_json FROM profile_editions",
     )?;
     let mut rows = editions.query([])?;
+    let mut known_editions = HashSet::new();
     let mut seen = HashSet::new();
     while let Some(row) = rows.next()? {
-        if row.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
+        let edition_id: EditionId = id(row, 0)?;
+        if row.get::<_, usize>(1)? > MAX_API_BODY_BYTES {
             return Err(StorageError::InvalidDatabase("oversized edition bindings"));
         }
         let raw = row
-            .get_ref(1)?
+            .get_ref(2)?
             .as_bytes()
             .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
         scan_edition_bindings(raw, |key| {
             seen.insert(key);
         })?;
+        known_editions.insert(edition_id);
     }
-    Ok(seen)
+    Ok((known_editions, seen))
 }
 
+#[cfg(test)]
 fn referenced(conn: &Connection, keys: &[Revision]) -> Result<u32, StorageError> {
-    let mut editions = conn.prepare_cached(
-        "SELECT octet_length(bindings_json), bindings_json FROM profile_editions",
+    let (held, _, _) = referenced_new(conn, keys, &HashSet::new())?;
+    Ok(held)
+}
+
+/// Because `profile_editions.bindings_json` is immutable after commit and
+/// `edition_id` is a non-reused UUIDv7 PK, scan only the covering PK index and
+/// fetch/parse `bindings_json` exclusively for editions published since the
+/// sweep's initial pre-scan (or previous batches).
+fn referenced_new(
+    conn: &Connection,
+    keys: &[Revision],
+    known_editions: &HashSet<EditionId>,
+) -> Result<(u32, Vec<EditionId>, Vec<Revision>), StorageError> {
+    let mut ids = conn.prepare_cached("SELECT edition_id FROM profile_editions")?;
+    let mut rows = ids.query([])?;
+    let mut body_stmt = conn.prepare_cached(
+        "SELECT octet_length(bindings_json), bindings_json FROM profile_editions
+         WHERE edition_id = ?1",
     )?;
-    let mut rows = editions.query([])?;
     let mut held = 0_u32;
+    let mut new_editions = Vec::new();
+    let mut new_refs = Vec::new();
     while let Some(row) = rows.next()? {
-        if row.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
+        let edition_id: EditionId = id(row, 0)?;
+        if known_editions.contains(&edition_id) {
+            continue;
+        }
+        let mut body_rows = body_stmt.query([edition_id.to_string()])?;
+        let Some(body) = body_rows.next()? else {
+            continue;
+        };
+        if body.get::<_, usize>(0)? > MAX_API_BODY_BYTES {
             return Err(StorageError::InvalidDatabase("oversized edition bindings"));
         }
-        let raw = row
+        let raw = body
             .get_ref(1)?
             .as_bytes()
             .map_err(|_| StorageError::InvalidDatabase("invalid edition bindings"))?;
         scan_edition_bindings(raw, |key| {
+            new_refs.push(key);
             if let Ok(index) = keys.binary_search(&key) {
                 held |= 1 << index;
             }
         })?;
-        if held.count_ones() as usize == keys.len() {
-            break;
-        }
+        new_editions.push(edition_id);
     }
-    Ok(held)
+    Ok((held, new_editions, new_refs))
 }
 
 impl WriteTx<'_> {
@@ -279,8 +309,11 @@ impl StorageHandle {
         // Scan retained profile editions once up front so already-published
         // revisions older than 24h are skipped without per-batch full scans or
         // writer no-op turns. Any newly published edition during the sweep is
-        // still fenced by register_revisions -> new RO referenced -> remove.
-        let known_referenced = Arc::new(self.read_snapshot(pre_scan_referenced).await?);
+        // still fenced by register_revisions -> new RO referenced_new -> remove,
+        // reading bindings_json only for editions absent from `known_editions`.
+        let (known_editions, known_referenced) = self.read_snapshot(pre_scan_referenced).await?;
+        let mut known_editions = Arc::new(known_editions);
+        let mut known_referenced = Arc::new(known_referenced);
         let mut cursor = (i64::MIN, String::new(), 0);
         loop {
             let referenced_set = Arc::clone(&known_referenced);
@@ -309,9 +342,14 @@ impl StorageHandle {
                 })
                 .await?;
             let keys = Arc::clone(&ticket.keys);
-            let held = self
-                .read_snapshot(move |conn| referenced(conn, &keys))
+            let editions = Arc::clone(&known_editions);
+            let (held, new_editions, new_refs) = self
+                .read_snapshot(move |conn| referenced_new(conn, &keys, &editions))
                 .await?;
+            if !new_editions.is_empty() {
+                Arc::make_mut(&mut known_editions).extend(new_editions);
+                Arc::make_mut(&mut known_referenced).extend(new_refs);
+            }
             if held.count_ones() as usize == ticket.keys.len() {
                 // Dropping ticket releases the Weak registration without a
                 // no-op writer transaction or queue budget charge.

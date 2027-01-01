@@ -34,12 +34,15 @@ struct RegistrationWrite {
 
 /// Revoking `context_approved` adds zero catalog bytes or slugs and must
 /// remain available under 75% storage pressure. Reuse the existing overflow
-/// chain for `discovered_tools_json` inside this savepoint (just as
-/// `archive_on_disable` does for `profile_editions`) so updating the row cannot
-/// fail with `SQLITE_FULL` in the control reserve.
+/// chains for `url`, `headers_template_json`, and `discovered_tools_json`
+/// inside this savepoint (just as `archive_on_disable` does for
+/// `profile_editions`) so updating the row cannot fail with `SQLITE_FULL` in
+/// the control reserve.
 fn revoke_approval_in_place(
     tx: &mut WriteTx<'_>,
     upstream_id: UpstreamId,
+    url: &str,
+    headers: &str,
     next: NonZeroU64,
     now: i64,
 ) -> Result<(), StorageError> {
@@ -52,18 +55,20 @@ fn revoke_approval_in_place(
                AND octet_length(discovered_tools_json) <= ?2",
         )?
         .query_row(params![id, MAX_DISCOVERED_BYTES], |row| row.get(0))?;
-    // Release the overflow chain for immediate page reuse within this savepoint.
-    // No other reader observes the empty placeholder even if the second UPDATE fails.
+    // Release all three overflow chains for immediate page reuse within this
+    // savepoint. No other reader observes the placeholders even if the second
+    // UPDATE fails.
     conn.prepare_cached(
-        "UPDATE upstreams SET discovered_tools_json = '[]' WHERE upstream_id = ?1",
+        "UPDATE upstreams SET url = '', headers_template_json = '{}', discovered_tools_json = '[]'
+         WHERE upstream_id = ?1",
     )?
     .execute([&id])?;
     conn.prepare_cached(
-        "UPDATE upstreams SET context_approved = 0, config_version = ?2,
-                updated_at_ms = ?3, discovered_tools_json = ?4
+        "UPDATE upstreams SET context_approved = 0, config_version = ?2, updated_at_ms = ?3,
+                url = ?4, headers_template_json = ?5, discovered_tools_json = ?6
          WHERE upstream_id = ?1",
     )?
-    .execute(params![id, next.get(), now, cache])?;
+    .execute(params![id, next.get(), now, url, headers, cache])?;
     tx.bump_access_revision()?;
     Ok(())
 }
@@ -101,7 +106,7 @@ impl RegistrationWrite {
         let Some((upstream_id, config_version, approved, same_destination, cache_bytes)) = current
         else {
             if !matches!(self.expected, UpstreamExpected::Absent) {
-                return Err(conflict().into());
+                return Err(WriteTxError::Domain(conflict()));
             }
             let upstream_id = UpstreamId::new();
             let change = CatalogWrite::Upstream {
@@ -129,14 +134,14 @@ impl RegistrationWrite {
             } => id == upstream_id && base == config_version,
         };
         if !same_destination || !expected {
-            return Err(conflict().into());
+            return Err(WriteTxError::Domain(conflict()));
         }
         if approved == self.approved {
             return Ok((Outcome::Unchanged, upstream_id, config_version));
         }
-        let next = next_version(config_version)?;
+        let next = next_version(config_version).map_err(WriteTxError::Domain)?;
         if !self.approved {
-            revoke_approval_in_place(tx, upstream_id, next, now)?;
+            revoke_approval_in_place(tx, upstream_id, &self.url, &self.headers, next, now)?;
         } else {
             let change = CatalogWrite::Approval {
                 row_bytes: registration_bytes + cache_bytes,
@@ -274,7 +279,7 @@ impl DiscoveryProof {
                 |row| row.get::<_, i64>(0),
             )
             .optional()?
-            .ok_or_else(conflict)?;
+            .ok_or_else(|| WriteTxError::Domain(conflict()))?;
         Ok(revision == self.discovery_revision)
     }
 }
@@ -488,13 +493,63 @@ impl DiscoverySnapshot {
         self.proof
     }
 
+    /// Lightweight snapshot read that avoids fetching, JSON-parsing, and
+    /// hashing `headers_template_json` when public `Upstream` metadata is not
+    /// needed (tool staging/refresh and non-preview profile publication).
     pub(super) fn read(
         conn: &Connection,
         upstream_id: UpstreamId,
         policy: &EgressPolicy,
     ) -> ApiResult<Self> {
-        let (_, snapshot) = Self::read_with_metadata(conn, upstream_id, policy, false)?;
-        Ok(snapshot)
+        Self::read_light(conn, upstream_id, policy, false)
+    }
+
+    pub(super) fn read_approved(
+        conn: &Connection,
+        upstream_id: UpstreamId,
+        policy: &EgressPolicy,
+    ) -> ApiResult<Self> {
+        Self::read_light(conn, upstream_id, policy, true)
+    }
+
+    fn read_light(
+        conn: &Connection,
+        upstream_id: UpstreamId,
+        policy: &EgressPolicy,
+        require_approved: bool,
+    ) -> ApiResult<Self> {
+        let Some((available, url, proof)) = conn
+            .prepare_cached(
+                "SELECT disabled_at_ms IS NULL, url, config_version, context_approved,
+                        discovery_revision
+                 FROM upstreams WHERE upstream_id = ?1",
+            )?
+            .query_row([upstream_id.to_string()], |row| {
+                let proof = DiscoveryProof {
+                    upstream_id,
+                    config_version: version(row, 2)?,
+                    context_approved: row.get(3)?,
+                    discovery_revision: row.get(4)?,
+                };
+                Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, proof))
+            })
+            .optional()?
+        else {
+            return Err(conflict());
+        };
+        if !available
+            || validate_egress_url(&url, policy, EgressUrlMode::RequireHttpsByDefault).is_err()
+        {
+            return Err(conflict());
+        }
+        if require_approved && !proof.context_approved {
+            return Err(conflict());
+        }
+        let (observed, raw) = cache_bytes(conn, upstream_id)?;
+        if observed.is_none() {
+            return Err(conflict());
+        }
+        Ok(Self { raw, proof })
     }
 
     /// Read both public upstream metadata and raw catalog bytes in one pass.

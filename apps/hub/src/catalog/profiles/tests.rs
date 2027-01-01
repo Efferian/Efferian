@@ -29,23 +29,29 @@ async fn admin(hub: &TestHub) -> TestResult<Credential> {
         .credential)
 }
 
-async fn prepare(hub: &TestHub, publication: Publication) -> TestResult<(Write, PublishResponse)> {
+async fn prepare(
+    hub: &TestHub,
+    mut publication: Publication,
+) -> TestResult<(Write, PublishResponse)> {
     let proof = admin(hub).await?;
+    let guard = PublicationGuard::normalize(&mut publication)?;
     let state = hub.state.clone();
-    Ok(hub
+    let max_runtime_ms = state.config.max_runtime_ms;
+    let policy = state.config.egress_policy();
+    let raw = hub
         .state
         .storage
         .read_snapshot(move |conn| {
-            inspect(
+            read_inspection(
                 conn,
                 &state,
                 &proof,
                 &publication.slug,
-                Intent::Publish(&publication),
-            )?
-            .prepare()
+                PreparedIntent::Publish(&publication, guard),
+            )
         })
-        .await?)
+        .await?;
+    Ok(prepare_publish(raw, max_runtime_ms, &policy)?)
 }
 
 #[tokio::test]

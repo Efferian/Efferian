@@ -261,9 +261,7 @@ impl TargetProof {
                 if let Some(pin) = account {
                     check_account_tx(conn, pin)?;
                 }
-                selected
-                    .current(conn, node_ids)
-                    .map_err(WriteTxError::Domain)
+                selected.current(conn, node_ids)
             }
             (
                 Self::Upstream(proof),
@@ -416,8 +414,15 @@ impl ToolSnapshot {
                     invalid_input("/candidate/definition/spec/upstream_tool_name")
                         .with_validation_error(error)
                 })?;
-                if (*account_mode == UpstreamAccountMode::SharedAccount) != account.is_some()
-                    || *shared_account_id != account.map(|pin| pin.account_id)
+                if (*account_mode == UpstreamAccountMode::SharedAccount)
+                    != shared_account_id.is_some()
+                {
+                    return Err(
+                        invalid_input("/candidate/definition/spec/shared_account_id")
+                            .with_validation_error(ValidationError::InvalidAccount),
+                    );
+                }
+                if *shared_account_id != account.map(|pin| pin.account_id)
                     || account.is_some_and(|pin| pin.kind != AccountKind::HttpAuth)
                 {
                     return Err(invalid_input("/candidate/account")
@@ -631,6 +636,14 @@ impl PreparedTool {
             return Err(invalid_input("/candidate/definition/spec/account_id")
                 .with_validation_error(ValidationError::InvalidAccount));
         }
+        definition
+            .validate_managed_policy_before_db(
+                &checked,
+                account.is_some(),
+                max_runtime_ms,
+                egress_policy,
+            )
+            .map_err(definition_issue)?;
 
         let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
         definition
@@ -803,11 +816,13 @@ impl PreparedTool {
             base,
             outcome,
             version,
-        } = self.decide(current, Some(expected))?;
+        } = self
+            .decide(current, Some(expected))
+            .map_err(WriteTxError::Domain)?;
         // GC can remove an unchanged revision between inspection and PUT.
         // Never silently change that reviewed version, even on a replay.
         if proposed_version != version {
-            return Err(conflict().into());
+            return Err(WriteTxError::Domain(conflict()));
         }
         let tool_id = match base {
             ToolExpected::Absent => ToolId::new(),
@@ -857,5 +872,146 @@ impl PreparedTool {
             definition_digest: self.digest.clone(),
             pins: self.pins.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use efferian_protocol::{DiscoveredUpstreamTool, TokenId};
+    use http::{HeaderMap, HeaderValue, Method, header::AUTHORIZATION};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        config::Config,
+        test_support::{TestHub, TestResult},
+        vault::auth::{ParsedBearer, authenticate_api},
+    };
+
+    #[tokio::test]
+    async fn refresh_target_proof_allows_discovery_only_and_rejects_registration_drift()
+    -> TestResult {
+        let hub = TestHub::start("refresh-proof", Config::default(), 1_000).await?;
+        let (status, response) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/upstreams/ci",
+                Some(json!({
+                    "expected": {"kind": "absent"},
+                    "registration_mode": "streamable_http",
+                    "url": "https://provider.invalid/mcp",
+                    "context_approved": false,
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+        let upstream_id: UpstreamId =
+            serde_json::from_value(response["upstream"]["upstream_id"].clone())?;
+
+        let jobs = DiscoveredUpstreamTool {
+            name: "jobs".into(),
+            description: Some("List jobs".into()),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            annotations: None,
+        };
+        let other = DiscoveredUpstreamTool {
+            name: "other".into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            annotations: None,
+        };
+        async fn install(hub: &TestHub, tools: &[DiscoveredUpstreamTool]) -> TestResult {
+            let raw = String::from_utf8(canonical_json_bytes(&json!(tools))?)?;
+            hub.state
+                .storage
+                .execute_work(raw.len(), move |tx| {
+                    tx.conn().execute(
+                        "UPDATE upstreams SET discovered_at_ms = ?1,
+                         discovery_revision = discovery_revision + 1,
+                         discovered_tools_json = ?2 WHERE slug = 'ci'",
+                        params![tx.now_ms(), raw],
+                    )?;
+                    tx.reload_catalog_usage()?;
+                    Ok::<_, WriteTxError<Infallible>>(())
+                })
+                .await?;
+            Ok(())
+        }
+        install(&hub, std::slice::from_ref(&jobs)).await?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", hub.admin_token))?,
+        );
+        let bearer = ParsedBearer::<TokenId>::from_headers(&headers)?;
+        let vault = Arc::clone(&hub.state.vault);
+        let credential = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| authenticate_api(&vault, conn, bearer, 1_000))
+            .await?
+            .credential;
+
+        let candidate: ToolCandidate = serde_json::from_value(json!({
+            "kind": "upstream",
+            "contract_digest": jobs.contract_digest()?,
+            "definition": {
+                "spec": {
+                    "kind": "upstream_ref",
+                    "upstream_id": upstream_id,
+                    "upstream_tool_name": "jobs",
+                    "account_mode": "none",
+                    "runtime_ms": 1_000,
+                }
+            }
+        }))?;
+        let held = HeldCandidate {
+            value: candidate,
+            _permit: CandidateCompilePermit::new(
+                hub.state.schemas.acquire_candidate_compile_slot().await?,
+                hub.state.schemas.try_reserve_candidate_pending()?,
+            ),
+        };
+        let (prepared, initial_proof, _) =
+            prepare_tool(&hub.state, &credential, "ci_jobs".into(), held, false).await?;
+
+        // 1. Discovery-only refresh keeping the selected method's contract digest succeeds.
+        install(&hub, &[jobs.clone(), other.clone()]).await?;
+        let refreshed =
+            refresh_target_proof(&hub.state, &credential, initial_proof.clone(), &prepared).await?;
+        assert!(matches!(refreshed, TargetProof::Upstream(_)));
+
+        // 2. Config/approval drift alongside a discovery bump MUST fail closed with 409.
+        let (status, resp) = hub
+            .request_admin(
+                Method::PUT,
+                "/v1/upstreams/ci",
+                Some(json!({
+                    "expected": {"kind": "existing", "upstream_id": upstream_id, "config_version": 1},
+                    "registration_mode": "streamable_http",
+                    "url": "https://provider.invalid/mcp",
+                    "context_approved": true,
+                })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        install(&hub, &[jobs, other]).await?;
+        let err = refresh_target_proof(&hub.state, &credential, refreshed, &prepared)
+            .await
+            .err()
+            .ok_or("expected 409 on registration drift")?;
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
+
+        hub.shutdown().await;
+        Ok(())
     }
 }

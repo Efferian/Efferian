@@ -152,9 +152,10 @@ async fn disable(
         .execute_priority(PriorityKind::DisablePrincipal, move |tx| {
             let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
-            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
-            let target =
-                read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)
+                .map_err(WriteTxError::Domain)?;
+            let target = read_principal(tx.conn(), principal)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_principal_manage(&ctx, &target, PrincipalAccess::Disable)?;
             if let Some(revoked_nodes) =
                 tx.disable_principal(ActorId::Principal(ctx.caller.principal_id), principal)?
@@ -194,9 +195,10 @@ async fn enable(
         .execute_work(0, move |tx| {
             let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
-            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
-            let target =
-                read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)
+                .map_err(WriteTxError::Domain)?;
+            let target = read_principal(tx.conn(), principal)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_principal_manage(&ctx, &target, PrincipalAccess::Enable)?;
             data::enable_principal(tx, &target)
         })
@@ -227,9 +229,10 @@ async fn delete(
         .execute_work(0, move |tx| {
             let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
             require_live(tx)?;
-            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
-            let target =
-                read_principal(tx.conn(), principal)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)
+                .map_err(WriteTxError::Domain)?;
+            let target = read_principal(tx.conn(), principal)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_principal_manage(&ctx, &target, PrincipalAccess::Delete)?;
             data::delete_principal(tx, &target)
         })

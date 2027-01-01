@@ -425,3 +425,42 @@ fn token_scope_preserves_an_empty_filter_and_rejects_obsolete_selectors() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> TestResult {
+    // Verify a consumer using ONLY `efferian_client::*` can reference every
+    // public field, credential, event, and error type without `efferian_protocol`.
+    use efferian_client::{
+        ActorId, AdminStatus, BodyTruncationReason, EnvBinding, Event, EventId, EventsPage,
+        ExecutionEventPayload, HttpBodyBinding, HttpMethod, OutputBudget, ProblemDetails,
+        ResultLossReason, SecretString, TraceId, ValidationError,
+    };
+
+    let _secret = SecretString::new("token");
+    let _method = HttpMethod::Get;
+    let _env = EnvBinding::Literal { value: "x".into() };
+    let _body = HttpBodyBinding::LiteralText { value: "x".into() };
+    let _actor = ActorId::Principal(efferian_client::PrincipalId::new_user());
+    let _event_id = EventId::new();
+    let _trace_id = TraceId::new();
+    let _problem = ProblemDetails::new(400, "invalid_input", "Bad Request", false, _trace_id);
+    let _val_err = ValidationError::RuntimeLimit;
+    fn _accepts_closure(
+        _: &OutputBudget,
+        _: &BodyTruncationReason,
+        _: &ResultLossReason,
+        _: &Event,
+        _: &ExecutionEventPayload,
+    ) {
+    }
+
+    // Both AdminStatus.access_revision and EventsPage.access_revision reject > i64::MAX.
+    let mut status = response("AdminStatus", 200)?;
+    status["access_revision"] = json!(u64::MAX);
+    assert!(dto::<AdminStatus>(&status).is_err());
+
+    let mut page = response("EventsPage", 200)?;
+    page["access_revision"] = json!(u64::MAX);
+    assert!(dto::<EventsPage>(&page).is_err());
+    Ok(())
+}

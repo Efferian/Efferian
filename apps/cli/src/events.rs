@@ -153,7 +153,8 @@ fn resync_error(message: impl Display, oldest: Option<i64>, latest: Option<i64>)
 }
 
 fn write_json_line(mut out: impl Write, value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut out, value)?;
+    let encoded = serde_json::to_string(value)?;
+    crate::support::write_terminal_safe(&mut out, &encoded)?;
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())

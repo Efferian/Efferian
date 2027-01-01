@@ -144,7 +144,7 @@ strict_enum! {
         },
         UpstreamRef {
             upstream_id: UpstreamId,
-            upstream_tool_name: String => (min_length = 1, max_length = 128, pattern = "^[a-zA-Z0-9._-]+$"),
+            upstream_tool_name: String => (min_length = 1, max_length = 128, pattern = "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"),
             account_mode: UpstreamAccountMode,
             #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
             shared_account_id: Option<AccountId> => (nullable = false),

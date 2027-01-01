@@ -341,7 +341,7 @@ pub(super) fn upsert_principal(
     new_id: PrincipalId,
     body: PrincipalPut,
 ) -> WriteResult<PrincipalPutResponse> {
-    let mut requested = body.draft(ctx, new_id)?;
+    let mut requested = body.draft(ctx, new_id).map_err(WriteTxError::Domain)?;
     let owner = requested_parent(tx.conn(), requested.owner_principal_id, ctx, is_owner_kind)?;
     let manager = requested_parent(
         tx.conn(),
@@ -352,8 +352,7 @@ pub(super) fn upsert_principal(
 
     // Check the proposed relationships before looking up the name. The caller
     // receives the same denial for an unused name, someone else's, and their own.
-    authorize_principal_upsert(ctx, &requested, None, owner.as_ref(), manager.as_ref())
-        .map_err(ApiError::from)?;
+    authorize_principal_upsert(ctx, &requested, None, owner.as_ref(), manager.as_ref())?;
 
     let existing = principal_by_name(tx.conn(), &name)?;
     let now = tx.now_ms();
@@ -367,8 +366,7 @@ pub(super) fn upsert_principal(
             Some(&current),
             owner.as_ref(),
             manager.as_ref(),
-        )
-        .map_err(ApiError::from)?;
+        )?;
         if requested == current {
             return Ok(PrincipalPutResponse {
                 outcome: crate::http::Outcome::Unchanged,
@@ -415,9 +413,10 @@ fn requested_parent(
     if parent == ctx.caller.principal_id && ctx.caller.kind != PrincipalKind::Admin {
         return Ok(Some(ctx.caller.clone()));
     }
-    let parent = read_principal(conn, parent)?.ok_or_else(|| point_missing(ctx, true))?;
+    let parent = read_principal(conn, parent)?
+        .ok_or_else(|| WriteTxError::Domain(point_missing(ctx, true)))?;
     if !kind_is_allowed(parent.kind) {
-        return Err(ApiError::bad_input().into());
+        return Err(WriteTxError::Domain(ApiError::bad_input()));
     }
     Ok(Some(parent))
 }
@@ -457,7 +456,9 @@ fn check_managed_quota(
         )?
         .query_row([manager.principal_id.to_string()], |row| row.get(0))?;
     if count.saturating_add(new_agents) > limit {
-        return Err(ApiError::conflict(code::QUOTA_EXCEEDED).into());
+        return Err(WriteTxError::Domain(ApiError::conflict(
+            code::QUOTA_EXCEEDED,
+        )));
     }
     Ok(())
 }
@@ -468,7 +469,8 @@ fn insert_principal(
     name: &str,
     now: i64,
 ) -> WriteResult<()> {
-    let tags = serde_json::to_string(&view.allowed_node_tags).map_err(|_| ApiError::internal())?;
+    let tags = serde_json::to_string(&view.allowed_node_tags)
+        .map_err(|_| WriteTxError::Domain(ApiError::internal()))?;
     conn.prepare_cached(
         "INSERT INTO principals
          (principal_id, kind, name, owner_principal_id, managed_by_principal_id, inherit_owner_bindings,
@@ -505,8 +507,8 @@ fn update_principal(
     requested: &PrincipalView,
     now: i64,
 ) -> WriteResult<()> {
-    let tags =
-        serde_json::to_string(&requested.allowed_node_tags).map_err(|_| ApiError::internal())?;
+    let tags = serde_json::to_string(&requested.allowed_node_tags)
+        .map_err(|_| WriteTxError::Domain(ApiError::internal()))?;
     tx.conn()
         .prepare_cached(
             "UPDATE principals SET inherit_owner_bindings = ?2, is_orchestrator = ?3,
@@ -557,7 +559,7 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
         || target.managed_by_principal_id.is_none()
         || target.disabled_at_ms.is_none()
     {
-        return Err(in_use().into());
+        return Err(WriteTxError::Domain(in_use()));
     }
     let target_id = target.principal_id.to_string();
     let referenced: bool = tx
@@ -569,7 +571,7 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
         )?
         .query_row([&target_id], |row| row.get(0))?;
     if referenced {
-        return Err(in_use().into());
+        return Err(WriteTxError::Domain(in_use()));
     }
     let result = tx.delete_principal_row(&target_id);
     // SQLite reports an ON DELETE RESTRICT action as SQLITE_CONSTRAINT_TRIGGER.
@@ -581,7 +583,7 @@ pub(super) fn delete_principal(tx: &mut WriteTx<'_>, target: &PrincipalView) -> 
                 ffi::SQLITE_CONSTRAINT_FOREIGNKEY | ffi::SQLITE_CONSTRAINT_TRIGGER
             ) =>
         {
-            Err(in_use().into())
+            Err(WriteTxError::Domain(in_use()))
         }
         Err(error) => Err(error.into()),
         Ok(changed) => {

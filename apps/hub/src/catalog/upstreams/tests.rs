@@ -692,16 +692,24 @@ async fn revoking_context_approved_succeeds_under_catalog_pressure_while_grantin
     let mut server = Provider::start().await?;
     let mut request = registration(&server.url);
     request["context_approved"] = json!(true);
-    // Tight physical page budget so growth hits 75% pressure.
+    // Give the upstream ~100 KiB of headers (~25 overflow pages) PLUS ~100 KiB
+    // of cached tools (~25 overflow pages) so the single row spans ~50 overflow
+    // pages — larger than the remaining headroom in the DB.
+    let mut headers = serde_json::Map::new();
+    headers.insert("X-Tenant".into(), json!("catalog-marker"));
+    for i in 0..25 {
+        headers.insert(format!("X-Pad-{i:02}"), json!("h".repeat(4000)));
+    }
+    request["headers"] = Value::Object(headers);
     let config: Config =
         toml::from_str("allowed_egress_cidrs=['127.0.0.1/32']\nmax_page_count=300")?;
     let hub = TestHub::start("upstream-revoke-pressure", config, 1000).await?;
     let source = &put(&hub, ENDPOINT, request.clone(), StatusCode::CREATED).await?["upstream"];
 
-    // Populate a multi-page cached catalog (overflow pages) on the upstream.
+    // Populate a multi-page cached catalog (~100 KiB overflow pages) on the upstream.
     let run = discover(&hub, source, None);
     let mut big = page("jobs");
-    big["tools"][0]["description"] = json!("x".repeat(16 * 1024));
+    big["tools"][0]["description"] = json!("x".repeat(100 * 1024));
     server
         .begin(None)
         .await?
@@ -709,12 +717,13 @@ async fn revoking_context_approved_succeeds_under_catalog_pressure_while_grantin
         .map_err(|_| "request cancelled")?;
     let discovered = finish(run, StatusCode::OK).await?;
 
-    // Push DB physical usage past the 75% catalog growth barrier.
+    // Push DB physical usage past 90% so free headroom (< 20 pages) is strictly
+    // smaller than the ~50 overflow pages of the `upstreams` row itself.
     hub.write(|conn| {
         let count: u32 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let free: u32 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         let used = count - free;
-        let fill_pages = 235u32.saturating_sub(used);
+        let fill_pages = 282u32.saturating_sub(used);
         if fill_pages > 0 {
             let admin: String = conn.query_row(
                 "SELECT principal_id FROM principals WHERE kind = 'admin' LIMIT 1",
@@ -735,8 +744,32 @@ async fn revoking_context_approved_succeeds_under_catalog_pressure_while_grantin
         Ok(())
     })
     .await?;
+    let (max_pages, page_count, freelist_count) = hub
+        .state
+        .storage
+        .execute_work(0, |tx| {
+            let max_pages: u32 = tx
+                .conn()
+                .query_row("PRAGMA max_page_count", [], |r| r.get(0))?;
+            let page_count: u32 = tx.conn().query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let freelist_count: u32 = tx
+                .conn()
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            Ok::<_, crate::storage::WriteTxError<std::convert::Infallible>>((
+                max_pages,
+                page_count,
+                freelist_count,
+            ))
+        })
+        .await?;
+    assert_eq!(max_pages, 300);
+    assert!(
+        max_pages - page_count + freelist_count < 25,
+        "headroom must be smaller than the ~50-page upstream row: max={max_pages}, count={page_count}, free={freelist_count}"
+    );
 
-    // Revoking trust (`true -> false`) MUST succeed under 75% pressure and keep the cached tools.
+    // Revoking trust (`true -> false`) MUST succeed by reusing all 3 overflow chains
+    // (`url`, `headers_template_json`, `discovered_tools_json`) inside the savepoint.
     let mut revoke = request.clone();
     revoke["expected"] = json!({
         "kind": "existing",

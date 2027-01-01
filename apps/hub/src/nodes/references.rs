@@ -10,7 +10,7 @@ use crate::http::{
     ApiError, ApiResult, OperatorScope, point_missing, require_unrestricted_operator,
 };
 use crate::node_bridge::{NodeDispatcher, NodeLiveStatus};
-use crate::storage::access_revision;
+use crate::storage::{WriteTxError, access_revision};
 
 use super::stored_node;
 
@@ -136,13 +136,34 @@ impl Revocation {
         node_id: NodeId,
         history_id: HistoryId,
     ) -> ApiResult<Self> {
-        require_unrestricted_operator(ctx, OperatorScope::NodeOperator)?;
-        let stored = stored_node(conn, node_id)?.ok_or_else(|| point_missing(ctx, true))?;
+        match Self::check_tx(conn, ctx, bridge, node_id, history_id) {
+            Ok(revocation) => Ok(revocation),
+            Err(WriteTxError::Domain(error)) => Err(error),
+            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    pub(super) fn check_tx(
+        conn: &Connection,
+        ctx: &AuthContext,
+        bridge: &dyn NodeDispatcher,
+        node_id: NodeId,
+        history_id: HistoryId,
+    ) -> Result<Self, WriteTxError<ApiError>> {
+        require_unrestricted_operator(ctx, OperatorScope::NodeOperator)
+            .map_err(WriteTxError::Domain)?;
+        let stored = stored_node(conn, node_id)?
+            .ok_or_else(|| WriteTxError::Domain(point_missing(ctx, true)))?;
         authorize_node_revoke_or_delete(ctx, &stored.target)?;
-        stored.require_history(history_id)?;
-        let revoked_at_ms = stored.revoked_at_ms.ok_or_else(in_use)?;
+        stored
+            .require_history(history_id)
+            .map_err(WriteTxError::Domain)?;
+        let revoked_at_ms = stored
+            .revoked_at_ms
+            .ok_or_else(|| WriteTxError::Domain(in_use()))?;
         if bridge.live_status(node_id) != NodeLiveStatus::Offline {
-            return Err(in_use());
+            return Err(WriteTxError::Domain(in_use()));
         }
         let referenced: bool = conn
             .prepare_cached(
@@ -151,7 +172,7 @@ impl Revocation {
             )?
             .query_row([node_id.to_string()], |row| row.get(0))?;
         if referenced {
-            return Err(in_use());
+            return Err(WriteTxError::Domain(in_use()));
         }
         Ok(Self {
             node_id,

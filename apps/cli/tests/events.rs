@@ -264,3 +264,83 @@ fn both_feeds_report_resync_bounds_and_other_errors_keep_the_cursor() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn events_escape_c1_del_and_bidi_controls_in_page_and_stream_ndjson() -> TestResult {
+    use efferian_protocol::{ExecutionEventPayload, ExecutionId, ExecutionState, NodeId, ToolId};
+
+    let hub = Harness::new()?;
+    let poisoned = "ok\u{007f}\u{009b}31m\u{009d}0;title\u{202e}evil";
+    let envelope = EventEnvelope {
+        seq: 1,
+        event_id: EventId::new(),
+        source_id: hub.hub_id,
+        history_id: hub.history_id,
+        revision: Some(1),
+        actor_id: ActorId::Principal(hub.principal_id),
+        created_at_ms: 1000,
+        event: Event::ExecutionStarted(ExecutionEventPayload {
+            execution_id: ExecutionId::new(),
+            origin_history_id: hub.history_id,
+            state: ExecutionState::Running,
+            profile_id: None,
+            edition_id: None,
+            tool_id: ToolId::new(),
+            public_name: poisoned.to_owned(),
+            node_id: Some(NodeId::new()),
+            upstream_id: None,
+            exit_code: None,
+            error_code: None,
+            duration_ms: None,
+        }),
+    };
+    let c1 = cursor(&hub, 1, &[])?;
+    let page = json!({
+        "items": [envelope], "next_cursor": c1, "head_cursor": c1,
+        "access_revision": 1, "oldest_available_seq": 1, "latest_seq": 1, "has_more": false,
+    });
+    let stream_frame = json!({
+        "type": "event", "event": envelope, "next_cursor": c1,
+    });
+
+    for (args, reply, expect_success) in [
+        (
+            &["events", "--follow=false"][..],
+            Reply::json("200 OK", &page)?,
+            true,
+        ),
+        (
+            &["events", "--follow=true"][..],
+            Reply::stream(&[stream_frame], false)?,
+            false,
+        ),
+    ] {
+        let (output, _) = hub.run(args, vec![reply])?;
+        if expect_success {
+            assert!(output.status.success(), "{}", stderr(&output));
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                stderr(&output).contains("event stream closed"),
+                "{}",
+                stderr(&output)
+            );
+        }
+        let raw = String::from_utf8(output.stdout.clone())?;
+        for forbidden in ['\u{007f}', '\u{009b}', '\u{009d}', '\u{202e}'] {
+            assert!(!raw.contains(forbidden), "raw control leaked in {raw:?}");
+        }
+        assert!(raw.contains("\\u007f"));
+        assert!(raw.contains("\\u009b"));
+        assert!(raw.contains("\\u009d"));
+        assert!(raw.contains("\\u202e"));
+        // Output remains valid reversible single-line JSON.
+        let decoded: Value = serde_json::from_str(raw.trim())?;
+        let name = decoded
+            .pointer("/items/0/payload/public_name")
+            .or_else(|| decoded.pointer("/event/payload/public_name"))
+            .and_then(Value::as_str);
+        assert_eq!(name, Some(poisoned));
+    }
+    Ok(())
+}

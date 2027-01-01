@@ -7654,6 +7654,7 @@
               "gc_error_count": {
                 "type": "integer",
                 "format": "int64",
+                "maximum": 9223372036854775807,
                 "minimum": 0
               },
               "online_nodes_count": {
@@ -8161,6 +8162,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8242,6 +8244,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8323,6 +8326,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8404,6 +8408,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8485,6 +8490,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8566,6 +8572,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8647,6 +8654,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8728,6 +8736,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8809,6 +8818,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]
@@ -8890,6 +8900,7 @@
                   {
                     "type": "integer",
                     "format": "int64",
+                    "maximum": 9223372036854775807,
                     "minimum": 0
                   }
                 ]

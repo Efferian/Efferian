@@ -222,3 +222,122 @@ fn candidates_pins_and_writes_have_one_unambiguous_shape() -> Result {
     assert!(serde_json::from_value::<ToolCandidate>(body).is_err());
     Ok(())
 }
+
+#[test]
+fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_metadata() -> Result
+{
+    let upstream_id = UpstreamId::new();
+    let other_upstream_id = UpstreamId::new();
+    let upstream = Upstream {
+        upstream_id,
+        slug: "ci".into(),
+        registration_mode: RegistrationMode::StreamableHttp,
+        address: "https://ci.example/mcp".into(),
+        destination_digest: "ab".repeat(32),
+        config_version: std::num::NonZeroU64::MIN,
+        context_approved: true,
+        available: true,
+    };
+
+    // Unfrozen UpstreamRef must fail project_managed instead of producing bogus digests.
+    let authored_override = authored(upstream_id);
+    assert_eq!(
+        RevisionFields::project_managed(&authored_override),
+        Err(ValidationError::MissingUpstreamTool)
+    );
+
+    // Frozen UpstreamRef with inherited vs overridden description/annotations.
+    let mut authored_inherit = authored(upstream_id);
+    authored_inherit.description = None;
+    authored_inherit.annotations = None;
+    let method = discovered();
+    let frozen_override = authored_override.freeze_revision(
+        Some((upstream_id, &method)),
+        100,
+        100,
+        &EgressPolicy::default(),
+    )?;
+    let frozen_inherit = authored_inherit.freeze_revision(
+        Some((upstream_id, &method)),
+        100,
+        100,
+        &EgressPolicy::default(),
+    )?;
+    assert_eq!(
+        frozen_override.definition_digest()?,
+        sha256_hex(&frozen_override.canonical_bytes()?)
+    );
+    let override_fields = frozen_override.review_fields(Some(&upstream))?;
+    let inherit_fields = frozen_inherit.review_fields(Some(&upstream))?;
+    assert_ne!(
+        override_fields.field_digests["description"],
+        inherit_fields.field_digests["description"]
+    );
+    assert_ne!(
+        override_fields.field_digests["annotations"],
+        inherit_fields.field_digests["annotations"]
+    );
+    // Mismatched upstream identity or missing upstream is rejected.
+    assert!(frozen_override.review_fields(None).is_err());
+    let wrong_upstream = Upstream {
+        upstream_id: other_upstream_id,
+        ..upstream
+    };
+    assert!(
+        frozen_override
+            .review_fields(Some(&wrong_upstream))
+            .is_err()
+    );
+
+    // Managed revision works cleanly with project_managed & decode validates structure + node order.
+    let mut nodes = vec![NodeId::new(), NodeId::new()];
+    nodes.sort();
+    let managed = ToolDefinition {
+        description: Some("Echo".into()),
+        annotations: None,
+        input_schema: Some(json!({"type": "object"})),
+        spec: ToolSpec::Command {
+            io: IoMode::Text,
+            program: "/bin/echo".into(),
+            args: vec![],
+            cwd: "/work".into(),
+            env: Default::default(),
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: nodes.clone(),
+            },
+            runtime_ms: 1000,
+            max_output_bytes: 1024,
+        },
+    };
+    let frozen_managed = managed.freeze_revision(None, 1000, 1000, &EgressPolicy::default())?;
+    assert_eq!(
+        RevisionFields::project_managed(&managed)?,
+        frozen_managed.review_fields(None)?
+    );
+    assert_eq!(
+        frozen_managed.definition_digest()?,
+        sha256_hex(&frozen_managed.canonical_bytes()?)
+    );
+
+    // Decode rejects structurally corrupt managed definitions and unsorted Fixed.node_ids.
+    let valid_bytes = frozen_managed.canonical_bytes()?;
+    assert_eq!(
+        ToolRevisionDefinition::decode(&valid_bytes, ToolKind::Command)?,
+        frozen_managed
+    );
+    let mut unsorted = managed.clone();
+    unsorted.spec.set_target_selector(TargetSelector::Fixed {
+        node_ids: vec![nodes[1], nodes[0]],
+    })?;
+    let unsorted_bytes = canonical_json_bytes(&serde_json::to_value(&unsorted)?)?;
+    assert!(ToolRevisionDefinition::decode(&unsorted_bytes, ToolKind::Command).is_err());
+
+    let mut bad_cwd = managed;
+    if let ToolSpec::Command { cwd, .. } = &mut bad_cwd.spec {
+        *cwd = "relative/path".into();
+    }
+    let bad_cwd_bytes = canonical_json_bytes(&serde_json::to_value(&bad_cwd)?)?;
+    assert!(ToolRevisionDefinition::decode(&bad_cwd_bytes, ToolKind::Command).is_err());
+    Ok(())
+}

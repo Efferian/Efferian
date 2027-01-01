@@ -320,7 +320,14 @@ impl ToolRevisionDefinition {
                 Some(computed),
             )
         } else {
-            let definition = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+            let definition: ToolDefinition = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+            definition.validate_managed_structure()?;
+            if let Some(crate::TargetSelector::Fixed { node_ids }) =
+                definition.spec.target_selector()
+                && !node_ids.windows(2).all(|pair| pair[0] < pair[1])
+            {
+                return Err(ValidationError::InvalidField("target node order"));
+            }
             (Self::new(definition, None)?, None)
         };
         // Re-encoding checks the embedded contract digest and excludes

@@ -550,9 +550,17 @@ async fn replacement_must_fit_the_response_to_an_equal_retry_too() -> TestResult
 async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tombstone_blocks_publish()
 -> TestResult {
     use std::num::NonZeroU64;
+    use std::time::Duration;
 
-    use crate::storage::{InvokeResource, InvokeWrite};
-    use efferian_protocol::{RequestId, RequestKey, Target};
+    use efferian_protocol::{
+        BridgeMessage, BridgeReceiver, ExecuteResPayload, RequestId, RequestKey, Target,
+        TerminalExecutionState, decode_bridge_frame, encode_execute_res_frame,
+    };
+
+    use crate::{
+        execution::results::apply_node_result,
+        storage::{InvokeResource, InvokeWrite},
+    };
 
     let (hub, node) = fixture(Config::default()).await?;
     let tool = staged(&hub, &script("v1")).await?;
@@ -584,15 +592,16 @@ async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tomb
             .map_err(StorageError::from)
         })
         .await?;
+    let request_key = RequestKey {
+        origin_history_id: *hub.state.storage.history_id(),
+        caller_principal_id: admin,
+        request_id: RequestId::new(),
+    };
     let invoked = hub
         .state
         .storage
         .invoke(InvokeWrite {
-            key: RequestKey {
-                origin_history_id: *hub.state.storage.history_id(),
-                caller_principal_id: admin,
-                request_id: RequestId::new(),
-            },
+            key: request_key,
             token: token_id,
             resource: InvokeResource::ToolTest {
                 tool_id,
@@ -607,7 +616,37 @@ async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tomb
             deadline_at_ms: 60_000,
         })
         .await?;
+    let execution_id = invoked.execution_id;
     let waiter = invoked.waiter.ok_or("missing active tool_test waiter")?;
+
+    // Open a real HTTP long-poll on the active tool_test execution and wait until
+    // detail::wait has acquired its waiter permit (meaning both RevocationWatch
+    // and Waiter are subscribed inside the live select! loop).
+    let poll_path = format!("/v1/executions/{execution_id}?wait_ms=25000");
+    let mut long_poll = Box::pin(hub.request_admin(Method::GET, &poll_path, None));
+    let max_waiters = hub.state.config.max_concurrent_waiters;
+    tokio::select! {
+        res = &mut long_poll => return Err(format!("long-poll finished prematurely: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while max_waiters - hub.state.waiters.available_permits() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+
+    // Open /v1/events/stream and drain all initial catch-up NDJSON frames up to
+    // latest_seq so the stream is parked on live events + RevocationWatch.
+    let latest_seq: u64 = hub
+        .state
+        .storage
+        .read_snapshot(|conn| {
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })
+            .map_err(StorageError::from)
+        })
+        .await?;
+    assert!(latest_seq >= 1);
     let req = axum::http::Request::builder()
         .method(Method::GET)
         .uri("/v1/events/stream")
@@ -625,9 +664,23 @@ async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tomb
     let stream_resp = hub.router.clone().call(req).await?;
     assert_eq!(stream_resp.status(), StatusCode::OK);
     let mut body_stream = stream_resp.into_body();
+    let mut seen_seq = 0_u64;
+    while seen_seq < latest_seq {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(3),
+            http_body_util::BodyExt::frame(&mut body_stream),
+        )
+        .await?
+        .ok_or("event stream closed during initial catch-up")??;
+        let data = frame
+            .into_data()
+            .map_err(|_| "expected data frame in event stream")?;
+        let parsed: Value = serde_json::from_slice(&data)?;
+        seen_seq = parsed["event"]["seq"].as_u64().ok_or("missing event seq")?;
+    }
 
-    // Disable the profile: neither the live tool_test waiter nor the live admin
-    // event stream may terminate because of ProfileDisabled.
+    // Disable the profile: neither the live HTTP tool_test long-poll nor the live
+    // admin event stream may terminate because of ProfileDisabled.
     let disable_req = json!({
         "profile_id": active["profile_id"],
         "edition_id": active["edition_id"],
@@ -637,25 +690,98 @@ async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tomb
         .request_admin(Method::POST, DISABLE, Some(disable_req.clone()))
         .await?;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Re-publish edition 2 to emit a new post-disable event and assert the SAME
+    // open /v1/events/stream delivers it intact.
+    let reopened = review(&hub, &composition(&tool, &["second"])).await?;
+    let (status, ed2) = publish(&hub, &reopened).await?;
+    assert_eq!(status, StatusCode::CREATED, "{ed2}");
+    let post_disable_frame = tokio::time::timeout(
+        Duration::from_secs(3),
+        http_body_util::BodyExt::frame(&mut body_stream),
+    )
+    .await?
+    .ok_or("admin event stream closed after profile disable")??;
+    let post_disable_data = post_disable_frame
+        .into_data()
+        .map_err(|_| "expected data frame after profile disable")?;
+    let post_disable_json: Value = serde_json::from_slice(&post_disable_data)?;
+    assert!(
+        post_disable_json["event"]["seq"]
+            .as_u64()
+            .is_some_and(|seq| seq > latest_seq),
+        "expected new event after profile disable, got {post_disable_json}"
+    );
+    assert_eq!(post_disable_json["event"]["kind"], "profile.published");
+    assert_eq!(
+        post_disable_json["event"]["aggregate_id"],
+        ed2["profile_id"]
+    );
+    drop(body_stream);
+
+    // Confirm the HTTP tool_test long-poll remained parked past ProfileDisabled,
+    // then complete the execution and verify the long-poll wakes with Succeeded.
     assert!(
         !waiter.has_changed()?,
         "tool_test waiter must stay open and unchanged after profile disable"
     );
+    assert_eq!(max_waiters - hub.state.waiters.available_permits(), 1);
     assert!(
-        matches!(
-            futures_util::poll!(std::pin::pin!(http_body_util::BodyExt::frame(
-                &mut body_stream
-            ))),
-            std::task::Poll::Pending
-        ),
-        "admin event stream must stay open after profile disable"
+        futures_util::poll!(long_poll.as_mut()).is_pending(),
+        "HTTP tool_test long-poll must stay parked after ProfileDisabled"
     );
-    drop(body_stream);
+    let receipt = ExecuteResPayload {
+        execution_id,
+        request_key,
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        stdout_b64: None,
+        stderr_b64: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: 2_000,
+    };
+    let encoded = encode_execute_res_frame(1, &receipt, Some(br#"{"ok":true}"#), None)?;
+    let BridgeMessage::ExecuteRes(decoded) =
+        decode_bridge_frame(&encoded, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    apply_node_result(
+        &hub.state.storage,
+        &hub.state.vault,
+        &hub.state.cpu_offload,
+        node,
+        1,
+        decoded,
+    )
+    .await?;
+    let (poll_status, poll_body) =
+        tokio::time::timeout(Duration::from_secs(3), long_poll).await??;
+    assert_eq!(poll_status, StatusCode::OK, "{poll_body}");
+    assert_eq!(poll_body["state"], "succeeded");
 
-    // Tombstoned profile (deleted_at_ms IS NOT NULL): GET -> 404, disable -> 404,
-    // publish -> 409 even when matching bytes.
-    let reopened = review(&hub, &composition(&tool, &["first"])).await?;
+    // Disable edition 2, then tombstone the profile (deleted_at_ms IS NOT NULL):
+    // GET -> 404, disable -> 404, publish -> 409 even when matching bytes.
+    let disable_ed2 = json!({
+        "profile_id": ed2["profile_id"],
+        "edition_id": ed2["edition_id"],
+        "access_revision": ed2["access_revision"],
+    });
+    assert_eq!(
+        hub.request_admin(Method::POST, DISABLE, Some(disable_ed2.clone()))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let after_disable = review(&hub, &composition(&tool, &["second"])).await?;
     hub.write(|conn| {
         conn.execute("UPDATE profiles SET deleted_at_ms = 5000", [])?;
         Ok(())
@@ -666,12 +792,300 @@ async fn disable_preserves_live_tool_test_waiter_and_admin_event_stream_and_tomb
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        hub.request_admin(Method::POST, DISABLE, Some(disable_req))
+        hub.request_admin(Method::POST, DISABLE, Some(disable_ed2))
             .await?
             .0,
         StatusCode::NOT_FOUND
     );
-    assert_conflict(publish(&hub, &reopened).await?);
+    assert_conflict(publish(&hub, &after_disable).await?);
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_managed_definition_unsorted_nodes_missing_history_and_profile_400_paths()
+-> TestResult {
+    use efferian_protocol::{
+        AccountId, DiscoveredUpstreamTool, UpstreamId, canonical_json_bytes, sha256_hex,
+    };
+
+    let mut config = Config::default();
+    config.max_runtime_ms = 10_000;
+    let (hub, node1) = fixture(config).await?;
+    let node2 = enroll(&hub, "worker-2", "green").await?;
+    let mut nodes_sorted = [node1, node2];
+    nodes_sorted.sort();
+    let valid_tool = staged_slug(
+        &hub,
+        "good",
+        &json!({
+            "kind": "managed",
+            "definition": {
+                "description": "Valid",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "command", "program": "/bin/echo", "cwd": "/work", "io": "text",
+                    "args": [], "env": {},
+                    "target_selector": {"kind": "fixed", "node_ids": [nodes_sorted[0], nodes_sorted[1]]},
+                    "runtime_ms": 1_000, "max_output_bytes": 1024,
+                }
+            },
+            "example": {},
+        }),
+    )
+    .await?;
+
+    // 1. Structural profile plan violations return 400 invalid_input with exact JSON pointers.
+    let dup_account = AccountId::new();
+    for (body, expected_path) in [
+        (
+            composition(&valid_tool, &["efferian_search"]),
+            "/ordered_bindings/0/public_name",
+        ),
+        (
+            json!({
+                "discovery_mode": "curated",
+                "ordered_bindings": [{
+                    "public_name": "run",
+                    "execution_mode": "async",
+                    "inline_wait_ms": 5000,
+                    "tool_id": valid_tool["tool_id"],
+                    "tool_version": valid_tool["tool_version"],
+                    "definition_digest": valid_tool["definition_digest"],
+                }],
+                "dependencies": {"static_accounts": [], "selected_upstreams": []},
+            }),
+            "/ordered_bindings/0/inline_wait_ms",
+        ),
+        (
+            json!({
+                "discovery_mode": "curated",
+                "ordered_bindings": [],
+                "dependencies": {"static_accounts": [], "selected_upstreams": []},
+            }),
+            "/ordered_bindings",
+        ),
+        (
+            json!({
+                "discovery_mode": "curated",
+                "ordered_bindings": [{
+                    "public_name": "run",
+                    "execution_mode": "auto",
+                    "tool_id": valid_tool["tool_id"],
+                    "tool_version": valid_tool["tool_version"],
+                    "definition_digest": valid_tool["definition_digest"],
+                }],
+                "dependencies": {
+                    "static_accounts": [
+                        {"account_id": dup_account, "secret_version": 1},
+                        {"account_id": dup_account, "secret_version": 1},
+                    ],
+                    "selected_upstreams": [],
+                },
+            }),
+            "/dependencies/static_accounts/1",
+        ),
+    ] {
+        let (status, problem) = hub.request_admin(Method::POST, REVIEW, Some(body)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], error_codes::INVALID_INPUT);
+        assert_eq!(problem["extensions"]["path"], expected_path, "{problem}");
+    }
+
+    // 2. Live hub max_runtime_ms drift on a structurally valid managed revision -> 409,
+    //    whereas corrupt managed structure (relative cwd) and unsorted Fixed.node_ids -> 500.
+    let plan_before_corrupt = review(&hub, &composition(&valid_tool, &["run"])).await?;
+    let mut stored_def: Value = hub
+        .state
+        .storage
+        .read_snapshot({
+            let tid = valid_tool["tool_id"].as_str().ok_or("tool_id")?.to_owned();
+            move |conn| {
+                let raw: String = conn.query_row(
+                    "SELECT definition_json FROM tool_revisions WHERE tool_id = ?1 AND version = 1",
+                    [tid],
+                    |r| r.get(0),
+                )?;
+                serde_json::from_str(&raw).map_err(|_| StorageError::InvalidDatabase("bad json"))
+            }
+        })
+        .await?;
+
+    async fn overwrite_revision(hub: &TestHub, tid: &str, def: &Value) -> TestResult<String> {
+        let raw = String::from_utf8(canonical_json_bytes(def)?)?;
+        let digest = sha256_hex(raw.as_bytes());
+        let tid = tid.to_owned();
+        let stored_digest = digest.clone();
+        hub.write(move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = ?1, definition_digest = ?2
+                 WHERE tool_id = ?3 AND version = 1",
+                params![raw, stored_digest, tid],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(digest)
+    }
+    let good_tid = valid_tool["tool_id"].as_str().ok_or("tool_id")?.to_owned();
+
+    // 2a. Live policy drift: runtime_ms = 15_000 (> hub.max_runtime_ms = 10_000, <= protocol max) -> 409.
+    let mut drifted = stored_def.clone();
+    drifted["spec"]["runtime_ms"] = json!(15_000);
+    let drifted_digest = overwrite_revision(&hub, &good_tid, &drifted).await?;
+    let mut drifted_tool = valid_tool.clone();
+    drifted_tool["definition_digest"] = json!(drifted_digest);
+    assert_conflict(
+        hub.request_admin(
+            Method::POST,
+            REVIEW,
+            Some(composition(&drifted_tool, &["run"])),
+        )
+        .await?,
+    );
+
+    // 2b. Unsorted Fixed.node_ids in stored definition_json -> 500 internal_error.
+    let mut unsorted = stored_def.clone();
+    unsorted["spec"]["target_selector"]["node_ids"] = json!([nodes_sorted[1], nodes_sorted[0]]);
+    let unsorted_digest = overwrite_revision(&hub, &good_tid, &unsorted).await?;
+    let mut unsorted_tool = valid_tool.clone();
+    unsorted_tool["definition_digest"] = json!(unsorted_digest);
+    let (status, problem) = hub
+        .request_admin(
+            Method::POST,
+            REVIEW,
+            Some(composition(&unsorted_tool, &["run"])),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    // 2c. Corrupt managed definition_json (relative cwd) with matching digest -> 500 on BOTH plan and publish.
+    stored_def["spec"]["cwd"] = json!("relative/path");
+    let bad_digest = overwrite_revision(&hub, &good_tid, &stored_def).await?;
+    let mut bad_tool = valid_tool.clone();
+    bad_tool["definition_digest"] = json!(bad_digest);
+    let (status, problem) = hub
+        .request_admin(Method::POST, REVIEW, Some(composition(&bad_tool, &["run"])))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+    let mut bad_pub = plan_before_corrupt.clone();
+    bad_pub["publication"]["ordered_bindings"][0]["definition_digest"] = json!(bad_digest);
+    let (status, problem) = publish(&hub, &bad_pub).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    // 3. Missing historical tool_revision on previous edition -> 500 internal_error.
+    let clean1 = staged_slug(&hub, "clean1", &script("v1")).await?;
+    let clean2 = staged_slug(&hub, "clean2", &script("v2")).await?;
+    let ed1_plan = review(&hub, &composition(&clean1, &["one"])).await?;
+    assert_eq!(publish(&hub, &ed1_plan).await?.0, StatusCode::CREATED);
+    let clean1_tid = clean1["tool_id"]
+        .as_str()
+        .ok_or("clean1 tool_id")?
+        .to_owned();
+    hub.write(move |conn| {
+        conn.execute(
+            "DELETE FROM tool_revisions WHERE tool_id = ?1 AND version = 1",
+            [clean1_tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .request_admin(Method::POST, REVIEW, Some(composition(&clean2, &["two"])))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    // 4. Missing historical upstream referenced by previous edition -> 500 internal_error.
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id: UpstreamId = serde_json::from_value(up["upstream"]["upstream_id"].clone())?;
+    let method = DiscoveredUpstreamTool {
+        name: "jobs".into(),
+        description: None,
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        annotations: None,
+    };
+    let raw_catalog = String::from_utf8(canonical_json_bytes(&json!([method]))?)?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_at_ms = 1000, discovery_revision = 1,
+             discovered_tools_json = ?1 WHERE slug = 'ci'",
+            [raw_catalog],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let up_tool = staged_slug(
+        &hub,
+        "up_hist",
+        &json!({
+            "kind": "upstream",
+            "contract_digest": method.contract_digest()?,
+            "definition": {
+                "spec": {
+                    "kind": "upstream_ref",
+                    "upstream_id": upstream_id,
+                    "upstream_tool_name": "jobs",
+                    "account_mode": "none",
+                    "runtime_ms": 1000,
+                }
+            }
+        }),
+    )
+    .await?;
+    let mut up_comp = composition(&up_tool, &["jobs"]);
+    up_comp["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id": upstream_id,
+        "contract_digest": method.contract_digest()?,
+    }]);
+    let (status, up_plan) = hub
+        .request_admin(Method::POST, "/v1/profiles/other/plan", Some(up_comp))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{up_plan}");
+    let (status, _) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/other/publish",
+            Some(up_plan["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    // Simulate external DB corruption removing the FK-referenced upstream row.
+    let db_path = hub._dir.join("state").join("hub.sqlite3");
+    let raw_conn = rusqlite::Connection::open(db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    raw_conn.execute(
+        "DELETE FROM upstreams WHERE upstream_id = ?1",
+        [upstream_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let (status, problem) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/other/plan",
+            Some(composition(&clean2, &["two"])),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
     hub.shutdown().await;
     Ok(())
 }

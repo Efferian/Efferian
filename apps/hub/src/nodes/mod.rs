@@ -250,11 +250,14 @@ async fn revoke_node(
         .execute_priority(PriorityKind::RevokeNode, move |tx| -> NodeWriteResult<()> {
             require_live(tx)?;
             let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
-            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
-            let stored =
-                stored_node(tx.conn(), node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)
+                .map_err(WriteTxError::Domain)?;
+            let stored = stored_node(tx.conn(), node_id)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            stored.require_history(tx.history_id)?;
+            stored
+                .require_history(tx.history_id)
+                .map_err(WriteTxError::Domain)?;
             let actor = ActorId::Principal(ctx.caller.principal_id);
             if let Some((node_id, epoch)) = tx.revoke_node(actor, node_id)? {
                 tx.on_commit(move || {
@@ -316,7 +319,7 @@ async fn delete_node(
                 require_live(tx)?;
                 let conn = tx.conn();
                 let ctx = refresh_api(conn, &credential, tx.now_ms())?;
-                let current = references::Revocation::check(
+                let current = references::Revocation::check_tx(
                     conn,
                     &ctx,
                     bridge.as_ref(),

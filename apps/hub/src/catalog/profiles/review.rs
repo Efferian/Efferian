@@ -124,7 +124,9 @@ fn check_retry(head: ProfileHead, plan: &Publication, groups: &[TargetImpact]) -
 }
 
 pub(super) fn revision(
-    binding: &PublicationBinding,
+    tool_id: efferian_protocol::ToolId,
+    tool_version: std::num::NonZeroU64,
+    definition_digest: String,
     revision: ToolRevisionDefinition,
     nodes: &[NodeId],
     upstream: Option<&Upstream>,
@@ -138,9 +140,9 @@ pub(super) fn revision(
         .map_err(|_| ApiError::internal())?;
     let definition = &revision.definition;
     Ok(RevisionReview {
-        tool_id: binding.tool_id,
-        tool_version: binding.tool_version,
-        definition_digest: binding.definition_digest.clone(),
+        tool_id,
+        tool_version,
+        definition_digest,
         input_schema_sha256: revision.input_schema_sha256,
         runtime_ms: definition.spec.runtime_ms(),
         max_output_bytes: definition.spec.max_output_bytes(),
@@ -151,7 +153,7 @@ pub(super) fn revision(
     })
 }
 
-fn grants(
+pub(super) fn grants(
     conn: &Connection,
     head: Option<ProfileHead>,
     unchanged: bool,
@@ -331,7 +333,7 @@ fn side<'a>(
 }
 
 pub(super) fn project(
-    conn: &Connection,
+    mut groups: BTreeMap<Target, TargetImpact>,
     head: Option<ProfileHead>,
     previous: Option<&ProfileEdition>,
     plan: &Publication,
@@ -339,7 +341,6 @@ pub(super) fn project(
     facts: Facts,
     budget: &mut Budget,
 ) -> ApiResult<(ProfileDiff, Vec<TargetImpact>)> {
-    let mut groups = grants(conn, head, unchanged, budget)?;
     let previous_mode = previous.map(|e| e.discovery_mode);
     let mut diff = ProfileDiff {
         previous_mode,

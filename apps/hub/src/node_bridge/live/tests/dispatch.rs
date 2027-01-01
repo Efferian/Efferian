@@ -392,12 +392,98 @@ async fn losing_the_http_observer_after_commit_cannot_drop_or_duplicate_the_fram
 #[tokio::test]
 async fn dispatch_rejects_account_bound_to_an_upstream_with_revision_conflict() -> TestResult {
     let fixture = Fixture::start().await?;
-    let (tool, receiver) = fixture.queued(true).await?;
+    let (node, _) = fixture.enrollment("queue").await?;
+    let (status, acc) = fixture
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/http-reader?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
+                "secret": {
+                    "kind": "http_auth",
+                    "auth": {"kind": "bearer", "token": "fixture-value"},
+                },
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{acc}");
+    let pin = json!({
+        "account_id": acc["account"]["account_id"],
+        "kind": "http_auth",
+        "secret_version": 1,
+    });
+    let slug = format!("http-{node}");
+    let body = json!({
+        "expected": {"kind": "absent"},
+        "proposed_version": 1,
+        "pins": {"kind": "managed", "node_ids": [node], "account": pin},
+        "candidate": {
+            "example": {},
+            "kind": "managed",
+            "account": pin,
+            "definition": {
+                "description": "Managed HTTP tool",
+                "input_schema": {"type": "object"},
+                "spec": {
+                    "kind": "http",
+                    "method": "GET",
+                    "base_url": "https://api.example/v1",
+                    "path_segments": [],
+                    "query": {},
+                    "headers": {},
+                    "account_id": pin["account_id"],
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                    "runtime_ms": 30_000,
+                    "max_output_bytes": 1024,
+                },
+            },
+        },
+    });
+    let definition = serde_json::from_value(body["candidate"]["definition"].clone())?;
+    let (status, staged) = fixture
+        .hub
+        .request_admin(Method::PUT, &format!("/v1/tools/{slug}"), Some(body))
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{staged}");
+    let tool = TestTool {
+        node,
+        slug,
+        id: serde_json::from_value(staged["tool_id"].clone())?,
+        digest: serde_json::from_value(staged["definition_digest"].clone())?,
+        definition,
+        account: Some(pin),
+    };
+    fixture
+        .hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE nodes SET session_epoch=1, max_concurrent_executions=4 WHERE node_id=?1",
+                [node.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (socket, receiver, _stop) = session_queue();
+    fixture.live.shared.registry().nodes.insert(
+        node,
+        Session {
+            epoch: 1,
+            socket,
+            ready: Some(ReadyNode {
+                epoch: 1,
+                max_concurrent_executions: 4,
+            }),
+        },
+    );
+
     let storage = &fixture.hub.state.storage;
     let (release, writer) = pause_writer(storage).await?;
 
-    // Queue a sibling mutation turning the managed account into an upstream-bound
-    // account right after admission commits but before dispatch reads the account.
+    // Queue a sibling mutation binding ONLY `upstream_id` (leaving `kind = 'http_auth'`,
+    // `visibility`, `secret_version`, and `disabled_at_ms` unchanged) so this test
+    // strictly isolates the `AND a.upstream_id IS NULL` predicate in dispatch.rs.
     let key = fixture.key();
     let post = fixture.post(&tool, key);
     wait_for_queue(storage, 1).await?;
@@ -409,7 +495,7 @@ async fn dispatch_rejects_account_bound_to_an_upstream_with_revision_conflict() 
             [&upstream_id],
         )?;
         tx.conn().execute(
-            "UPDATE accounts SET kind = 'http_auth', upstream_id = ?1 WHERE slug = 'reader'",
+            "UPDATE accounts SET upstream_id = ?1 WHERE slug = 'http-reader'",
             [&upstream_id],
         )?;
         Ok::<_, WriteTxError<Infallible>>(())

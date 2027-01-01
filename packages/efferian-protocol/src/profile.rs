@@ -98,44 +98,84 @@ strict_struct! {
 impl Publication {
     /// Check the plan's shape before looking up its base and dependencies.
     pub fn validate_shape(&self) -> Result<(), ValidationError> {
-        validate_slug(&self.slug)?;
-        validate_publication_bindings(&self.ordered_bindings)?;
+        self.validate_shape_at().map_err(|issue| issue.error)
+    }
+
+    /// Check the plan's shape, returning the exact RFC 6901 JSON Pointer for
+    /// any invalid field.
+    pub fn validate_shape_at(&self) -> Result<(), crate::ToolValidationError> {
+        use crate::validation_error::at;
+        validate_slug(&self.slug).map_err(at("/slug"))?;
+        validate_publication_bindings_at(&self.ordered_bindings)?;
         if i64::try_from(self.access_revision).is_err() {
-            return Err(ValidationError::InvalidField("access revision"));
+            return Err(crate::ToolValidationError::new(
+                "/access_revision",
+                ValidationError::InvalidField("access revision"),
+            ));
         }
-        self.dependencies.validate()
+        self.dependencies.validate_at()
     }
 }
 
 pub fn validate_publication_bindings(
     bindings: &[PublicationBinding],
 ) -> Result<(), ValidationError> {
+    validate_publication_bindings_at(bindings).map_err(|issue| issue.error)
+}
+
+pub fn validate_publication_bindings_at(
+    bindings: &[PublicationBinding],
+) -> Result<(), crate::ToolValidationError> {
+    use crate::ToolValidationError;
     if !(1..=MAX_PROFILE_BINDINGS).contains(&bindings.len()) {
-        return Err(ValidationError::InvalidField("profile bindings count"));
+        return Err(ToolValidationError::new(
+            "/ordered_bindings",
+            ValidationError::InvalidField("profile bindings count"),
+        ));
     }
     let mut names = BTreeSet::new();
-    for binding in bindings {
-        validate_public_tool_name(&binding.public_name)?;
+    for (index, binding) in bindings.iter().enumerate() {
+        if let Err(error) = validate_public_tool_name(&binding.public_name) {
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/public_name"),
+                error,
+            ));
+        }
         if !names.insert(&binding.public_name) {
-            return Err(ValidationError::InvalidField("duplicate public tool name"));
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/public_name"),
+                ValidationError::InvalidField("duplicate public tool name"),
+            ));
         }
         if binding
             .description_override
             .as_ref()
             .is_some_and(|text| !crate::tool::has_description_text(text))
         {
-            return Err(ValidationError::InvalidField("description override"));
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/description_override"),
+                ValidationError::InvalidField("description override"),
+            ));
         }
         if i64::try_from(binding.tool_version.get()).is_err() {
-            return Err(ValidationError::InvalidField("tool version"));
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/tool_version"),
+                ValidationError::InvalidField("tool version"),
+            ));
         }
         if !is_sha256_hex(&binding.definition_digest) {
-            return Err(ValidationError::InvalidField("tool definition digest"));
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/definition_digest"),
+                ValidationError::InvalidField("tool definition digest"),
+            ));
         }
         if let Some(wait) = binding.inline_wait_ms
             && (wait > MAX_WAIT_MS || binding.execution_mode == ExecutionMode::Async)
         {
-            return Err(ValidationError::InvalidField("inline wait"));
+            return Err(ToolValidationError::new(
+                format!("/ordered_bindings/{index}/inline_wait_ms"),
+                ValidationError::InvalidField("inline wait"),
+            ));
         }
     }
     Ok(())
@@ -152,19 +192,28 @@ strict_struct! {
 
 impl PublicationDependencies {
     fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_at().map_err(|issue| issue.error)
+    }
+
+    fn validate_at(&self) -> Result<(), crate::ToolValidationError> {
+        use crate::ToolValidationError;
         let mut accounts = BTreeSet::new();
-        for entry in &self.static_accounts {
+        for (index, entry) in self.static_accounts.iter().enumerate() {
             if i64::try_from(entry.secret_version.get()).is_err()
                 || !accounts.insert(entry.account_id)
             {
-                return Err(ValidationError::InvalidField("static account dependency"));
+                return Err(ToolValidationError::new(
+                    format!("/dependencies/static_accounts/{index}"),
+                    ValidationError::InvalidField("static account dependency"),
+                ));
             }
         }
         let mut contracts = BTreeSet::new();
-        for entry in &self.selected_upstreams {
+        for (index, entry) in self.selected_upstreams.iter().enumerate() {
             if !is_sha256_hex(&entry.contract_digest) || !contracts.insert(entry) {
-                return Err(ValidationError::InvalidField(
-                    "upstream contract dependency",
+                return Err(ToolValidationError::new(
+                    format!("/dependencies/selected_upstreams/{index}"),
+                    ValidationError::InvalidField("upstream contract dependency"),
                 ));
             }
         }
@@ -206,8 +255,12 @@ pub fn is_normalized_composition(
 impl ProfilePlanRequest {
     /// Expand defaults and order sets. Binding order is part of the reviewed content.
     pub fn normalize(&mut self) -> Result<(), ValidationError> {
-        validate_publication_bindings(&self.ordered_bindings)?;
-        self.dependencies.validate()?;
+        self.normalize_with_path().map_err(|issue| issue.error)
+    }
+
+    pub fn normalize_with_path(&mut self) -> Result<(), crate::ToolValidationError> {
+        validate_publication_bindings_at(&self.ordered_bindings)?;
+        self.dependencies.validate_at()?;
         normalize(&mut self.ordered_bindings, &mut self.dependencies);
         Ok(())
     }
@@ -229,7 +282,11 @@ impl Publication {
     }
 
     pub fn normalize(&mut self) -> Result<(), ValidationError> {
-        self.validate_shape()?;
+        self.normalize_with_path().map_err(|issue| issue.error)
+    }
+
+    pub fn normalize_with_path(&mut self) -> Result<(), crate::ToolValidationError> {
+        self.validate_shape_at()?;
         normalize(&mut self.ordered_bindings, &mut self.dependencies);
         Ok(())
     }

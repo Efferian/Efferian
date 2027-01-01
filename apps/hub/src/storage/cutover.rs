@@ -1,6 +1,6 @@
 use efferian_protocol::{
     EditionId, HistoryId, HubId, HubMode, InvokeRequest, PrincipalId, ProfileExpected, ProfileId,
-    Publication, RequestKey, ValidationError,
+    Publication, RequestKey, ToolValidationError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::num::NonZeroU64;
@@ -10,7 +10,7 @@ use super::{WriteTx, id};
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PlanValidationError {
     #[error("invalid publication plan")]
-    InvalidShape(#[from] ValidationError),
+    InvalidShape(#[from] ToolValidationError),
     #[error("admission is closed")]
     AdmissionClosed,
     #[error("the plan is for another Hub")]
@@ -82,7 +82,7 @@ pub(crate) struct PublicationGuard {
 
 impl PublicationGuard {
     pub fn normalize(plan: &mut Publication) -> Result<Self, PlanValidationError> {
-        plan.normalize()?;
+        plan.normalize_with_path()?;
         Ok(Self {
             hub_id: plan.hub_id,
             history_id: plan.history_id,

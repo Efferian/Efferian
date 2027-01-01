@@ -141,19 +141,15 @@ impl Selection {
                 definition_digest: tool.definition_digest.clone(),
             });
         }
-        // A removed binding can still have an exact local source. Retain all
-        // verified revisions for review, but send only selected dependencies.
         let revisions: BTreeMap<_, _> = verified
             .entries
             .into_iter()
+            .filter(|tool| selected.contains(&tool.tool_id))
             .map(|tool| (tool.tool_id, tool))
             .collect();
         let mut accounts = BTreeSet::new();
         let mut contracts = BTreeSet::new();
         for tool in revisions.values() {
-            if !selected.contains(&tool.tool_id) {
-                continue;
-            }
             if let Some(pin) = tool.pins.account() {
                 accounts.insert(StaticAccountDependency {
                     account_id: pin.account_id,
@@ -224,14 +220,17 @@ impl Selection {
                     upstream_id,
                     contract_digest,
                     ..
-                } => matches!(
-                    &revision.details,
-                    RevisionDetails::UpstreamRef {
-                        upstream_id: id,
-                        contract_digest: digest,
-                        ..
-                    } if id == upstream_id && digest == contract_digest
-                ),
+                } => {
+                    revision.node_ids.is_empty()
+                        && matches!(
+                            &revision.details,
+                            RevisionDetails::UpstreamRef {
+                                upstream_id: id,
+                                contract_digest: digest,
+                                ..
+                            } if id == upstream_id && digest == contract_digest
+                        )
+                }
             };
             if tool.definition_digest != revision.definition_digest
                 || !matches_target
@@ -276,7 +275,7 @@ fn digest(publication: &Publication) -> Result<String> {
 }
 
 impl Release {
-    fn verify(path: &Path, requested: &Path, context: &Context) -> Result<(Self, Selection)> {
+    fn verify(path: &Path, requested: &Path, context: &Context) -> Result<Self> {
         let release: Self = read_document(path, "invalid publication plan file")?;
         let publication = &release.publication;
         if release.kind != PLAN_KIND
@@ -310,7 +309,7 @@ impl Release {
                 "publication inputs changed. Review a new profile plan",
             ));
         }
-        Ok((release, selected))
+        Ok(release)
     }
 
     fn publish_error(&self, error: efferian_client::ClientError) -> CliError {
@@ -383,15 +382,19 @@ impl ProfileCommand {
                     publication_digest,
                 })
             }
-            Self::Get { slug, edition_id } => runtime
-                .output
-                .print(&client.get_profile(&slug, edition_id).await?),
+            Self::Get { slug, edition_id } => {
+                validate_slug(&slug).map_err(|_| CliError::message("invalid profile slug"))?;
+                runtime
+                    .output
+                    .print(&client.get_profile(&slug, edition_id).await?)
+            }
             Self::Disable {
                 slug,
                 profile_id,
                 edition_id,
                 access_revision,
             } => {
+                validate_slug(&slug).map_err(|_| CliError::message("invalid profile slug"))?;
                 let request = DisableProfileRequest {
                     profile_id,
                     edition_id,
@@ -412,7 +415,7 @@ impl ProfileCommand {
 
 impl PublishArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (release, _) = Release::verify(&self.plan, &self.file, &runtime.context)?;
+        let release = Release::verify(&self.plan, &self.file, &runtime.context)?;
         let publication = &release.publication;
         let digest = &release.publication_digest;
         runtime.client.verify_identity().await?;

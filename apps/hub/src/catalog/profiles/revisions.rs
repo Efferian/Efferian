@@ -1,5 +1,7 @@
-//! Read one immutable definition at a time. Reuse its target projection for
-//! all aliases and both sides of the comparison. Never resolve a tag here.
+//! Read raw revision rows and dependency snapshots in one consistent SQLite RO
+//! snapshot, then perform all SHA-256, JSON decoding, structural validation,
+//! live-policy checks, upstream catalog decoding, and review projection on the
+//! CPU offload pool outside `ReadPool`. Never resolve a tag here.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,12 +9,13 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy, NodeId,
-    ProfileEdition, Publication, PublicationBinding, RevisionReview, TargetSelector, ToolId,
-    ToolKind, ToolRevisionDefinition, ToolSpec, Upstream, UpstreamContractDependency, UpstreamId,
-    sha256_hex,
+    AccountId, AccountKind, AccountPin, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EgressPolicy,
+    MAX_FIXED_TARGET_NODES, NodeId, ProfileEdition, Publication, PublicationBinding,
+    RevisionReview, SsrfError, TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec,
+    Upstream, UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
 };
 use rusqlite::{Connection, params};
+use serde::Deserialize;
 
 use super::{ApiError, ApiResult, conflict, review};
 use crate::{
@@ -23,7 +26,6 @@ use crate::{
         targets::check_nodes,
         upstreams::{self, DiscoveryProof, DiscoverySnapshot},
     },
-    config::Config,
     storage::{WriteTxError, opt_id, scalar},
 };
 
@@ -69,10 +71,6 @@ impl Proofs {
             + self.discoveries.capacity() * size_of::<DiscoveryProof>()
     }
 
-    pub fn push_discovery(&mut self, proof: DiscoveryProof) {
-        self.discoveries.push(proof);
-    }
-
     /// The caller verifies access_revision in this savepoint. This covers
     /// Node registration, revocation and deletion. Secret rotation, GC of
     /// an unused revision and discovery have separate checks.
@@ -87,7 +85,7 @@ impl Proofs {
         )?;
         for &(id, version) in &self.revisions {
             if !query.exists(params![id.to_string(), version.get()])? {
-                return Err(conflict().into());
+                return Err(WriteTxError::Domain(conflict()));
             }
         }
         for account in &self.accounts {
@@ -99,21 +97,6 @@ impl Proofs {
             }
         }
         Ok(true)
-    }
-}
-
-pub(super) struct PendingDiscovery {
-    snapshot: DiscoverySnapshot,
-    methods: Vec<(String, String)>,
-}
-
-impl PendingDiscovery {
-    pub fn verify(self) -> ApiResult<DiscoveryProof> {
-        let pairs = self
-            .methods
-            .iter()
-            .map(|(name, digest)| (name.as_str(), digest.as_str()));
-        self.snapshot.check_contracts(pairs)
     }
 }
 
@@ -131,199 +114,93 @@ pub(super) struct Facts {
 
 pub(super) struct Checked {
     pub proofs: Proofs,
-    pub pending_discoveries: Vec<PendingDiscovery>,
     pub facts: Facts,
 }
 
-struct Stored {
-    revision: ToolRevisionDefinition,
-    digest: String,
-    targets: Targets,
-    contract: Option<String>,
-    active: bool,
+#[derive(Deserialize)]
+struct RawSpecTargets {
+    #[serde(default)]
+    target_selector: Option<TargetSelector>,
 }
 
-fn load(conn: &Connection, (tool_id, version): Key) -> ApiResult<Option<Stored>> {
-    let mut statement = conn.prepare_cached(
+#[derive(Deserialize)]
+struct RawDefinitionTargets {
+    spec: RawSpecTargets,
+}
+
+fn extract_fixed_nodes(bytes: &[u8]) -> ApiResult<Vec<NodeId>> {
+    let parsed: RawDefinitionTargets =
+        serde_json::from_slice(bytes).map_err(|_| ApiError::internal())?;
+    let Some(TargetSelector::Fixed { node_ids }) = parsed.spec.target_selector else {
+        return Err(ApiError::internal());
+    };
+    if !(1..=MAX_FIXED_TARGET_NODES).contains(&node_ids.len())
+        || !node_ids.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err(ApiError::internal());
+    }
+    Ok(node_ids)
+}
+
+const fn expected_account_kind(kind: ToolKind) -> AccountKind {
+    match kind {
+        ToolKind::Command | ToolKind::Script => AccountKind::SecretKv,
+        ToolKind::Http | ToolKind::UpstreamRef => AccountKind::HttpAuth,
+        ToolKind::Ssh => AccountKind::SshKey,
+    }
+}
+
+struct RawRow {
+    key: Key,
+    current: bool,
+    binding_digest: String,
+    kind: ToolKind,
+    active: bool,
+    definition_digest: String,
+    input_schema_sha256: String,
+    upstream_id: Option<UpstreamId>,
+    contract_digest: Option<String>,
+    account_id: Option<AccountId>,
+    definition_json: String,
+    nodes: Vec<NodeId>,
+}
+
+pub(super) struct RawRevisions {
+    rows: Vec<RawRow>,
+    nodes_check: ApiResult<()>,
+    accounts_check: ApiResult<()>,
+    account_proofs: Vec<Account>,
+    destinations: BTreeMap<UpstreamId, Upstream>,
+    snapshots: BTreeMap<UpstreamId, ApiResult<DiscoverySnapshot>>,
+    preview: bool,
+}
+
+/// Perform only indexed SQLite lookups and lightweight target-node extraction
+/// on `ReadPool`. Defer 409 dependency conflicts until `verify()` confirms on
+/// `cpu_offload` that no loaded database row is corrupt (500).
+pub(super) fn read_raw(
+    conn: &Connection,
+    policy: &EgressPolicy,
+    plan: &Publication,
+    previous: Option<&ProfileEdition>,
+    preview: bool,
+) -> ApiResult<RawRevisions> {
+    let mut stmt = conn.prepare_cached(
         "SELECT t.kind, t.disabled_at_ms IS NULL AND t.deleted_at_ms IS NULL,
                 r.definition_digest, r.input_schema_sha256, r.upstream_id,
                 r.contract_digest, r.account_id, r.definition_json
          FROM tool_revisions r JOIN tools t USING(tool_id)
          WHERE r.tool_id = ?1 AND r.version = ?2",
     )?;
-    let mut rows = statement.query(params![tool_id.to_string(), version.get()])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let kind: ToolKind = scalar(row, 0)?;
-    let bytes = row
-        .get_ref(7)?
-        .as_str()
-        .map_err(|_| ApiError::internal())?
-        .as_bytes();
-    let digest = sha256_hex(bytes);
-    let (revision, contract) = ToolRevisionDefinition::decode_with_contract_digest(bytes, kind)
-        .map_err(|_| ApiError::internal())?;
-    let spec = &revision.definition.spec;
-    let (nodes, upstream) = match spec {
-        ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
-        _ => {
-            let Some(TargetSelector::Fixed { node_ids }) = spec.target_selector() else {
-                return Err(ApiError::internal());
-            };
-            (node_ids.clone(), None)
-        }
-    };
-    let account = spec.account_id();
-    if digest != row.get::<_, String>(2)?
-        || revision.input_schema_sha256 != row.get::<_, String>(3)?
-        || upstream != opt_id(row, 4)?
-        || contract != row.get::<_, Option<String>>(5)?
-        || account != opt_id(row, 6)?
-    {
-        return Err(ApiError::internal());
-    }
-    Ok(Some(Stored {
-        revision,
-        digest,
-        targets: Targets {
-            nodes,
-            upstream,
-            account,
-        },
-        contract,
-        active: row.get(1)?,
-    }))
-}
-
-#[derive(Default)]
-struct Dependencies {
-    nodes: BTreeSet<NodeId>,
-    accounts: BTreeMap<AccountId, Account>,
-    methods: BTreeMap<UpstreamId, Vec<(String, String)>>,
-}
-
-impl Dependencies {
-    fn include(
-        &mut self,
-        stored: &Stored,
-        plan: &Publication,
-        max_runtime_ms: u64,
-        policy: &EgressPolicy,
-    ) -> ApiResult<()> {
-        if !stored.active {
-            return Err(conflict());
-        }
-        let spec = &stored.revision.definition.spec;
-        stored
-            .revision
-            .definition
-            .validate_live_policy(max_runtime_ms, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, policy)
-            .map_err(|_| conflict())?;
-        if let ToolSpec::UpstreamRef {
-            upstream_id,
-            upstream_tool_name,
-            ..
-        } = spec
-        {
-            self.methods.entry(*upstream_id).or_default().push((
-                upstream_tool_name.clone(),
-                stored.contract.clone().ok_or_else(ApiError::internal)?,
-            ));
-        } else {
-            self.nodes.extend(&stored.targets.nodes);
-        }
-        if let Some(account_id) = stored.targets.account {
-            let accounts = &plan.dependencies.static_accounts;
-            let index = accounts
-                .binary_search_by_key(&account_id, |a| a.account_id)
-                .map_err(|_| conflict())?;
-            let account = Account {
-                pin: AccountPin {
-                    account_id,
-                    secret_version: accounts[index].secret_version,
-                    kind: spec
-                        .expected_account_kind()
-                        .unwrap_or(AccountKind::HttpAuth),
-                },
-                upstream: stored.targets.upstream,
-            };
-            if self
-                .accounts
-                .insert(account_id, account)
-                .is_some_and(|prior| prior != account)
-            {
-                return Err(conflict());
-            }
-        }
-        Ok(())
-    }
-
-    fn verify(
-        self,
-        conn: &Connection,
-        policy: &EgressPolicy,
-        plan: &Publication,
-        proofs: &mut Proofs,
-        snapshots: &mut BTreeMap<UpstreamId, DiscoverySnapshot>,
-    ) -> ApiResult<Vec<PendingDiscovery>> {
-        if self.accounts.len() != plan.dependencies.static_accounts.len() {
-            return Err(conflict());
-        }
-        check_nodes(conn, &self.nodes.into_iter().collect::<Vec<_>>(), None)?;
-        for account in self.accounts.into_values() {
-            account.check(conn)?;
-            proofs.accounts.push(account);
-        }
-
-        let mut selected = BTreeSet::new();
-        let mut pending = Vec::with_capacity(self.methods.len());
-        for (upstream_id, methods) in self.methods {
-            let snapshot = match snapshots.remove(&upstream_id) {
-                Some(snapshot) => snapshot,
-                None => {
-                    let (_, snapshot) =
-                        DiscoverySnapshot::read_with_metadata(conn, upstream_id, policy, true)?;
-                    snapshot
-                }
-            };
-            selected.extend(methods.iter().map(|(_, contract_digest)| {
-                UpstreamContractDependency {
-                    upstream_id,
-                    contract_digest: contract_digest.clone(),
-                }
-            }));
-            pending.push(PendingDiscovery { snapshot, methods });
-        }
-        if selected
-            .into_iter()
-            .ne(plan.dependencies.selected_upstreams.iter().cloned())
-        {
-            return Err(conflict());
-        }
-        Ok(pending)
-    }
-}
-
-pub(super) fn inspect(
-    conn: &Connection,
-    config: &Config,
-    plan: &Publication,
-    previous: Option<&ProfileEdition>,
-    preview: bool,
-    budget: &mut review::Budget,
-) -> ApiResult<Checked> {
-    let mut proofs = Proofs::default();
-    let mut facts = Facts::default();
-    let mut dependencies = Dependencies::default();
-    let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
-    let mut snapshots: BTreeMap<UpstreamId, DiscoverySnapshot> = BTreeMap::new();
-    let policy = config.egress_policy();
-
-    // Proposed references go first, so an alias also used on the old side
-    // receives the full current-policy check once. Historical-only references
-    // may already be disabled, revoked or absent from the upstream cache.
     let mut seen = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut node_set = BTreeSet::new();
+    let mut accounts = BTreeMap::new();
+    let mut accounts_check: ApiResult<()> = Ok(());
+    let mut current_upstreams = BTreeSet::new();
+    let mut destinations: BTreeMap<UpstreamId, Upstream> = BTreeMap::new();
+    let mut snapshots: BTreeMap<UpstreamId, ApiResult<DiscoverySnapshot>> = BTreeMap::new();
+
     let before = previous.map_or(&[] as &[PublicationBinding], |e| &e.ordered_bindings);
     for (bindings, current) in [(plan.ordered_bindings.as_slice(), true), (before, false)] {
         for binding in bindings {
@@ -339,59 +216,283 @@ pub(super) fn inspect(
                 continue;
             }
 
-            let Some(stored) = load(conn, key)? else {
+            let mut query_rows = stmt.query(params![key.0.to_string(), key.1.get()])?;
+            let Some(row) = query_rows.next()? else {
                 return Err(if current {
                     conflict()
                 } else {
                     ApiError::internal()
                 });
             };
-            if stored.digest != binding.definition_digest {
-                return Err(if current {
-                    conflict()
-                } else {
-                    ApiError::internal()
-                });
-            }
+            let kind: ToolKind = scalar(row, 0)?;
+            let active: bool = row.get(1)?;
+            let definition_digest: String = row.get(2)?;
+            let input_schema_sha256: String = row.get(3)?;
+            let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
+            let contract_digest: Option<String> = row.get(5)?;
+            let account_id: Option<AccountId> = opt_id(row, 6)?;
+            let definition_json: String = row.get(7)?;
+            drop(query_rows);
+
+            let nodes = if kind == ToolKind::UpstreamRef {
+                if upstream_id.is_none() || contract_digest.is_none() {
+                    return Err(ApiError::internal());
+                }
+                Vec::new()
+            } else {
+                if upstream_id.is_some() || contract_digest.is_some() {
+                    return Err(ApiError::internal());
+                }
+                extract_fixed_nodes(definition_json.as_bytes())?
+            };
+
             if current {
-                dependencies.include(&stored, plan, config.max_runtime_ms, &policy)?;
-                proofs.revisions.push(key);
+                node_set.extend(&nodes);
+                if let Some(id) = upstream_id {
+                    current_upstreams.insert(id);
+                }
+                if let Some(acc_id) = account_id {
+                    let static_accounts = &plan.dependencies.static_accounts;
+                    match static_accounts.binary_search_by_key(&acc_id, |a| a.account_id) {
+                        Ok(index) => {
+                            let account = Account {
+                                pin: AccountPin {
+                                    account_id: acc_id,
+                                    secret_version: static_accounts[index].secret_version,
+                                    kind: expected_account_kind(kind),
+                                },
+                                upstream: upstream_id,
+                            };
+                            if accounts
+                                .insert(acc_id, account)
+                                .is_some_and(|prior| prior != account)
+                                && accounts_check.is_ok()
+                            {
+                                accounts_check = Err(conflict());
+                            }
+                        }
+                        Err(_) if accounts_check.is_ok() => {
+                            accounts_check = Err(conflict());
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
-            if preview {
-                let destination = if let Some(id) = stored.targets.upstream {
-                    if let std::collections::btree_map::Entry::Vacant(slot) = destinations.entry(id)
-                    {
-                        if current {
-                            let (public, snapshot) =
-                                DiscoverySnapshot::read_with_metadata(conn, id, &policy, true)?;
-                            snapshots.insert(id, snapshot);
+
+            if preview
+                && let Some(id) = upstream_id
+                && let std::collections::btree_map::Entry::Vacant(slot) = destinations.entry(id)
+            {
+                if current {
+                    match DiscoverySnapshot::read_with_metadata(conn, id, policy, true) {
+                        Ok((public, snapshot)) => {
+                            snapshots.insert(id, Ok(snapshot));
                             slot.insert(public);
-                        } else {
-                            slot.insert(upstreams::metadata(conn, id)?);
+                        }
+                        Err(err) => {
+                            snapshots.insert(id, Err(err));
                         }
                     }
-                    destinations.get(&id)
                 } else {
-                    None
-                };
-                let projection = review::revision(
-                    binding,
-                    stored.revision,
-                    &stored.targets.nodes,
-                    destination,
-                    stored.contract,
-                )?;
-                budget.charge(&projection)?;
-                facts.reviews.push(projection);
+                    slot.insert(upstreams::metadata(conn, id)?);
+                }
             }
-            facts.targets.insert(key, stored.targets);
+
+            rows.push(RawRow {
+                key,
+                current,
+                binding_digest: binding.definition_digest.clone(),
+                kind,
+                active,
+                definition_digest,
+                input_schema_sha256,
+                upstream_id,
+                contract_digest,
+                account_id,
+                definition_json,
+                nodes,
+            });
         }
     }
-    let pending_discoveries =
-        dependencies.verify(conn, &policy, plan, &mut proofs, &mut snapshots)?;
-    Ok(Checked {
-        proofs,
-        pending_discoveries,
-        facts,
+
+    if accounts_check.is_ok() && accounts.len() != plan.dependencies.static_accounts.len() {
+        accounts_check = Err(conflict());
+    }
+    let nodes_check = if node_set.is_empty() {
+        Ok(())
+    } else {
+        check_nodes(conn, &node_set.into_iter().collect::<Vec<_>>(), None)
+    };
+    let mut account_proofs = Vec::with_capacity(accounts.len());
+    if accounts_check.is_ok() {
+        for account in accounts.into_values() {
+            if let Err(err) = account.check(conn) {
+                accounts_check = Err(err);
+                break;
+            }
+            account_proofs.push(account);
+        }
+    }
+    for id in current_upstreams {
+        snapshots
+            .entry(id)
+            .or_insert_with(|| DiscoverySnapshot::read_approved(conn, id, policy));
+    }
+
+    Ok(RawRevisions {
+        rows,
+        nodes_check,
+        accounts_check,
+        account_proofs,
+        destinations,
+        snapshots,
+        preview,
     })
+}
+
+impl RawRevisions {
+    /// Run all CPU-bound cryptographic, structural, policy, catalog-decoding,
+    /// and review-projection work outside `ReadPool`.
+    pub(super) fn verify(
+        mut self,
+        plan: &Publication,
+        max_runtime_ms: u64,
+        policy: &EgressPolicy,
+        budget: &mut review::Budget,
+    ) -> ApiResult<Checked> {
+        let mut proofs = Proofs::default();
+        let mut facts = Facts::default();
+        let mut methods: BTreeMap<UpstreamId, Vec<(String, String)>> = BTreeMap::new();
+        let mut first_conflict: Option<ApiError> = None;
+
+        for row in self.rows {
+            let bytes = row.definition_json.as_bytes();
+            let digest = sha256_hex(bytes);
+            let (revision, contract) =
+                ToolRevisionDefinition::decode_with_contract_digest(bytes, row.kind)
+                    .map_err(|_| ApiError::internal())?;
+            let spec = &revision.definition.spec;
+            let (nodes, upstream) = match spec {
+                ToolSpec::UpstreamRef { upstream_id, .. } => (Vec::new(), Some(*upstream_id)),
+                _ => {
+                    let Some(TargetSelector::Fixed { node_ids }) = spec.target_selector() else {
+                        return Err(ApiError::internal());
+                    };
+                    if node_ids != &row.nodes {
+                        return Err(ApiError::internal());
+                    }
+                    (row.nodes, None)
+                }
+            };
+            let account = spec.account_id();
+            if digest != row.definition_digest
+                || revision.input_schema_sha256 != row.input_schema_sha256
+                || upstream != row.upstream_id
+                || contract != row.contract_digest
+                || account != row.account_id
+            {
+                return Err(ApiError::internal());
+            }
+            if digest != row.binding_digest {
+                if !row.current {
+                    return Err(ApiError::internal());
+                }
+                first_conflict.get_or_insert_with(conflict);
+                continue;
+            }
+            if row.current {
+                if !row.active {
+                    first_conflict.get_or_insert_with(conflict);
+                }
+                if let Err(error) = revision.definition.validate_live_policy(
+                    max_runtime_ms,
+                    DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+                    policy,
+                ) {
+                    match error {
+                        ValidationError::RuntimeLimit
+                        | ValidationError::Egress(
+                            SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden,
+                        ) => {
+                            first_conflict.get_or_insert_with(conflict);
+                        }
+                        _ => return Err(ApiError::internal()),
+                    }
+                }
+                if let ToolSpec::UpstreamRef {
+                    upstream_id,
+                    upstream_tool_name,
+                    ..
+                } = spec
+                {
+                    methods.entry(*upstream_id).or_default().push((
+                        upstream_tool_name.clone(),
+                        contract.clone().ok_or_else(ApiError::internal)?,
+                    ));
+                }
+                proofs.revisions.push(row.key);
+            }
+            if self.preview && first_conflict.is_none() {
+                let destination = upstream.and_then(|id| self.destinations.get(&id));
+                if upstream.is_none() || destination.is_some() {
+                    let projection = review::revision(
+                        row.key.0,
+                        row.key.1,
+                        row.binding_digest,
+                        revision,
+                        &nodes,
+                        destination,
+                        contract,
+                    )?;
+                    budget.charge(&projection)?;
+                    facts.reviews.push(projection);
+                }
+            }
+            facts.targets.insert(
+                row.key,
+                Targets {
+                    nodes,
+                    upstream,
+                    account,
+                },
+            );
+        }
+
+        if let Some(err) = first_conflict {
+            return Err(err);
+        }
+        self.nodes_check?;
+        self.accounts_check?;
+        proofs.accounts = self.account_proofs;
+
+        let mut selected = BTreeSet::new();
+        let mut pending = Vec::with_capacity(methods.len());
+        for (upstream_id, list) in methods {
+            let snapshot = self
+                .snapshots
+                .remove(&upstream_id)
+                .ok_or_else(ApiError::internal)??;
+            selected.extend(
+                list.iter()
+                    .map(|(_, contract_digest)| UpstreamContractDependency {
+                        upstream_id,
+                        contract_digest: contract_digest.clone(),
+                    }),
+            );
+            pending.push((snapshot, list));
+        }
+        if selected
+            .into_iter()
+            .ne(plan.dependencies.selected_upstreams.iter().cloned())
+        {
+            return Err(conflict());
+        }
+        for (snapshot, list) in pending {
+            let pairs = list
+                .iter()
+                .map(|(name, digest)| (name.as_str(), digest.as_str()));
+            proofs.discoveries.push(snapshot.check_contracts(pairs)?);
+        }
+        Ok(Checked { proofs, facts })
+    }
 }

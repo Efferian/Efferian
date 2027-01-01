@@ -46,7 +46,7 @@ impl Discovery {
     ) -> Result<(), WriteTxError<ApiError>> {
         refresh_admin_tx(tx, credential)?;
         if !self.proof.confirm_tx(tx.conn())? {
-            return Err(conflict().into());
+            return Err(WriteTxError::Domain(conflict()));
         }
         if let Some(pin) = &self.account {
             check_upstream_account_tx(tx.conn(), self.proof.upstream_id, pin)?;
@@ -70,7 +70,11 @@ impl Discovery {
             let now = tx.now_ms();
             self.check_tx(tx, &credential)?;
             let id = self.proof.upstream_id.to_string();
-            let next_revision = self.proof.discovery_revision.checked_add(1).ok_or_else(conflict)?;
+            let next_revision = self
+                .proof
+                .discovery_revision
+                .checked_add(1)
+                .ok_or_else(|| WriteTxError::Domain(conflict()))?;
             let change = tx.conn().prepare_cached(
                 "SELECT octet_length(discovered_tools_json),
                         octet_length(url) + octet_length(registration_mode) + octet_length(headers_template_json)

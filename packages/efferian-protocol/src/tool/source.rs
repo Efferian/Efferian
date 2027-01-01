@@ -25,6 +25,28 @@ impl ToolDefinition {
         &self,
         has_account: bool,
     ) -> Result<InputSchemaSummary, ToolValidationError> {
+        let Some(summary) = self.validate_managed_inner(has_account, true)? else {
+            return Err(ToolValidationError::new(
+                "/input_schema",
+                ValidationError::InvalidField("input schema"),
+            ));
+        };
+        Ok(summary)
+    }
+
+    /// Fast structural validation for stored managed revisions (no schema
+    /// complexity walk or regex compilation).
+    pub(crate) fn validate_managed_structure(&self) -> Result<(), ValidationError> {
+        self.validate_managed_inner(self.spec.account_id().is_some(), false)
+            .map(drop)
+            .map_err(|issue| issue.error)
+    }
+
+    fn validate_managed_inner(
+        &self,
+        has_account: bool,
+        check_schema_details: bool,
+    ) -> Result<Option<InputSchemaSummary>, ToolValidationError> {
         validate_definition_size(self).map_err(at(""))?;
         let spec = &self.spec;
         let selector = spec.target_selector().ok_or_else(|| {
@@ -50,8 +72,17 @@ impl ToolDefinition {
                 ValidationError::InvalidField("input schema"),
             )
         })?;
-        let summary =
-            summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
+        let summary = if check_schema_details {
+            Some(summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?)
+        } else {
+            if !schema.is_object() {
+                return Err(ToolValidationError::new(
+                    "/input_schema",
+                    ValidationError::InvalidField("input schema"),
+                ));
+            }
+            None
+        };
         let output = spec.max_output_bytes().unwrap_or_default();
         validate_runtime_structure(spec.runtime_ms(), output).map_err(|error| {
             let path = if error == ValidationError::RuntimeLimit {

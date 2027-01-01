@@ -7,16 +7,17 @@ mod revisions;
 #[cfg(test)]
 mod tests;
 
-use std::{io, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeMap, io, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
     ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionId, Event,
     MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileExpected, ProfileId, ProfilePlan,
-    ProfilePlanRequest, ProfileState, Publication, PublishResponse, ValidationError,
-    canonical_json_bytes, error_codes, json_fits_byte_limit,
+    ProfilePlanRequest, ProfileState, Publication, PublishResponse, Target, TargetImpact,
+    ValidationError, canonical_json_bytes, error_codes, json_fits_byte_limit,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Credential, conflict, invalid_input, next_version};
 use crate::{
@@ -36,7 +37,9 @@ impl From<PlanValidationError> for ApiError {
     fn from(error: PlanValidationError) -> Self {
         use PlanValidationError as Error;
         match error {
-            Error::InvalidShape(error) => Self::bad_input().with_validation_error(error),
+            Error::InvalidShape(issue) => {
+                invalid_input(issue.path).with_validation_error(issue.error)
+            }
             Error::AdmissionClosed => Self::admission_closed(),
             Error::HubIdentityMismatch => Self::conflict(error_codes::HUB_IDENTITY_MISMATCH),
             Error::HistoryChanged => Self::conflict(error_codes::HISTORY_CHANGED),
@@ -208,13 +211,13 @@ fn disable(
     refresh_admin_tx(tx, proof)?;
     let head = ProfileHead::read(tx.conn(), &slug)?
         .filter(|h| !h.deleted)
-        .ok_or_else(ApiError::not_found)?;
+        .ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?;
     if head.profile_id != request.profile_id
         || head.active() != Some(request.edition_id)
         || access_revision(tx.conn())? != request.access_revision
         || request.access_revision == i64::MAX as u64
     {
-        return Err(conflict().into());
+        return Err(WriteTxError::Domain(conflict()));
     }
     archive_on_disable(tx, request.edition_id)?;
     tx.conn()
@@ -240,58 +243,77 @@ fn disable(
     })
 }
 
-enum Intent<'a> {
+enum PreparedIntent<'a> {
     Plan(ProfilePlanRequest),
-    Publish(&'a Publication),
+    Publish(&'a Publication, PublicationGuard),
 }
 
-struct Inspection {
-    plan: ProfilePlan,
+struct RawInspection {
+    publication: Publication,
+    outcome: Outcome,
     head: Option<ProfileHead>,
+    previous: Option<ProfileEdition>,
+    unchanged: bool,
     guard: PublicationGuard,
-    dependencies: revisions::Proofs,
-    pending_discoveries: Vec<revisions::PendingDiscovery>,
+    groups: BTreeMap<Target, TargetImpact>,
+    revisions: revisions::RawRevisions,
+    budget: review::Budget,
     archived_bytes: usize,
+    preview: bool,
 }
 
-fn inspect(
+struct HeldRawInspection {
+    raw: RawInspection,
+    _permit: OwnedSemaphorePermit,
+}
+
+async fn acquire_review_permit(state: &AppState) -> ApiResult<OwnedSemaphorePermit> {
+    let mut shutdown = state.shutdown_receiver();
+    if *shutdown.borrow() {
+        return Err(ApiError::overloaded());
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|shutting_down| *shutting_down) => Err(ApiError::overloaded()),
+        permit = Arc::clone(&state.profile_reviews).acquire_owned() => {
+            permit.map_err(|_| ApiError::internal())
+        }
+    }
+}
+
+fn read_inspection(
     conn: &Connection,
     state: &AppState,
     credential: &Credential,
     slug: &str,
-    intent: Intent<'_>,
-) -> ApiResult<Inspection> {
+    intent: PreparedIntent<'_>,
+) -> ApiResult<RawInspection> {
     refresh_admin(conn, credential, state.clock.wall_now_ms())?;
     let hub_id = *state.storage.hub_id();
     let history_id = *state.storage.history_id();
     let access_revision = access_revision(conn)?;
     let head = ProfileHead::read(conn, slug)?;
-    let preview = matches!(intent, Intent::Plan(_));
-    let mut publication = match intent {
-        Intent::Plan(request) => Publication {
-            hub_id,
-            history_id,
-            access_revision,
-            slug: slug.to_owned(),
-            expected: head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
-                profile_id: h.profile_id,
-                edition_id: h.last_edition_id,
-            }),
-            discovery_mode: request.discovery_mode,
-            ordered_bindings: request.ordered_bindings,
-            dependencies: request.dependencies,
-        },
-        Intent::Publish(plan) => plan.clone(),
+    let preview = matches!(intent, PreparedIntent::Plan(_));
+    let (publication, guard) = match intent {
+        PreparedIntent::Plan(request) => {
+            let mut publication = Publication {
+                hub_id,
+                history_id,
+                access_revision,
+                slug: slug.to_owned(),
+                expected: head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
+                    profile_id: h.profile_id,
+                    edition_id: h.last_edition_id,
+                }),
+                discovery_mode: request.discovery_mode,
+                ordered_bindings: request.ordered_bindings,
+                dependencies: request.dependencies,
+            };
+            let guard = PublicationGuard::normalize(&mut publication)?;
+            (publication, guard)
+        }
+        PreparedIntent::Publish(plan, guard) => (plan.clone(), guard),
     };
-    if publication.slug != slug {
-        return Err(
-            invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
-        );
-    }
-    let guard = PublicationGuard::normalize(&mut publication)?;
-    if !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
-        return Err(ApiError::too_large());
-    }
     guard.check_installation(
         hub_id,
         history_id,
@@ -322,37 +344,67 @@ fn inspect(
         }
     };
     let mut budget = review::Budget::default();
-    let checked = revisions::inspect(
-        conn,
-        &state.config,
-        &publication,
-        previous.as_ref(),
-        preview,
-        &mut budget,
-    )?;
-    let (diff, impact) = review::project(
-        conn,
-        head,
-        previous.as_ref(),
-        &publication,
-        unchanged,
-        checked.facts,
-        &mut budget,
-    )?;
-    let plan = ProfilePlan {
+    let groups = review::grants(conn, head, unchanged, &mut budget)?;
+    let previous_for_revisions = previous.as_ref().filter(|_| preview || !groups.is_empty());
+    let policy = state.config.egress_policy();
+    let revisions =
+        revisions::read_raw(conn, &policy, &publication, previous_for_revisions, preview)?;
+    Ok(RawInspection {
         publication,
         outcome,
-        diff,
-        impact,
-    };
-    Ok(Inspection {
-        plan,
-        guard,
         head,
-        dependencies: checked.proofs,
-        pending_discoveries: checked.pending_discoveries,
+        previous,
+        unchanged,
+        guard,
+        groups,
+        revisions,
+        budget,
         archived_bytes,
+        preview,
     })
+}
+
+impl RawInspection {
+    fn finish(
+        mut self,
+        max_runtime_ms: u64,
+        policy: &efferian_protocol::EgressPolicy,
+    ) -> ApiResult<(
+        ProfilePlan,
+        revisions::Proofs,
+        Option<ProfileHead>,
+        PublicationGuard,
+        usize,
+    )> {
+        if self.preview && !json_fits_byte_limit(&self.publication, MAX_API_BODY_BYTES) {
+            return Err(ApiError::too_large());
+        }
+        let checked =
+            self.revisions
+                .verify(&self.publication, max_runtime_ms, policy, &mut self.budget)?;
+        let (diff, impact) = review::project(
+            self.groups,
+            self.head,
+            self.previous.as_ref(),
+            &self.publication,
+            self.unchanged,
+            checked.facts,
+            &mut self.budget,
+        )?;
+        let plan = ProfilePlan {
+            publication: self.publication,
+            outcome: self.outcome,
+            diff,
+            impact,
+        };
+        Ok((
+            plan,
+            checked.proofs,
+            self.head,
+            self.guard,
+            self.archived_bytes,
+        ))
+    }
 }
 
 /// Encode a review/publish reply in a single pass while enforcing the 8 MiB
@@ -397,24 +449,31 @@ pub(crate) async fn plan_profile(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    request: ProfilePlanRequest,
+    mut request: ProfilePlanRequest,
 ) -> ApiResult<Vec<u8>> {
-    let _review_permit = Arc::clone(&state.profile_reviews)
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::internal())?;
+    request
+        .normalize_with_path()
+        .map_err(|issue| invalid_input(issue.path).with_validation_error(issue.error))?;
+    let permit = acquire_review_permit(state).await?;
     let (app, proof) = (state.clone(), credential.clone());
-    let view = state
+    let held = state
         .storage
-        .read_snapshot(move |conn| inspect(conn, &app, &proof, &slug, Intent::Plan(request)))
+        .read_snapshot(move |conn| {
+            let raw = read_inspection(conn, &app, &proof, &slug, PreparedIntent::Plan(request))?;
+            Ok::<_, ApiError>(HeldRawInspection {
+                raw,
+                _permit: permit,
+            })
+        })
         .await?;
-    drop(_review_permit);
+    let max_runtime_ms = state.config.max_runtime_ms;
+    let policy = state.config.egress_policy();
     state
         .run_cpu(move || {
-            for pending in view.pending_discoveries {
-                pending.verify()?;
-            }
-            encode_report(&view.plan)
+            let _permit = held._permit;
+            let raw = held.raw;
+            let (plan, _, _, _, _) = raw.finish(max_runtime_ms, &policy)?;
+            encode_report(&plan)
         })
         .await?
 }
@@ -437,62 +496,67 @@ struct NewEdition {
     dependencies_json: String,
 }
 
-impl Inspection {
-    fn prepare(mut self) -> ApiResult<(Write, PublishResponse)> {
-        for pending in self.pending_discoveries {
-            self.dependencies.push_discovery(pending.verify()?);
-        }
-        let ProfilePlan {
+fn prepare_publish(
+    raw: RawInspection,
+    max_runtime_ms: u64,
+    policy: &efferian_protocol::EgressPolicy,
+) -> ApiResult<(Write, PublishResponse)> {
+    let (
+        ProfilePlan {
             publication: plan,
             impact,
             outcome,
             ..
-        } = self.plan;
-        let (profile_id, edition_id, version) = match self.head {
-            None => (ProfileId::new(), EditionId::new(), NonZeroU64::MIN),
-            Some(head) if outcome == Outcome::Unchanged => {
-                (head.profile_id, head.last_edition_id, head.last_version)
-            }
-            Some(head) => (
-                head.profile_id,
-                EditionId::new(),
-                next_version(head.last_version)?,
-            ),
-        };
-        let response = PublishResponse {
-            hub_id: plan.hub_id,
-            history_id: plan.history_id,
-            slug: plan.slug.clone(),
+        },
+        dependencies,
+        head,
+        guard,
+        archived_bytes,
+    ) = raw.finish(max_runtime_ms, policy)?;
+    let (profile_id, edition_id, version) = match head {
+        None => (ProfileId::new(), EditionId::new(), NonZeroU64::MIN),
+        Some(head) if outcome == Outcome::Unchanged => {
+            (head.profile_id, head.last_edition_id, head.last_version)
+        }
+        Some(head) => (
+            head.profile_id,
+            EditionId::new(),
+            next_version(head.last_version)?,
+        ),
+    };
+    let response = PublishResponse {
+        hub_id: plan.hub_id,
+        history_id: plan.history_id,
+        slug: plan.slug.clone(),
+        profile_id,
+        edition_id,
+        version,
+        access_revision: plan.access_revision,
+        outcome,
+        impact,
+    };
+    let insert = match outcome {
+        Outcome::Unchanged => None,
+        Outcome::Created | Outcome::Updated => Some(NewEdition {
             profile_id,
             edition_id,
             version,
-            access_revision: plan.access_revision,
-            outcome,
-            impact,
-        };
-        let insert = match outcome {
-            Outcome::Unchanged => None,
-            Outcome::Created | Outcome::Updated => Some(NewEdition {
-                profile_id,
-                edition_id,
-                version,
-                mode: plan.discovery_mode,
-                bindings: canonical(&plan.ordered_bindings)?,
-                dependencies_json: canonical(&plan.dependencies)?,
-                archived_bytes: self.archived_bytes,
-            }),
-        };
-        Ok((
-            Write {
-                guard: self.guard,
-                head: self.head,
-                dependencies: self.dependencies,
-                slug: plan.slug,
-                insert,
-            },
-            response,
-        ))
-    }
+            mode: plan.discovery_mode,
+            bindings: canonical(&plan.ordered_bindings)?,
+            dependencies_json: canonical(&plan.dependencies)?,
+            archived_bytes,
+        }),
+    };
+    Ok((
+        Write {
+            guard,
+            head,
+            dependencies,
+            slug: plan.slug,
+            insert,
+        },
+        response,
+    ))
 }
 
 impl Write {
@@ -572,27 +636,47 @@ pub(crate) async fn publish_profile(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    request: Publication,
+    mut request: Publication,
 ) -> ApiResult<(Outcome, Vec<u8>)> {
+    if request.slug != slug {
+        return Err(
+            invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
+        );
+    }
+    let guard = PublicationGuard::normalize(&mut request)?;
+    if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
+        return Err(ApiError::too_large());
+    }
     let request = Arc::new(request);
+    let max_runtime_ms = state.config.max_runtime_ms;
+    let policy = state.config.egress_policy();
     for _ in 0..=2 {
-        let _review_permit = Arc::clone(&state.profile_reviews)
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::internal())?;
+        let permit = acquire_review_permit(state).await?;
         let (app, proof) = (state.clone(), credential.clone());
         let slug = slug.clone();
         let original = Arc::clone(&request);
-        let view = state
+        let held = state
             .storage
             .read_snapshot(move |conn| {
-                inspect(conn, &app, &proof, &slug, Intent::Publish(&original))
+                let raw = read_inspection(
+                    conn,
+                    &app,
+                    &proof,
+                    &slug,
+                    PreparedIntent::Publish(&original, guard),
+                )?;
+                Ok::<_, ApiError>(HeldRawInspection {
+                    raw,
+                    _permit: permit,
+                })
             })
             .await?;
-        drop(_review_permit);
+        let policy = policy.clone();
         let (write, response) = state
             .run_cpu(move || {
-                let (write, result) = view.prepare()?;
+                let _permit = held._permit;
+                let raw = held.raw;
+                let (write, result) = prepare_publish(raw, max_runtime_ms, &policy)?;
                 let response = (result.outcome, encode_report(&result)?);
                 Ok::<_, ApiError>((write, response))
             })

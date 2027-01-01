@@ -230,40 +230,38 @@ async fn apply_preserves_nonzero_cursor_on_first_token_cas_miss_and_uses_indexes
     let raw_expired = serde_json::to_string(&[expired])?;
     let raw_updated = serde_json::to_string(&[follow, expired])?;
 
-    // Verify EXPLAIN QUERY PLAN uses idx_profile_editions_archive and idx_auth_tokens_limits.
-    let mut plan_archive = db.conn.prepare(
-        "EXPLAIN QUERY PLAN
-         SELECT profile_id, edition_id, archive_expires_at_ms
-         FROM profile_editions
-         WHERE archive_expires_at_ms IS NOT NULL AND archive_expires_at_ms <= ?1
-           AND (archive_expires_at_ms > ?2 OR (archive_expires_at_ms = ?2 AND edition_id > ?3))
-         ORDER BY archive_expires_at_ms, edition_id LIMIT 32",
-    )?;
-    let archive_steps: Vec<String> = plan_archive
-        .query_map(params![10, i64::MIN, ""], |r| r.get(3))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert!(
-        archive_steps
-            .join(" | ")
-            .contains("idx_profile_editions_archive"),
-        "{archive_steps:?}"
-    );
-    drop(plan_archive);
-
-    let mut plan_limits = db.conn.prepare(
-        "EXPLAIN QUERY PLAN
-         SELECT token_id, limits_json FROM auth_tokens
-         WHERE limits_json IS NOT NULL AND limits_json != '[]' AND token_id > ?1
-         ORDER BY token_id LIMIT 32",
-    )?;
-    let limits_steps: Vec<String> = plan_limits
-        .query_map([""], |r| r.get(3))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert!(
-        limits_steps.join(" | ").contains("idx_auth_tokens_limits"),
-        "{limits_steps:?}"
-    );
-    drop(plan_limits);
+    // Verify EXPLAIN QUERY PLAN directly against the production SQL constants:
+    // uses target indexes and never introduces a TEMP B-TREE.
+    for (sql, expected_indexes, param_count) in [
+        (
+            ARCHIVES,
+            &["idx_profile_editions_archive", "idx_executions_edition"][..],
+            4usize,
+        ),
+        (HAS_FILTERS, &["idx_auth_tokens_limits"][..], 0usize),
+        (LIMIT_EDITS, &["idx_auth_tokens_limits"][..], 1usize),
+    ] {
+        let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let steps: Vec<String> = match param_count {
+            0 => stmt
+                .query_map([], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?,
+            1 => stmt
+                .query_map([""], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?,
+            _ => stmt
+                .query_map(params![i64::MIN, "", 10i64, 32i64], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        let plan = steps.join(" | ");
+        for index in expected_indexes {
+            assert!(plan.contains(index), "missing {index} in {plan}");
+        }
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in {plan}"
+        );
+    }
 
     // Seed two tokens; start a second-batch cursor right after token 1, then
     // mutate token 2's limits_json before apply() so CAS misses on entry 0.

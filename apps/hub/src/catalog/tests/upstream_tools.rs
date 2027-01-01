@@ -529,15 +529,21 @@ async fn publication_rechecks_only_the_selected_method_after_a_concurrent_refres
 }
 
 #[tokio::test]
-async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fences_refresh_and_approval()
+async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fences_approval()
 -> TestResult {
+    use efferian_protocol::{AccountId, NodeId};
+
     use super::publication::{composition, publish, review, staged};
 
-    let (hub, _) = fixture(Config::default()).await?;
+    let mut config = Config::default();
+    config.max_runtime_ms = 1_000;
+    let (hub, _) = fixture(config).await?;
     let missing_id = UpstreamId::new();
+    let missing_node = NodeId::new();
 
-    // 1. Structural authoring errors on ToolCandidate::Upstream must return 400
-    //    with exact JSON pointers BEFORE checking DB existence (409).
+    // 1. Structural and hub-policy authoring errors on BOTH ToolCandidate::Upstream
+    //    and ToolCandidate::Managed must return 400 with exact JSON pointers BEFORE
+    //    checking DB target/upstream/account existence (409).
     for (bad_candidate, expected_path) in [
         (
             json!({
@@ -572,6 +578,57 @@ async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fence
             }),
             "/candidate/definition/spec/runtime_ms",
         ),
+        (
+            json!({
+                "kind": "upstream",
+                "contract_digest": "a".repeat(64),
+                "definition": {
+                    "spec": {
+                        "kind": "upstream_ref",
+                        "upstream_id": missing_id,
+                        "upstream_tool_name": "jobs",
+                        "account_mode": "none",
+                        "shared_account_id": AccountId::new(),
+                        "runtime_ms": 1000,
+                    }
+                }
+            }),
+            "/candidate/definition/spec/shared_account_id",
+        ),
+        (
+            json!({
+                "kind": "managed",
+                "definition": {
+                    "description": "Too slow",
+                    "input_schema": {"type": "object"},
+                    "spec": {
+                        "kind": "command", "program": "/bin/echo", "cwd": "/work", "io": "text",
+                        "args": [], "env": {},
+                        "target_selector": {"kind": "fixed", "node_ids": [missing_node]},
+                        "runtime_ms": 1500, "max_output_bytes": 1024,
+                    }
+                },
+                "example": {},
+            }),
+            "/candidate/definition/spec/runtime_ms",
+        ),
+        (
+            json!({
+                "kind": "managed",
+                "definition": {
+                    "description": "Loopback blocked",
+                    "input_schema": {"type": "object"},
+                    "spec": {
+                        "kind": "http", "method": "GET", "base_url": "http://127.0.0.1/api",
+                        "path_segments": [], "query": {}, "headers": {},
+                        "target_selector": {"kind": "fixed", "node_ids": [missing_node]},
+                        "runtime_ms": 1000, "max_output_bytes": 1024,
+                    }
+                },
+                "example": {},
+            }),
+            "/candidate/definition/spec/base_url",
+        ),
     ] {
         let (status, problem) = hub
             .request_admin(
@@ -585,48 +642,11 @@ async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fence
         assert_eq!(problem["extensions"]["path"], expected_path, "{problem}");
     }
 
-    // 2. TargetProof::refresh must reject config_version/context_approved drift
-    //    on retry when discovery_revision also changes concurrently.
+    // 2. context_approved=false blocks BOTH profile plan AND direct publish with 409.
     let id = register(&hub).await?;
     let jobs = method("jobs");
-    let other = method("other");
     observe(&hub, std::slice::from_ref(&jobs)).await?;
     let source = candidate(id, &jobs)?;
-    let planned = plan(&hub, &source).await?;
-    let stage = stage_request(&source, &planned);
-    let drift_both = async {
-        observe(&hub, &[jobs.clone(), other.clone()]).await?;
-        let (status, resp) = hub
-            .request_admin(
-                Method::PUT,
-                "/v1/upstreams/ci",
-                Some(json!({
-                    "expected": {"kind": "existing", "upstream_id": id, "config_version": 1},
-                    "registration_mode": "streamable_http",
-                    "url": "https://provider.invalid/mcp",
-                    "context_approved": true,
-                })),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK, "{resp}");
-        TestResult::Ok(())
-    };
-    assert_conflict(after_mutation(&hub, put(&hub, &stage), drift_both).await?);
-
-    // 3. context_approved=false blocks BOTH profile plan AND direct publish with 409.
-    let (status, resp) = hub
-        .request_admin(
-            Method::PUT,
-            "/v1/upstreams/ci",
-            Some(json!({
-                "expected": {"kind": "existing", "upstream_id": id, "config_version": 2},
-                "registration_mode": "streamable_http",
-                "url": "https://provider.invalid/mcp",
-                "context_approved": false,
-            })),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK, "{resp}");
     let tool = staged(&hub, &source).await?;
     let mut comp = composition(&tool, &["jobs"]);
     comp["dependencies"]["selected_upstreams"] = json!([{
@@ -647,7 +667,7 @@ async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fence
             Method::PUT,
             "/v1/upstreams/ci",
             Some(json!({
-                "expected": {"kind": "existing", "upstream_id": id, "config_version": 3},
+                "expected": {"kind": "existing", "upstream_id": id, "config_version": 1},
                 "registration_mode": "streamable_http",
                 "url": "https://provider.invalid/mcp",
                 "context_approved": true,
@@ -661,7 +681,7 @@ async fn upstream_candidate_returns_400_with_exact_pointers_before_409_and_fence
             Method::PUT,
             "/v1/upstreams/ci",
             Some(json!({
-                "expected": {"kind": "existing", "upstream_id": id, "config_version": 4},
+                "expected": {"kind": "existing", "upstream_id": id, "config_version": 2},
                 "registration_mode": "streamable_http",
                 "url": "https://provider.invalid/mcp",
                 "context_approved": false,

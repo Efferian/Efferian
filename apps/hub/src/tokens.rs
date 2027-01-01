@@ -179,15 +179,18 @@ async fn mint_token(
             let conn = tx.conn();
             let now = tx.now_ms();
             let ctx = refresh_api(conn, &credential, now)?;
-            require_unrestricted_operator(&ctx, OperatorScope::TokenMint)?;
-            let target =
-                read_principal(conn, principal_id)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::TokenMint)
+                .map_err(WriteTxError::Domain)?;
+            let target = read_principal(conn, principal_id)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_token_mint(&ctx, &target, &request, &policy)?;
             if target.disabled_at_ms.is_some() {
                 return Err(AuthzError::PrincipalDisabled.into());
             }
             if active_token_count(conn, principal_id, now)? >= max_active_tokens {
-                return Err(ApiError::conflict(error_codes::QUOTA_EXCEEDED).into());
+                return Err(WriteTxError::Domain(ApiError::conflict(
+                    error_codes::QUOTA_EXCEEDED,
+                )));
             }
             if !token_id.matches_kind(target.kind) {
                 return Err(WriteTxError::InvalidDatabase(
@@ -246,7 +249,8 @@ async fn revoke_token(
         .execute_priority::<_, ApiError, _>(PriorityKind::RevokeToken, move |tx| {
             let conn = tx.conn();
             let ctx = refresh_api(conn, &credential, tx.now_ms())?;
-            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)?;
+            require_unrestricted_operator(&ctx, OperatorScope::SubjectOperator)
+                .map_err(WriteTxError::Domain)?;
             let principal_id = conn
                 .prepare_cached(
                     "SELECT t.principal_id FROM auth_tokens t
@@ -255,9 +259,9 @@ async fn revoke_token(
                 )?
                 .query_row([token_id.to_string()], |row| id(row, 0))
                 .optional()?
-                .ok_or_else(|| point_missing(&ctx, true))?;
-            let target =
-                read_principal(conn, principal_id)?.ok_or_else(|| point_missing(&ctx, true))?;
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
+            let target = read_principal(conn, principal_id)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_token_revoke(&ctx, &target)?;
             tx.revoke_token(ActorId::Principal(ctx.caller.principal_id), token_id)?;
             Ok(())

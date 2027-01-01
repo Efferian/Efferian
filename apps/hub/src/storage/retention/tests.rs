@@ -338,23 +338,18 @@ async fn corrupt_token_limits_json_is_isolated_from_revision_gc_and_candidates_u
     let (_, archived) = edition(&tx, &f, "archived", &[2], Some(DAY_MS))?;
     tx.commit()?;
 
-    // Verify CANDIDATES query uses idx_tool_revisions_stage.
-    let mut stmt = db.conn.prepare(
-        "EXPLAIN QUERY PLAN
-         SELECT tool_id, version, stage_expires_at_ms, octet_length(definition_json)
-         FROM tool_revisions
-         WHERE stage_expires_at_ms <= ?1
-           AND (stage_expires_at_ms > ?2
-                OR (stage_expires_at_ms = ?2 AND (tool_id > ?3 OR (tool_id = ?3 AND version > ?4))))
-         ORDER BY stage_expires_at_ms, tool_id, version LIMIT 32",
-    )?;
+    // Verify production CANDIDATES query uses idx_tool_revisions_stage and
+    // idx_executions_tool without a TEMP B-TREE.
+    let mut stmt = db
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", revisions::CANDIDATES))?;
     let steps: Vec<String> = stmt
-        .query_map(params![DAY_MS, i64::MIN, "", 0i64], |r| r.get(3))?
+        .query_map(params![i64::MIN, "", 0i64, DAY_MS, 32i64], |r| r.get(3))?
         .collect::<rusqlite::Result<_>>()?;
-    assert!(
-        steps.join(" | ").contains("idx_tool_revisions_stage"),
-        "{steps:?}"
-    );
+    let plan = steps.join(" | ");
+    assert!(plan.contains("idx_tool_revisions_stage"), "{plan}");
+    assert!(plan.contains("idx_executions_tool"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     drop(stmt);
 
     // Corrupt auth_tokens.limits_json (valid JSON array passing SQLite CHECK, invalid

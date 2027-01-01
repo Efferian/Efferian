@@ -6,38 +6,11 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{
-    AccountKind, AccountTarget, RevisionDetails, ToolDefinition, ToolKind, ToolRevisionDefinition,
-    ToolSpec, Upstream, ValidationError, canonical_json_sha256, sha256_hex,
+    RevisionDetails, ToolDefinition, ToolRevisionDefinition, ToolSpec, Upstream, ValidationError,
+    canonical_json_sha256, sha256_hex,
 };
 
 impl RevisionDetails {
-    pub const fn kind(&self) -> ToolKind {
-        match self {
-            Self::Command { .. } => ToolKind::Command,
-            Self::Script { .. } => ToolKind::Script,
-            Self::Http { .. } => ToolKind::Http,
-            Self::Ssh { .. } => ToolKind::Ssh,
-            Self::UpstreamRef { .. } => ToolKind::UpstreamRef,
-        }
-    }
-
-    /// Kind and destination required when the revision pins an account.
-    pub const fn account_requirement(&self) -> (AccountKind, AccountTarget) {
-        match self {
-            Self::Command { .. } | Self::Script { .. } => {
-                (AccountKind::SecretKv, AccountTarget::Managed)
-            }
-            Self::Ssh { .. } => (AccountKind::SshKey, AccountTarget::Managed),
-            Self::Http { .. } => (AccountKind::HttpAuth, AccountTarget::Managed),
-            Self::UpstreamRef { upstream_id, .. } => (
-                AccountKind::HttpAuth,
-                AccountTarget::Upstream {
-                    upstream_id: *upstream_id,
-                },
-            ),
-        }
-    }
-
     /// The complete set of redacted fields for this action, in map order.
     pub fn field_digest_keys(&self) -> &'static [&'static str] {
         match self {

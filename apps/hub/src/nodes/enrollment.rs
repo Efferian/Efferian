@@ -196,14 +196,17 @@ pub(super) async fn mint_reenrollment(
             let now = tx.now_ms();
             let ctx = refresh_api(conn, &credential, now)?;
             let expires_at_ms = prepare_reenrollment(&ctx, input.ttl_ms)?;
-            let node = stored_node(conn, node_id)?.ok_or_else(ApiError::not_found)?;
-            node.require_history(tx.history_id)?;
+            let node = stored_node(conn, node_id)?
+                .ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?;
+            node.require_history(tx.history_id)
+                .map_err(WriteTxError::Domain)?;
             if let Some(manager) = node.target.managed_by_principal_id
                 && principal_liveness(conn, manager)? != PrincipalLiveness::Enabled
             {
-                return Err(
-                    ApiError::new(StatusCode::FORBIDDEN, error_codes::MANAGED_BY_DISABLED).into(),
-                );
+                return Err(WriteTxError::Domain(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    error_codes::MANAGED_BY_DISABLED,
+                )));
             }
             require_available_name(conn, &node.name, Some(node_id))?;
             let created_at_ms = match node.revoked_at_ms {
@@ -252,7 +255,7 @@ fn expiry(now_ms: i64, ttl_ms: i64) -> NodeWriteResult<i64> {
     now_ms
         .checked_add(ttl_ms)
         .filter(|expires_at_ms| *expires_at_ms > now_ms)
-        .ok_or_else(|| ApiError::bad_input().into())
+        .ok_or_else(|| WriteTxError::Domain(ApiError::bad_input()))
 }
 
 enum EnrollmentTarget {
@@ -289,7 +292,9 @@ fn insert_enrollment(
         )?
         .query_row(params![issuer, tx.now_ms()], |row| row.get(0))?;
     if count >= limit {
-        return Err(ApiError::conflict(error_codes::QUOTA_EXCEEDED).into());
+        return Err(WriteTxError::Domain(ApiError::conflict(
+            error_codes::QUOTA_EXCEEDED,
+        )));
     }
     tx.check_hard_storage_pressure()?;
     let (name, node_id, tags, manager) = match ticket.target {
@@ -342,7 +347,9 @@ fn require_available_name(
             row.get(0)
         })?;
     if taken {
-        return Err(ApiError::conflict(error_codes::NODE_NAME_IN_USE).into());
+        return Err(WriteTxError::Domain(ApiError::conflict(
+            error_codes::NODE_NAME_IN_USE,
+        )));
     }
     Ok(())
 }
@@ -388,7 +395,9 @@ pub(super) async fn exchange(
             // Both the prepared credential and the caller's intent must still
             // point to this ticket's target before we spend the ticket.
             if record != caller.record || intent != target {
-                return Err(ApiError::conflict(error_codes::ENROLLMENT_TARGET_MISMATCH).into());
+                return Err(WriteTxError::Domain(ApiError::conflict(
+                    error_codes::ENROLLMENT_TARGET_MISMATCH,
+                )));
             }
             tx.check_hard_storage_pressure()?;
             let consumed = tx
@@ -415,7 +424,8 @@ pub(super) async fn exchange(
                     managed_by,
                 } => {
                     check_active_node_quota(tx.conn(), managed_by, limit)?;
-                    let tags = serde_json::to_string(&tags).map_err(|_| ApiError::internal())?;
+                    let tags = serde_json::to_string(&tags)
+                        .map_err(|_| WriteTxError::Domain(ApiError::internal()))?;
                     tx.conn()
                         .prepare_cached(
                             "INSERT INTO nodes
@@ -461,7 +471,8 @@ fn rotate(
 ) -> NodeWriteResult<()> {
     let conn = tx.conn();
     let node = stored_node(conn, node_id)?.ok_or(CredentialError::Unauthenticated)?;
-    node.require_history(tx.history_id)?;
+    node.require_history(tx.history_id)
+        .map_err(WriteTxError::Domain)?;
     if node.revoked_at_ms.is_some() {
         check_active_node_quota(conn, node.target.managed_by_principal_id, limit)?;
     }
@@ -505,7 +516,9 @@ fn check_active_node_quota(
             )?
             .query_row([manager.to_string()], |row| row.get(0))?;
         if count >= limit {
-            return Err(ApiError::conflict(error_codes::QUOTA_EXCEEDED).into());
+            return Err(WriteTxError::Domain(ApiError::conflict(
+                error_codes::QUOTA_EXCEEDED,
+            )));
         }
     }
     Ok(())
@@ -516,7 +529,7 @@ fn classify_node_write(error: rusqlite::Error) -> WriteTxError<ApiError> {
         && code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         && message == "UNIQUE constraint failed: nodes.name"
     {
-        return ApiError::conflict(error_codes::NODE_NAME_IN_USE).into();
+        return WriteTxError::Domain(ApiError::conflict(error_codes::NODE_NAME_IN_USE));
     }
     error.into()
 }

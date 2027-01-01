@@ -228,7 +228,7 @@ pub(crate) fn check_account(conn: &Connection, pin: &AccountPin) -> ApiResult<()
     }
 }
 
-pub(super) fn check_account_tx(
+pub(crate) fn check_account_tx(
     conn: &Connection,
     pin: &AccountPin,
 ) -> Result<(), WriteTxError<ApiError>> {
@@ -243,7 +243,7 @@ pub(super) fn check_account_tx(
         })
         .optional()?;
     if found != Some((pin.kind, pin.secret_version.get())) {
-        return Err(conflict().into());
+        return Err(WriteTxError::Domain(conflict()));
     }
     Ok(())
 }
@@ -280,7 +280,7 @@ pub(super) fn check_upstream_account_tx(
                 pin.secret_version.get(),
             ])?
     {
-        return Err(conflict().into());
+        return Err(WriteTxError::Domain(conflict()));
     }
     Ok(())
 }
@@ -520,7 +520,7 @@ pub(crate) async fn put_account(
         if current.as_ref().is_some_and(|a| !a.available || a.target != account.target)
             || current.as_ref().map(SharedAccount::pin) != previous
         {
-            return Err(conflict().into());
+            return Err(WriteTxError::Domain(conflict()));
         }
         let Some(sealed) = sealed else {
             return Ok(response);
@@ -534,7 +534,7 @@ pub(crate) async fn put_account(
                 if !tx.conn().prepare_cached(
                     "SELECT 1 FROM upstreams WHERE upstream_id = ?1 AND disabled_at_ms IS NULL"
                 )?.exists([&id])? {
-                    return Err(conflict().into());
+                    return Err(WriteTxError::Domain(conflict()));
                 }
                 Some(id)
             }

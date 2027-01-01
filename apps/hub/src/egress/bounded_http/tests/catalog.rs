@@ -432,91 +432,92 @@ async fn cancellation_releases_the_connection_and_physical_client_slot() -> Test
 #[tokio::test]
 async fn sse_caps_total_bytes_non_final_frames_cursor_len_malformed_frames_and_maps_timeout_to_504()
 -> TestResult {
-    async fn raw_sse(
-        payload: Vec<u8>,
-    ) -> TestResult<ApiResult<super::discovery::DiscoveredCatalog>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/mcp", listener.local_addr()?);
-        let task = discover(
-            EgressClient::new(policy()?)?,
-            Arc::new(Semaphore::new(32)),
-            Arc::new(Semaphore::new(1)),
-            url,
-            BTreeMap::new(),
-            None,
-            || async { Ok(()) },
-        );
-        let serve = async {
-            let (mut socket, _, _) = read_request(&listener).await?;
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            socket.write_all(head.as_bytes()).await?;
-            let _ = socket.write_all(&payload).await;
-            TestResult::Ok(())
-        };
-        let (observed, served) =
-            tokio::time::timeout(DEADLINE, async { tokio::join!(task, serve) }).await?;
-        served?;
-        Ok(observed)
-    }
-
-    // 1. > 64 non-final SSE notification frames in one POST -> 502 upstream_invalid_response.
-    let mut too_many_frames = String::new();
-    for _ in 0..65 {
-        too_many_frames
-            .push_str("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n");
-    }
-    too_many_frames.push_str(&format!("data: {HELLO}\n\n"));
-    assert_failure(raw_sse(too_many_frames.into_bytes()).await?, invalid())?;
-
-    // 2. Cumulative SSE response > 4 MiB across small (< 2 MiB) frames -> 502 upstream_invalid_response.
-    let pad = " ".repeat(1_500_000);
-    let big_frame =
-        format!("data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}{pad}\n\n");
-    let oversized_total = format!("{big_frame}{big_frame}{big_frame}data: {HELLO}\n\n");
-    assert_failure(raw_sse(oversized_total.into_bytes()).await?, invalid())?;
-
-    // 3. Multi-line `data:` valid SSE, UTF-8 BOM, invalid UTF-8, server-request JSON-RPC -> 502.
-    let mut bom = vec![0xEF, 0xBB, 0xBF];
-    bom.extend_from_slice(format!("data: {HELLO}\n\n").as_bytes());
-    let server_request =
-        b"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"sampling/createMessage\"}\n\n".to_vec();
-    let bad_utf8 = b"data: \xff\xfe\n\n".to_vec();
-    for payload in [bom, server_request, bad_utf8] {
-        assert_failure(raw_sse(payload).await?, invalid())?;
-    }
-    // Multi-line `data:` splitting JSON across two lines is valid SSE and decodes cleanly.
-    let (left, right) = HELLO.split_once(',').ok_or("comma in HELLO")?;
-    let multiline = format!("data: {left},\ndata: {right}\n\n");
-    let (client, _owner) = loopback_client()?;
-    let response = http::Response::builder()
-        .header(CONTENT_TYPE, EVENTS)
-        .body(multiline)?;
-    assert!(
-        client
+    async fn sse_read(payload: Vec<u8>) -> TestResult<ApiResult<Reply>> {
+        let (client, _owner) = loopback_client()?;
+        let response = http::Response::builder()
+            .header(CONTENT_TYPE, EVENTS)
+            .body(payload)?;
+        Ok(client
             .read_post(
                 response.into(),
                 &RequestId::Number(1),
                 Expected::Discover,
                 Default::default(),
             )
-            .await
-            .is_ok()
-    );
+            .await)
+    }
 
-    // 4. Notification inside application/json POST reply (not a response) -> 502.
-    assert!(
-        post(
-            200,
-            JSON,
-            r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#,
-            Default::default(),
-        )
-        .await?
-        .is_err()
-    );
+    async fn json_read(payload: Vec<u8>) -> TestResult<ApiResult<Reply>> {
+        let (client, _owner) = loopback_client()?;
+        let response = http::Response::builder()
+            .header(CONTENT_TYPE, JSON)
+            .body(payload)?;
+        Ok(client
+            .read_post(
+                response.into(),
+                &RequestId::Number(1),
+                Expected::Discover,
+                Default::default(),
+            )
+            .await)
+    }
+
+    // 1. Exact boundary on non-final SSE notification frames: 64 passes, 65 -> 502.
+    let notif = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+    let ok_64 = format!("{}data: {HELLO}\n\n", notif.repeat(64));
+    assert!(sse_read(ok_64.into_bytes()).await?.is_ok());
+    let fail_65 = format!("{}data: {HELLO}\n\n", notif.repeat(65));
+    assert_failure(sse_read(fail_65.into_bytes()).await?, invalid())?;
+
+    // 1b. Comment-only keepalive blocks and blank lines cannot bypass the 64-frame cap.
+    let ok_comments = format!("{}data: {HELLO}\n\n", ": keepalive\n\n".repeat(64));
+    assert!(sse_read(ok_comments.into_bytes()).await?.is_ok());
+    let fail_comments = format!("{}data: {HELLO}\n\n", ": keepalive\n\n".repeat(65));
+    assert_failure(sse_read(fail_comments.into_bytes()).await?, invalid())?;
+    let fail_blanks = format!("{}data: {HELLO}\n\n", "\n".repeat(66));
+    assert_failure(sse_read(fail_blanks.into_bytes()).await?, invalid())?;
+
+    // 2. Cumulative SSE response cap (4 MiB across small <2 MiB frames): ~3 MiB passes, ~4.5 MiB -> 502.
+    let pad = " ".repeat(1_500_000);
+    let big_frame =
+        format!("data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}{pad}\n\n");
+    let ok_total = format!("{big_frame}{big_frame}data: {HELLO}\n\n");
+    assert!(sse_read(ok_total.into_bytes()).await?.is_ok());
+    let oversized_total = format!("{big_frame}{big_frame}{big_frame}data: {HELLO}\n\n");
+    assert_failure(sse_read(oversized_total.into_bytes()).await?, invalid())?;
+
+    // 3. UTF-8 BOM: WHATWG SSE strips a single stream-leading BOM, while BOM inside JSON
+    //    (SSE `data:` or `application/json`), server-requests, and invalid UTF-8 all fail 502
+    //    even when followed by a valid HELLO reply.
+    let mut stream_bom = vec![0xEF, 0xBB, 0xBF];
+    stream_bom.extend_from_slice(format!("data: {HELLO}\n\n").as_bytes());
+    assert!(sse_read(stream_bom).await?.is_ok());
+
+    let mut data_bom = b"data: ".to_vec();
+    data_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    data_bom.extend_from_slice(format!("{HELLO}\n\n").as_bytes());
+    let server_request_then_ok = format!(
+        "data: {{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"sampling/createMessage\"}}\n\ndata: {HELLO}\n\n"
+    )
+    .into_bytes();
+    let mut bad_utf8_then_ok = b"data: \xff\xfe\n\n".to_vec();
+    bad_utf8_then_ok.extend_from_slice(format!("data: {HELLO}\n\n").as_bytes());
+    for payload in [data_bom, server_request_then_ok, bad_utf8_then_ok] {
+        assert_failure(sse_read(payload).await?, invalid())?;
+    }
+    let json_bom = format!("\u{FEFF}{HELLO}");
+    assert_failure(json_read(json_bom.into_bytes()).await?, invalid())?;
+
+    // Multi-line `data:` splitting JSON across two lines is valid SSE and decodes cleanly.
+    let (left, right) = HELLO.split_once(',').ok_or("comma in HELLO")?;
+    let multiline = format!("data: {left},\ndata: {right}\n\n");
+    assert!(sse_read(multiline.into_bytes()).await?.is_ok());
+
+    // 4. Notification inside application/json POST reply (not a response) -> exact 502 invalid().
+    assert_failure(
+        json_read(br#"{"jsonrpc":"2.0","method":"notifications/progress"}"#.to_vec()).await?,
+        invalid(),
+    )?;
 
     // 5. Oversized `nextCursor` (> 4 KiB) -> 502 upstream_invalid_response.
     let ok_cursor = json!({"tools": [], "nextCursor": "c".repeat(4096)}).to_string();
@@ -524,25 +525,31 @@ async fn sse_caps_total_bytes_non_final_frames_cursor_len_malformed_frames_and_m
     assert_eq!(pages(JSON, &[&ok_cursor, r#"{"tools":[]}"#]).await??, b"[]");
     assert_failure(pages(JSON, &[&huge_cursor]).await?, invalid())?;
 
-    // 6. Stalled SSE body read past deadline maps to 504 upstream_timeout (not 502).
+    // 6. Stalled SSE body read past reqwest REQUEST_TIMEOUT (300s, without 30s discover
+    //    wrapper) directly exercises HubSseByteError::Timeout -> 504 upstream_timeout.
+    let (client, _owner) = loopback_client()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/mcp", listener.local_addr()?);
-    let task = tokio::spawn(discover(
-        EgressClient::new(policy()?)?,
-        Arc::new(Semaphore::new(32)),
-        Arc::new(Semaphore::new(1)),
-        url,
-        BTreeMap::new(),
-        None,
-        || async { Ok(()) },
-    ));
+    let uri = format!("http://{}/mcp", listener.local_addr()?);
+    let send = tokio::spawn(async move {
+        client
+            .post(
+                &uri,
+                request(),
+                None,
+                None,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+    });
     let (mut socket, _, _) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
     socket
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n")
         .await?;
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::advance(Duration::from_secs(301)).await;
     tokio::time::resume();
-    assert_failure(tokio::time::timeout(DEADLINE, task).await??, timed_out())?;
+    let result = tokio::time::timeout(DEADLINE, send).await??;
+    assert_failure(result, timed_out())?;
     Ok(())
 }

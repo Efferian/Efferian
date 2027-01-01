@@ -18,21 +18,28 @@ struct Archive {
 
 type Cursor = (i64, String);
 
-fn archives(
-    conn: &Connection,
-    cutoff: i64,
-    cursor: Cursor,
-) -> Result<Vec<(Cursor, Archive)>, StorageError> {
-    let mut statement = conn.prepare_cached(
-        "SELECT archive_expires_at_ms, e.edition_id, e.profile_id,
+pub(super) const ARCHIVES: &str = "SELECT archive_expires_at_ms, e.edition_id, e.profile_id,
                 octet_length(bindings_json) + octet_length(dependencies_json)
          FROM profile_editions e INDEXED BY idx_profile_editions_archive
          WHERE (archive_expires_at_ms, e.edition_id) > (?1, ?2)
            AND archive_expires_at_ms <= ?3
            AND NOT EXISTS (SELECT 1 FROM executions x
                            WHERE x.profile_id = e.profile_id AND x.edition_id = e.edition_id)
-         ORDER BY archive_expires_at_ms, e.edition_id LIMIT ?4",
-    )?;
+         ORDER BY archive_expires_at_ms, e.edition_id LIMIT ?4";
+
+pub(super) const HAS_FILTERS: &str = "SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE limits_json IS NOT NULL AND limits_json != '[]')";
+
+pub(super) const LIMIT_EDITS: &str =
+    "SELECT token_id, octet_length(limits_json), limits_json FROM auth_tokens
+             WHERE token_id > ?1 AND limits_json IS NOT NULL AND limits_json != '[]'
+             ORDER BY token_id";
+
+fn archives(
+    conn: &Connection,
+    cutoff: i64,
+    cursor: Cursor,
+) -> Result<Vec<(Cursor, Archive)>, StorageError> {
+    let mut statement = conn.prepare_cached(ARCHIVES)?;
     let rows = statement.query_map(params![cursor.0, cursor.1, cutoff, GC_ROWS], |row| {
         let edition = id::<EditionId>(row, 1)?;
         let archive = Archive {
@@ -60,11 +67,7 @@ struct Edits {
 // pin, and one sweep runs at a time. If issuance starts accepting non-empty
 // limits, final deletion will need a fence against newly added token references.
 fn has_filters(conn: &Connection) -> Result<bool, StorageError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_tokens WHERE limits_json IS NOT NULL AND limits_json != '[]')",
-        [],
-        |row| row.get(0),
-    )?)
+    Ok(conn.query_row(HAS_FILTERS, [], |row| row.get(0))?)
 }
 
 impl Archive {
@@ -72,11 +75,7 @@ impl Archive {
         #[derive(serde::Deserialize)]
         struct Filters(#[serde(with = "efferian_protocol::token_limits")] Option<Vec<Limit>>);
 
-        let mut stmt = conn.prepare_cached(
-            "SELECT token_id, octet_length(limits_json), limits_json FROM auth_tokens
-             WHERE token_id > ?1 AND limits_json IS NOT NULL AND limits_json != '[]'
-             ORDER BY token_id",
-        )?;
+        let mut stmt = conn.prepare_cached(LIMIT_EDITS)?;
         let mut rows = stmt.query([after])?;
         let mut entries = Vec::new();
         let mut bytes = 0;

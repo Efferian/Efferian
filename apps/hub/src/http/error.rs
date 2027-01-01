@@ -205,12 +205,6 @@ impl From<WriteError<ApiError>> for ApiError {
     }
 }
 
-impl From<ApiError> for WriteTxError<ApiError> {
-    fn from(error: ApiError) -> Self {
-        Self::Domain(error)
-    }
-}
-
 impl From<AuthzError> for WriteTxError<ApiError> {
     fn from(error: AuthzError) -> Self {
         Self::Domain(error.into())

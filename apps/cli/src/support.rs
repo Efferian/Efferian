@@ -35,6 +35,18 @@ fn terminal_control(ch: char) -> bool {
         || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+pub(crate) fn write_terminal_safe(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        if ch != '\n' && terminal_control(ch) {
+            out.write_all(&text.as_bytes()[start..index])?;
+            write!(out, "\\u{:04x}", ch as u32)?;
+            start = index + ch.len_utf8();
+        }
+    }
+    out.write_all(&text.as_bytes()[start..])
+}
+
 impl Output {
     // Escape terminal controls and direction overrides in both text and JSON
     // output even when the serializer permits them as literal Unicode. Keep
@@ -51,15 +63,7 @@ impl Output {
             Self::Json => Zeroizing::new(serde_json::to_string_pretty(value)?),
         };
         let mut out = io::stdout().lock();
-        let mut start = 0;
-        for (index, ch) in text.char_indices() {
-            if ch != '\n' && terminal_control(ch) {
-                out.write_all(&text.as_bytes()[start..index])?;
-                write!(out, "\\u{:04x}", ch as u32)?;
-                start = index + ch.len_utf8();
-            }
-        }
-        out.write_all(&text.as_bytes()[start..])?;
+        write_terminal_safe(&mut out, &text)?;
         if !text.ends_with('\n') {
             writeln!(out)?;
         }

@@ -332,6 +332,7 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
         &f,
         &report,
         &[
+            ("/node_ids", json!([NodeId::new()])),
             ("/details/tool_name", json!("jobs")),
             ("/details/account_mode", json!("none")),
             (
@@ -768,6 +769,49 @@ fn profile_plan_and_publish_reject_symlinks_and_surface_400_path_and_detail() ->
             stderr(&output)
         );
     }
+
+    // Replacing the referenced prepared file itself with a symlink after `profile plan`
+    // must be rejected directly by `publish -f` via O_NOFOLLOW ("regular file").
+    let backup_prepared = f.path("staged/backup.json");
+    fs::rename(f.path(PREPARED), &backup_prepared)?;
+    symlink(&backup_prepared, f.path(PREPARED))?;
+    let (output, requests) = f.hub.run(
+        &[
+            "publish",
+            "-f",
+            &f.path(PREPARED),
+            "--plan",
+            &f.path(RELEASE),
+        ],
+        vec![],
+    )?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert!(
+        stderr(&output).contains("regular file"),
+        "{}",
+        stderr(&output)
+    );
+    fs::remove_file(f.path(PREPARED))?;
+    fs::rename(&backup_prepared, f.path(PREPARED))?;
+
+    // Invalid profile slug on `profile disable` must fail locally before any Hub request.
+    let (output, requests) = f.hub.run(
+        &[
+            "profile",
+            "disable",
+            "INVALID!",
+            "--profile-id",
+            &ProfileId::new().to_string(),
+            "--edition-id",
+            &EditionId::new().to_string(),
+            "--access-revision",
+            "0",
+        ],
+        vec![],
+    )?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
 
     // Server 400 validation path and detail must surface in both `profile plan` and `publish`.
     let mut plan_err =

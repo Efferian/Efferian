@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use futures_util::poll;
 use tokio::sync::oneshot;
 
@@ -183,23 +185,50 @@ async fn published_revisions_are_skipped_by_prescan_without_writer_noop_turns() 
     tx.commit()?;
     f.set_wall_ms(DAY_MS);
     let (storage, runtime) = db.start_runtime()?;
-    let ver_before: i64 = storage
-        .read_snapshot(|conn| {
-            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-                .map_err(StorageError::from)
-        })
-        .await?;
-    // All 8 revisions are expired (>24h) but published in `active`. Pre-scan skips
-    // all of them without queuing a single writer write or bumping data_version.
-    storage.collect_catalog(DAY_MS).await?;
-    let ver_after: i64 = storage
-        .read_snapshot(|conn| {
-            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-                .map_err(StorageError::from)
-        })
-        .await?;
-    assert_eq!(ver_before, ver_after);
+    // Pause the writer BEFORE calling collect_catalog: completing Ok(()) while
+    // the writer is blocked strictly proves zero gc_work turns were submitted.
+    let (release, anchor) = pause_writer(&storage).await?;
+    tokio::time::timeout(Duration::from_secs(5), storage.collect_catalog(DAY_MS)).await??;
+    release.send(()).map_err(|_| "writer stopped")?;
+    anchor.await?;
     check(&storage, &[1, 2, 3, 4, 5, 6, 7, 8], &[active]).await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn incremental_prescan_protects_newly_published_edition_across_batches() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let tx = db.conn.unchecked_transaction()?;
+    revisions(&tx, &f, 4)?;
+    let (_, ed1) = edition(&tx, &f, "first", &[1], None)?;
+    tx.commit()?;
+
+    let (mut known_editions, mut known_refs) = pre_scan_referenced(&db.conn)?;
+    assert_eq!(known_editions.len(), 1);
+    assert!(known_editions.contains(&ed1));
+    assert_eq!(known_refs.len(), 1);
+
+    // Publish a second edition AFTER pre_scan_referenced: referenced_new must
+    // parse only the new edition and mark revision 3 held without touching ed1.
+    let tx = db.conn.unchecked_transaction()?;
+    let (_, ed2) = edition(&tx, &f, "second", &[3], None)?;
+    tx.commit()?;
+    let keys = [1, 2, 3].map(|offset| (f.tool, NonZeroU64::MIN.saturating_add(offset)));
+    let (held, new_editions, new_refs) = referenced_new(&db.conn, &keys, &known_editions)?;
+    assert_eq!(held, 1 << 1);
+    assert_eq!(new_editions, vec![ed2]);
+    assert_eq!(new_refs, vec![keys[1]]);
+
+    // Folding new_editions into known_editions means the next batch skips ed2 too.
+    known_editions.extend(new_editions);
+    known_refs.extend(new_refs);
+    let (held_again, extra_editions, extra_refs) =
+        referenced_new(&db.conn, &keys, &known_editions)?;
+    assert_eq!(held_again, 0);
+    assert!(extra_editions.is_empty());
+    assert!(extra_refs.is_empty());
+    assert!(known_refs.contains(&keys[1]));
     Ok(())
 }

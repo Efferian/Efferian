@@ -30,6 +30,7 @@ pub(super) fn complete(doc: &mut OpenApi) -> SchemaResult {
     for (name, schema) in schemas.iter_mut() {
         let variants = match schema {
             RefOr::T(Schema::OneOf(tagged)) => tagged.items.as_mut_slice(),
+            RefOr::T(Schema::AllOf(combined)) => combined.items.as_mut_slice(),
             other => std::slice::from_mut(other),
         };
         for variant in variants {
@@ -46,7 +47,31 @@ pub(super) fn complete(doc: &mut OpenApi) -> SchemaResult {
 
 // SQLite versions and revisions are non-negative signed 64-bit integers.
 // Apply the exact i64::MAX ceiling to every non-negative int64 property so
-// new counters (such as ExecutionDetail.revision) never drift silently.
+// new counters (such as ExecutionDetail.revision or EventEnvelope.revision)
+// never drift silently.
+fn cap_nonneg_int64(schema: &mut RefOr<Schema>) {
+    match schema {
+        RefOr::T(Schema::Object(number))
+            if matches!(
+                number.format,
+                Some(SchemaFormat::KnownFormat(KnownFormat::Int64))
+            ) && (matches!(
+                number.minimum,
+                Some(Number::UInt(_)) | Some(Number::Int(0..))
+            ) || matches!(number.minimum, Some(Number::Float(min)) if min >= 0.0))
+                && number.maximum.is_none() =>
+        {
+            number.maximum = Some(Number::Int(i64::MAX as isize));
+        }
+        RefOr::T(Schema::OneOf(one_of)) => {
+            for item in &mut one_of.items {
+                cap_nonneg_int64(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn field_bounds(name: &str, object: &mut Object) {
     for (field, property) in &mut object.properties {
         match (field.as_str(), property) {
@@ -62,19 +87,7 @@ fn field_bounds(name: &str, object: &mut Object) {
             ("headers", RefOr::T(Schema::Object(headers))) if name == "UpstreamPutRequest" => {
                 headers.max_properties = Some(MAX_UPSTREAM_HEADERS);
             }
-            (_, RefOr::T(Schema::Object(number)))
-                if matches!(
-                    number.format,
-                    Some(SchemaFormat::KnownFormat(KnownFormat::Int64))
-                ) && (matches!(
-                    number.minimum,
-                    Some(Number::UInt(_)) | Some(Number::Int(0..))
-                ) || matches!(number.minimum, Some(Number::Float(min)) if min >= 0.0))
-                    && number.maximum.is_none() =>
-            {
-                number.maximum = Some(Number::Int(i64::MAX as isize));
-            }
-            _ => {}
+            (_, other) => cap_nonneg_int64(other),
         }
     }
 }
@@ -380,12 +393,6 @@ fn upstream_candidates(
     mut def: Object,
     mut spec: Object,
 ) -> SchemaResult<[RefOr<Schema>; 2]> {
-    let name = prop_object_mut(
-        &mut spec,
-        "upstream_tool_name",
-        "expected upstream_tool_name on UpstreamRef ToolSpec",
-    )?;
-    name.pattern = Some(r"^(?!\.{1,2}$)[a-zA-Z0-9._-]+$".into());
     let mut shared_spec = spec.clone();
     shared_spec
         .properties

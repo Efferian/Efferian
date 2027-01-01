@@ -18,7 +18,10 @@ use tokio::sync::watch;
 
 use crate::{
     catalog::{self, SchemaCache, TestPreparePermit},
-    http::{ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin},
+    http::{
+        ApiError, ApiResult, AppState, TestRawJson, decode_raw_api_json, refresh_admin,
+        refresh_admin_tx,
+    },
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
         Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
@@ -258,7 +261,31 @@ impl Test {
         Ok(())
     }
 
+    fn authorize_tx(
+        &self,
+        tx: &mut WriteTx<'_>,
+        credential: &Credential,
+    ) -> Result<(), WriteTxError<ApiError>> {
+        let context = refresh_admin_tx(tx, credential)?;
+        if self.key.caller_principal_id != context.caller.principal_id {
+            return Err(WriteTxError::Domain(ApiError::forbidden()));
+        }
+        Ok(())
+    }
+
     fn replay(&self, conn: &Connection) -> ApiResult<Option<InvokeOutcome>> {
+        match self.replay_tx(conn) {
+            Ok(outcome) => Ok(outcome),
+            Err(WriteTxError::Domain(error)) => Err(error),
+            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    fn replay_tx(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<InvokeOutcome>, WriteTxError<ApiError>> {
         let Some(recorded) = lookup_invocation_replay(conn, self.key)? else {
             return Ok(None);
         };
@@ -274,13 +301,15 @@ impl Test {
                 target: Target::Node { node_id: self.node },
                 binding_ref: self.binding_ref.as_deref(),
             })
-            .map_err(|_| invalid_arguments())?;
+            .map_err(|_| WriteTxError::Domain(invalid_arguments()))?;
         if recorded.request_digest != digest
             || recorded.tool_id != self.tool_id
             || recorded.tool_version != self.version
             || recorded.definition_digest != self.definition_digest
         {
-            return Err(ApiError::conflict(code::REQUEST_ID_CONFLICT));
+            return Err(WriteTxError::Domain(ApiError::conflict(
+                code::REQUEST_ID_CONFLICT,
+            )));
         }
         Ok(Some(InvokeOutcome {
             execution_id: recorded.execution_id,
@@ -302,6 +331,15 @@ impl Test {
     }
 
     fn node_epoch(&self, conn: &Connection) -> ApiResult<u64> {
+        match self.node_epoch_tx(conn) {
+            Ok(epoch) => Ok(epoch),
+            Err(WriteTxError::Domain(error)) => Err(error),
+            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    fn node_epoch_tx(&self, conn: &Connection) -> Result<u64, WriteTxError<ApiError>> {
         conn.prepare_cached(
             "SELECT session_epoch FROM nodes WHERE node_id = ?1 AND history_id = ?2
             AND revoked_at_ms IS NULL",
@@ -314,7 +352,7 @@ impl Test {
             |row| row.get(0),
         )
         .optional()?
-        .ok_or_else(revision_conflict)
+        .ok_or_else(|| WriteTxError::Domain(revision_conflict()))
     }
 
     fn check_ready_for(
@@ -338,9 +376,14 @@ impl Test {
             })
     }
 
-    fn ready(&self, conn: &Connection, ctx: &CommitContext) -> ApiResult<ReadyNode> {
-        let epoch = self.node_epoch(conn)?;
+    fn ready_tx(
+        &self,
+        conn: &Connection,
+        ctx: &CommitContext,
+    ) -> Result<ReadyNode, WriteTxError<ApiError>> {
+        let epoch = self.node_epoch_tx(conn)?;
         Self::check_ready_for(self.node, epoch, ctx.bridge.as_ref(), &ctx.shutdown)
+            .map_err(WriteTxError::Domain)
     }
 
     fn read_preflight(&self, conn: &Connection, now: i64) -> ApiResult<Preflight> {
@@ -561,7 +604,21 @@ impl Test {
     /// The catalog never rewrites a revision. The writer confirms the exact
     /// digest and dependencies without loading code or compiling schemas.
     fn revision(&self, conn: &Connection, load_body: bool) -> ApiResult<Revision> {
-        let version = i64::try_from(self.version.get()).map_err(|_| ApiError::bad_input())?;
+        match self.revision_tx(conn, load_body) {
+            Ok(revision) => Ok(revision),
+            Err(WriteTxError::Domain(error)) => Err(error),
+            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    fn revision_tx(
+        &self,
+        conn: &Connection,
+        load_body: bool,
+    ) -> Result<Revision, WriteTxError<ApiError>> {
+        let version = i64::try_from(self.version.get())
+            .map_err(|_| WriteTxError::Domain(ApiError::bad_input()))?;
         conn.prepare_cached(
             "SELECT t.tool_id, t.kind, t.disabled_at_ms IS NOT NULL OR t.deleted_at_ms IS NOT NULL,
                     r.definition_digest, r.input_schema_sha256, r.account_id, r.upstream_id IS NOT NULL,
@@ -588,7 +645,8 @@ impl Test {
                 schema_digest: row.get(4)?,
                 body: row.get(7)?,
             }))
-        }).optional()?.ok_or_else(ApiError::not_found)?
+        }).optional()?.ok_or_else(|| WriteTxError::Domain(ApiError::not_found()))?
+        .map_err(WriteTxError::Domain)
     }
 
     fn commit(
@@ -598,26 +656,26 @@ impl Test {
         credential: Credential,
         prepared: Prepared,
     ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
-        self.authorize(tx.conn(), &credential, tx.now_ms())?;
-        if let Some(mut original) = self.replay(tx.conn())? {
+        self.authorize_tx(tx, &credential)?;
+        if let Some(mut original) = self.replay_tx(tx.conn())? {
             if !original.snapshot.state.is_terminal() {
                 original.waiter = tx.waiter(original.execution_id);
             }
             return Ok(original);
         }
-        let revision = self.revision(tx.conn(), false)?;
+        let revision = self.revision_tx(tx.conn(), false)?;
         if revision.schema_digest != prepared.schema_digest
             || revision.kind != prepared.kind
             || prepared.runtime_ms > ctx.max_runtime_ms
         {
-            return Err(revision_conflict().into());
+            return Err(WriteTxError::Domain(revision_conflict()));
         }
         if let Some(pin) = &self.account {
-            catalog::check_account(tx.conn(), pin)?;
+            catalog::check_account_tx(tx.conn(), pin)?;
         }
-        let ready = self.ready(tx.conn(), ctx)?;
+        let ready = self.ready_tx(tx.conn(), ctx)?;
         if ready.epoch != prepared.epoch {
-            return Err(node_offline().into());
+            return Err(WriteTxError::Domain(node_offline()));
         }
         let active: usize = tx
             .conn()
@@ -633,16 +691,15 @@ impl Test {
             .max_node_concurrent_executions
             .min(ready.max_concurrent_executions);
         if active >= limit {
-            return Err(
-                ApiError::new(StatusCode::TOO_MANY_REQUESTS, code::NODE_BUSY)
-                    .retryable()
-                    .into(),
-            );
+            return Err(WriteTxError::Domain(
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, code::NODE_BUSY).retryable(),
+            ));
         }
         if *ctx.shutdown.borrow() {
-            return Err(ApiError::admission_closed().into());
+            return Err(WriteTxError::Domain(ApiError::admission_closed()));
         }
-        self.check_freshness(ctx.clock.wall_now_ms())?;
+        self.check_freshness(ctx.clock.wall_now_ms())
+            .map_err(WriteTxError::Domain)?;
         let deadline_at_ms =
             efferian_protocol::execution_deadline_ms(tx.now_ms(), prepared.runtime_ms);
         let outcome = tx
