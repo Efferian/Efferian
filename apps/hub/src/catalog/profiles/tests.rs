@@ -35,6 +35,8 @@ async fn prepare(
 ) -> TestResult<(Write, PublishResponse)> {
     let proof = admin(hub).await?;
     let guard = PublicationGuard::normalize(&mut publication)?;
+    let slug = publication.slug.clone();
+    let publication = Arc::new(publication);
     let state = hub.state.clone();
     let max_runtime_ms = state.config.max_runtime_ms;
     let policy = state.config.egress_policy();
@@ -46,12 +48,13 @@ async fn prepare(
                 conn,
                 &state,
                 &proof,
-                &publication.slug,
-                PreparedIntent::Publish(&publication, guard),
+                &slug,
+                PreparedIntent::Publish(publication, guard),
             )
         })
         .await?;
-    Ok(prepare_publish(raw, max_runtime_ms, &policy)?)
+    let (write, response, _) = prepare_publish(raw, max_runtime_ms, &policy)?;
+    Ok((write, response))
 }
 
 #[tokio::test]
@@ -69,7 +72,13 @@ async fn failed_savepoint_after_the_event_leaves_only_the_successful_sibling() -
         Err::<(), _>(WriteTxError::<ApiError>::StoragePressure)
     }));
     assert!(poll!(&mut first).is_pending());
-    let mut second = Box::pin(publish_profile(&hub.state, &proof, plan.slug.clone(), plan));
+    let mut second = Box::pin(publish_profile(
+        &hub.state,
+        &proof,
+        plan.slug.clone(),
+        plan,
+        0,
+    ));
     tokio::select! {
         result = &mut second => return Err(format!("premature reply: {result:?}").into()),
         result = wait_for_queue(db, 2) => result?,
@@ -134,7 +143,7 @@ async fn failed_commit_exposes_neither_the_edition_nor_a_disable_signal() -> Tes
     assert_eq!(counts(&hub).await?, before);
 
     let slug = plan.slug.clone();
-    let (_, bytes) = publish_profile(&hub.state, &proof, plan.slug.clone(), plan).await?;
+    let (_, bytes) = publish_profile(&hub.state, &proof, plan.slug.clone(), plan, 0).await?;
     let saved: PublishResponse = serde_json::from_slice(&bytes)?;
     assert_eq!(saved.version.get(), 1);
     assert_ne!(saved.edition_id, lost.edition_id);
@@ -168,6 +177,115 @@ async fn failed_commit_exposes_neither_the_edition_nor_a_disable_signal() -> Tes
     );
     assert!(matches!(signals.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_reviews_and_upstream_reads_bulkheads_hold_permits_and_wake_on_shutdown()
+-> TestResult {
+    use std::time::Duration;
+
+    use crate::catalog::upstreams::get_upstream;
+
+    let (hub, plan) = planned_profile().await?;
+    let proof = admin(&hub).await?;
+    let (status, resp) = hub
+        .request_admin(
+            axum::http::Method::PUT,
+            "/v1/upstreams/ci",
+            Some(serde_json::json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::CREATED, "{resp}");
+
+    let req = ProfilePlanRequest {
+        discovery_mode: plan.discovery_mode,
+        ordered_bindings: plan.ordered_bindings.clone(),
+        dependencies: plan.dependencies.clone(),
+    };
+
+    // 1. Both plan_profile and get_upstream MUST keep their bulkhead permits
+    //    held while queued on cpu_offload, and release them cleanly on cancel.
+    let cpu_total = hub.state.cpu_offload.available_permits();
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let initial_reviews = hub.state.profile_reviews.available_permits();
+    let initial_reads = hub.state.upstream_reads.available_permits();
+    {
+        let mut plan_fut = Box::pin(plan_profile(
+            &hub.state,
+            &proof,
+            plan.slug.clone(),
+            req.clone(),
+            0,
+        ));
+        let mut up_fut = Box::pin(get_upstream(&hub.state, &proof, "ci".to_owned()));
+        tokio::select! {
+            res = &mut plan_fut => return Err(format!("plan finished with 0 cpu permits: {res:?}").into()),
+            res = &mut up_fut => return Err(format!("upstream finished with 0 cpu permits: {res:?}").into()),
+            res = tokio::time::timeout(Duration::from_secs(3), async {
+                while hub.state.profile_reviews.available_permits() == initial_reviews
+                    || hub.state.upstream_reads.available_permits() == initial_reads
+                {
+                    tokio::task::yield_now().await;
+                }
+            }) => res?,
+        }
+        assert_eq!(
+            hub.state.profile_reviews.available_permits(),
+            initial_reviews - 1
+        );
+        assert_eq!(
+            hub.state.upstream_reads.available_permits(),
+            initial_reads - 1
+        );
+    }
+    // Dropping both futures releases both bulkhead permits cleanly once any
+    // in-flight ReadPool snapshot returns and drops its Held* guard.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hub.state.profile_reviews.available_permits() != initial_reviews
+            || hub.state.upstream_reads.available_permits() != initial_reads
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    drop(cpu_held);
+
+    // 2. When saturated, queued callers wake immediately on Hub shutdown (503 overloaded).
+    let _reviews_full = Arc::clone(&hub.state.profile_reviews)
+        .acquire_many_owned(initial_reviews as u32)
+        .await?;
+    let _reads_full = Arc::clone(&hub.state.upstream_reads)
+        .acquire_many_owned(initial_reads as u32)
+        .await?;
+    let mut queued_plan = Box::pin(plan_profile(&hub.state, &proof, plan.slug, req, 0));
+    let mut queued_up = Box::pin(get_upstream(&hub.state, &proof, "ci".to_owned()));
+    assert!(poll!(queued_plan.as_mut()).is_pending());
+    assert!(poll!(queued_up.as_mut()).is_pending());
+    hub.state.stop();
+    let plan_err = tokio::time::timeout(Duration::from_secs(2), queued_plan)
+        .await?
+        .err()
+        .ok_or("expected overloaded on shutdown")?;
+    let up_err = tokio::time::timeout(Duration::from_secs(2), queued_up)
+        .await?
+        .err()
+        .ok_or("expected overloaded on shutdown")?;
+    for err in [plan_err, up_err] {
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(problem["code"], error_codes::OVERLOADED);
+    }
     hub.shutdown().await;
     Ok(())
 }

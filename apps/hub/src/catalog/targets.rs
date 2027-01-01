@@ -85,7 +85,7 @@ impl Selection {
                 Some(tag.as_str())
             }
         };
-        check_nodes_tx(conn, ids, tag)?;
+        check_nodes(conn, ids, tag)?;
         Ok(true)
     }
 
@@ -121,16 +121,7 @@ fn expand(conn: &Connection, tag: &str) -> ApiResult<Vec<NodeId>> {
     Ok(ids)
 }
 
-pub(super) fn check_nodes(conn: &Connection, ids: &[NodeId], tag: Option<&str>) -> ApiResult<()> {
-    match check_nodes_tx(conn, ids, tag) {
-        Ok(()) => Ok(()),
-        Err(WriteTxError::Domain(error)) => Err(error),
-        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-        Err(_) => Err(ApiError::internal()),
-    }
-}
-
-pub(super) fn check_nodes_tx(
+pub(super) fn check_nodes(
     conn: &Connection,
     ids: &[NodeId],
     tag: Option<&str>,

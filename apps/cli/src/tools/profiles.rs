@@ -176,9 +176,10 @@ impl Selection {
                 selected_upstreams: contracts.into_iter().collect(),
             },
         };
-        request
-            .normalize()
-            .map_err(|error| CliError::message(error.public_detail()))?;
+        request.normalize().map_err(|issue| {
+            let path = issue.path.replace("/ordered_bindings", "/bindings");
+            CliError::message(format!("{path}: {}", issue.error.public_detail()))
+        })?;
         check_body(&file.slug, "profile plan", &request)?;
         Ok(Self {
             slug: file.slug,

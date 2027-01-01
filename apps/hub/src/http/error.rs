@@ -205,6 +205,18 @@ impl From<WriteError<ApiError>> for ApiError {
     }
 }
 
+impl From<WriteTxError<ApiError>> for ApiError {
+    fn from(error: WriteTxError<ApiError>) -> Self {
+        match error {
+            WriteTxError::Domain(error) => error,
+            WriteTxError::StoragePressure => StorageError::StoragePressure.into(),
+            WriteTxError::LastAdmin => StorageError::LastAdmin.into(),
+            WriteTxError::InvalidDatabase(_) => Self::internal(),
+            WriteTxError::Sqlite(error) => error.into(),
+        }
+    }
+}
+
 impl From<AuthzError> for WriteTxError<ApiError> {
     fn from(error: AuthzError) -> Self {
         Self::Domain(error.into())

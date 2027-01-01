@@ -173,22 +173,7 @@ impl ToolRevisionDefinition {
         &self,
         upstream: Option<&Upstream>,
     ) -> Result<RevisionFields, ValidationError> {
-        let digest = self
-            .upstream
-            .as_ref()
-            .map(|tool| tool.contract_digest())
-            .transpose()?;
-        self.review_fields_with_contract_digest(upstream, digest.as_deref())
-    }
-
-    /// Same as [`Self::review_fields`], reusing an already verified upstream
-    /// contract digest to avoid re-hashing the raw contract.
-    pub fn review_fields_with_contract_digest(
-        &self,
-        upstream: Option<&Upstream>,
-        contract_digest: Option<&str>,
-    ) -> Result<RevisionFields, ValidationError> {
-        let external = match (upstream, self.upstream.as_ref(), contract_digest) {
+        let external = match (upstream, self.upstream.as_ref(), self.contract_digest()) {
             (Some(service), Some(tool), Some(digest)) => Some((service, tool, digest)),
             (None, None, None) => None,
             _ => return Err(ValidationError::MissingUpstreamTool),

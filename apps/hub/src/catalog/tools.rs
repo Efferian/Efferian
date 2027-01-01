@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     Credential,
-    accounts::{check_account_tx, check_upstream_account, check_upstream_account_tx},
+    accounts::{check_account, check_upstream_account},
     conflict, decrypt_account, invalid_input, next_version, read_sealed_account,
     schema::CandidateCompilePermit,
     targets::Selection,
@@ -259,7 +259,7 @@ impl TargetProof {
         match (self, pins) {
             (Self::Nodes(selected), ToolPins::Managed { node_ids, account }) => {
                 if let Some(pin) = account {
-                    check_account_tx(conn, pin)?;
+                    check_account(conn, pin)?;
                 }
                 selected.current(conn, node_ids)
             }
@@ -272,9 +272,9 @@ impl TargetProof {
                 },
             ) => {
                 if let Some(pin) = account {
-                    check_upstream_account_tx(conn, *upstream_id, pin)?;
+                    check_upstream_account(conn, *upstream_id, pin)?;
                 }
-                proof.confirm_tx(conn)
+                proof.confirm(conn)
             }
             _ => Err(WriteTxError::Domain(ApiError::internal())),
         }
@@ -429,8 +429,9 @@ impl ToolSnapshot {
                         .with_validation_error(ValidationError::InvalidAccount));
                 }
                 // Defer 409 DB conflicts until after authored-input 400 validation.
-                let account_check =
-                    account.map(|pin| check_upstream_account(conn, *upstream_id, &pin));
+                let account_check = account.map(|pin| {
+                    check_upstream_account(conn, *upstream_id, &pin).map_err(ApiError::from)
+                });
                 let discovery = DiscoverySnapshot::read(conn, *upstream_id, policy);
                 Ok(Self {
                     definition,
@@ -637,12 +638,7 @@ impl PreparedTool {
                 .with_validation_error(ValidationError::InvalidAccount));
         }
         definition
-            .validate_managed_policy_before_db(
-                &checked,
-                account.is_some(),
-                max_runtime_ms,
-                egress_policy,
-            )
+            .validate_managed_policy(&checked, account.is_some(), max_runtime_ms, egress_policy)
             .map_err(definition_issue)?;
 
         let (node_ids, selection) = targets.ok_or_else(ApiError::internal)??;
@@ -664,10 +660,10 @@ impl PreparedTool {
                 upstream_id: None,
                 payload,
             });
-        // Apply selector, runtime, credential-budget, header-collision and
-        // installation egress checks using the budget captured above.
+        // Apply selector, credential-budget and auth-header collision checks
+        // using the budget captured above.
         definition
-            .validate_managed_example_after_source(checked, managed, max_runtime_ms, egress_policy)
+            .validate_managed_example_after_source(checked, managed)
             .map_err(|issue| match issue.error {
                 ValidationError::ActionLimit => {
                     ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
@@ -980,11 +976,17 @@ mod tests {
         let (prepared, initial_proof, _) =
             prepare_tool(&hub.state, &credential, "ci_jobs".into(), held, false).await?;
 
-        // 1. Discovery-only refresh keeping the selected method's contract digest succeeds.
+        // 1. Discovery-only refresh keeping the selected method's contract digest succeeds
+        //    and advances the discovery_revision proof.
         install(&hub, &[jobs.clone(), other.clone()]).await?;
         let refreshed =
             refresh_target_proof(&hub.state, &credential, initial_proof.clone(), &prepared).await?;
-        assert!(matches!(refreshed, TargetProof::Upstream(_)));
+        match (&initial_proof, &refreshed) {
+            (TargetProof::Upstream(before), TargetProof::Upstream(after)) => {
+                assert_ne!(before, after);
+            }
+            _ => return Err("expected TargetProof::Upstream".into()),
+        }
 
         // 2. Config/approval drift alongside a discovery bump MUST fail closed with 409.
         let (status, resp) = hub

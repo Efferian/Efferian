@@ -9,13 +9,11 @@ use http::StatusCode;
 use rusqlite::{Connection, params};
 
 use super::{
-    Credential, DiscoveryProof, conflict, encode_detail_canonical, invalid_input, lookup,
-    registration,
+    Credential, DiscoveryProof, RawRegistration, conflict, encode_detail_canonical, invalid_input,
+    lookup,
 };
 use crate::{
-    catalog::accounts::{
-        check_upstream_account, check_upstream_account_tx, decrypt_account, read_sealed_for,
-    },
+    catalog::accounts::{check_upstream_account, decrypt_account, read_sealed_for},
     egress,
     http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
     storage::{CatalogWrite, WriteTx, WriteTxError},
@@ -45,11 +43,11 @@ impl Discovery {
         credential: &Credential,
     ) -> Result<(), WriteTxError<ApiError>> {
         refresh_admin_tx(tx, credential)?;
-        if !self.proof.confirm_tx(tx.conn())? {
+        if !self.proof.confirm(tx.conn())? {
             return Err(WriteTxError::Domain(conflict()));
         }
         if let Some(pin) = &self.account {
-            check_upstream_account_tx(tx.conn(), self.proof.upstream_id, pin)?;
+            check_upstream_account(tx.conn(), self.proof.upstream_id, pin)?;
         }
         Ok(())
     }
@@ -118,7 +116,7 @@ pub(crate) async fn discover_upstream(
     let policy = state.config.egress_policy();
     let clock = state.clock.clone();
     let caller = credential.clone();
-    let (source, sealed) = state
+    let (raw_reg, sealed) = state
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &caller, clock.wall_now_ms())?;
@@ -126,11 +124,11 @@ pub(crate) async fn discover_upstream(
             if lookup(conn, &slug)? != Some(upstream_id) {
                 return Err(conflict());
             }
-            let source = registration(conn, upstream_id)?;
-            if source.proof.config_version != request.config_version {
+            let raw_reg = RawRegistration::read_opt(conn, upstream_id)?.ok_or_else(conflict)?;
+            if raw_reg.proof.config_version != request.config_version {
                 return Err(conflict());
             }
-            source.check(&policy)?;
+            raw_reg.check_live(&policy)?;
             let sealed = request
                 .account
                 .map(|pin| {
@@ -139,16 +137,17 @@ pub(crate) async fn discover_upstream(
                     Ok::<_, ApiError>((pin, bytes))
                 })
                 .transpose()?;
-            Ok((source, sealed))
+            Ok((raw_reg, sealed))
         })
         .await?;
-    let auth = if let Some((pin, sealed)) = sealed {
-        let vault = state.vault.clone();
-        let target = AccountTarget::Upstream {
-            upstream_id: request.upstream_id,
-        };
-        let header = state
-            .run_cpu(move || {
+    let vault = state.vault.clone();
+    let target = AccountTarget::Upstream {
+        upstream_id: request.upstream_id,
+    };
+    let (source, auth) = state
+        .run_cpu(move || {
+            let source = raw_reg.into_registration()?;
+            let auth = if let Some((pin, sealed)) = sealed {
                 let AccountSecretPayload::HttpAuth { auth } =
                     decrypt_account(&vault, target, &pin, &sealed)?
                 else {
@@ -159,16 +158,19 @@ pub(crate) async fn discover_upstream(
                 // A valid Basic credential may expand past the account request
                 // size when base64-encoded. Keep room for the name and prefix.
                 let mut remaining = 2 * MAX_API_BODY_BYTES;
-                auth.resolve_header(&mut remaining).map_err(|_| conflict())
-            })
-            .await??;
-        if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
-            return Err(conflict());
-        }
-        Some(header)
-    } else {
-        None
-    };
+                let header = auth
+                    .resolve_header(&mut remaining)
+                    .map_err(|_| conflict())?;
+                if source.headers.contains_key(&header.0.to_ascii_lowercase()) {
+                    return Err(conflict());
+                }
+                Some(header)
+            } else {
+                None
+            };
+            Ok::<_, ApiError>((source, auth))
+        })
+        .await??;
 
     let discovery = Discovery {
         proof: source.proof,

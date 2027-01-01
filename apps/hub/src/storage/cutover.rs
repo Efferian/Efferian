@@ -82,13 +82,21 @@ pub(crate) struct PublicationGuard {
 
 impl PublicationGuard {
     pub fn normalize(plan: &mut Publication) -> Result<Self, PlanValidationError> {
-        plan.normalize_with_path()?;
-        Ok(Self {
+        plan.normalize()?;
+        Ok(Self::from_normalized(plan))
+    }
+
+    pub fn from_normalized(plan: &Publication) -> Self {
+        Self {
             hub_id: plan.hub_id,
             history_id: plan.history_id,
             access_revision: plan.access_revision,
             expected: plan.expected,
-        })
+        }
+    }
+
+    pub const fn access_revision(&self) -> u64 {
+        self.access_revision
     }
 
     pub fn check_installation(

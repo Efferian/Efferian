@@ -19,6 +19,40 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
+/// Checks whether the canonical JSON encoding of `value` matches `expected`
+/// byte-for-byte without allocating an intermediate output buffer.
+pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<bool, DigestError> {
+    struct ExactMatchWriter<'a> {
+        remaining: &'a [u8],
+        mismatch: bool,
+    }
+
+    impl io::Write for ExactMatchWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(rest) = self.remaining.strip_prefix(buf) else {
+                self.mismatch = true;
+                return Err(io::Error::other("canonical mismatch"));
+            };
+            self.remaining = rest;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = ExactMatchWriter {
+        remaining: expected,
+        mismatch: false,
+    };
+    match serde_json::to_writer(&mut writer, &SortedJson(value)) {
+        Ok(()) => Ok(writer.remaining.is_empty()),
+        Err(_) if writer.mismatch => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.
 #[derive(Default)]
 pub struct CanonicalHasher(Sha256);
@@ -59,7 +93,7 @@ impl CanonicalHasher {
         Ok(())
     }
 
-    pub fn update_serialized(&mut self, value: &impl Serialize) -> Result<(), DigestError> {
+    pub(crate) fn update_serialized(&mut self, value: &impl Serialize) -> Result<(), DigestError> {
         let mut writer = Sha256Writer {
             hasher: &mut self.0,
             written: 0,

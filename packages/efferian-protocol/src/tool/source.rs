@@ -47,7 +47,9 @@ impl ToolDefinition {
         has_account: bool,
         check_schema_details: bool,
     ) -> Result<Option<InputSchemaSummary>, ToolValidationError> {
-        validate_definition_size(self).map_err(at(""))?;
+        if check_schema_details {
+            validate_definition_size(self).map_err(at(""))?;
+        }
         let spec = &self.spec;
         let selector = spec.target_selector().ok_or_else(|| {
             ToolValidationError::new(
@@ -75,7 +77,10 @@ impl ToolDefinition {
         let summary = if check_schema_details {
             Some(summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?)
         } else {
-            if !schema.is_object() {
+            if !schema
+                .as_object()
+                .is_some_and(|obj| obj.get("type").and_then(Value::as_str) == Some("object"))
+            {
                 return Err(ToolValidationError::new(
                     "/input_schema",
                     ValidationError::InvalidField("input schema"),

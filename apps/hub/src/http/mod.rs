@@ -105,6 +105,10 @@ impl DecodeBulkhead {
 /// saturate all 6 `GENERAL_READERS` and starve execution/event/GC reads.
 pub(crate) const MAX_CONCURRENT_PROFILE_REVIEWS: usize = 4;
 
+/// Maximum concurrent upstream detail reads (`GET /v1/upstreams/{slug}`) so
+/// bursts cannot queue up to 1 GiB of cached tool JSON ahead of `cpu_offload`.
+pub(crate) const MAX_CONCURRENT_UPSTREAM_READS: usize = 4;
+
 /// Maximum concurrent active upstream discoveries per Hub instance (within the
 /// v0 physical-client cap of 512, bounded to keep resident buffers predictable).
 pub(crate) const MAX_CONCURRENT_DISCOVERIES: usize = 64;
@@ -120,6 +124,7 @@ pub(crate) struct AppState {
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
     pub profile_reviews: Arc<Semaphore>,
+    pub upstream_reads: Arc<Semaphore>,
     pub discovery_slots: Arc<Semaphore>,
     egress: Arc<std::sync::OnceLock<crate::egress::EgressClient>>,
     pub large_json_decodes: DecodeBulkhead,
@@ -140,6 +145,7 @@ impl AppState {
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
             profile_reviews: Arc::new(Semaphore::new(MAX_CONCURRENT_PROFILE_REVIEWS)),
+            upstream_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_READS)),
             discovery_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERIES)),
             egress: Arc::new(std::sync::OnceLock::new()),
             large_json_decodes: DecodeBulkhead::new(
@@ -156,6 +162,24 @@ impl AppState {
             config,
             bridge,
             shutdown: watch::channel(false).0,
+        }
+    }
+
+    /// Acquire one bulkhead permit while waking immediately on Hub shutdown.
+    pub(crate) async fn acquire_permit(
+        &self,
+        semaphore: &Arc<Semaphore>,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        let mut shutdown = self.shutdown_receiver();
+        if *shutdown.borrow() {
+            return Err(ApiError::overloaded());
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|shutting_down| *shutting_down) => Err(ApiError::overloaded()),
+            permit = Arc::clone(semaphore).acquire_owned() => {
+                permit.map_err(|_| ApiError::internal())
+            }
         }
     }
 

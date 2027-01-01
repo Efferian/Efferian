@@ -219,16 +219,7 @@ fn lookup(conn: &Connection, slug: &str) -> rusqlite::Result<Option<SharedAccoun
     .optional()
 }
 
-pub(crate) fn check_account(conn: &Connection, pin: &AccountPin) -> ApiResult<()> {
-    match check_account_tx(conn, pin) {
-        Ok(()) => Ok(()),
-        Err(WriteTxError::Domain(error)) => Err(error),
-        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-        Err(_) => Err(ApiError::internal()),
-    }
-}
-
-pub(crate) fn check_account_tx(
+pub(crate) fn check_account(
     conn: &Connection,
     pin: &AccountPin,
 ) -> Result<(), WriteTxError<ApiError>> {
@@ -249,19 +240,6 @@ pub(crate) fn check_account_tx(
 }
 
 pub(super) fn check_upstream_account(
-    conn: &Connection,
-    upstream_id: UpstreamId,
-    pin: &AccountPin,
-) -> ApiResult<()> {
-    match check_upstream_account_tx(conn, upstream_id, pin) {
-        Ok(()) => Ok(()),
-        Err(WriteTxError::Domain(error)) => Err(error),
-        Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-        Err(_) => Err(ApiError::internal()),
-    }
-}
-
-pub(super) fn check_upstream_account_tx(
     conn: &Connection,
     upstream_id: UpstreamId,
     pin: &AccountPin,

@@ -218,10 +218,21 @@ fn publication_shape_validation() -> Result {
     ] {
         let mut bad = plan.clone();
         bad.dependencies.selected_upstreams[0].contract_digest = invalid.clone();
-        assert!(bad.validate_shape().is_err());
+        let issue = bad
+            .validate_shape()
+            .err()
+            .ok_or("accepted bad contract_digest")?;
+        assert_eq!(
+            issue.path,
+            "/dependencies/selected_upstreams/0/contract_digest"
+        );
         let mut bad = plan.clone();
         bad.ordered_bindings[0].definition_digest = invalid;
-        assert!(bad.validate_shape().is_err());
+        let issue = bad
+            .validate_shape()
+            .err()
+            .ok_or("accepted bad definition_digest")?;
+        assert_eq!(issue.path, "/ordered_bindings/0/definition_digest");
     }
     plan.ordered_bindings = (0..MAX_PROFILE_BINDINGS)
         .map(|i| PublicationBinding {
@@ -264,7 +275,7 @@ fn positive_version_fields() -> Result {
         let mut wire = json!(data);
         assert_eq!(wire[field], 1);
         assert!(serde_json::from_value::<T>(wire.clone()).is_ok());
-        for invalid in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1"), json!(u64::MAX)] {
             wire[field] = invalid;
             assert!(serde_json::from_value::<T>(wire.clone()).is_err());
         }
@@ -285,6 +296,64 @@ fn positive_version_fields() -> Result {
     check(binding(), "tool_version", false)?;
     check(fact(), "tool_version", false)?;
     check(fact(), "credential_version", true)?;
+
+    // Non-negative int64 wire fields reject u64::MAX across events, results, and bridge frames.
+    let overflow = (i64::MAX as u64) + 1;
+    let summary_bad = json!({
+        "duration_ms": overflow,
+        "truncated": false,
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+    });
+    assert!(serde_json::from_value::<ExecutionSummary>(summary_bad).is_err());
+
+    let hub_id = HubId::new();
+    let history_id = HistoryId::new();
+    let event_ok = EventEnvelope {
+        seq: 1,
+        event_id: EventId::new(),
+        source_id: hub_id,
+        history_id,
+        revision: Some(i64::MAX as u64),
+        actor_id: ActorId::Hub(hub_id),
+        created_at_ms: 100,
+        event: Event::ExecutionFinished(ExecutionEventPayload {
+            execution_id: ExecutionId::new(),
+            origin_history_id: history_id,
+            state: ExecutionState::Succeeded,
+            profile_id: None,
+            edition_id: None,
+            tool_id: ToolId::new(),
+            public_name: "run".into(),
+            node_id: Some(NodeId::new()),
+            upstream_id: None,
+            exit_code: Some(0),
+            error_code: None,
+            duration_ms: Some(i64::MAX as u64),
+        }),
+    };
+    let mut wire_event = serde_json::to_value(&event_ok)?;
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event.clone()).is_ok());
+    wire_event["revision"] = json!(overflow);
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event.clone()).is_err());
+    wire_event["revision"] = json!(1);
+    wire_event["payload"]["duration_ms"] = json!(overflow);
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event).is_err());
+
+    let ack_bad = json!({
+        "hub_id": hub_id,
+        "history_id": history_id,
+        "node_id": NodeId::new(),
+        "session_epoch": overflow,
+    });
+    assert!(serde_json::from_value::<HelloAckPayload>(ack_bad).is_err());
+    let frame_bad = serde_json::to_vec(&json!({
+        "v": 2,
+        "epoch": overflow,
+        "kind": "ping",
+        "payload": {"ts_ms": 1},
+    }))?;
+    assert!(decode_bridge_frame(&frame_bad, BridgeReceiver::Hub).is_err());
     Ok(())
 }
 

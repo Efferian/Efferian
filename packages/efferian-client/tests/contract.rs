@@ -433,7 +433,7 @@ fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> 
     use efferian_client::{
         ActorId, AdminStatus, BodyTruncationReason, EnvBinding, Event, EventId, EventsPage,
         ExecutionEventPayload, HttpBodyBinding, HttpMethod, OutputBudget, ProblemDetails,
-        ResultLossReason, SecretString, TraceId, ValidationError,
+        ResultLossReason, SecretString, SshKeyError, SsrfError, TraceId, ValidationError,
     };
 
     let _secret = SecretString::new("token");
@@ -451,12 +451,19 @@ fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> 
         _: &ResultLossReason,
         _: &Event,
         _: &ExecutionEventPayload,
+        _: &SshKeyError,
+        _: &SsrfError,
     ) {
     }
 
-    // Both AdminStatus.access_revision and EventsPage.access_revision reject > i64::MAX.
+    // AdminStatus.access_revision, AdminStatus.gc_error_count, and EventsPage.access_revision
+    // reject values exceeding i64::MAX.
     let mut status = response("AdminStatus", 200)?;
     status["access_revision"] = json!(u64::MAX);
+    assert!(dto::<AdminStatus>(&status).is_err());
+
+    let mut status = response("AdminStatus", 200)?;
+    status["gc_error_count"] = json!(u64::MAX);
     assert!(dto::<AdminStatus>(&status).is_err());
 
     let mut page = response("EventsPage", 200)?;

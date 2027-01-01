@@ -328,11 +328,29 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
         YAML.replace("tool: summary", "tool: status"),
     )?;
     let report = status_report(&f, &prepared)?;
+    // Non-empty node_ids on an upstream revision is rejected at the SDK contract layer
+    // before CLI prepared-source comparison, leaving no output or release file.
+    let mut with_node = report.clone();
+    with_node["diff"]["revisions"][0]["node_ids"] = json!([NodeId::new()]);
+    let (output, requests) = f.profile_plan(
+        vec![f.hub.info()?, Reply::json("200 OK", &with_node)?],
+        Stdio::piped(),
+        "json",
+    )?;
+    check_preflight(&f.hub, &requests);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("profile plan revisions"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!Path::new(&f.path(RELEASE)).exists());
+
     check_review(
         &f,
         &report,
         &[
-            ("/node_ids", json!([NodeId::new()])),
             ("/details/tool_name", json!("jobs")),
             ("/details/account_mode", json!("none")),
             (

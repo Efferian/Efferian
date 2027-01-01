@@ -64,12 +64,20 @@ fn managed_plan(pins: Pins) -> TestResult<(Publication, Value)> {
     Ok((publication, response))
 }
 
+fn composition_of(publication: &Publication) -> efferian_client::ProfilePlanRequest {
+    efferian_client::ProfilePlanRequest {
+        discovery_mode: publication.discovery_mode,
+        ordered_bindings: publication.ordered_bindings.clone(),
+        dependencies: publication.dependencies.clone(),
+    }
+}
+
 #[tokio::test]
 async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestResult {
     let pins = Pins::new();
     let (listener, client) = setup(pins).await?;
     let (publication, response) = managed_plan(pins)?;
-    let request = publication.composition();
+    let request = composition_of(&publication);
     let binding = &request.ordered_bindings[0];
     let serve = async {
         preflight(&listener, &pins.info()).await?;
@@ -100,6 +108,25 @@ async fn plan_rejects_an_unrelated_composition_or_misleading_review() -> TestRes
             json!(1000),
         ),
         ("/diff/revisions/0/definition_digest", json!("e".repeat(64))),
+        ("/diff/revisions/0/runtime_ms", json!(0)),
+        ("/diff/revisions/0/runtime_ms", json!(u64::MAX)),
+        ("/diff/revisions/0/max_output_bytes", Value::Null),
+        ("/diff/revisions/0/max_output_bytes", json!(2_000_000)),
+        ("/diff/revisions/0/node_ids", json!([])),
+        (
+            "/diff/revisions/0/node_ids",
+            json!([
+                response["diff"]["revisions"][0]["node_ids"][0],
+                response["diff"]["revisions"][0]["node_ids"][0]
+            ]),
+        ),
+        (
+            "/diff/revisions/0/details",
+            json!({
+                "kind":"ssh","host":"box.example","port":0,"user":"ops",
+                "known_hosts_file":"/etc/known_hosts","identity_file":null
+            }),
+        ),
         ("/diff/revisions/0/field_digests", field_digests("ssh")?),
         ("/diff/revisions/0/field_digests/env", json!("raw-data")),
         ("/diff/revisions", json!([])),
@@ -144,7 +171,7 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
         "static_accounts":[version(4)],
         "selected_upstreams":[{"upstream_id":upstream,"contract_digest":digest}]
     }))?;
-    let request = publication.composition();
+    let request = composition_of(&publication);
     let changes: Vec<_> = request
         .ordered_bindings
         .iter()
@@ -184,6 +211,8 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
     for (field, wrong) in [
         ("/diff/revisions/0/field_digests", json!({})),
         ("/diff/revisions/0/account_id", Value::Null),
+        ("/diff/revisions/0/max_output_bytes", json!(1024)),
+        ("/diff/revisions/0/node_ids", json!([NodeId::new()])),
         (
             "/diff/revisions/0/details/contract_digest",
             json!("f".repeat(64)),
@@ -194,6 +223,17 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
         ),
         ("/diff/bindings/1/after/account/secret_version", json!(3)),
         ("/diff/bindings/1/after/position", json!(1)),
+        ("/diff/bindings/0/before/position", json!(0)),
+        ("/diff/bindings/1/before/position", json!(1)),
+        (
+            "/diff/bindings/0/before/binding/tool_id",
+            json!(ToolId::new()),
+        ),
+        (
+            "/diff/bindings/0/before/binding/definition_digest",
+            json!("f".repeat(64)),
+        ),
+        ("/diff/bindings/0/before/account", Value::Null),
         ("/impact/0/grants/0/stays_active", json!(true)),
     ] {
         let mut tampered = response.clone();
@@ -207,6 +247,40 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
             "{field}"
         );
     }
+
+    // Created and disabled re-enable plans (previous_mode = None) MUST include
+    // every binding from publication.ordered_bindings in diff.bindings.
+    let mut created = response.clone();
+    created["outcome"] = json!("created");
+    created["publication"]["expected"] = json!({"kind": "absent"});
+    created["diff"]["previous_mode"] = Value::Null;
+    created["diff"]["disabled_at_ms"] = Value::Null;
+    created["diff"]["bindings"] = json!([]);
+    created["impact"] = json!([]);
+    let serve = respond(&listener, "200 OK", PLAN, created);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
+    let mut reenable = response;
+    reenable["outcome"] = json!("updated");
+    reenable["diff"]["previous_mode"] = Value::Null;
+    reenable["diff"]["disabled_at_ms"] = json!(5000);
+    reenable["diff"]["bindings"] = json!([{
+        "public_name": request.ordered_bindings[0].public_name,
+        "before": Value::Null,
+        "after": {
+            "position": 1,
+            "binding": request.ordered_bindings[0],
+            "account": version(4),
+        },
+    }]);
+    reenable["impact"] = json!([]);
+    let serve = respond(&listener, "200 OK", PLAN, reenable);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
     Ok(())
 }
 

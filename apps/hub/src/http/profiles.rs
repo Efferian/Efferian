@@ -11,6 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
     Admin, ApiJson, ApiQuery, ApiResult, ApiSlug, AppState, EmptyBody, NoQuery, RouteGroups,
+    SizedApiJson,
 };
 use crate::catalog;
 
@@ -43,9 +44,9 @@ async fn plan_profile(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    ApiJson(request): ApiJson<ProfilePlanRequest>,
+    SizedApiJson(request, body_bytes): SizedApiJson<ProfilePlanRequest>,
 ) -> ApiResult<Response> {
-    let plan = catalog::plan_profile(&state, &credential, slug, request).await?;
+    let plan = catalog::plan_profile(&state, &credential, slug, request, body_bytes).await?;
     Ok(super::catalog_json(StatusCode::OK, plan))
 }
 
@@ -69,9 +70,10 @@ async fn publish_profile(
     Admin(credential): Admin,
     ApiSlug(slug): ApiSlug,
     _: ApiQuery<NoQuery>,
-    ApiJson(request): ApiJson<Publication>,
+    SizedApiJson(request, body_bytes): SizedApiJson<Publication>,
 ) -> ApiResult<Response> {
-    let (outcome, bytes) = catalog::publish_profile(&state, &credential, slug, request).await?;
+    let (outcome, bytes) =
+        catalog::publish_profile(&state, &credential, slug, request, body_bytes).await?;
     let status = match outcome {
         Outcome::Created | Outcome::Updated => StatusCode::CREATED,
         Outcome::Unchanged => StatusCode::OK,

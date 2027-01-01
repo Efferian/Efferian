@@ -158,6 +158,7 @@ pub struct ToolRevisionDefinition {
     pub definition: ToolDefinition,
     pub input_schema_sha256: String,
     pub upstream: Option<DiscoveredUpstreamTool>,
+    contract_digest: Option<String>,
 }
 
 impl ToolDefinition {
@@ -194,7 +195,10 @@ impl ToolDefinition {
                 Some((id, tool)),
             ) if *upstream_id == id && *upstream_tool_name == tool.name => {
                 tool.validate_shape().map_err(at("/upstream"))?;
-                let snapshot = FrozenUpstream::from_parts(self, tool).map_err(at(""))?;
+                let contract_digest = tool.contract_digest().map_err(at("/upstream"))?;
+                let snapshot =
+                    FrozenUpstream::from_parts_with_digest(self, tool, contract_digest.clone())
+                        .map_err(at(""))?;
                 validate_definition_size(&snapshot).map_err(at(""))?;
                 // Only report which provider schema failed. Its property
                 // names are external input, outside the authored definition.
@@ -208,7 +212,7 @@ impl ToolDefinition {
                         )
                     })?;
                 }
-                Some(tool.clone())
+                Some((tool.clone(), contract_digest))
             }
             (ToolSpec::UpstreamRef { .. }, _) | (_, Some(_)) => {
                 return Err(ToolValidationError::new(
@@ -218,7 +222,11 @@ impl ToolDefinition {
             }
             (_, None) => None,
         };
-        ToolRevisionDefinition::new(self.clone(), upstream).map_err(at(""))
+        let (upstream, contract_digest) = match upstream {
+            Some((tool, digest)) => (Some(tool), Some(digest)),
+            None => (None, None),
+        };
+        ToolRevisionDefinition::new(self.clone(), upstream, contract_digest).map_err(at(""))
     }
 }
 
@@ -226,6 +234,7 @@ impl ToolRevisionDefinition {
     fn new(
         mut definition: ToolDefinition,
         upstream: Option<DiscoveredUpstreamTool>,
+        contract_digest: Option<String>,
     ) -> Result<Self, ValidationError> {
         if let Some(tool) = &upstream {
             definition.input_schema = Some(tool.input_schema.clone());
@@ -246,14 +255,18 @@ impl ToolRevisionDefinition {
             definition,
             input_schema_sha256,
             upstream,
+            contract_digest,
         })
     }
 
-    fn canonical_bytes_with_contract_digest(
-        &self,
-        contract_digest: Option<&str>,
-    ) -> Result<Vec<u8>, ValidationError> {
-        let value = match (&self.upstream, contract_digest) {
+    /// Verified upstream contract digest for `UpstreamRef` revisions, or `None`
+    /// for managed tools.
+    pub fn contract_digest(&self) -> Option<&str> {
+        self.contract_digest.as_deref()
+    }
+
+    fn canonical_value(&self) -> Result<serde_json::Value, ValidationError> {
+        let value = match (&self.upstream, self.contract_digest.as_deref()) {
             (Some(tool), Some(digest)) => serde_json::to_value(
                 FrozenUpstream::from_parts_with_digest(&self.definition, tool, digest.to_owned())?,
             ),
@@ -261,18 +274,18 @@ impl ToolRevisionDefinition {
                 serde_json::to_value(FrozenUpstream::from_parts(&self.definition, tool)?)
             }
             (None, _) => serde_json::to_value(&self.definition),
-        }
-        .map_err(|_| ValidationError::InvalidJson)?;
+        };
+        value.map_err(|_| ValidationError::InvalidJson)
+    }
+
+    /// The bytes hashed at stage are exactly the bytes kept in SQLite.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ValidationError> {
+        let value = self.canonical_value()?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ValidationError::InvalidJson)?;
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
             return Err(ValidationError::DefinitionLimit);
         }
         Ok(bytes)
-    }
-
-    /// The bytes hashed at stage are exactly the bytes kept in SQLite.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ValidationError> {
-        self.canonical_bytes_with_contract_digest(None)
     }
 
     /// Lowercase SHA-256 of the canonical stored definition bytes.
@@ -283,20 +296,11 @@ impl ToolRevisionDefinition {
     /// Read one immutable definition independent of the current upstream
     /// catalog. The caller still checks its row's hashes, IDs and live policy.
     pub fn decode(bytes: &[u8], kind: ToolKind) -> Result<Self, ValidationError> {
-        Self::decode_with_contract_digest(bytes, kind).map(|(revision, _)| revision)
-    }
-
-    /// Same as [`Self::decode`], also returning the verified upstream contract
-    /// digest without computing it a second time.
-    pub fn decode_with_contract_digest(
-        bytes: &[u8],
-        kind: ToolKind,
-    ) -> Result<(Self, Option<String>), ValidationError> {
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
             return Err(ValidationError::DefinitionLimit);
         }
         let invalid = ValidationError::InvalidJson;
-        let (revision, contract_digest) = if kind == ToolKind::UpstreamRef {
+        let revision = if kind == ToolKind::UpstreamRef {
             let stored: FrozenUpstream<'_> = serde_json::from_slice(bytes).map_err(|_| invalid)?;
             if !matches!(stored.spec.as_ref(), ToolSpec::UpstreamRef { upstream_tool_name, .. }
                 if *upstream_tool_name == stored.upstream.name)
@@ -315,28 +319,27 @@ impl ToolRevisionDefinition {
                 input_schema: None,
             };
             authored.validate_structure()?;
-            (
-                Self::new(authored, Some(stored.upstream.into_owned()))?,
-                Some(computed),
-            )
+            Self::new(authored, Some(stored.upstream.into_owned()), Some(computed))?
         } else {
             let definition: ToolDefinition = serde_json::from_slice(bytes).map_err(|_| invalid)?;
             definition.validate_managed_structure()?;
-            if let Some(crate::TargetSelector::Fixed { node_ids }) =
-                definition.spec.target_selector()
-                && !node_ids.windows(2).all(|pair| pair[0] < pair[1])
-            {
+            let Some(crate::TargetSelector::Fixed { node_ids }) = definition.spec.target_selector()
+            else {
+                return Err(ValidationError::InvalidField("fixed target nodes"));
+            };
+            if !node_ids.windows(2).all(|pair| pair[0] < pair[1]) {
                 return Err(ValidationError::InvalidField("target node order"));
             }
-            (Self::new(definition, None)?, None)
+            Self::new(definition, None, None)?
         };
         // Re-encoding checks the embedded contract digest and excludes
         // alternative representations of the same immutable definition.
+        let value = revision.canonical_value()?;
         if revision.definition.kind() != kind
-            || revision.canonical_bytes_with_contract_digest(contract_digest.as_deref())? != bytes
+            || !crate::digest::canonical_json_matches(&value, bytes).map_err(|_| invalid)?
         {
             return Err(invalid);
         }
-        Ok((revision, contract_digest))
+        Ok(revision)
     }
 }

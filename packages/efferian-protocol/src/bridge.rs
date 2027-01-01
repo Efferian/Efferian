@@ -61,6 +61,7 @@ strict_struct! {
         pub hub_id: HubId,
         pub history_id: HistoryId,
         pub node_id: NodeId,
+        #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
         pub session_epoch: u64,
     }
 }
@@ -455,6 +456,9 @@ fn encode_message<T: Serialize>(
     kind: BridgeKind,
     payload: &T,
 ) -> Result<ZeroizingBytes, BridgeCodecError> {
+    if epoch > i64::MAX as u64 {
+        return Err(BridgeCodecError::InvalidFrame);
+    }
     let frame = WireFrame {
         v: BRIDGE_PROTOCOL_VERSION,
         epoch,
@@ -533,6 +537,7 @@ pub fn encode_execute_res_frame(
 #[serde(deny_unknown_fields)]
 struct ReadFrame<'a, T> {
     v: u32,
+    #[serde(deserialize_with = "crate::wire::deserialize_nonneg_i64")]
     epoch: u64,
     #[serde(borrow)]
     kind: Cow<'a, str>,

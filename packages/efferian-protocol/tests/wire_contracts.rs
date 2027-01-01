@@ -1210,7 +1210,7 @@ fn raw_receipt_encoder_matches_wire_and_enforces_both_limits() -> Result {
         payload.stdout_b64 = stdout.map(|s| STANDARD.encode(s));
         payload.stderr_b64 = stderr.map(|s| STANDARD.encode(s));
         let frame = BridgeEnvelope {
-            epoch: u64::MAX,
+            epoch: i64::MAX as u64,
             message: BridgeMessage::ExecuteRes(payload),
         };
         let actual = encode_execute_res_frame(frame.epoch, &metadata, stdout, stderr)?;
@@ -1263,7 +1263,7 @@ fn json_input_is_bounded_after_escaping_the_entire_bridge_frame() -> Result {
         },
     };
     let mut frame = BridgeEnvelope {
-        epoch: u64::MAX,
+        epoch: i64::MAX as u64,
         message: BridgeMessage::ExecuteReq(req),
     };
     let overhead = encode_bridge_frame(&frame)?.len();

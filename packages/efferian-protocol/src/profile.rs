@@ -96,34 +96,23 @@ strict_struct! {
 }
 
 impl Publication {
-    /// Check the plan's shape before looking up its base and dependencies.
-    pub fn validate_shape(&self) -> Result<(), ValidationError> {
-        self.validate_shape_at().map_err(|issue| issue.error)
-    }
-
     /// Check the plan's shape, returning the exact RFC 6901 JSON Pointer for
     /// any invalid field.
-    pub fn validate_shape_at(&self) -> Result<(), crate::ToolValidationError> {
+    pub fn validate_shape(&self) -> Result<(), crate::ToolValidationError> {
         use crate::validation_error::at;
         validate_slug(&self.slug).map_err(at("/slug"))?;
-        validate_publication_bindings_at(&self.ordered_bindings)?;
+        validate_publication_bindings(&self.ordered_bindings)?;
         if i64::try_from(self.access_revision).is_err() {
             return Err(crate::ToolValidationError::new(
                 "/access_revision",
                 ValidationError::InvalidField("access revision"),
             ));
         }
-        self.dependencies.validate_at()
+        self.dependencies.validate()
     }
 }
 
 pub fn validate_publication_bindings(
-    bindings: &[PublicationBinding],
-) -> Result<(), ValidationError> {
-    validate_publication_bindings_at(bindings).map_err(|issue| issue.error)
-}
-
-pub fn validate_publication_bindings_at(
     bindings: &[PublicationBinding],
 ) -> Result<(), crate::ToolValidationError> {
     use crate::ToolValidationError;
@@ -191,17 +180,17 @@ strict_struct! {
 }
 
 impl PublicationDependencies {
-    fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_at().map_err(|issue| issue.error)
-    }
-
-    fn validate_at(&self) -> Result<(), crate::ToolValidationError> {
+    fn validate(&self) -> Result<(), crate::ToolValidationError> {
         use crate::ToolValidationError;
         let mut accounts = BTreeSet::new();
         for (index, entry) in self.static_accounts.iter().enumerate() {
-            if i64::try_from(entry.secret_version.get()).is_err()
-                || !accounts.insert(entry.account_id)
-            {
+            if i64::try_from(entry.secret_version.get()).is_err() {
+                return Err(ToolValidationError::new(
+                    format!("/dependencies/static_accounts/{index}/secret_version"),
+                    ValidationError::InvalidField("static account dependency"),
+                ));
+            }
+            if !accounts.insert(entry.account_id) {
                 return Err(ToolValidationError::new(
                     format!("/dependencies/static_accounts/{index}"),
                     ValidationError::InvalidField("static account dependency"),
@@ -210,7 +199,13 @@ impl PublicationDependencies {
         }
         let mut contracts = BTreeSet::new();
         for (index, entry) in self.selected_upstreams.iter().enumerate() {
-            if !is_sha256_hex(&entry.contract_digest) || !contracts.insert(entry) {
+            if !is_sha256_hex(&entry.contract_digest) {
+                return Err(ToolValidationError::new(
+                    format!("/dependencies/selected_upstreams/{index}/contract_digest"),
+                    ValidationError::InvalidField("upstream contract dependency"),
+                ));
+            }
+            if !contracts.insert(entry) {
                 return Err(ToolValidationError::new(
                     format!("/dependencies/selected_upstreams/{index}"),
                     ValidationError::InvalidField("upstream contract dependency"),
@@ -233,7 +228,7 @@ fn normalize(bindings: &mut [PublicationBinding], dependencies: &mut Publication
 
 /// Check whether bindings and dependencies are already valid and normalized
 /// without cloning either collection.
-pub fn is_normalized_composition(
+fn is_normalized_composition(
     bindings: &[PublicationBinding],
     dependencies: &PublicationDependencies,
 ) -> bool {
@@ -254,39 +249,23 @@ pub fn is_normalized_composition(
 
 impl ProfilePlanRequest {
     /// Expand defaults and order sets. Binding order is part of the reviewed content.
-    pub fn normalize(&mut self) -> Result<(), ValidationError> {
-        self.normalize_with_path().map_err(|issue| issue.error)
-    }
-
-    pub fn normalize_with_path(&mut self) -> Result<(), crate::ToolValidationError> {
-        validate_publication_bindings_at(&self.ordered_bindings)?;
-        self.dependencies.validate_at()?;
+    pub fn normalize(&mut self) -> Result<(), crate::ToolValidationError> {
+        validate_publication_bindings(&self.ordered_bindings)?;
+        self.dependencies.validate()?;
         normalize(&mut self.ordered_bindings, &mut self.dependencies);
         Ok(())
     }
 }
 
 impl Publication {
-    pub fn composition(&self) -> ProfilePlanRequest {
-        ProfilePlanRequest {
-            discovery_mode: self.discovery_mode,
-            ordered_bindings: self.ordered_bindings.clone(),
-            dependencies: self.dependencies.clone(),
-        }
-    }
-
     pub fn matches_composition(&self, expected: &ProfilePlanRequest) -> bool {
         self.discovery_mode == expected.discovery_mode
             && self.ordered_bindings == expected.ordered_bindings
             && self.dependencies == expected.dependencies
     }
 
-    pub fn normalize(&mut self) -> Result<(), ValidationError> {
-        self.normalize_with_path().map_err(|issue| issue.error)
-    }
-
-    pub fn normalize_with_path(&mut self) -> Result<(), crate::ToolValidationError> {
-        self.validate_shape_at()?;
+    pub fn normalize(&mut self) -> Result<(), crate::ToolValidationError> {
+        self.validate_shape()?;
         normalize(&mut self.ordered_bindings, &mut self.dependencies);
         Ok(())
     }

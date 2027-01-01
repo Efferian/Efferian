@@ -277,7 +277,15 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
         override_fields.field_digests["annotations"],
         inherit_fields.field_digests["annotations"]
     );
-    // Mismatched upstream identity or missing upstream is rejected.
+    // Mismatched upstream identity or missing upstream is rejected, and
+    // contract_digest() is cached and round-tripped cleanly across decode().
+    let upstream_bytes = frozen_override.canonical_bytes()?;
+    let decoded_upstream = ToolRevisionDefinition::decode(&upstream_bytes, ToolKind::UpstreamRef)?;
+    assert_eq!(decoded_upstream, frozen_override);
+    assert_eq!(
+        decoded_upstream.contract_digest(),
+        Some(method.contract_digest()?.as_str())
+    );
     assert!(frozen_override.review_fields(None).is_err());
     let wrong_upstream = Upstream {
         upstream_id: other_upstream_id,
@@ -311,6 +319,7 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
         },
     };
     let frozen_managed = managed.freeze_revision(None, 1000, 1000, &EgressPolicy::default())?;
+    assert_eq!(frozen_managed.contract_digest(), None);
     assert_eq!(
         RevisionFields::project_managed(&managed)?,
         frozen_managed.review_fields(None)?
@@ -320,7 +329,8 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
         sha256_hex(&frozen_managed.canonical_bytes()?)
     );
 
-    // Decode rejects structurally corrupt managed definitions and unsorted Fixed.node_ids.
+    // Decode rejects structurally corrupt managed definitions, Tag selectors,
+    // non-object input schemas, and unsorted Fixed.node_ids.
     let valid_bytes = frozen_managed.canonical_bytes()?;
     assert_eq!(
         ToolRevisionDefinition::decode(&valid_bytes, ToolKind::Command)?,
@@ -332,6 +342,18 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     })?;
     let unsorted_bytes = canonical_json_bytes(&serde_json::to_value(&unsorted)?)?;
     assert!(ToolRevisionDefinition::decode(&unsorted_bytes, ToolKind::Command).is_err());
+
+    let mut tag_selector = managed.clone();
+    tag_selector
+        .spec
+        .set_target_selector(TargetSelector::Tag { tag: "blue".into() })?;
+    let tag_bytes = canonical_json_bytes(&serde_json::to_value(&tag_selector)?)?;
+    assert!(ToolRevisionDefinition::decode(&tag_bytes, ToolKind::Command).is_err());
+
+    let mut bad_schema = managed.clone();
+    bad_schema.input_schema = Some(json!({"type": "string"}));
+    let bad_schema_bytes = canonical_json_bytes(&serde_json::to_value(&bad_schema)?)?;
+    assert!(ToolRevisionDefinition::decode(&bad_schema_bytes, ToolKind::Command).is_err());
 
     let mut bad_cwd = managed;
     if let ToolSpec::Command { cwd, .. } = &mut bad_cwd.spec {

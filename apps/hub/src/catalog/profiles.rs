@@ -2,7 +2,7 @@
 //! Keep the review and grant projection on the reader. Only compact proofs
 //! and the bytes to insert enter the writer queue.
 
-mod review;
+pub(in crate::catalog) mod review;
 mod revisions;
 #[cfg(test)]
 mod tests;
@@ -11,17 +11,17 @@ use std::{collections::BTreeMap, io, num::NonZeroU64, sync::Arc};
 
 use efferian_protocol::{
     ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionId, Event,
-    MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileExpected, ProfileId, ProfilePlan,
-    ProfilePlanRequest, ProfileState, Publication, PublishResponse, Target, TargetImpact,
-    ValidationError, canonical_json_bytes, error_codes, json_fits_byte_limit,
+    HistoryId, HubId, MAX_API_BODY_BYTES, NodeId, Outcome, ProfileEdition, ProfileExpected,
+    ProfileId, ProfilePlan, ProfilePlanRequest, ProfileState, Publication, PublishResponse, Target,
+    TargetImpact, ValidationError, canonical_json_bytes, error_codes, json_fits_byte_limit,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::{Credential, conflict, invalid_input, next_version};
+use super::{Credential, conflict, invalid_input, next_version, targets::check_nodes};
 use crate::{
-    http::{ApiError, ApiResult, AppState, refresh_admin, refresh_admin_tx},
+    http::{ApiError, ApiResult, AppState, JSON_OFFLOAD_BYTES, refresh_admin, refresh_admin_tx},
     storage::{
         CatalogWrite, PriorityKind, RevocationReason, RevocationSignal, StorageError, WriteTx,
         WriteTxError, access_revision,
@@ -243,13 +243,51 @@ fn disable(
     })
 }
 
-enum PreparedIntent<'a> {
-    Plan(ProfilePlanRequest),
-    Publish(&'a Publication, PublicationGuard),
+struct PlanMeta {
+    hub_id: HubId,
+    history_id: HistoryId,
+    access_revision: u64,
+    slug: String,
+    expected: ProfileExpected,
+}
+
+enum RawTarget {
+    Plan {
+        request: Arc<ProfilePlanRequest>,
+        meta: PlanMeta,
+    },
+    Publish(Arc<Publication>),
+}
+
+impl RawTarget {
+    fn into_publication(self) -> Publication {
+        match self {
+            Self::Plan { request, meta } => {
+                let request = Arc::unwrap_or_clone(request);
+                Publication {
+                    hub_id: meta.hub_id,
+                    history_id: meta.history_id,
+                    access_revision: meta.access_revision,
+                    slug: meta.slug,
+                    expected: meta.expected,
+                    discovery_mode: request.discovery_mode,
+                    ordered_bindings: request.ordered_bindings,
+                    dependencies: request.dependencies,
+                }
+            }
+            Self::Publish(plan) => Arc::unwrap_or_clone(plan),
+        }
+    }
+}
+
+enum PreparedIntent {
+    Plan(Arc<ProfilePlanRequest>),
+    Publish(Arc<Publication>, PublicationGuard),
 }
 
 struct RawInspection {
-    publication: Publication,
+    target: RawTarget,
+    snapshot_access_revision: u64,
     outcome: Outcome,
     head: Option<ProfileHead>,
     previous: Option<ProfileEdition>,
@@ -267,62 +305,68 @@ struct HeldRawInspection {
     _permit: OwnedSemaphorePermit,
 }
 
-async fn acquire_review_permit(state: &AppState) -> ApiResult<OwnedSemaphorePermit> {
-    let mut shutdown = state.shutdown_receiver();
-    if *shutdown.borrow() {
-        return Err(ApiError::overloaded());
-    }
-    tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|shutting_down| *shutting_down) => Err(ApiError::overloaded()),
-        permit = Arc::clone(&state.profile_reviews).acquire_owned() => {
-            permit.map_err(|_| ApiError::internal())
-        }
-    }
-}
-
 fn read_inspection(
     conn: &Connection,
     state: &AppState,
     credential: &Credential,
     slug: &str,
-    intent: PreparedIntent<'_>,
+    intent: PreparedIntent,
 ) -> ApiResult<RawInspection> {
     refresh_admin(conn, credential, state.clock.wall_now_ms())?;
     let hub_id = *state.storage.hub_id();
     let history_id = *state.storage.history_id();
-    let access_revision = access_revision(conn)?;
+    let snapshot_access_revision = access_revision(conn)?;
     let head = ProfileHead::read(conn, slug)?;
     let preview = matches!(intent, PreparedIntent::Plan(_));
-    let (publication, guard) = match intent {
+    let (target, guard) = match intent {
         PreparedIntent::Plan(request) => {
-            let mut publication = Publication {
+            let expected = head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
+                profile_id: h.profile_id,
+                edition_id: h.last_edition_id,
+            });
+            let meta = PlanMeta {
                 hub_id,
                 history_id,
-                access_revision,
+                access_revision: snapshot_access_revision,
                 slug: slug.to_owned(),
-                expected: head.map_or(ProfileExpected::Absent, |h| ProfileExpected::Existing {
-                    profile_id: h.profile_id,
-                    edition_id: h.last_edition_id,
-                }),
-                discovery_mode: request.discovery_mode,
-                ordered_bindings: request.ordered_bindings,
-                dependencies: request.dependencies,
+                expected,
             };
-            let guard = PublicationGuard::normalize(&mut publication)?;
-            (publication, guard)
+            let guard = PublicationGuard::from_normalized(&Publication {
+                hub_id,
+                history_id,
+                access_revision: snapshot_access_revision,
+                slug: String::new(),
+                expected,
+                discovery_mode: request.discovery_mode,
+                ordered_bindings: Vec::new(),
+                dependencies: Default::default(),
+            });
+            (RawTarget::Plan { request, meta }, guard)
         }
-        PreparedIntent::Publish(plan, guard) => (plan.clone(), guard),
+        PreparedIntent::Publish(plan, guard) => (RawTarget::Publish(plan), guard),
     };
     guard.check_installation(
         hub_id,
         history_id,
         state.storage.hub_mode(),
-        access_revision,
+        snapshot_access_revision,
     )?;
     if head.is_some_and(|h| h.deleted) {
         return Err(conflict());
     }
+
+    let (discovery_mode, ordered_bindings, dependencies) = match &target {
+        RawTarget::Plan { request, .. } => (
+            request.discovery_mode,
+            request.ordered_bindings.as_slice(),
+            &request.dependencies,
+        ),
+        RawTarget::Publish(plan) => (
+            plan.discovery_mode,
+            plan.ordered_bindings.as_slice(),
+            &plan.dependencies,
+        ),
+    };
 
     let (previous, archived_bytes) = match head.and_then(|h| h.active().map(|id| (h, id))) {
         Some((head, id)) => {
@@ -331,9 +375,11 @@ fn read_inspection(
         }
         None => (None, 0),
     };
-    let unchanged = previous
-        .as_ref()
-        .is_some_and(|edition| edition.matches_composition(&publication));
+    let unchanged = previous.as_ref().is_some_and(|edition| {
+        edition.discovery_mode == discovery_mode
+            && edition.ordered_bindings.as_slice() == ordered_bindings
+            && &edition.dependencies == dependencies
+    });
     guard.check_base(head, unchanged)?;
     let outcome = match head {
         None => Outcome::Created,
@@ -347,10 +393,17 @@ fn read_inspection(
     let groups = review::grants(conn, head, unchanged, &mut budget)?;
     let previous_for_revisions = previous.as_ref().filter(|_| preview || !groups.is_empty());
     let policy = state.config.egress_policy();
-    let revisions =
-        revisions::read_raw(conn, &policy, &publication, previous_for_revisions, preview)?;
+    let revisions = revisions::read_raw(
+        conn,
+        &policy,
+        ordered_bindings,
+        dependencies,
+        previous_for_revisions,
+        preview,
+    )?;
     Ok(RawInspection {
-        publication,
+        target,
+        snapshot_access_revision,
         outcome,
         head,
         previous,
@@ -364,46 +417,56 @@ fn read_inspection(
     })
 }
 
+struct FinishedInspection {
+    plan: ProfilePlan,
+    proofs: revisions::Proofs,
+    head: Option<ProfileHead>,
+    guard: PublicationGuard,
+    archived_bytes: usize,
+    current_nodes: Vec<NodeId>,
+    snapshot_access_revision: u64,
+}
+
 impl RawInspection {
     fn finish(
         mut self,
         max_runtime_ms: u64,
         policy: &efferian_protocol::EgressPolicy,
-    ) -> ApiResult<(
-        ProfilePlan,
-        revisions::Proofs,
-        Option<ProfileHead>,
-        PublicationGuard,
-        usize,
-    )> {
-        if self.preview && !json_fits_byte_limit(&self.publication, MAX_API_BODY_BYTES) {
+    ) -> ApiResult<FinishedInspection> {
+        let publication = self.target.into_publication();
+        if self.preview && !json_fits_byte_limit(&publication, MAX_API_BODY_BYTES) {
             return Err(ApiError::too_large());
         }
-        let checked =
-            self.revisions
-                .verify(&self.publication, max_runtime_ms, policy, &mut self.budget)?;
+        let checked = self.revisions.verify(
+            &publication.dependencies,
+            max_runtime_ms,
+            policy,
+            &mut self.budget,
+        )?;
         let (diff, impact) = review::project(
             self.groups,
             self.head,
             self.previous.as_ref(),
-            &self.publication,
+            &publication,
             self.unchanged,
             checked.facts,
             &mut self.budget,
         )?;
         let plan = ProfilePlan {
-            publication: self.publication,
+            publication,
             outcome: self.outcome,
             diff,
             impact,
         };
-        Ok((
+        Ok(FinishedInspection {
             plan,
-            checked.proofs,
-            self.head,
-            self.guard,
-            self.archived_bytes,
-        ))
+            proofs: checked.proofs,
+            head: self.head,
+            guard: self.guard,
+            archived_bytes: self.archived_bytes,
+            current_nodes: checked.current_nodes,
+            snapshot_access_revision: self.snapshot_access_revision,
+        })
     }
 }
 
@@ -449,33 +512,75 @@ pub(crate) async fn plan_profile(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    mut request: ProfilePlanRequest,
+    request: ProfilePlanRequest,
+    body_bytes: usize,
 ) -> ApiResult<Vec<u8>> {
-    request
-        .normalize_with_path()
-        .map_err(|issue| invalid_input(issue.path).with_validation_error(issue.error))?;
-    let permit = acquire_review_permit(state).await?;
-    let (app, proof) = (state.clone(), credential.clone());
-    let held = state
-        .storage
-        .read_snapshot(move |conn| {
-            let raw = read_inspection(conn, &app, &proof, &slug, PreparedIntent::Plan(request))?;
-            Ok::<_, ApiError>(HeldRawInspection {
-                raw,
-                _permit: permit,
-            })
-        })
-        .await?;
+    let normalize = move || {
+        let mut request = request;
+        request
+            .normalize()
+            .map_err(|issue| invalid_input(issue.path).with_validation_error(issue.error))?;
+        Ok::<_, ApiError>(request)
+    };
+    let request = if body_bytes >= JSON_OFFLOAD_BYTES {
+        state.run_cpu(normalize).await??
+    } else {
+        normalize()?
+    };
+    let request = Arc::new(request);
     let max_runtime_ms = state.config.max_runtime_ms;
     let policy = state.config.egress_policy();
-    state
-        .run_cpu(move || {
-            let _permit = held._permit;
-            let raw = held.raw;
-            let (plan, _, _, _, _) = raw.finish(max_runtime_ms, &policy)?;
-            encode_report(&plan)
-        })
-        .await?
+    for _ in 0..=2 {
+        let permit = state.acquire_permit(&state.profile_reviews).await?;
+        let (app, proof) = (state.clone(), credential.clone());
+        let slug = slug.clone();
+        let req = Arc::clone(&request);
+        let held = state
+            .storage
+            .read_snapshot(move |conn| {
+                let raw = read_inspection(conn, &app, &proof, &slug, PreparedIntent::Plan(req))?;
+                Ok::<_, ApiError>(HeldRawInspection {
+                    raw,
+                    _permit: permit,
+                })
+            })
+            .await?;
+        let policy = policy.clone();
+        let (bytes, current_nodes, snap_rev) = state
+            .run_cpu(move || {
+                let held = held;
+                let _permit = held._permit;
+                let raw = held.raw;
+                let finished = raw.finish(max_runtime_ms, &policy)?;
+                let bytes = encode_report(&finished.plan)?;
+                Ok::<_, ApiError>((
+                    bytes,
+                    finished.current_nodes,
+                    finished.snapshot_access_revision,
+                ))
+            })
+            .await??;
+        if current_nodes.is_empty() {
+            return Ok(bytes);
+        }
+        let proof = credential.clone();
+        let clock = state.clock.clone();
+        let same_revision = state
+            .storage
+            .read_snapshot(move |conn| {
+                refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                if access_revision(conn)? != snap_rev {
+                    return Ok::<_, ApiError>(false);
+                }
+                check_nodes(conn, &current_nodes, None)?;
+                Ok(true)
+            })
+            .await?;
+        if same_revision {
+            return Ok(bytes);
+        }
+    }
+    Err(ApiError::overloaded())
 }
 
 struct Write {
@@ -500,19 +605,22 @@ fn prepare_publish(
     raw: RawInspection,
     max_runtime_ms: u64,
     policy: &efferian_protocol::EgressPolicy,
-) -> ApiResult<(Write, PublishResponse)> {
-    let (
-        ProfilePlan {
-            publication: plan,
-            impact,
-            outcome,
-            ..
-        },
-        dependencies,
+) -> ApiResult<(Write, PublishResponse, Vec<NodeId>)> {
+    let FinishedInspection {
+        plan:
+            ProfilePlan {
+                publication: plan,
+                impact,
+                outcome,
+                ..
+            },
+        proofs: dependencies,
         head,
         guard,
         archived_bytes,
-    ) = raw.finish(max_runtime_ms, policy)?;
+        current_nodes,
+        ..
+    } = raw.finish(max_runtime_ms, policy)?;
     let (profile_id, edition_id, version) = match head {
         None => (ProfileId::new(), EditionId::new(), NonZeroU64::MIN),
         Some(head) if outcome == Outcome::Unchanged => {
@@ -556,6 +664,7 @@ fn prepare_publish(
             insert,
         },
         response,
+        current_nodes,
     ))
 }
 
@@ -580,7 +689,7 @@ impl Write {
     ) -> Result<bool, WriteTxError<ApiError>> {
         let author = refresh_admin_tx(tx, proof)?.caller.principal_id;
         let head = tx.publication_head(&self.guard, &self.slug)?;
-        if head != self.head || !self.dependencies.confirm_tx(tx.conn())? {
+        if head != self.head || !self.dependencies.confirm(tx.conn())? {
             return Ok(false);
         }
         let Some(next) = self.insert else {
@@ -636,22 +745,32 @@ pub(crate) async fn publish_profile(
     state: &AppState,
     credential: &Credential,
     slug: String,
-    mut request: Publication,
+    request: Publication,
+    body_bytes: usize,
 ) -> ApiResult<(Outcome, Vec<u8>)> {
     if request.slug != slug {
         return Err(
             invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
         );
     }
-    let guard = PublicationGuard::normalize(&mut request)?;
-    if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
-        return Err(ApiError::too_large());
-    }
+    let normalize = move || {
+        let mut request = request;
+        let guard = PublicationGuard::normalize(&mut request)?;
+        if !json_fits_byte_limit(&request, MAX_API_BODY_BYTES) {
+            return Err(ApiError::too_large());
+        }
+        Ok::<_, ApiError>((request, guard))
+    };
+    let (request, guard) = if body_bytes >= JSON_OFFLOAD_BYTES {
+        state.run_cpu(normalize).await??
+    } else {
+        normalize()?
+    };
     let request = Arc::new(request);
     let max_runtime_ms = state.config.max_runtime_ms;
     let policy = state.config.egress_policy();
     for _ in 0..=2 {
-        let permit = acquire_review_permit(state).await?;
+        let permit = state.acquire_permit(&state.profile_reviews).await?;
         let (app, proof) = (state.clone(), credential.clone());
         let slug = slug.clone();
         let original = Arc::clone(&request);
@@ -663,7 +782,7 @@ pub(crate) async fn publish_profile(
                     &app,
                     &proof,
                     &slug,
-                    PreparedIntent::Publish(&original, guard),
+                    PreparedIntent::Publish(original, guard),
                 )?;
                 Ok::<_, ApiError>(HeldRawInspection {
                     raw,
@@ -672,15 +791,32 @@ pub(crate) async fn publish_profile(
             })
             .await?;
         let policy = policy.clone();
-        let (write, response) = state
+        let (write, response, current_nodes) = state
             .run_cpu(move || {
+                let held = held;
                 let _permit = held._permit;
                 let raw = held.raw;
-                let (write, result) = prepare_publish(raw, max_runtime_ms, &policy)?;
+                let (write, result, current_nodes) = prepare_publish(raw, max_runtime_ms, &policy)?;
                 let response = (result.outcome, encode_report(&result)?);
-                Ok::<_, ApiError>((write, response))
+                Ok::<_, ApiError>((write, response, current_nodes))
             })
             .await??;
+        if !current_nodes.is_empty() {
+            let proof = credential.clone();
+            let clock = state.clock.clone();
+            let expected_rev = guard.access_revision();
+            state
+                .storage
+                .read_snapshot(move |conn| {
+                    refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                    if access_revision(conn)? != expected_rev {
+                        return Err(conflict());
+                    }
+                    check_nodes(conn, &current_nodes, None)?;
+                    Ok::<_, ApiError>(())
+                })
+                .await?;
+        }
         let proof = credential.clone();
         let bytes = write.work_bytes(&proof);
         if state

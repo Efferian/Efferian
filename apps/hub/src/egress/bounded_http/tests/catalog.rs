@@ -474,7 +474,9 @@ async fn sse_caps_total_bytes_non_final_frames_cursor_len_malformed_frames_and_m
     assert!(sse_read(ok_comments.into_bytes()).await?.is_ok());
     let fail_comments = format!("{}data: {HELLO}\n\n", ": keepalive\n\n".repeat(65));
     assert_failure(sse_read(fail_comments.into_bytes()).await?, invalid())?;
-    let fail_blanks = format!("{}data: {HELLO}\n\n", "\n".repeat(66));
+    let ok_blanks = format!("{}data: {HELLO}\n\n", "\n".repeat(64));
+    assert!(sse_read(ok_blanks.into_bytes()).await?.is_ok());
+    let fail_blanks = format!("{}data: {HELLO}\n\n", "\n".repeat(65));
     assert_failure(sse_read(fail_blanks.into_bytes()).await?, invalid())?;
 
     // 2. Cumulative SSE response cap (4 MiB across small <2 MiB frames): ~3 MiB passes, ~4.5 MiB -> 502.
@@ -526,30 +528,49 @@ async fn sse_caps_total_bytes_non_final_frames_cursor_len_malformed_frames_and_m
     assert_failure(pages(JSON, &[&huge_cursor]).await?, invalid())?;
 
     // 6. Stalled SSE body read past reqwest REQUEST_TIMEOUT (300s, without 30s discover
-    //    wrapper) directly exercises HubSseByteError::Timeout -> 504 upstream_timeout.
+    //    wrapper) deterministically enters `read_post` before advancing virtual time,
+    //    proving `HubSseByteError::Timeout -> sse::is_timeout -> 504 upstream_timeout`.
     let (client, _owner) = loopback_client()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let uri = format!("http://{}/mcp", listener.local_addr()?);
-    let send = tokio::spawn(async move {
-        client
-            .post(
-                &uri,
-                request(),
-                None,
-                None,
-                Default::default(),
-                Default::default(),
-            )
-            .await
-    });
-    let (mut socket, _, _) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
-    socket
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n")
-        .await?;
+    let body = serde_json::to_vec(&request())?;
+    let headers = {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        h.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        h
+    };
+    let send = client
+        .egress
+        .send(Method::POST, &uri, headers, Some(body.into()));
+    let serve = async {
+        let (mut socket, _, _) = read_request(&listener).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n")
+            .await?;
+        TestResult::Ok(socket)
+    };
+    let (response, _keep_open) = tokio::time::timeout(DEADLINE, async {
+        let (sent, served) = tokio::join!(send, serve);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((sent?, served?))
+    })
+    .await??;
+    let mut read = Box::pin(client.read_post(
+        response,
+        &RequestId::Number(1),
+        Expected::Discover,
+        Default::default(),
+    ));
+    // Confirm `read_post` has parked awaiting the stalled SSE body before advancing time.
+    assert!(futures_util::poll!(read.as_mut()).is_pending());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(301)).await;
     tokio::time::resume();
-    let result = tokio::time::timeout(DEADLINE, send).await??;
+    let result = tokio::time::timeout(DEADLINE, read).await?;
     assert_failure(result, timed_out())?;
     Ok(())
 }

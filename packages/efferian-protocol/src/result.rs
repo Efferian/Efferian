@@ -38,7 +38,7 @@ strict_struct! {
         pub exit_code: Option<i32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub http_status: Option<u16>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_optional_nonneg_i64", skip_serializing_if = "Option::is_none")]
         pub duration_ms: Option<u64>,
         #[serde(default, deserialize_with = "deserialize_error_code", skip_serializing_if = "Option::is_none")]
         pub error_code: Option<String>,

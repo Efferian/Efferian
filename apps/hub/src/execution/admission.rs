@@ -273,19 +273,7 @@ impl Test {
         Ok(())
     }
 
-    fn replay(&self, conn: &Connection) -> ApiResult<Option<InvokeOutcome>> {
-        match self.replay_tx(conn) {
-            Ok(outcome) => Ok(outcome),
-            Err(WriteTxError::Domain(error)) => Err(error),
-            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-            Err(_) => Err(ApiError::internal()),
-        }
-    }
-
-    fn replay_tx(
-        &self,
-        conn: &Connection,
-    ) -> Result<Option<InvokeOutcome>, WriteTxError<ApiError>> {
+    fn replay(&self, conn: &Connection) -> Result<Option<InvokeOutcome>, WriteTxError<ApiError>> {
         let Some(recorded) = lookup_invocation_replay(conn, self.key)? else {
             return Ok(None);
         };
@@ -330,16 +318,7 @@ impl Test {
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, code::REQUEST_ID_EXPIRED))
     }
 
-    fn node_epoch(&self, conn: &Connection) -> ApiResult<u64> {
-        match self.node_epoch_tx(conn) {
-            Ok(epoch) => Ok(epoch),
-            Err(WriteTxError::Domain(error)) => Err(error),
-            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-            Err(_) => Err(ApiError::internal()),
-        }
-    }
-
-    fn node_epoch_tx(&self, conn: &Connection) -> Result<u64, WriteTxError<ApiError>> {
+    fn node_epoch(&self, conn: &Connection) -> Result<u64, WriteTxError<ApiError>> {
         conn.prepare_cached(
             "SELECT session_epoch FROM nodes WHERE node_id = ?1 AND history_id = ?2
             AND revoked_at_ms IS NULL",
@@ -381,7 +360,7 @@ impl Test {
         conn: &Connection,
         ctx: &CommitContext,
     ) -> Result<ReadyNode, WriteTxError<ApiError>> {
-        let epoch = self.node_epoch_tx(conn)?;
+        let epoch = self.node_epoch(conn)?;
         Self::check_ready_for(self.node, epoch, ctx.bridge.as_ref(), &ctx.shutdown)
             .map_err(WriteTxError::Domain)
     }
@@ -394,7 +373,7 @@ impl Test {
             .as_ref()
             .map(|pin| catalog::read_sealed_account(conn, pin))
             .transpose();
-        let node_epoch = self.node_epoch(conn);
+        let node_epoch = self.node_epoch(conn).map_err(ApiError::from);
         Ok(Preflight {
             revision,
             sealed_account,
@@ -603,16 +582,7 @@ impl Test {
 
     /// The catalog never rewrites a revision. The writer confirms the exact
     /// digest and dependencies without loading code or compiling schemas.
-    fn revision(&self, conn: &Connection, load_body: bool) -> ApiResult<Revision> {
-        match self.revision_tx(conn, load_body) {
-            Ok(revision) => Ok(revision),
-            Err(WriteTxError::Domain(error)) => Err(error),
-            Err(WriteTxError::Sqlite(error)) => Err(error.into()),
-            Err(_) => Err(ApiError::internal()),
-        }
-    }
-
-    fn revision_tx(
+    fn revision(
         &self,
         conn: &Connection,
         load_body: bool,
@@ -657,13 +627,13 @@ impl Test {
         prepared: Prepared,
     ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
         self.authorize_tx(tx, &credential)?;
-        if let Some(mut original) = self.replay_tx(tx.conn())? {
+        if let Some(mut original) = self.replay(tx.conn())? {
             if !original.snapshot.state.is_terminal() {
                 original.waiter = tx.waiter(original.execution_id);
             }
             return Ok(original);
         }
-        let revision = self.revision_tx(tx.conn(), false)?;
+        let revision = self.revision(tx.conn(), false)?;
         if revision.schema_digest != prepared.schema_digest
             || revision.kind != prepared.kind
             || prepared.runtime_ms > ctx.max_runtime_ms
@@ -671,7 +641,7 @@ impl Test {
             return Err(WriteTxError::Domain(revision_conflict()));
         }
         if let Some(pin) = &self.account {
-            catalog::check_account_tx(tx.conn(), pin)?;
+            catalog::check_account(tx.conn(), pin)?;
         }
         let ready = self.ready_tx(tx.conn(), ctx)?;
         if ready.epoch != prepared.epoch {

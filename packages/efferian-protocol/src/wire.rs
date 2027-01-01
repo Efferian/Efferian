@@ -717,7 +717,18 @@ where
 {
     let value = u64::deserialize(deserializer)?;
     if value > i64::MAX as u64 {
-        return Err(serde::de::Error::custom("revision exceeds maximum int64"));
+        return Err(serde::de::Error::custom("value exceeds maximum int64"));
+    }
+    Ok(value)
+}
+
+pub fn deserialize_optional_nonneg_i64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    if value.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(serde::de::Error::custom("value exceeds maximum int64"));
     }
     Ok(value)
 }

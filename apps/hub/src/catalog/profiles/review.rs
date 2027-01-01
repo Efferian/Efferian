@@ -130,13 +130,12 @@ pub(super) fn revision(
     revision: ToolRevisionDefinition,
     nodes: &[NodeId],
     upstream: Option<&Upstream>,
-    contract: Option<String>,
 ) -> ApiResult<RevisionReview> {
     let RevisionFields {
         details,
         field_digests,
     } = revision
-        .review_fields_with_contract_digest(upstream, contract.as_deref())
+        .review_fields(upstream)
         .map_err(|_| ApiError::internal())?;
     let definition = &revision.definition;
     Ok(RevisionReview {
@@ -152,6 +151,23 @@ pub(super) fn revision(
         field_digests,
     })
 }
+
+pub(in crate::catalog) const GRANTS_ACTIVE_SQL: &str =
+    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+     FROM grants g JOIN hub_meta h ON h.id = 1
+     WHERE g.profile_id = ?1 AND g.edition_id IS NULL
+       AND g.principal_id IS NOT h.gc_purging_principal_id
+     UNION ALL
+     SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+     FROM grants g JOIN hub_meta h ON h.id = 1
+     WHERE g.profile_id = ?1 AND g.edition_id = ?2
+       AND g.principal_id IS NOT h.gc_purging_principal_id";
+
+pub(in crate::catalog) const GRANTS_FOLLOW_SQL: &str =
+    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+     FROM grants g JOIN hub_meta h ON h.id = 1
+     WHERE g.profile_id = ?1 AND g.edition_id IS NULL
+       AND g.principal_id IS NOT h.gc_purging_principal_id";
 
 pub(super) fn grants(
     conn: &Connection,
@@ -197,28 +213,13 @@ pub(super) fn grants(
         Ok(())
     };
     if let Some(active) = head.active() {
-        let mut sql = conn.prepare_cached(
-            "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
-             FROM grants g JOIN hub_meta h ON h.id = 1
-             WHERE g.profile_id = ?1 AND g.edition_id IS NULL
-               AND g.principal_id IS NOT h.gc_purging_principal_id
-             UNION ALL
-             SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
-             FROM grants g JOIN hub_meta h ON h.id = 1
-             WHERE g.profile_id = ?1 AND g.edition_id = ?2
-               AND g.principal_id IS NOT h.gc_purging_principal_id",
-        )?;
+        let mut sql = conn.prepare_cached(GRANTS_ACTIVE_SQL)?;
         let mut rows = sql.query(params![profile, active.to_string()])?;
         while let Some(row) = rows.next()? {
             push_row(row)?;
         }
     } else {
-        let mut sql = conn.prepare_cached(
-            "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
-             FROM grants g JOIN hub_meta h ON h.id = 1
-             WHERE g.profile_id = ?1 AND g.edition_id IS NULL
-               AND g.principal_id IS NOT h.gc_purging_principal_id",
-        )?;
+        let mut sql = conn.prepare_cached(GRANTS_FOLLOW_SQL)?;
         let mut rows = sql.query([profile])?;
         while let Some(row) = rows.next()? {
             push_row(row)?;

@@ -4,7 +4,8 @@ use std::{
 };
 
 use efferian_protocol::{
-    EditionId, EditionSelector, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, Outcome, PrincipalKind,
+    EditionId, EditionSelector, IoMode, MAX_API_BODY_BYTES, MAX_FIXED_TARGET_NODES,
+    MAX_OUTPUT_BYTES, MAX_PROFILE_BINDINGS, MAX_RUNTIME_MS, Outcome, PrincipalKind,
     ProfileExpected, RevisionDetails, RevisionReview, TargetImpact, ValidationError, is_sha256_hex,
     json_fits_byte_limit,
 };
@@ -26,7 +27,9 @@ impl HubClient {
     ) -> Result<ProfilePlan, ClientError> {
         check_slug(slug)?;
         let mut expected = bounded_copy(body)?;
-        expected.normalize().map_err(ClientError::InvalidRequest)?;
+        expected
+            .normalize()
+            .map_err(|issue| ClientError::InvalidRequest(issue.error))?;
         let request = self
             .catalog_request(Method::POST, &["profiles", slug, "plan"], &expected)
             .await?;
@@ -61,7 +64,7 @@ impl HubClient {
         let mut publication = bounded_copy(body)?;
         publication
             .normalize()
-            .map_err(ClientError::InvalidRequest)?;
+            .map_err(|issue| ClientError::InvalidRequest(issue.error))?;
         let request = self
             .catalog_request(
                 Method::POST,
@@ -181,9 +184,10 @@ fn base_edition(publication: &Publication) -> Option<EditionId> {
     }
 }
 
-fn valid_digests(review: &RevisionReview) -> bool {
+fn valid_revision_review(review: &RevisionReview) -> bool {
     let expected_keys = review.details.field_digest_keys();
-    if !is_sha256_hex(&review.definition_digest)
+    if !(1..=MAX_RUNTIME_MS).contains(&review.runtime_ms)
+        || !is_sha256_hex(&review.definition_digest)
         || !is_sha256_hex(&review.input_schema_sha256)
         || review
             .field_digests
@@ -195,18 +199,38 @@ fn valid_digests(review: &RevisionReview) -> bool {
         return false;
     }
     match &review.details {
-        RevisionDetails::Script { code_sha256, .. } => is_sha256_hex(code_sha256),
         RevisionDetails::UpstreamRef {
             destination_digest,
             contract_digest,
             output_schema_sha256,
             ..
         } => {
-            is_sha256_hex(destination_digest)
+            review.max_output_bytes.is_none()
+                && review.node_ids.is_empty()
+                && is_sha256_hex(destination_digest)
                 && is_sha256_hex(contract_digest)
                 && output_schema_sha256.as_deref().is_none_or(is_sha256_hex)
         }
-        _ => true,
+        details => {
+            let Some(output_bytes) = review.max_output_bytes else {
+                return false;
+            };
+            if output_bytes > MAX_OUTPUT_BYTES
+                || !(1..=MAX_FIXED_TARGET_NODES).contains(&review.node_ids.len())
+                || review.node_ids.iter().collect::<BTreeSet<_>>().len() != review.node_ids.len()
+            {
+                return false;
+            }
+            match details {
+                RevisionDetails::Command { io, .. } => *io != IoMode::Json || output_bytes >= 1,
+                RevisionDetails::Script {
+                    io, code_sha256, ..
+                } => (*io != IoMode::Json || output_bytes >= 1) && is_sha256_hex(code_sha256),
+                RevisionDetails::Http { .. } => true,
+                RevisionDetails::Ssh { port, .. } => *port >= 1,
+                RevisionDetails::UpstreamRef { .. } => false,
+            }
+        }
     }
 }
 
@@ -244,7 +268,7 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
 
     let mut reviews = BTreeMap::new();
     for review in &diff.revisions {
-        if !valid_digests(review)
+        if !valid_revision_review(review)
             || reviews
                 .insert((review.tool_id, review.tool_version), review)
                 .is_some()
@@ -299,6 +323,7 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
     }
 
     let mut seen_names = BTreeSet::new();
+    let mut before_positions = BTreeSet::new();
     for change in &diff.bindings {
         if !seen_names.insert(&change.public_name)
             || change.before == change.after
@@ -311,6 +336,24 @@ fn check_plan_review(plan: &ProfilePlan) -> Result<(), ClientError> {
         {
             return Err(ClientError::ResponseMismatch("profile plan binding diff"));
         }
+        if let Some(before) = &change.before {
+            let pos = before.position as usize;
+            let Some(review) = reviews.get(&(before.binding.tool_id, before.binding.tool_version))
+            else {
+                return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+            };
+            if !(1..=MAX_PROFILE_BINDINGS).contains(&pos)
+                || !before_positions.insert(before.position)
+                || before.binding.public_name != change.public_name
+                || review.definition_digest != before.binding.definition_digest
+                || review.account_id != before.account.map(|a| a.account_id)
+            {
+                return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+            }
+        }
+    }
+    if !active && seen_names.len() != selected.len() {
+        return Err(ClientError::ResponseMismatch("profile plan binding diff"));
     }
     Ok(())
 }

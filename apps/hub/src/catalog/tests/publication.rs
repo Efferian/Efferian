@@ -1086,6 +1086,198 @@ async fn corrupt_managed_definition_unsorted_nodes_missing_history_and_profile_4
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
     assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
 
+    // 4b. Missing FK-referenced upstream row when ALSO referenced in the current plan -> 500 (not 409).
+    let mut up_comp_again = composition(&up_tool, &["jobs"]);
+    up_comp_again["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id": upstream_id,
+        "contract_digest": method.contract_digest()?,
+    }]);
+    let (status, problem) = hub
+        .request_admin(Method::POST, "/v1/profiles/other/plan", Some(up_comp_again))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_digest_on_active_tool_returns_409_while_historical_and_upstream_corruption_returns_500()
+-> TestResult {
+    use efferian_protocol::{DiscoveredUpstreamTool, UpstreamId, canonical_json_bytes};
+
+    let (hub, node) = fixture(Config::default()).await?;
+    let tool = staged(&hub, &script("v1")).await?;
+    let plan1 = review(&hub, &composition(&tool, &["first"])).await?;
+    let (status, ed1) = publish(&hub, &plan1).await?;
+    assert_eq!(status, StatusCode::CREATED, "{ed1}");
+
+    // Seed a grant so publish_profile also loads `previous` revisions (!groups.is_empty()).
+    let grant_id = GrantId::new();
+    let profile_str = ed1["profile_id"].as_str().ok_or("profile_id")?.to_owned();
+    let admin = hub.admin_id;
+    hub.state
+        .storage
+        .execute_work(512, move |tx| {
+            tx.conn().execute(
+                "INSERT INTO grants(grant_id, principal_id, profile_id, edition_id, follow,
+                    node_id, capability, created_by, created_at_ms)
+                 VALUES (?1, ?2, ?3, NULL, 1, ?4, 'invoke', ?2, 0)",
+                params![
+                    grant_id.to_string(),
+                    admin.to_string(),
+                    profile_str,
+                    node.to_string()
+                ],
+            )?;
+            tx.bump_access_revision()?;
+            tx.reload_catalog_usage()?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+
+    // 1. Healthy DB: client sends active `(tool_id, version)` with stale `definition_digest`
+    //    to BOTH `plan` and `publish` (with grants) -> MUST return 409, never 500!
+    let mut stale_tool = tool.clone();
+    stale_tool["definition_digest"] = json!("f".repeat(64));
+    assert_conflict(
+        hub.request_admin(
+            Method::POST,
+            REVIEW,
+            Some(composition(&stale_tool, &["first"])),
+        )
+        .await?,
+    );
+    let mut stale_pub = review(&hub, &composition(&tool, &["second"])).await?;
+    stale_pub["publication"]["ordered_bindings"][0]["definition_digest"] = json!("f".repeat(64));
+    assert_conflict(publish(&hub, &stale_pub).await?);
+
+    // 2. Corrupt persisted `profile_editions.bindings_json` digest matching client's digest -> 500.
+    let mut bad_bindings = plan1["publication"]["ordered_bindings"].clone();
+    bad_bindings[0]["definition_digest"] = json!("f".repeat(64));
+    let bad_bindings_raw = String::from_utf8(canonical_json_bytes(&bad_bindings)?)?;
+    let ed1_str = ed1["edition_id"].as_str().ok_or("edition_id")?.to_owned();
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE profile_editions SET bindings_json = ?1 WHERE edition_id = ?2",
+            params![bad_bindings_raw, ed1_str],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .request_admin(
+            Method::POST,
+            REVIEW,
+            Some(composition(&stale_tool, &["first"])),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    // 3. Missing `tool_revisions` row referenced by active edition AND repeated in plan -> 500.
+    let tid = tool["tool_id"].as_str().ok_or("tool_id")?.to_owned();
+    hub.write(move |conn| {
+        conn.execute(
+            "DELETE FROM tool_revisions WHERE tool_id = ?1 AND version = 1",
+            [tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .request_admin(Method::POST, REVIEW, Some(composition(&tool, &["first"])))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
+    // 4. Syntactically corrupt `upstreams.url` (`ftp://bad/mcp`) -> 500 on BOTH plan and publish.
+    let (status, up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/ci",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://ci.example/mcp",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{up}");
+    let upstream_id: UpstreamId = serde_json::from_value(up["upstream"]["upstream_id"].clone())?;
+    let method = DiscoveredUpstreamTool {
+        name: "jobs".into(),
+        description: None,
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        annotations: None,
+    };
+    let raw_catalog = String::from_utf8(canonical_json_bytes(&json!([method]))?)?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_at_ms = 1000, discovery_revision = 1,
+             discovered_tools_json = ?1 WHERE slug = 'ci'",
+            [raw_catalog],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let up_tool = staged_slug(
+        &hub,
+        "up_corrupt",
+        &json!({
+            "kind": "upstream",
+            "contract_digest": method.contract_digest()?,
+            "definition": {
+                "spec": {
+                    "kind": "upstream_ref",
+                    "upstream_id": upstream_id,
+                    "upstream_tool_name": "jobs",
+                    "account_mode": "none",
+                    "runtime_ms": 1000,
+                }
+            }
+        }),
+    )
+    .await?;
+    let mut up_comp = composition(&up_tool, &["jobs"]);
+    up_comp["dependencies"]["selected_upstreams"] = json!([{
+        "upstream_id": upstream_id,
+        "contract_digest": method.contract_digest()?,
+    }]);
+    let (status, up_plan) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/up_check/plan",
+            Some(up_comp.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{up_plan}");
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE upstreams SET url = 'ftp://bad/mcp' WHERE slug = 'ci'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, problem) = hub
+        .request_admin(Method::POST, "/v1/profiles/up_check/plan", Some(up_comp))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+    let (status, problem) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/up_check/publish",
+            Some(up_plan["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(problem["code"], error_codes::INTERNAL_ERROR);
+
     hub.shutdown().await;
     Ok(())
 }
@@ -1299,36 +1491,50 @@ async fn purging_principal_excluded_upstream_grants_disabled_reenable_and_diff_r
         })
         .await?;
 
-    // Verify EXPLAIN QUERY PLAN for review::grants UNION ALL uses idx_grants_edition on both arms.
-    let plan_lines = hub
+    // Verify EXPLAIN QUERY PLAN directly against the production SQL constants in
+    // review::grants (both active UNION ALL and follow-only queries) with zero TEMP B-TREE.
+    let (active_plan, follow_plan) = hub
         .state
         .storage
         .read_snapshot(move |conn| {
-            let sql = "EXPLAIN QUERY PLAN
-                SELECT g.grant_id FROM grants g JOIN hub_meta h ON h.id = 1
-                 WHERE g.profile_id = ?1 AND g.edition_id IS NULL
-                   AND g.principal_id IS NOT h.gc_purging_principal_id
-                UNION ALL
-                SELECT g.grant_id FROM grants g JOIN hub_meta h ON h.id = 1
-                 WHERE g.profile_id = ?1 AND g.edition_id = ?2
-                   AND g.principal_id IS NOT h.gc_purging_principal_id";
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        ed1["profile_id"].as_str().unwrap_or(""),
-                        ed1["edition_id"].as_str().unwrap_or("")
-                    ],
-                    |r| r.get::<_, String>(3),
-                )?
+            let pid = ed1["profile_id"].as_str().unwrap_or("");
+            let eid = ed1["edition_id"].as_str().unwrap_or("");
+            let active_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::catalog::profiles::review::GRANTS_ACTIVE_SQL
+            );
+            let active = conn
+                .prepare(&active_sql)?
+                .query_map(params![pid, eid], |r| r.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, StorageError>(rows)
+            let follow_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::catalog::profiles::review::GRANTS_FOLLOW_SQL
+            );
+            let follow = conn
+                .prepare(&follow_sql)?
+                .query_map(params![pid], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StorageError>((active, follow))
         })
         .await?;
-    let joined = plan_lines.join(" | ");
+    let active_joined = active_plan.join(" | ");
     assert!(
-        joined.matches("idx_grants_edition").count() >= 2,
-        "UNION ALL must use idx_grants_edition on both branches: {joined}"
+        active_joined.matches("idx_grants_edition").count() >= 2,
+        "UNION ALL must use idx_grants_edition on both branches: {active_joined}"
+    );
+    assert!(
+        !active_joined.contains("TEMP B-TREE"),
+        "unexpected TEMP B-TREE in GRANTS_ACTIVE_SQL: {active_joined}"
+    );
+    let follow_joined = follow_plan.join(" | ");
+    assert!(
+        follow_joined.contains("idx_grants_edition"),
+        "GRANTS_FOLLOW_SQL must use idx_grants_edition: {follow_joined}"
+    );
+    assert!(
+        !follow_joined.contains("TEMP B-TREE"),
+        "unexpected TEMP B-TREE in GRANTS_FOLLOW_SQL: {follow_joined}"
     );
 
     // Check Target::Upstream grant impact AND exclusion of gc_purging_principal_id.

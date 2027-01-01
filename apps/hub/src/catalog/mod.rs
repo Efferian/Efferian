@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub(crate) use accounts::{
-    check_account_tx, decrypt_account, get_account, put_account, read_sealed_account,
+    check_account, decrypt_account, get_account, put_account, read_sealed_account,
 };
 pub(crate) use profiles::{disable_profile, get_profile, plan_profile, publish_profile};
 pub(crate) use schema::{RevisionCompileRequest, SchemaCache, TestPreparePermit};
