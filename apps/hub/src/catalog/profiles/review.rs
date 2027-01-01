@@ -12,7 +12,10 @@ use efferian_protocol::{
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use super::{ApiError, ApiResult, ProfileHead, RESPONSE_BYTES, revisions::Facts};
+use super::{
+    ApiError, ApiResult, ProfileHead, RESPONSE_BYTES,
+    revisions::{Facts, Targets},
+};
 use crate::storage::{id, opt_id, scalar};
 
 /// Stop accumulating large lists as soon as their elements alone exceed
@@ -23,6 +26,16 @@ pub(super) struct Budget(usize);
 impl Budget {
     pub fn charge(&mut self, value: &impl Serialize) -> ApiResult<()> {
         self.0 += json_byte_len(value, RESPONSE_BYTES - self.0).ok_or_else(ApiError::too_large)?;
+        Ok(())
+    }
+
+    fn push_name(&mut self, list: &mut Vec<String>, name: &str) -> ApiResult<()> {
+        // Validated public names are ASCII and never need JSON escapes.
+        self.0 += name.len() + 2;
+        if self.0 > RESPONSE_BYTES {
+            return Err(ApiError::too_large());
+        }
+        list.push(name.to_owned());
         Ok(())
     }
 }
@@ -202,12 +215,26 @@ fn grants(
     Ok(groups)
 }
 
+impl Targets {
+    fn covers(&self, target: Target) -> bool {
+        match target {
+            Target::Node { node_id } => self.nodes.contains(&node_id),
+            Target::Upstream { upstream_id } => self.upstream == Some(upstream_id),
+        }
+    }
+}
+
+struct Before<'a> {
+    by_name: &'a BTreeMap<&'a str, BindingReview>,
+    mode_changed: bool,
+}
+
 fn side<'a>(
     bindings: &'a [PublicationBinding],
     dependencies: &PublicationDependencies,
     facts: &Facts,
     groups: &mut BTreeMap<Target, TargetImpact>,
-    before: bool,
+    previous: Option<Before<'_>>,
     budget: &mut Budget,
 ) -> ApiResult<BTreeMap<&'a str, BindingReview>> {
     let mut by_name = BTreeMap::new();
@@ -226,16 +253,27 @@ fn side<'a>(
                 Ok::<_, ApiError>(accounts[position])
             })
             .transpose()?;
-        by_name.insert(
-            binding.public_name.as_str(),
-            BindingReview {
-                position: index as u32 + 1,
-                binding: binding.clone(),
-                account,
-            },
-        );
-
+        let entry = BindingReview {
+            position: index as u32 + 1,
+            binding: binding.clone(),
+            account,
+        };
+        let name = binding.public_name.as_str();
         if !groups.is_empty() {
+            // Compare a name once, before projecting it onto its destinations.
+            let changed_from = previous
+                .as_ref()
+                .and_then(|old| {
+                    let prior = old.by_name.get(name)?;
+                    (old.mode_changed || prior != &entry).then_some(&prior.binding)
+                })
+                .map(|prior| {
+                    facts
+                        .targets
+                        .get(&(prior.tool_id, prior.tool_version))
+                        .ok_or_else(ApiError::internal)
+                })
+                .transpose()?;
             let nodes = targets
                 .nodes
                 .iter()
@@ -245,16 +283,18 @@ fn side<'a>(
                 .map(|upstream_id| Target::Upstream { upstream_id });
             for target in nodes.chain(upstream) {
                 if let Some(group) = groups.get_mut(&target) {
-                    let names = if before {
-                        &mut group.before
+                    if previous.is_some() {
+                        budget.push_name(&mut group.after, name)?;
+                        if changed_from.is_some_and(|prior| prior.covers(target)) {
+                            budget.push_name(&mut group.changed, name)?;
+                        }
                     } else {
-                        &mut group.after
-                    };
-                    budget.charge(&binding.public_name)?;
-                    names.push(binding.public_name.clone());
+                        budget.push_name(&mut group.before, name)?;
+                    }
                 }
             }
         }
+        by_name.insert(name, entry);
     }
     Ok(by_name)
 }
@@ -285,7 +325,7 @@ pub(super) fn project(
             &edition.dependencies,
             &facts,
             &mut groups,
-            true,
+            None,
             budget,
         )?,
         None => BTreeMap::new(),
@@ -295,21 +335,12 @@ pub(super) fn project(
         &plan.dependencies,
         &facts,
         &mut groups,
-        false,
+        Some(Before {
+            by_name: &old,
+            mode_changed: previous_mode != Some(plan.discovery_mode),
+        }),
         budget,
     )?;
-    for group in groups.values_mut() {
-        let covered: BTreeSet<_> = group.before.iter().collect();
-        for name in &group.after {
-            if covered.contains(name)
-                && (previous_mode != Some(plan.discovery_mode)
-                    || old.get(name.as_str()) != new.get(name.as_str()))
-            {
-                budget.charge(name)?;
-                group.changed.push(name.clone());
-            }
-        }
-    }
 
     if !facts.reviews.is_empty() {
         diff.revisions = facts.reviews;

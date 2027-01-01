@@ -283,6 +283,12 @@ async fn coverage_is_per_destination_and_pin_does_not_follow_the_winner() -> Tes
     assert_eq!(replay["impact"].as_array().ok_or("impact")?.len(), 1);
     assert_eq!(replay["impact"][0]["grants"][0]["grant_id"], json!(follow));
     assert_eq!(replay["impact"][0]["before"], replay["impact"][0]["after"]);
+    assert_eq!(replay["impact"][0]["changed"], json!([]));
+    let mut mode_only = composition(&staged, &["second", "third"]);
+    mode_only["discovery_mode"] = json!("full");
+    let mode = review(&hub, &mode_only).await?;
+    assert_eq!(mode["diff"]["bindings"], json!([]));
+    assert_eq!(mode["impact"][0]["changed"], json!(["second", "third"]));
     assert_eq!(counts(&hub).await?[4], before[4]);
     hub.shutdown().await;
     Ok(())
