@@ -10,7 +10,7 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId,
+    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId,
     EgressPolicy, MAX_API_BODY_BYTES, MAX_HTTP_URL_BYTES, MAX_TOOL_DEFINITION_BYTES, NodeId,
     ProfileEdition, PublicationBinding, PublicationDependencies, RevisionReview, SsrfError,
     TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec, Upstream,
@@ -690,6 +690,8 @@ pub(super) fn read_raw(
     let mut deferred_rows = VecDeque::new();
     let mut inline_bytes = 0usize;
     let mut accounts = BTreeMap::new();
+    let mut account_shapes: BTreeMap<AccountId, (AccountKind, Option<UpstreamId>)> =
+        BTreeMap::new();
     let mut current_upstreams = BTreeSet::new();
     let mut previous_upstreams = BTreeSet::new();
     let mut prev_accounts = BTreeSet::new();
@@ -767,6 +769,13 @@ pub(super) fn read_raw(
             current_upstreams.insert(id);
         }
         if let Some(acc_id) = account_id {
+            let shape = (kind.expected_account_kind(), upstream_id);
+            if account_shapes
+                .insert(acc_id, shape)
+                .is_some_and(|prior| prior != shape)
+            {
+                return Err(ApiError::internal());
+            }
             let static_accounts = &dependencies.static_accounts;
             match static_accounts.binary_search_by_key(&acc_id, |a| a.account_id) {
                 Ok(index) => {
@@ -774,16 +783,11 @@ pub(super) fn read_raw(
                         pin: AccountPin {
                             account_id: acc_id,
                             secret_version: static_accounts[index].secret_version,
-                            kind: kind.expected_account_kind(),
+                            kind: shape.0,
                         },
                         upstream: upstream_id,
                     };
-                    if accounts
-                        .insert(acc_id, account)
-                        .is_some_and(|prior| prior != account)
-                    {
-                        return Err(ApiError::internal());
-                    }
+                    accounts.insert(acc_id, account);
                 }
                 Err(_) => {
                     plan_conflict = true;
@@ -796,12 +800,13 @@ pub(super) fn read_raw(
     // fail closed with 500 ahead of any deferred 409 conflict.
     for (key, prev_digest) in before_digests {
         let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
-        let (upstream_id, contract_digest, account_id) =
+        let (kind, upstream_id, contract_digest, account_id) =
             match probe_row(&mut stmt, key, remaining, true)? {
                 RowProbe::Missing => return Err(ApiError::internal()),
                 RowProbe::Inline(payload, used) => {
                     inline_bytes += used;
                     let meta = (
+                        payload.kind,
                         payload.upstream_id,
                         payload.contract_digest.clone(),
                         payload.account_id,
@@ -815,11 +820,11 @@ pub(super) fn read_raw(
                     meta
                 }
                 RowProbe::Deferred {
+                    kind,
                     active,
                     upstream_id,
                     contract_digest,
                     account_id,
-                    ..
                 } => {
                     deferred_rows.push_back(DeferredRow {
                         key,
@@ -827,10 +832,17 @@ pub(super) fn read_raw(
                         previous_digest: Some(prev_digest.to_owned()),
                         was_active: active,
                     });
-                    (upstream_id, contract_digest, account_id)
+                    (kind, upstream_id, contract_digest, account_id)
                 }
             };
         if let Some(acc_id) = account_id {
+            let shape = (kind.expected_account_kind(), upstream_id);
+            if account_shapes
+                .insert(acc_id, shape)
+                .is_some_and(|prior| prior != shape)
+            {
+                return Err(ApiError::internal());
+            }
             prev_accounts.insert(acc_id);
         }
         if let Some(up_id) = upstream_id {

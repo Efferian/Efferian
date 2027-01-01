@@ -1524,3 +1524,127 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn corrupt_conflicting_account_shapes_fail_500_even_when_omitted_from_static_accounts()
+-> TestResult {
+    use efferian_protocol::{
+        AccountId, EditionId, ProfileEdition, ProfileId, PublicationBinding,
+        PublicationDependencies, StaticAccountDependency, ToolId,
+    };
+
+    let (hub, plan) = planned_profile().await?;
+    let first = plan.ordered_bindings[0].clone();
+    let second_id = ToolId::new();
+    let shared_account = AccountId::new();
+    let second_digest = "b".repeat(64);
+    let second = PublicationBinding {
+        public_name: "ssh-tool".into(),
+        tool_id: second_id,
+        tool_version: NonZeroU64::MIN,
+        definition_digest: second_digest.clone(),
+        ..first.clone()
+    };
+    hub.write({
+        let first_id = first.tool_id.to_string();
+        let first_ver = first.tool_version.get();
+        let second_id = second_id.to_string();
+        let shared_account = shared_account.to_string();
+        let owner = hub.admin_id.to_string();
+        let digest = second_digest.clone();
+        move |conn| {
+            conn.execute(
+                "INSERT INTO accounts (account_id, slug, owner_principal_id, visibility, kind,
+                     secret_version, created_at_ms, updated_at_ms, sealed_secret_blob, upstream_id)
+                 VALUES (?1, 'shared-corrupt', ?2, 'shared', 'secret_kv', 1, 1000, 1000, X'00', NULL)",
+                params![shared_account, owner],
+            )?;
+            conn.execute(
+                "UPDATE tool_revisions SET account_id = ?3
+                 WHERE tool_id = ?1 AND version = ?2",
+                params![first_id, first_ver, shared_account],
+            )?;
+            conn.execute(
+                "INSERT INTO tools (tool_id, slug, kind, last_version, created_at_ms, updated_at_ms, created_by)
+                 VALUES (?1, 'ssh-corrupt', 'ssh', 1, 1000, 1000, ?2)",
+                params![second_id, owner],
+            )?;
+            conn.execute(
+                "INSERT INTO tool_revisions (tool_id, version, definition_digest,
+                     input_schema_sha256, account_id, created_at_ms, stage_expires_at_ms, definition_json)
+                 VALUES (?1, 1, ?2, ?2, ?3, 1000, 2000, '{}')",
+                params![second_id, digest, shared_account],
+            )?;
+            Ok(())
+        }
+    })
+    .await?;
+
+    let both_bindings = vec![first.clone(), second.clone()];
+    let with_account = PublicationDependencies {
+        static_accounts: vec![StaticAccountDependency {
+            account_id: shared_account,
+            secret_version: NonZeroU64::MIN,
+        }],
+        selected_upstreams: Vec::new(),
+    };
+    let without_account = PublicationDependencies {
+        static_accounts: Vec::new(),
+        selected_upstreams: Vec::new(),
+    };
+    let prev_edition = ProfileEdition {
+        profile_id: ProfileId::new(),
+        edition_id: EditionId::new(),
+        history_id: plan.history_id,
+        version: NonZeroU64::MIN,
+        published_by: hub.admin_id,
+        published_at_ms: 1000,
+        archive_expires_at_ms: None,
+        discovery_mode: DiscoveryMode::Full,
+        ordered_bindings: vec![second],
+        dependencies: with_account.clone(),
+    };
+
+    for (bindings, deps, previous, label) in [
+        (&both_bindings, &with_account, None, "in static_accounts"),
+        (
+            &both_bindings,
+            &without_account,
+            None,
+            "omitted from static_accounts",
+        ),
+        (
+            &vec![first],
+            &without_account,
+            Some(&prev_edition),
+            "across ordered_bindings and before_digests",
+        ),
+    ] {
+        let bindings = bindings.clone();
+        let deps = deps.clone();
+        let previous = previous.cloned();
+        let err = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                Ok::<_, ApiError>(revisions::read_raw(
+                    conn,
+                    &bindings,
+                    &deps,
+                    previous.as_ref(),
+                    false,
+                ))
+            })
+            .await?
+            .err()
+            .ok_or_else(|| format!("expected 500 for conflicting account shapes ({label})"))?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            "case: {label}"
+        );
+    }
+
+    hub.shutdown().await;
+    Ok(())
+}

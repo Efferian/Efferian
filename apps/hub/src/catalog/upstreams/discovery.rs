@@ -2,10 +2,8 @@
 
 use efferian_protocol::{
     AccountKind, AccountPin, AccountSecretPayload, AccountTarget, MAX_API_BODY_BYTES,
-    MAX_DISCOVERED_BYTES, UpstreamDiscoverRequest, ValidationError, error_codes,
-    validate_upstream_mcp_auth_header_name,
+    UpstreamDiscoverRequest, ValidationError, validate_upstream_mcp_auth_header_name,
 };
-use http::StatusCode;
 use rusqlite::{Connection, params};
 
 use super::{Credential, DiscoveryProof, conflict, encode_detail_canonical, invalid_input, lookup};
@@ -208,18 +206,15 @@ pub(crate) async fn discover_upstream(
                 .await
         }
     };
-    let mut shutdown = state.shutdown_receiver();
-    let (result, cleanup) = tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
-        done = egress::discover(
-            egress,
-            held_headers,
-            state.cpu_offload.clone(),
-            url,
-            check,
-        ) => done,
-    };
+    let (result, cleanup) = egress::discover(
+        egress,
+        held_headers,
+        state.cpu_offload.clone(),
+        url,
+        state.shutdown_receiver(),
+        check,
+    )
+    .await;
     let catalog = match result {
         Ok(catalog) => catalog,
         Err(err) => {
@@ -230,17 +225,6 @@ pub(crate) async fn discover_upstream(
             return Err(err);
         }
     };
-    if catalog.json.len() > MAX_DISCOVERED_BYTES {
-        let drop_bytes = cleanup
-            .as_ref()
-            .map_or(0, egress::DiscoveryCleanup::bytes)
-            .saturating_add(catalog.json.len());
-        state.drop_cpu((catalog, cleanup), drop_bytes).await;
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            error_codes::UPSTREAM_INVALID_RESPONSE,
-        ));
-    }
     let raw = catalog.json;
     let entries = catalog.entries;
     let (now, raw) = match discovery.save(state, credential, raw).await {

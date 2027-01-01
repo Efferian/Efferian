@@ -28,6 +28,10 @@ fn policy() -> TestResult<EgressPolicy> {
 }
 
 fn loopback_client() -> TestResult<(BoundedHttpClient, watch::Receiver<()>)> {
+    loopback_client_for(discovery::SDK_PLACEHOLDER_URI.to_owned())
+}
+
+fn loopback_client_for(url: String) -> TestResult<(BoundedHttpClient, watch::Receiver<()>)> {
     let egress = EgressClient::new(policy()?)?;
     let permit = Arc::new(Semaphore::new(32)).try_acquire_owned()?;
     let headers = DiscoveryHeaders::build(BTreeMap::new(), None)?;
@@ -35,6 +39,7 @@ fn loopback_client() -> TestResult<(BoundedHttpClient, watch::Receiver<()>)> {
         egress,
         crate::http::Held::new(headers, permit),
         Arc::new(Semaphore::new(1)),
+        url,
         || async { Ok(()) },
     );
     Ok((client, owner))
@@ -72,9 +77,9 @@ async fn post(
     payload: &str,
     limits: StreamableHttpResponseLimits,
 ) -> TestResult<Result<Post, HttpError>> {
-    let (client, _owner) = loopback_client()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let uri = Arc::from(format!("http://{}/mcp", listener.local_addr()?));
+    let (client, _owner) = loopback_client_for(format!("http://{}/mcp", listener.local_addr()?))?;
+    let uri = Arc::from(discovery::SDK_PLACEHOLDER_URI);
     let serve = async {
         let (mut socket, _, body) = read_request(&listener).await?;
         assert_eq!(body["method"], "server/discover");
@@ -205,7 +210,7 @@ async fn standalone_stream_resume_delete_and_replay_do_not_connect() -> TestResu
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let uri: Arc<str> = Arc::from(format!("http://{}/mcp", listener.local_addr()?));
-    let (client, _owner) = loopback_client()?;
+    let (client, _owner) = loopback_client_for(uri.to_string())?;
     let get = client.get_stream(Arc::clone(&uri), None, None, None, Headers::new());
     let resume = client.get_stream_with_max_sse_event_size(
         uri.clone(),
@@ -224,13 +229,28 @@ async fn standalone_stream_resume_delete_and_replay_do_not_connect() -> TestResu
             .await,
         Err(HttpError::ServerDoesNotSupportDeleteSession)
     ));
+    // A foreign SDK URI that does not match the static placeholder must be
+    // rejected before advancing exchange state or opening a socket.
+    let (foreign_client, _foreign_owner) = loopback_client_for(uri.to_string())?;
+    assert!(
+        foreign_client
+            .post_message(uri, request(), None, None, Headers::new())
+            .await
+            .is_err()
+    );
     let ClientJsonRpcMessage::Request(probe) = request() else {
         return Err("missing probe".into());
     };
     client.scan.begin(&probe.request)?;
     assert!(
         client
-            .post_message(uri, request(), None, None, Headers::new())
+            .post_message(
+                Arc::from(discovery::SDK_PLACEHOLDER_URI),
+                request(),
+                None,
+                None,
+                Headers::new(),
+            )
             .await
             .is_err()
     );
@@ -255,6 +275,7 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
                 egress.clone(),
                 crate::http::Held::new(headers, permit),
                 Arc::new(Semaphore::new(1)),
+                discovery::SDK_PLACEHOLDER_URI.to_owned(),
                 || async { Ok(()) },
             ))
         };
@@ -344,6 +365,7 @@ async fn literal_header_limit_reserves_space_for_request_framing() -> TestResult
                 egress.clone(),
                 crate::http::Held::new(headers?, permit),
                 Arc::new(Semaphore::new(1)),
+                discovery::SDK_PLACEHOLDER_URI.to_owned(),
                 || async { Ok(()) },
             );
             let mut headers = HeaderMap::new();

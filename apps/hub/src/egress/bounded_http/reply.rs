@@ -40,9 +40,7 @@ impl BoundedHttpClient {
             Expected::Discover => 0,
             Expected::List => self.scan.catalog_bytes(),
         };
-        let offload = raw.len() >= JSON_OFFLOAD_BYTES
-            || cumulative >= JSON_OFFLOAD_BYTES
-            || catalog_bytes >= JSON_OFFLOAD_BYTES;
+        let offload = cumulative >= JSON_OFFLOAD_BYTES || catalog_bytes >= JSON_OFFLOAD_BYTES;
         if !offload {
             let mut catalog = match expected {
                 Expected::Discover => None,
@@ -54,6 +52,8 @@ impl BoundedHttpClient {
             }
             return result;
         }
+        #[cfg(test)]
+        let _waiter = self.scan.track_cpu_waiter();
         let permit = self
             .scan
             .cpu
@@ -61,15 +61,19 @@ impl BoundedHttpClient {
             .acquire_owned()
             .await
             .map_err(|_| ApiError::internal())?;
+        #[cfg(test)]
+        drop(_waiter);
         let scan = Arc::clone(&self.scan);
         let worker_alive = self._worker_alive.clone();
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
-            // Reverse drop order frees `raw`/AST, then `_permit`, then `scan`
-            // (so `worker_done.closed()` only wakes via `_worker_alive` last).
+            // Reverse drop order frees `raw`/AST, then `scan` (under
+            // `_permit`), then `_permit`, and `_worker_alive` last so
+            // `worker_done.closed()` only wakes after both `Arc<Scan>` and
+            // `cpu_offload` are released.
             let _worker_alive = worker_alive;
-            let scan = scan;
             let _permit = permit;
+            let scan = scan;
             let raw = raw;
             let mut catalog = match expected {
                 Expected::Discover => None,

@@ -8,6 +8,12 @@ use super::*;
 const VERSION: &str = "2026-07-28";
 const HELLO_RESULT: &str = r#"{"supportedVersions":["2026-07-28"],"resultType":"complete","capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}"#;
 
+fn live_shutdown() -> watch::Receiver<bool> {
+    static LIVE: std::sync::LazyLock<watch::Sender<bool>> =
+        std::sync::LazyLock::new(|| watch::channel(false).0);
+    LIVE.subscribe()
+}
+
 fn rpc(id: &Value, result: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#)
 }
@@ -52,6 +58,7 @@ async fn scan(
             held_headers,
             Arc::new(Semaphore::new(1)),
             uri,
+            live_shutdown(),
             move || {
                 let count = checks.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -352,6 +359,7 @@ async fn status_errors_are_classified_without_waiting_for_provider_diagnostics()
             held_headers,
             Arc::new(Semaphore::new(1)),
             url,
+            live_shutdown(),
             || async { Ok(()) },
         ));
         let (mut socket, _, _) = tokio::select! {
@@ -398,6 +406,7 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
         held_headers,
         Arc::new(Semaphore::new(1)),
         url,
+        live_shutdown(),
         || async { Ok(()) },
     ));
     let (mut stalled_boot, _, _) =
@@ -427,6 +436,7 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
         held_headers,
         Arc::new(Semaphore::new(1)),
         url,
+        live_shutdown(),
         || async { Ok(()) },
     ));
     let (socket, _, request) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
@@ -473,23 +483,48 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     let permit = Arc::clone(&slots).try_acquire_owned()?;
     let held_headers =
         crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
-    let task = tokio::spawn(discover(
+    let (client, owner, worker_done) = BoundedHttpClient::new(
         EgressClient::new(policy()?)?,
         held_headers,
         Arc::clone(&cpu),
         url,
         || async { Ok(()) },
+    );
+    let weak_scan = Arc::downgrade(&client.scan);
+    let task = tokio::spawn(discovery::run_discover(
+        client,
+        owner,
+        worker_done,
+        live_shutdown(),
     ));
     let (socket, _, request) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
     send(socket, JSON, rpc(&request["id"], HELLO_RESULT)).await?;
     let (socket, _, page1) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
     send(socket, JSON, rpc(&page1["id"], &big_page)).await?;
     let (socket, _, page2) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
-    // Saturate the single `cpu` permit before sending page 2 so `decode()` parks
-    // on `cpu.acquire_owned().await` until the 30s discovery deadline fires.
+    let after_page1_bytes = weak_scan
+        .upgrade()
+        .ok_or("scan dropped after page 1")?
+        .decoded_bytes();
+    // Saturate the single `cpu` permit before sending page 2, then wait
+    // deterministically until `decode()` parks on `cpu.acquire_owned().await`.
     let cpu_held = Arc::clone(&cpu).acquire_owned().await?;
     send(socket, JSON, rpc(&page2["id"], r#"{"tools":[]}"#)).await?;
-    tokio::task::yield_now().await;
+    tokio::time::timeout(DEADLINE, async {
+        while weak_scan.upgrade().is_some_and(|s| s.cpu_waiters() == 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    {
+        let live = weak_scan.upgrade().ok_or("scan dropped before timeout")?;
+        assert_eq!(live.cpu_waiters(), 1);
+        assert!(
+            live.decoded_bytes() > after_page1_bytes,
+            "page 2 must have entered decode() before cpu wait"
+        );
+    }
+    drop(weak_scan);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
@@ -505,6 +540,78 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     drop(cleanup);
     drop(cpu_held);
     assert_eq!(slots.available_permits(), 1);
+
+    // 4. Graceful shutdown while parked on `cpu.acquire_owned().await` or
+    //    waiting on a stalled network page joins the worker and returns
+    //    `DiscoveryCleanup` retaining the accumulated `Catalog`.
+    for park_on_cpu in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let slots = Arc::new(Semaphore::new(1));
+        let cpu = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slots).try_acquire_owned()?;
+        let held_headers =
+            crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (client, owner, worker_done) = BoundedHttpClient::new(
+            EgressClient::new(policy()?)?,
+            held_headers,
+            Arc::clone(&cpu),
+            url,
+            || async { Ok(()) },
+        );
+        let weak_scan = Arc::downgrade(&client.scan);
+        let task = tokio::spawn(discovery::run_discover(
+            client,
+            owner,
+            worker_done,
+            shutdown_rx,
+        ));
+        let (socket, _, request) =
+            tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+        send(socket, JSON, rpc(&request["id"], HELLO_RESULT)).await?;
+        let (socket, _, page1) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+        send(socket, JSON, rpc(&page1["id"], &big_page)).await?;
+        let (socket, _, page2) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+        let (cpu_held, stalled) = if park_on_cpu {
+            let after_page1_bytes = weak_scan
+                .upgrade()
+                .ok_or("scan dropped after page 1")?
+                .decoded_bytes();
+            let guard = Arc::clone(&cpu).acquire_owned().await?;
+            send(socket, JSON, rpc(&page2["id"], r#"{"tools":[]}"#)).await?;
+            tokio::time::timeout(DEADLINE, async {
+                while weak_scan.upgrade().is_some_and(|s| s.cpu_waiters() == 0) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let live = weak_scan.upgrade().ok_or("scan dropped before shutdown")?;
+            assert_eq!(live.cpu_waiters(), 1);
+            assert!(live.decoded_bytes() > after_page1_bytes);
+            (Some(guard), None)
+        } else {
+            (None, Some(socket))
+        };
+        drop(weak_scan);
+        shutdown_tx.send_replace(true);
+        let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await??;
+        assert_failure(result, ApiError::overloaded())?;
+        let cleanup = cleanup.ok_or("missing cleanup on shutdown")?;
+        assert!(
+            cleanup.bytes() >= 8192,
+            "Catalog must remain inside DiscoveryCleanup on shutdown, got {}",
+            cleanup.bytes()
+        );
+        assert_eq!(slots.available_permits(), 0);
+        drop(cleanup);
+        drop(cpu_held);
+        assert_eq!(slots.available_permits(), 1);
+        if let Some(mut stalled) = stalled {
+            let read = tokio::time::timeout(DEADLINE, stalled.read_u8()).await?;
+            assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        }
+    }
     Ok(())
 }
 
@@ -524,13 +631,14 @@ async fn cancellation_releases_the_connection_and_physical_client_slot() -> Test
                 egress.clone(),
                 crate::http::Held::new(headers, permit),
                 Arc::new(Semaphore::new(1)),
+                url.clone(),
                 || async { Ok(()) },
             ))
         };
         let (client, owner, _worker_done) = configured()?;
         let task = tokio::spawn(async move {
             let _owner = owner;
-            client.run(url).await
+            client.run().await
         });
         if after_hello {
             let (socket, _, hello) =

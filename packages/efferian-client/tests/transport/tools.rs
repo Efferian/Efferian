@@ -788,7 +788,7 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
             },
             proposed_version: NonZeroU64::MIN,
         },
-        // account secret_version > i64::MAX (matched on both candidate and pins
+        // account secret_version > i64::MAX (matched on spec, candidate and pins
         // so `validate_candidate_wire` rejects it rather than account mismatch)
         {
             let over_pin = AccountPin {
@@ -796,20 +796,16 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
                 kind: AccountKind::SecretKv,
                 secret_version: over_i64,
             };
-            let over_candidate = match body.candidate.clone() {
-                ToolCandidate::Managed {
-                    definition,
-                    pinned_node_ids,
-                    example,
-                    ..
-                } => ToolCandidate::Managed {
-                    definition,
-                    pinned_node_ids,
-                    example,
-                    account: Some(over_pin),
-                },
-                other => other,
-            };
+            let mut over_candidate = body.candidate.clone();
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut over_candidate
+            {
+                definition.spec.set_account_id(Some(over_pin.account_id))?;
+                *account = Some(over_pin);
+            }
             ToolPutRequest {
                 candidate: over_candidate,
                 expected: ToolExpected::Absent,
@@ -956,7 +952,13 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
                 secret_version: NonZeroU64::MIN,
             };
             let mut wrong_managed = body.candidate.clone();
-            if let ToolCandidate::Managed { account, .. } = &mut wrong_managed {
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut wrong_managed
+            {
+                definition.spec.set_account_id(Some(bad_pin.account_id))?;
                 *account = Some(bad_pin);
             }
             ToolPutRequest {
@@ -969,6 +971,62 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
                 proposed_version: NonZeroU64::MIN,
             }
         },
+        // Managed Command with mismatched spec.account_id vs candidate.account
+        {
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: NonZeroU64::MIN,
+            };
+            let mut mismatched = body.candidate.clone();
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut mismatched
+            {
+                definition.spec.set_account_id(Some(AccountId::new()))?;
+                *account = Some(pin);
+            }
+            ToolPutRequest {
+                candidate: mismatched,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream SharedAccount requires shared_account_id (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::SharedAccount,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: None,
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
     ];
     for req in &bad_puts {
         assert!(matches!(
@@ -976,7 +1034,7 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
             Err(ClientError::InvalidRequest(_))
         ));
     }
-    for req in &bad_puts[bad_puts.len() - 3..] {
+    for req in &bad_puts[bad_puts.len() - 5..] {
         assert!(matches!(
             idle_client
                 .plan_tool(

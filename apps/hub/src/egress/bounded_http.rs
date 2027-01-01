@@ -166,9 +166,9 @@ impl BoundedHttpClient {
         let ClientJsonRpcMessage::Request(request) = &message else {
             return Err(invalid());
         };
-        // Credentials come only from the verified account, outside the
-        // cloneable, Debug-printable SDK config (including its bearer field).
-        if session.is_some() || auth.is_some() {
+        // Credentials and the target URL stay outside the cloneable,
+        // Debug-printable SDK config. Reject any foreign URI or SDK auth.
+        if session.is_some() || auth.is_some() || uri != discovery::SDK_PLACEHOLDER_URI {
             return Err(invalid());
         }
         let expected = self.scan.begin(&request.request)?;
@@ -183,7 +183,7 @@ impl BoundedHttpClient {
         self.authorize(&mut headers).await?;
         let response = self
             .egress
-            .send(Method::POST, uri, headers, Some(body.into()))
+            .send(Method::POST, self.scan.url(), headers, Some(body.into()))
             .await
             .map_err(|error| match error {
                 EgressError::Http(error) if error.is_timeout() => timed_out(),

@@ -30,6 +30,7 @@ use crate::http::{Held, JSON_OFFLOAD_BYTES};
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAMING_HEADROOM: usize = 8;
+pub(super) const SDK_PLACEHOLDER_URI: &str = "https://upstream.invalid/mcp";
 const ENTRY_OVERHEAD: usize =
     std::mem::size_of::<HeaderName>() + std::mem::size_of::<HeaderValue>();
 
@@ -117,21 +118,37 @@ pub(crate) async fn discover<F>(
     held_headers: Held<DiscoveryHeaders>,
     cpu: Arc<Semaphore>,
     url: String,
+    shutdown: watch::Receiver<bool>,
     check: impl Fn() -> F + Send + Sync + 'static,
 ) -> (ApiResult<DiscoveredCatalog>, Option<DiscoveryCleanup>)
 where
     F: Future<Output = ApiResult<()>> + Send + 'static,
 {
-    let (client, owner, worker_done) = BoundedHttpClient::new(egress, held_headers, cpu, check);
+    let (client, owner, worker_done) =
+        BoundedHttpClient::new(egress, held_headers, cpu, url, check);
+    run_discover(client, owner, worker_done, shutdown).await
+}
+
+pub(super) async fn run_discover(
+    client: BoundedHttpClient,
+    owner: watch::Receiver<()>,
+    worker_done: watch::Sender<()>,
+    mut shutdown: watch::Receiver<bool>,
+) -> (ApiResult<DiscoveredCatalog>, Option<DiscoveryCleanup>) {
     let scan = Arc::clone(&client.scan);
-    let run_result = match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
-        Ok(result) => result,
-        Err(_) => Err(timed_out()),
+    let run_result = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => Err(ApiError::overloaded()),
+        done = tokio::time::timeout(DISCOVERY_TIMEOUT, client.run()) => match done {
+            Ok(result) => result,
+            Err(_) => Err(timed_out()),
+        },
     };
     // Drop `owner` to cancel any in-flight `post` immediately, then wait for
     // `rmcp`'s transport worker and any offloaded `spawn_blocking` jobs to drop
     // their `_worker_alive` handles so `Arc::try_unwrap(scan)` reclaims all
-    // discovery state deterministically on `Ok`, `Err`, and `DISCOVERY_TIMEOUT`.
+    // discovery state deterministically on `Ok`, `Err`, `DISCOVERY_TIMEOUT`,
+    // and graceful shutdown.
     drop(owner);
     worker_done.closed().await;
     let mut cleanup = Arc::try_unwrap(scan).ok().map(DiscoveryCleanup);
@@ -150,6 +167,7 @@ impl BoundedHttpClient {
         egress: EgressClient,
         held_headers: Held<DiscoveryHeaders>,
         cpu: Arc<Semaphore>,
+        url: String,
         check: impl Fn() -> F + Send + Sync + 'static,
     ) -> (Self, watch::Receiver<()>, watch::Sender<()>)
     where
@@ -162,9 +180,12 @@ impl BoundedHttpClient {
             cpu,
             check: Box::new(move || Box::pin(check())),
             decoded_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            cpu_waiters: AtomicUsize::new(0),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
             catalog: Mutex::new(Some(Catalog::default())),
             cursors: Mutex::new(BTreeSet::new()),
+            url: SecretString::new(url),
             headers: held_headers,
         });
         (
@@ -178,9 +199,9 @@ impl BoundedHttpClient {
         )
     }
 
-    pub(super) async fn run(self, url: String) -> ApiResult<()> {
+    pub(super) async fn run(self) -> ApiResult<()> {
         let scan = self.scan.clone();
-        let config = StreamableHttpClientTransportConfig::with_uri(url)
+        let config = StreamableHttpClientTransportConfig::with_uri(SDK_PLACEHOLDER_URI)
             .max_concurrent_requests(1)
             .max_json_response_size(MAX_RESPONSE_BYTES)
             .max_sse_event_size(MAX_RESPONSE_BYTES)
@@ -217,6 +238,8 @@ impl BoundedHttpClient {
             *headers = combined;
             return Ok(());
         }
+        #[cfg(test)]
+        let _waiter = self.scan.track_cpu_waiter();
         let permit = self
             .scan
             .cpu
@@ -224,13 +247,17 @@ impl BoundedHttpClient {
             .acquire_owned()
             .await
             .map_err(|_| ApiError::internal())?;
+        #[cfg(test)]
+        drop(_waiter);
         let scan = Arc::clone(&self.scan);
         let worker_alive = self._worker_alive.clone();
         let sdk = headers.clone();
         let combined = tokio::task::spawn_blocking(move || {
+            // Reverse drop order frees `sdk`, then `scan` (under `_permit`),
+            // then `_permit`, and `_worker_alive` last.
             let _worker_alive = worker_alive;
-            let scan = scan;
             let _permit = permit;
+            let scan = scan;
             let sdk = sdk;
             scan.build_authorized_headers(sdk)
         })
@@ -309,21 +336,53 @@ enum Exchange {
     Failed(ApiError),
 }
 
+#[cfg(test)]
+pub(super) struct CpuWaiterGuard<'a>(&'a AtomicUsize);
+
+#[cfg(test)]
+impl Drop for CpuWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub(super) struct Scan {
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
     decoded_bytes: AtomicUsize,
+    #[cfg(test)]
+    cpu_waiters: AtomicUsize,
     exchange: Mutex<Exchange>,
     catalog: Mutex<Option<Catalog>>,
     cursors: Mutex<BTreeSet<String>>,
+    url: SecretString,
     // Keep `headers: Held<DiscoveryHeaders>` last so Rust's top-to-bottom drop
-    // order frees `exchange`, `catalog`, and `cursors`, then scrubs
+    // order frees `exchange`, `catalog`, `cursors`, and scrubs `url` and
     // `auth`/`literals` strictly before releasing the discovery slot.
     headers: Held<DiscoveryHeaders>,
 }
 
 impl Scan {
+    pub(super) fn url(&self) -> &str {
+        self.url.expose_secret()
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_cpu_waiter(&self) -> CpuWaiterGuard<'_> {
+        self.cpu_waiters.fetch_add(1, Ordering::SeqCst);
+        CpuWaiterGuard(&self.cpu_waiters)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cpu_waiters(&self) -> usize {
+        self.cpu_waiters.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes.load(Ordering::Relaxed)
+    }
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange
             .lock()
@@ -382,6 +441,7 @@ impl Scan {
         self.headers
             .value
             .bytes()
+            .saturating_add(self.url.len())
             .saturating_add(self.catalog_bytes())
             .saturating_add(self.cursors().len().saturating_mul(96))
     }

@@ -3,8 +3,8 @@ use std::num::NonZeroU64;
 use efferian_protocol::{
     AccountKind, AccountTarget, ExecutionId, ExecutionState, ExecutionSummary, InvokeKind,
     MAX_OUTPUT_BYTES, MAX_RUNTIME_MS, MAX_WAIT_MS, Outcome, ResultAccess, StoredResult,
-    TerminalExecutionState, ToolCandidate, ToolPins, ToolSpec, ToolSummary, ValidationError,
-    is_sha256_hex, validate_terminal_summary,
+    TerminalExecutionState, ToolCandidate, ToolPins, ToolSpec, ToolSummary, UpstreamAccountMode,
+    ValidationError, is_sha256_hex, validate_terminal_summary,
 };
 use reqwest::{Method, StatusCode as Status};
 
@@ -377,9 +377,19 @@ fn validate_candidate_wire(candidate: &ToolCandidate) -> Result<(), ClientError>
             "account secret version",
         )));
     }
+    let spec = &candidate.definition().spec;
     if candidate
         .account()
-        .is_some_and(|pin| candidate.definition().spec.expected_account_kind() != Some(pin.kind))
+        .is_some_and(|pin| spec.expected_account_kind() != Some(pin.kind))
+        || spec.account_id() != candidate.account().map(|pin| pin.account_id)
+        || matches!(
+            spec,
+            ToolSpec::UpstreamRef {
+                account_mode: UpstreamAccountMode::SharedAccount,
+                shared_account_id: None,
+                ..
+            }
+        )
     {
         return Err(ClientError::InvalidRequest(ValidationError::InvalidAccount));
     }

@@ -1909,6 +1909,64 @@ fn plan_epipe_leaves_no_plan_file_and_stage_epipe_reports_saved_prepared_digest(
     let err = stderr(&output);
     assert!(err.contains("staged/ready.json"), "{err}");
     assert!(err.contains(digest), "{err}");
+
+    // Trigger EPIPE on `efferian test` stdout after execution finishes: stderr
+    // must report execution_id, request_id, wire state, recovery command, and
+    // no-retry guidance without leaking the execution payload.
+    let exec_id = ExecutionId::new();
+    let admin = identity(PrincipalKind::Admin, f.hub.principal_id, "admin");
+    let secret_payload = json!({
+        "kind": "json_value_and_stderr",
+        "value": {"secret": "private-test-output-marker"},
+        "stderr": "private-test-stderr-marker",
+    });
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = f.hub.respond(
+        &[
+            "test",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--tool",
+            "summary",
+            "--node",
+            &node.to_string(),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            "/v1/me" => Reply::json("200 OK", &admin),
+            _ => execution(
+                request,
+                exec_id,
+                "succeeded",
+                "available",
+                Some(secret_payload.clone()),
+            ),
+        },
+    )?;
+    assert!(!output.status.success());
+    let test_req = requests
+        .iter()
+        .find(|r| r.url.path().ends_with("/test"))
+        .ok_or("missing /test request")?
+        .json()?;
+    let request_id = test_req["request_id"]
+        .as_str()
+        .ok_or("missing request_id")?;
+    let err = stderr(&output);
+    assert!(err.contains(&exec_id.to_string()), "{err}");
+    assert!(err.contains(request_id), "{err}");
+    assert!(err.contains("state succeeded"), "{err}");
+    assert!(
+        err.contains(&format!("efferian execution get {exec_id} --sensitive")),
+        "{err}"
+    );
+    assert!(err.contains("Do not retry automatically."), "{err}");
+    assert!(!err.contains("private-test-"), "{err}");
     Ok(())
 }
 

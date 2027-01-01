@@ -654,6 +654,10 @@ impl Maintenance {
                 let mut catalog = self.catalog;
                 self.purge_pending =
                     gc_transaction(conn, |tx| purge_agent_children(tx, now, &mut catalog))?;
+                if catalog.bytes < self.catalog.bytes {
+                    self.catalog_pressure_seen = false;
+                    self.catalog_pending = true;
+                }
                 self.catalog = catalog;
                 self.reactive_vacuum_pending = true;
                 self.sample(db)?;

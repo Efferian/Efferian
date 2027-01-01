@@ -949,6 +949,24 @@ async fn discovery_slots_gate_before_offload_and_hold_through_save() -> TestResu
     let ok = finish(handle, StatusCode::OK).await?;
     assert_eq!(ok["tools"][0]["tool"]["name"], "jobs");
     assert_eq!(hub.state.discovery_slots.available_permits(), initial_slots);
+
+    // 3. Graceful shutdown (`state.stop()`) during an in-flight discovery
+    //    aborts inside `egress::discover`, joins the transport worker, and
+    //    releases `discovery_slots` via `DiscoveryCleanup` before returning 503.
+    let handle = discover(&hub, source, None);
+    let _stalled = server.begin(None).await?;
+    assert_eq!(
+        hub.state.discovery_slots.available_permits(),
+        initial_slots - 1
+    );
+    hub.state.stop();
+    let stopped = timeout(
+        Duration::from_secs(3),
+        finish(handle, StatusCode::SERVICE_UNAVAILABLE),
+    )
+    .await??;
+    assert_eq!(stopped["code"], error_codes::OVERLOADED);
+    assert_eq!(hub.state.discovery_slots.available_permits(), initial_slots);
     hub.shutdown().await;
     Ok(())
 }
