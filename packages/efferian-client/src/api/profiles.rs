@@ -1,3 +1,5 @@
+mod order;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -726,21 +728,6 @@ fn published_names_match(
                 return false;
             }
         }
-        // The old list is a subsequence. Leave room for hidden names, but
-        // every visible predecessor needs a slot before an unchanged name.
-        let mut next = 0;
-        for name in &group.before {
-            if let Some(position) = retained_positions[name] {
-                if position < next {
-                    return false;
-                }
-                next = position;
-            }
-            next += 1;
-        }
-        if next > MAX_PROFILE_BINDINGS {
-            return false;
-        }
         // Every alias of the same frozen definition travels together, even
         // if the bytes were staged under different IDs or versions.
         if changed.next().is_some()
@@ -775,4 +762,11 @@ fn published_names_match(
         }
     }
     contracts.values().sum::<usize>() <= available.len()
+        && (outcome == Outcome::Unchanged
+            || previous_targets.is_empty()
+            || order::previous_order_fits(
+                groups,
+                previous_targets.into_keys(),
+                &retained_positions,
+            ))
 }

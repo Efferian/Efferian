@@ -653,6 +653,18 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
     };
     let mut changed = unchanged();
     changed["changed"] = both.clone();
+    // Both groups project the same previous order. Two distinct names
+    // cannot both precede an unchanged second name.
+    let mut left = unchanged();
+    left["before"] = json!(["left", "two"]);
+    let mut right = unchanged();
+    right["before"] = json!(["right", "two"]);
+    let mut shared = unchanged();
+    shared["before"] = left["before"].clone();
+    let mut first = unchanged();
+    first["before"] = json!(["left", "right"]);
+    let mut second = unchanged();
+    second["before"] = json!(["right", "left"]);
     let mut too_many: Vec<_> = (0..efferian_protocol::MAX_FIXED_TARGET_NODES)
         .map(|_| unchanged())
         .collect();
@@ -667,6 +679,8 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
         json!([changed, unchanged()]),
         json!([unchanged(), added]),
         json!([removed, unchanged()]),
+        json!([left, right]),
+        json!([first, second]),
         json!(too_many),
     ] {
         response["impact"] = bad;
@@ -676,7 +690,15 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
             Err(ClientError::ResponseMismatch)
         ));
     }
-    for valid in [json!([changed, added]), json!([removed, changed])] {
+    let same_predecessor = json!([left, shared]);
+    left["changed"] = json!(["two"]);
+    right["changed"] = json!(["two"]);
+    for valid in [
+        json!([changed, added]),
+        json!([removed, changed]),
+        same_predecessor,
+        json!([left, right]),
+    ] {
         response["impact"] = valid;
         let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
         exchange(serve, client.publish_profile("reports", &body)).await??;
