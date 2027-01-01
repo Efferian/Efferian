@@ -73,7 +73,8 @@ impl BoundedHttpClient {
             return Err(ApiError::bad_input());
         }
         let (owner, guard) = watch::channel(());
-        let mut literals = HeaderMap::with_capacity(headers.len());
+        let mut literals =
+            HeaderMap::try_with_capacity(headers.len()).map_err(|_| ApiError::bad_input())?;
         for (name, value) in headers {
             validate_upstream_mcp_header_name(&name).map_err(|_| ApiError::bad_input())?;
             add_header(&mut literals, header_name(&name)?, header_value(&value)?)?;
@@ -220,7 +221,9 @@ impl Scan {
 
     pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
         (self.check)().await?;
-        headers.reserve(self.literals.len() + usize::from(self.auth.is_some()));
+        headers
+            .try_reserve(self.literals.len() + usize::from(self.auth.is_some()))
+            .map_err(|_| ApiError::bad_input())?;
         for (key, value) in &self.literals {
             add_header(headers, key.clone(), value.clone())?;
         }

@@ -667,10 +667,18 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     }
     response["outcome"] = json!("unchanged");
     for absent in [false, true] {
+        let mut expected_resp = response.clone();
         if absent {
             body.expected = ProfileExpected::Absent;
+            // A stale Absent retry cannot accept version > 1.
+            let serve = respond(&listener, "200 OK", PUBLISH, response.clone());
+            assert!(matches!(
+                exchange(serve, client.publish_profile(&body)).await?,
+                Err(ClientError::ResponseMismatch("profile publish outcome"))
+            ));
+            expected_resp["version"] = json!(1);
         }
-        let serve = respond(&listener, "200 OK", PUBLISH, response.clone());
+        let serve = respond(&listener, "200 OK", PUBLISH, expected_resp.clone());
         let retry = exchange(serve, client.publish_profile(&body)).await??;
         assert_eq!(retry.edition_id, edition);
         if !absent {
@@ -695,6 +703,9 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
         // subset of before/after, and Unchanged before == after invariants.
         let mut unchanged_impact = with_grant.clone();
         unchanged_impact["outcome"] = json!("unchanged");
+        if absent {
+            unchanged_impact["version"] = json!(1);
+        }
         unchanged_impact["impact"][0]["before"] = json!(["one", "two"]);
         unchanged_impact["impact"][0]["after"] = json!(["one", "two"]);
         unchanged_impact["impact"][0]["changed"] = json!([]);

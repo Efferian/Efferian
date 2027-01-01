@@ -77,6 +77,13 @@ fn destination_identity_uses_exact_url_mode_and_case_folded_header_names() -> Te
         upstream_destination_digest(RegistrationMode::StreamableHttp, &raw_url, &colliding),
         Err(ValidationError::HeaderCollision)
     );
+    let mut colliding_req: UpstreamPutRequest = serde_json::from_value(request())?;
+    colliding_req.headers = colliding.clone();
+    assert_eq!(
+        colliding_req.normalize(),
+        Err(ValidationError::HeaderCollision)
+    );
+    assert_eq!(colliding_req.headers, colliding);
     Ok(())
 }
 

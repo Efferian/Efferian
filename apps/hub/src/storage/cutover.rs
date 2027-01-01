@@ -172,7 +172,10 @@ impl PublicationGuard {
         let valid = match (self.expected, head) {
             (ProfileExpected::Absent, None) => !unchanged,
             (ProfileExpected::Absent, Some(row)) => {
-                unchanged && !row.deleted && row.active().is_some()
+                unchanged
+                    && !row.deleted
+                    && row.active().is_some()
+                    && row.last_version == NonZeroU64::MIN
             }
             (
                 ProfileExpected::Existing {

@@ -154,6 +154,13 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         assert!(PublicationGuard::normalize(&mut existing_other).and_then(|guard| {
             guard.check_base(tx.publication_head(&guard, "demo")?, true)
         }).is_ok());
+        // A stale Absent plan cannot borrow an active edition once version > 1.
+        assert!(matches!(
+            PublicationGuard::normalize(&mut new).and_then(|guard| {
+                guard.check_base(tx.publication_head(&guard, "demo")?, true)
+            }),
+            Err(PlanError::BaseEditionConflict)
+        ));
         tx.conn().execute("UPDATE profiles SET last_version = 1", [])?;
         let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
             tx.insert_execution(caller, NewExecutionWrite {

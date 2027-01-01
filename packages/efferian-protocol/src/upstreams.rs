@@ -105,7 +105,10 @@ impl UpstreamPutRequest {
             }
             self.headers = std::mem::take(&mut self.headers)
                 .into_iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .map(|(mut name, value)| {
+                    name.make_ascii_lowercase();
+                    (name, value)
+                })
                 .collect();
         }
         Ok(())

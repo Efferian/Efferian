@@ -253,7 +253,9 @@ fn is_normalized_composition(
 ) -> bool {
     validate_publication_bindings(bindings).is_ok()
         && dependencies.validate().is_ok()
-        && bindings.iter().all(PublicationBinding::is_normalized)
+        && bindings
+            .iter()
+            .all(|b| b.execution_mode != ExecutionMode::Auto || b.inline_wait_ms.is_some())
         && dependencies
             .static_accounts
             .windows(2)

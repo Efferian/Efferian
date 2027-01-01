@@ -158,7 +158,13 @@ impl RevisionFields {
                     tool_name: upstream_tool_name.clone(),
                     contract_digest: contract_digest.to_owned(),
                     account_mode: *account_mode,
-                    output_schema_sha256: tool.output_schema.as_ref().map(digest).transpose()?,
+                    output_schema_sha256: tool
+                        .output_schema
+                        .as_ref()
+                        .map(|schema| {
+                            canonical_json_sha256(schema).map_err(|_| ValidationError::InvalidJson)
+                        })
+                        .transpose()?,
                 }
             }
         };

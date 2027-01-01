@@ -452,6 +452,53 @@ fn an_uncertain_publication_retries_only_the_reviewed_request_without_a_fresh_pl
     assert!(stderr(&output).contains("Review a new profile plan"));
     check_preflight(&f.hub, &requests);
     assert_eq!(f.read(RELEASE)?, release);
+
+    let pressure = ProblemDetails::new(
+        503,
+        "storage_pressure",
+        "Service Unavailable",
+        true,
+        TraceId::new(),
+    );
+    let (output, requests) = f.publish(vec![
+        f.hub.info()?,
+        Reply::problem("503 Service Unavailable", &pressure)?,
+    ])?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("Retry with the same plan after storage pressure clears."));
+    check_preflight(&f.hub, &requests);
+
+    // EPIPE while printing a confirmed publish must still report the edition ID
+    // and publication digest on stderr so operators do not lose confirmation.
+    let mut epipe_result = result.clone();
+    epipe_result
+        .as_object_mut()
+        .ok_or("missing object")?
+        .remove("publication_digest");
+    let confirmed_edition = epipe_result["edition_id"]
+        .as_str()
+        .ok_or("missing edition_id")?
+        .to_owned();
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = f.hub.run_with_io(
+        &[
+            "publish",
+            "-f",
+            &f.path(PREPARED),
+            "--plan",
+            &f.path(RELEASE),
+            "-o",
+            "json",
+        ],
+        vec![f.hub.info()?, Reply::json("200 OK", &epipe_result)?],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+    )?;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(&confirmed_edition));
+    assert!(stderr(&output).contains(digest));
+    check_preflight(&f.hub, &requests);
     Ok(())
 }
 

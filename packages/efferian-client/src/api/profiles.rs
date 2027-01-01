@@ -80,11 +80,12 @@ impl HubClient {
             Outcome::Updated => {
                 base.is_some_and(|id| id != result.edition_id) && result.version > NonZeroU64::MIN
             }
-            // An equal retry can name an older base or be a repeated creation,
-            // but switching to a different edition ID always requires version > 1.
-            Outcome::Unchanged => {
-                base.is_none_or(|id| id == result.edition_id || result.version > NonZeroU64::MIN)
-            }
+            // A repeated creation can match only version 1; an equal retry of an
+            // update can name an older base only once version > 1.
+            Outcome::Unchanged => match base {
+                None => result.version == NonZeroU64::MIN,
+                Some(id) => id == result.edition_id || result.version > NonZeroU64::MIN,
+            },
         };
         let active_before = if result.outcome == Outcome::Unchanged {
             Some(result.edition_id)

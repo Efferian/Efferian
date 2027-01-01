@@ -228,6 +228,92 @@ async fn stale_identity_or_references_cannot_borrow_an_active_edition() -> TestR
     assert_eq!(same_v2["edition_id"], v2["edition_id"]);
     assert_eq!(same_v2["version"], 2);
     assert_eq!(counts(&hub).await?, after_v2);
+
+    // A stale Absent plan can resolve to `unchanged` only at version 1; after
+    // v1(A) -> v2(B) -> v3(A), neither a stale Absent(B) plan at v2 nor a stale
+    // Absent(A) plan at v3 may borrow the active edition.
+    let comp_a = composition(&fresh, &["alpha"]);
+    let comp_b = composition(&fresh, &["beta"]);
+    let (status, absent_a) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/plan",
+            Some(comp_a.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{absent_a}");
+    let (status, absent_b) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/plan",
+            Some(comp_b.clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{absent_b}");
+    let (status, cycle_v1) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(absent_a["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{cycle_v1}");
+    // Repeated Absent publish at version 1 succeeds as unchanged.
+    let (status, cycle_v1_retry) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(absent_a["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{cycle_v1_retry}");
+    assert_eq!(cycle_v1_retry["outcome"], "unchanged");
+    assert_eq!(cycle_v1_retry["version"], 1);
+    assert_eq!(cycle_v1_retry["edition_id"], cycle_v1["edition_id"]);
+    // Advance cycle to v2(B): stale Absent(B) at version 2 must conflict.
+    let (status, plan_v2) = hub
+        .request_admin(Method::POST, "/v1/profiles/cycle/plan", Some(comp_b))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{plan_v2}");
+    let (status, cycle_v2) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(plan_v2["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{cycle_v2}");
+    assert_eq!(cycle_v2["version"], 2);
+    assert_conflict(
+        hub.request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(absent_b["publication"].clone()),
+        )
+        .await?,
+    );
+    // Advance cycle to v3(A): stale Absent(A) at version 3 must conflict.
+    let (status, plan_v3) = hub
+        .request_admin(Method::POST, "/v1/profiles/cycle/plan", Some(comp_a))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{plan_v3}");
+    let (status, cycle_v3) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(plan_v3["publication"].clone()),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{cycle_v3}");
+    assert_eq!(cycle_v3["version"], 3);
+    assert_conflict(
+        hub.request_admin(
+            Method::POST,
+            "/v1/profiles/cycle/publish",
+            Some(absent_a["publication"].clone()),
+        )
+        .await?,
+    );
     hub.shutdown().await;
     Ok(())
 }

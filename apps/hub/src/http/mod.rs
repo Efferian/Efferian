@@ -52,9 +52,10 @@ pub(crate) use pagination::{
 };
 
 /// Maximum concurrent Application-lane CPU jobs on Tokio's blocking pool.
-/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), and shutdown (1),
-/// total blocking tasks stay strictly below `HUB_MAX_BLOCKING_THREADS` (64),
-/// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
+/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), catalog GC (1), and
+/// shutdown (1), total blocking tasks stay strictly below
+/// `HUB_MAX_BLOCKING_THREADS` (64), guaranteeing Control/Auth `ReadPool`
+/// snapshots never queue behind app bursts.
 pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
 
 /// Maximum concurrent large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
