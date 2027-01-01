@@ -342,8 +342,7 @@ fn profile_review_checks_the_staged_upstream_method_and_mode_without_discovery()
     )
 }
 
-#[test]
-fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
+fn status_removal() -> TestResult<(Files, Value)> {
     let (f, prepared) = mixed::staged()?;
     fs::write(f.path(PROFILE), YAML)?;
     let status = status_report(&f, &prepared)?;
@@ -357,6 +356,12 @@ fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
         status["diff"]["revisions"][0],
         report["diff"]["revisions"][0]
     ]);
+    Ok((f, report))
+}
+
+#[test]
+fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
+    let (f, report) = status_removal()?;
 
     // Both references agree with each other, but not with the staged ID and version.
     let mut wrong = report.clone();
@@ -384,6 +389,24 @@ fn a_removed_revision_can_still_have_a_local_source() -> TestResult {
             json!("https://build.example.test/other"),
         )],
     )
+}
+
+#[test]
+fn old_versions_are_checked_only_against_known_definitions() -> TestResult {
+    let (f, mut report) = status_removal()?;
+    report["diff"]["bindings"][0]["before"]["binding"]["tool_version"] = json!(3);
+    report["diff"]["revisions"][0]["tool_version"] = json!(3);
+    check_review(&f, &report, &[("/runtime_ms", json!(2000))])?;
+
+    // A genuinely different old definition need not be in the local deployment.
+    let (f, mut report) = status_removal()?;
+    for item in ["/diff/bindings/0/before/binding", "/diff/revisions/0"] {
+        let binding = report.pointer_mut(item).ok_or("missing prior reference")?;
+        binding["tool_version"] = json!(3);
+        binding["definition_digest"] = json!("d".repeat(64));
+    }
+    report["diff"]["revisions"][0]["runtime_ms"] = json!(2000);
+    check_review(&f, &report, &[])
 }
 
 #[test]

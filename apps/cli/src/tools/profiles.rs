@@ -195,12 +195,20 @@ impl Selection {
     }
 
     fn check_review(&self, plan: &ProfilePlan) -> Result<()> {
+        // A removed revision can share its frozen definition with a different
+        // local tool or version. An exact reference must also agree on the digest.
+        let definitions: BTreeMap<_, _> = self
+            .revisions
+            .values()
+            .map(|tool| (&tool.definition_digest, tool))
+            .collect();
         for revision in &plan.diff.revisions {
             let Some(tool) = self
                 .revisions
                 .get(&(revision.tool_id, revision.tool_version))
+                .or_else(|| definitions.get(&revision.definition_digest).copied())
             else {
-                // Earlier editions may also refer to revisions outside this deployment.
+                // This deployment has no local copy of that old definition.
                 continue;
             };
             let matches_target = match &tool.pins {
