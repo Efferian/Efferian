@@ -271,12 +271,32 @@ async fn exact_byte_quota_is_recovered_by_gc_but_names_and_numbers_stay_reserved
     Ok(())
 }
 
+async fn fill_pages(hub: &TestHub, target: u32) -> TestResult {
+    use efferian_protocol::AccountId;
+    use rusqlite::params;
+    let owner = hub.admin_id;
+    let pages = hub.state.storage.status_snapshot().await?;
+    let bytes = (target - (pages.page_count - pages.freelist_count)) * 4096;
+    hub.state
+        .storage
+        .execute_work(bytes as usize, move |tx| {
+            tx.conn().execute(
+                "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                     sealed_secret_blob, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?1, ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
+                params![AccountId::new().to_string(), owner.to_string(), bytes],
+            )?;
+            tx.reload_catalog_usage()?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn edition_forecast_rejects_growth_before_75_percent_and_keeps_retry_and_disable_open()
 -> TestResult {
     use crate::storage::StoragePressure;
-    use efferian_protocol::AccountId;
-    use rusqlite::params;
 
     let (hub, _) = fixture(toml::from_str("max_page_count=300")?).await?;
     let tool = stage(&hub, "a").await?;
@@ -285,22 +305,8 @@ async fn edition_forecast_rejects_growth_before_75_percent_and_keeps_retry_and_d
     let mut next = publication(&hub, "target", &tool).await?;
     next["ordered_bindings"][0]["public_name"] = json!("renamed");
     let storage = &hub.state.storage;
-    let owner = hub.admin_id;
     for target in [212, 260] {
-        let pages = storage.status_snapshot().await?;
-        let bytes = (target - (pages.page_count - pages.freelist_count)) * 4096;
-        storage
-            .execute_work(bytes as usize, move |tx| {
-                tx.conn().execute(
-                    "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
-                     sealed_secret_blob, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?1, ?2, 'private', 'secret_kv', zeroblob(?3), 0, 0)",
-                    params![AccountId::new().to_string(), owner.to_string(), bytes],
-                )?;
-                tx.reload_catalog_usage()?;
-                Ok::<_, WriteTxError<Infallible>>(())
-            })
-            .await?;
+        fill_pages(&hub, target).await?;
         let status = storage.status_snapshot().await?;
         if target == 212 {
             assert_eq!(status.storage_pressure, StoragePressure::Normal);
@@ -318,6 +324,45 @@ async fn edition_forecast_rejects_growth_before_75_percent_and_keeps_retry_and_d
         assert_eq!(counts(&hub).await?, before);
     }
     disable(&hub, &first).await?;
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_disable_reuses_the_existing_editions_pages_under_pressure() -> TestResult {
+    let (hub, _) = fixture(toml::from_str("max_page_count=256")?).await?;
+    let tool = stage(&hub, "a").await?;
+    let mut request = publication(&hub, "target", &tool).await?;
+    request["ordered_bindings"][0]["description_override"] = json!("x".repeat(261_000));
+    let live = publish(&hub, &request, StatusCode::CREATED).await?;
+    let read = || {
+        hub.state.storage.read_snapshot(|conn| {
+            Ok::<_, StorageError>(conn.query_row(
+                "SELECT bindings_json, dependencies_json, archive_expires_at_ms
+                 FROM profile_editions",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )?)
+        })
+    };
+    let (bindings, dependencies, expiry) = read().await?;
+    assert_eq!(expiry, None);
+    assert!(bindings.len() > 260_000);
+    // Fewer than 40 pages remain. A second copy would require 64.
+    fill_pages(&hub, 224).await?;
+    let status = hub.state.storage.status_snapshot().await?;
+    assert!(status.max_page_count - status.page_count + status.freelist_count < 40);
+    disable(&hub, &live).await?;
+    let archived = read().await?;
+    assert_eq!(archived.0, bindings);
+    assert_eq!(archived.1, dependencies);
+    assert_eq!(archived.2, Some(1000 + 30 * 86_400_000));
     hub.shutdown().await;
     Ok(())
 }

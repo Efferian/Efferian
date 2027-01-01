@@ -137,23 +137,39 @@ pub(crate) async fn get_profile(
         .await
 }
 
-fn archive(tx: &WriteTx<'_>, head: ProfileHead) -> Result<(), StorageError> {
-    if let Some(active) = head.active() {
-        let changed = tx
-            .conn()
-            .prepare_cached(
-                "UPDATE profile_editions SET archive_expires_at_ms = ?3
-             WHERE profile_id = ?1 AND edition_id = ?2 AND archive_expires_at_ms IS NULL",
-            )?
-            .execute(params![
-                head.profile_id.to_string(),
-                active.to_string(),
-                tx.now_ms().saturating_add(ARCHIVE_TTL_MS),
-            ])?;
-        if changed != 1 {
-            return Err(StorageError::InvalidDatabase("missing active edition"));
-        }
-    }
+/// SQLite can allocate a new overflow chain before releasing the old one
+/// when a NULL timestamp becomes an integer. A disable must still fit in
+/// the control reserve. Keep the bounded, exact bytes in this savepoint
+/// and release their pages for reuse before putting the archived row back.
+fn archive_on_disable(tx: &WriteTx<'_>, edition: EditionId) -> Result<(), StorageError> {
+    let id = edition.to_string();
+    let conn = tx.conn();
+    let (bindings, dependencies): (String, String) = conn
+        .prepare_cached(
+            "SELECT bindings_json, dependencies_json FROM profile_editions
+             WHERE edition_id = ?1 AND archive_expires_at_ms IS NULL
+               AND octet_length(bindings_json) + octet_length(dependencies_json) <= ?2",
+        )?
+        .query_row(params![id, MAX_API_BODY_BYTES], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    // Keep the row and its foreign keys in place. No other reader can see
+    // the intermediate values, even if the second update fails.
+    conn.prepare_cached(
+        "UPDATE profile_editions SET bindings_json = '[]', dependencies_json = '{}'
+         WHERE edition_id = ?1",
+    )?
+    .execute([&id])?;
+    conn.prepare_cached(
+        "UPDATE profile_editions SET archive_expires_at_ms = ?2,
+                bindings_json = ?3, dependencies_json = ?4 WHERE edition_id = ?1",
+    )?
+    .execute(params![
+        id,
+        tx.now_ms().saturating_add(ARCHIVE_TTL_MS),
+        bindings,
+        dependencies
+    ])?;
     Ok(())
 }
 
@@ -193,7 +209,7 @@ fn disable(
     {
         return Err(conflict().into());
     }
-    archive(tx, head)?;
+    archive_on_disable(tx, request.edition_id)?;
     tx.conn()
         .prepare_cached(
             "UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = ?2, updated_at_ms = ?2
@@ -471,7 +487,15 @@ impl Write {
             let edition = next.edition_id.to_string();
             let now = tx.now_ms();
             if let Some(head) = head {
-                archive(tx, head)?;
+                if let Some(active) = head.active() {
+                    let changed = tx.conn().prepare_cached(
+                        "UPDATE profile_editions SET archive_expires_at_ms = ?3
+                         WHERE profile_id = ?1 AND edition_id = ?2 AND archive_expires_at_ms IS NULL",
+                    )?.execute(params![profile, active.to_string(), now.saturating_add(ARCHIVE_TTL_MS)])?;
+                    if changed != 1 {
+                        return Err(StorageError::InvalidDatabase("missing active edition"));
+                    }
+                }
                 tx.conn().prepare_cached(
                     "UPDATE profiles SET active_edition_id = ?2, last_edition_id = ?2,
                         last_version = ?3, disabled_at_ms = NULL, updated_at_ms = ?4 WHERE profile_id = ?1",
