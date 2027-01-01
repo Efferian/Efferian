@@ -881,11 +881,114 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
                 proposed_version: NonZeroU64::MIN,
             }
         },
+        // Upstream None/CallerBound cannot carry an HttpAuth pin (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::HttpAuth,
+                secret_version: NonZeroU64::MIN,
+            };
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::None,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::HttpAuth,
+                secret_version: NonZeroU64::MIN,
+            };
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::CallerBound,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Managed Command cannot carry an SshKey pin (rejected pre-network)
+        {
+            let bad_pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SshKey,
+                secret_version: NonZeroU64::MIN,
+            };
+            let mut wrong_managed = body.candidate.clone();
+            if let ToolCandidate::Managed { account, .. } = &mut wrong_managed {
+                *account = Some(bad_pin);
+            }
+            ToolPutRequest {
+                candidate: wrong_managed,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(bad_pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
     ];
     for req in &bad_puts {
         assert!(matches!(
             idle_client.put_tool("demo", req).await,
             Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    for req in &bad_puts[bad_puts.len() - 3..] {
+        assert!(matches!(
+            idle_client
+                .plan_tool(
+                    "demo",
+                    &ToolPlanRequest {
+                        candidate: req.candidate.clone(),
+                    }
+                )
+                .await,
+            Err(ClientError::InvalidRequest(
+                efferian_protocol::ValidationError::InvalidAccount
+            ))
         ));
     }
     let valid_test = sample_test(pins);

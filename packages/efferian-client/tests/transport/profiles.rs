@@ -743,6 +743,23 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
             continue;
         }
         exchange(serve, client.publish_profile(&body)).await??;
+        // On an update retry (Existing(base) -> Unchanged(edition != base)),
+        // an edition-pinned grant on `edition` is impossible at the same access_revision.
+        let mut bad_pinned_retry = unchanged_impact.clone();
+        bad_pinned_retry["impact"][0]["grants"][0]["selector"] =
+            json!({"kind": "edition", "edition_id": edition});
+        let serve = respond(&listener, "200 OK", PUBLISH, bad_pinned_retry);
+        assert!(matches!(
+            exchange(serve, client.publish_profile(&body)).await?,
+            Err(ClientError::ResponseMismatch("impact grants"))
+        ));
+        // Direct no-op retry (Existing(base) -> Unchanged(base)) still allows Edition(base).
+        let mut direct_pinned_retry = unchanged_impact.clone();
+        direct_pinned_retry["edition_id"] = json!(base);
+        direct_pinned_retry["impact"][0]["grants"][0]["selector"] =
+            json!({"kind": "edition", "edition_id": base});
+        let serve = respond(&listener, "200 OK", PUBLISH, direct_pinned_retry);
+        exchange(serve, client.publish_profile(&body)).await??;
         for (field, wrong) in [
             ("/impact/0/after", json!(["two", "one"])),
             ("/impact/0/changed", json!(["one"])),

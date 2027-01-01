@@ -297,14 +297,13 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
 
     let (client, _owner, _worker_done) = configured("Authorization")?;
     let mut headers = HeaderMap::new();
-    client.scan.authorize(&mut headers).await?;
+    client.authorize(&mut headers).await?;
     assert_eq!(headers["authorization"], "auth-marker");
     assert_eq!(headers["x-user"], "configuration");
     assert!(!format!("{headers:?}").contains("auth-marker"));
     let mut existing = HeaderMap::new();
     existing.insert("authorization", HeaderValue::from_static("other"));
     let err = client
-        .scan
         .authorize(&mut existing)
         .await
         .err()
@@ -315,7 +314,6 @@ async fn credential_header_is_private_and_never_overrides_registered_headers() -
     let mut colliding_literal = HeaderMap::new();
     colliding_literal.insert("x-user", HeaderValue::from_static("caller"));
     let err = client
-        .scan
         .authorize(&mut colliding_literal)
         .await
         .err()
@@ -350,7 +348,7 @@ async fn literal_header_limit_reserves_space_for_request_framing() -> TestResult
             );
             let mut headers = HeaderMap::new();
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-            client.scan.authorize(&mut headers).await?;
+            client.authorize(&mut headers).await?;
             assert_eq!(headers.len(), count + 2);
         } else {
             assert!(headers.is_err());

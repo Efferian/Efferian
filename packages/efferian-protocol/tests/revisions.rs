@@ -597,7 +597,7 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
         ValidationError::InvalidField("HTTP JSON body depth")
     );
 
-    // DiscoveredUpstreamTool::contract_digest & canonical_json_bytes match
+    // DiscoveredUpstreamTool::contract_digest & canonical_json_string match
     // canonical_json_sha256(to_value) across all 8 optional-field masks, escapes, and +-0.0.
     for mask in 0_u8..8 {
         let tool = DiscoveredUpstreamTool {

@@ -392,6 +392,11 @@ async fn coverage_is_per_destination_and_pin_does_not_follow_the_winner() -> Tes
     let pin = grant(&hub, &result, a, true).await?;
     let follow = grant(&hub, &result, b, false).await?;
     assert_conflict(publish(&hub, &initial).await?);
+    // Even with the latest access_revision, Absent cannot match a v1 profile
+    // that already has grants.
+    let mut absent_with_grants = initial.clone();
+    absent_with_grants["publication"]["access_revision"] = json!(counts(&hub).await?[8]);
+    assert_conflict(publish(&hub, &absent_with_grants).await?);
 
     let mut next = script("v2");
     next["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[a,b]});
@@ -433,6 +438,12 @@ async fn coverage_is_per_destination_and_pin_does_not_follow_the_winner() -> Tes
     assert_eq!(mode["diff"]["bindings"], json!([]));
     assert_eq!(mode["impact"][0]["changed"], json!(["second", "third"]));
     assert_eq!(counts(&hub).await?[4], before[4]);
+    // Once a grant is pinned to v2, retrying the v1->v2 plan even with the
+    // updated access_revision must conflict instead of returning an Edition(v2) grant.
+    grant(&hub, &written, a, true).await?;
+    let mut stale_base_with_v2_pin = changed.clone();
+    stale_base_with_v2_pin["publication"]["access_revision"] = json!(counts(&hub).await?[8]);
+    assert_conflict(publish(&hub, &stale_base_with_v2_pin).await?);
     hub.shutdown().await;
     Ok(())
 }

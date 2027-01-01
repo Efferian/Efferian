@@ -377,6 +377,12 @@ fn validate_candidate_wire(candidate: &ToolCandidate) -> Result<(), ClientError>
             "account secret version",
         )));
     }
+    if candidate
+        .account()
+        .is_some_and(|pin| candidate.definition().spec.expected_account_kind() != Some(pin.kind))
+    {
+        return Err(ClientError::InvalidRequest(ValidationError::InvalidAccount));
+    }
     match candidate {
         ToolCandidate::Managed { definition, .. } => {
             if matches!(definition.spec, ToolSpec::UpstreamRef { .. }) {
@@ -388,12 +394,11 @@ fn validate_candidate_wire(candidate: &ToolCandidate) -> Result<(), ClientError>
         ToolCandidate::Upstream {
             definition,
             contract_digest,
-            account,
+            ..
         } => {
             if !matches!(definition.spec, ToolSpec::UpstreamRef { .. })
                 || definition.input_schema.is_some()
                 || !is_sha256_hex(contract_digest)
-                || account.is_some_and(|pin| pin.kind != efferian_protocol::AccountKind::HttpAuth)
             {
                 return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
                     "upstream tool candidate",
@@ -438,7 +443,7 @@ fn revision_matches(candidate: &ToolCandidate, pins: &ToolPins, digest: &str) ->
             // schemas needed to reconstruct the entire frozen definition.
             matches!(spec, ToolSpec::UpstreamRef { upstream_id: id, .. } if upstream_id == id)
                 && definition.validate_structure().is_ok()
-                && account.is_none_or(|pin| pin.kind == AccountKind::HttpAuth)
+                && account.is_none_or(|pin| spec.expected_account_kind() == Some(pin.kind))
                 && contract_digest == selected
                 && is_sha256_hex(selected)
                 && is_sha256_hex(digest)

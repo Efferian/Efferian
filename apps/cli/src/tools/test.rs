@@ -94,7 +94,14 @@ impl TestArgs {
             )));
         }
         runtime.output.print(&detail).map_err(|error| {
-            CliError::message(format!("could not print execution {id}. {error}"))
+            let state = serde_json::to_value(detail.state)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", detail.state));
+            CliError::message(format!(
+                "could not print execution {id} (request {}, state {state}). Read it with 'efferian execution get {id} --sensitive'. Do not retry automatically. {error}",
+                request.request_id
+            ))
         })?;
         if !detail.state.is_terminal() {
             return Err(CliError::message(format!(

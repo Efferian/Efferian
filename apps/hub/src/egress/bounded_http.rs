@@ -180,7 +180,7 @@ impl BoundedHttpClient {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         let body = serde_json::to_vec(&message).map_err(|_| ApiError::internal())?;
-        self.scan.authorize(&mut headers).await?;
+        self.authorize(&mut headers).await?;
         let response = self
             .egress
             .send(Method::POST, uri, headers, Some(body.into()))

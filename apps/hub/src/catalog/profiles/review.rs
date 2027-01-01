@@ -177,6 +177,7 @@ pub(in crate::catalog) const GRANTS_FOLLOW_SQL: &str =
 
 pub(super) struct GrantScan {
     pub groups: BTreeMap<Target, TargetImpact>,
+    pub has_edition_grant: bool,
     pub too_large: bool,
 }
 
@@ -187,9 +188,14 @@ pub(super) fn grants(
     budget: &mut Budget,
 ) -> ApiResult<GrantScan> {
     let mut groups: BTreeMap<Target, TargetImpact> = BTreeMap::new();
+    let mut has_edition_grant = false;
     let mut too_large = false;
     let Some(head) = head else {
-        return Ok(GrantScan { groups, too_large });
+        return Ok(GrantScan {
+            groups,
+            has_edition_grant,
+            too_large,
+        });
     };
     // A pin that was already historical is outside this transition, and an
     // agent claimed for GC is logically deleted across all Hub read views.
@@ -204,7 +210,10 @@ pub(super) fn grants(
         };
         let (selector, stays_active) = match (opt_id(row, 3)?, row.get::<_, i64>(6)?) {
             (None, 1) => (EditionSelector::Follow, true),
-            (Some(edition_id), 0) => (EditionSelector::Edition { edition_id }, unchanged),
+            (Some(edition_id), 0) => {
+                has_edition_grant = true;
+                (EditionSelector::Edition { edition_id }, unchanged)
+            }
             _ => return Err(ApiError::internal()),
         };
         let grant = GrantImpact {
@@ -251,7 +260,11 @@ pub(super) fn grants(
     for group in groups.values_mut() {
         group.grants.sort_unstable_by_key(|g| g.grant_id);
     }
-    Ok(GrantScan { groups, too_large })
+    Ok(GrantScan {
+        groups,
+        has_edition_grant,
+        too_large,
+    })
 }
 
 impl Targets {

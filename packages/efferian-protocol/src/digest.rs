@@ -294,3 +294,49 @@ pub fn compute_request_digest(input: &RequestDigestInput<'_>) -> Result<String, 
 pub fn compute_input_schema_sha256(schema: &Value) -> Result<String, DigestError> {
     canonical_json_sha256(schema)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::{Serialize, Serializer};
+
+    use super::{DigestError, compact_json_matches};
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    #[test]
+    fn compact_json_matches_checks_exact_bytes_and_propagates_errors() {
+        let headers = BTreeMap::from([("a", "1"), ("b", "2")]);
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2"}"#),
+            Ok(true)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2"} "#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2""#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a": "1","b":"2"}"#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"b":"2","a":"1"}"#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&FailingSerialize, b"{}"),
+            Err(DigestError::Serialization(_))
+        ));
+    }
+}

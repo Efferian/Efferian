@@ -462,6 +462,49 @@ async fn pages_share_one_deadline_including_the_bootstrap_request() -> TestResul
     assert_eq!(slots.available_permits(), 1);
     let read = tokio::time::timeout(DEADLINE, stalled.read_u8()).await?;
     assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+
+    // 3. Timeout on page 2 while parked on `cpu.acquire_owned().await` must keep
+    //    the accumulated `Catalog` inside `DiscoveryCleanup` instead of dropping
+    //    it on Tokio.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let slots = Arc::new(Semaphore::new(1));
+    let cpu = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).try_acquire_owned()?;
+    let held_headers =
+        crate::http::Held::new(DiscoveryHeaders::build(BTreeMap::new(), None)?, permit);
+    let task = tokio::spawn(discover(
+        EgressClient::new(policy()?)?,
+        held_headers,
+        Arc::clone(&cpu),
+        url,
+        || async { Ok(()) },
+    ));
+    let (socket, _, request) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    send(socket, JSON, rpc(&request["id"], HELLO_RESULT)).await?;
+    let (socket, _, page1) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    send(socket, JSON, rpc(&page1["id"], &big_page)).await?;
+    let (socket, _, page2) = tokio::time::timeout(DEADLINE, read_request(&listener)).await??;
+    // Saturate the single `cpu` permit before sending page 2 so `decode()` parks
+    // on `cpu.acquire_owned().await` until the 30s discovery deadline fires.
+    let cpu_held = Arc::clone(&cpu).acquire_owned().await?;
+    send(socket, JSON, rpc(&page2["id"], r#"{"tools":[]}"#)).await?;
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let (result, cleanup) = tokio::time::timeout(DEADLINE, task).await??;
+    assert_failure(result, timed_out())?;
+    let cleanup = cleanup.ok_or("missing cleanup on cpu-wait timeout")?;
+    assert!(
+        cleanup.bytes() >= 8192,
+        "Catalog must remain inside DiscoveryCleanup when timed out awaiting cpu, got {}",
+        cleanup.bytes()
+    );
+    assert_eq!(slots.available_permits(), 0);
+    drop(cleanup);
+    drop(cpu_held);
+    assert_eq!(slots.available_permits(), 1);
     Ok(())
 }
 

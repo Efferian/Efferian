@@ -155,6 +155,10 @@ impl PublicationGuard {
         self.access_revision
     }
 
+    pub const fn expected(&self) -> ProfileExpected {
+        self.expected
+    }
+
     pub fn check_installation(
         &self,
         hub_id: HubId,

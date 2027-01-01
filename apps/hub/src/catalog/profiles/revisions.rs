@@ -782,7 +782,7 @@ pub(super) fn read_raw(
                         .insert(acc_id, account)
                         .is_some_and(|prior| prior != account)
                     {
-                        plan_conflict = true;
+                        return Err(ApiError::internal());
                     }
                 }
                 Err(_) => {
@@ -935,6 +935,10 @@ pub(super) fn read_raw(
 }
 
 impl RawRevisions {
+    pub(super) fn mark_conflict(&mut self) {
+        self.plan_conflict = true;
+    }
+
     /// Verify the inline batch of destinations and revision rows on
     /// `cpu_offload`. Any inline preview row whose upstream metadata overflowed
     /// into `deferred_destinations` is re-queued so it runs right after the

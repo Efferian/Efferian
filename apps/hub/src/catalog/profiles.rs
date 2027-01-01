@@ -472,14 +472,31 @@ fn read_inspection(
         }
     };
     let mut budget = review::Budget::default();
-    let grant_scan = review::grants(conn, head, unchanged, &mut budget)?;
-    let revisions = revisions::read_raw(
+    let mut grant_scan = review::grants(conn, head, unchanged, &mut budget)?;
+    let grant_conflict = unchanged
+        && match guard.expected() {
+            ProfileExpected::Absent => !grant_scan.groups.is_empty() || grant_scan.too_large,
+            ProfileExpected::Existing { edition_id, .. }
+                if Some(edition_id) != head.and_then(ProfileHead::active) =>
+            {
+                grant_scan.has_edition_grant
+            }
+            ProfileExpected::Existing { .. } => false,
+        };
+    if grant_conflict {
+        grant_scan.groups.clear();
+        grant_scan.too_large = false;
+    }
+    let mut revisions = revisions::read_raw(
         conn,
         ordered_bindings,
         dependencies,
         previous.as_deref(),
         preview,
     )?;
+    if grant_conflict {
+        revisions.mark_conflict();
+    }
     Ok(InspectionRead::Ready(Box::new(RawInspection {
         target,
         meta: InspectionMeta {

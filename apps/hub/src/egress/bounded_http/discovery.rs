@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,7 +25,7 @@ use tokio::sync::{Semaphore, watch};
 use super::{
     ApiError, ApiResult, BoundedHttpClient, EgressClient, MAX_RESPONSE_BYTES, invalid, timed_out,
 };
-use crate::http::Held;
+use crate::http::{Held, JSON_OFFLOAD_BYTES};
 
 const MAX_PAGES: usize = 512;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,17 +124,24 @@ where
 {
     let (client, owner, worker_done) = BoundedHttpClient::new(egress, held_headers, cpu, check);
     let scan = Arc::clone(&client.scan);
-    let result = match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
+    let run_result = match tokio::time::timeout(DISCOVERY_TIMEOUT, client.run(url)).await {
         Ok(result) => result,
         Err(_) => Err(timed_out()),
     };
     // Drop `owner` to cancel any in-flight `post` immediately, then wait for
-    // `rmcp`'s transport worker to drop its last `BoundedHttpClient` clone so
-    // `Arc::try_unwrap(scan)` reclaims all discovery state deterministically
-    // on `Ok`, bootstrap/mid-stream `Err`, and `DISCOVERY_TIMEOUT`.
+    // `rmcp`'s transport worker and any offloaded `spawn_blocking` jobs to drop
+    // their `_worker_alive` handles so `Arc::try_unwrap(scan)` reclaims all
+    // discovery state deterministically on `Ok`, `Err`, and `DISCOVERY_TIMEOUT`.
     drop(owner);
     worker_done.closed().await;
-    let cleanup = Arc::try_unwrap(scan).ok().map(DiscoveryCleanup);
+    let mut cleanup = Arc::try_unwrap(scan).ok().map(DiscoveryCleanup);
+    let result = match run_result {
+        Ok(()) => match cleanup.as_mut().and_then(|c| c.0.take_closed_catalog()) {
+            Some(catalog) => Ok(catalog),
+            None => Err(invalid()),
+        },
+        Err(err) => Err(err),
+    };
     (result, cleanup)
 }
 
@@ -151,6 +161,7 @@ impl BoundedHttpClient {
             owner,
             cpu,
             check: Box::new(move || Box::pin(check())),
+            decoded_bytes: AtomicUsize::new(0),
             exchange: Mutex::new(Exchange::Ready(Expected::Discover)),
             catalog: Mutex::new(Some(Catalog::default())),
             cursors: Mutex::new(BTreeSet::new()),
@@ -167,7 +178,7 @@ impl BoundedHttpClient {
         )
     }
 
-    pub(super) async fn run(self, url: String) -> ApiResult<DiscoveredCatalog> {
+    pub(super) async fn run(self, url: String) -> ApiResult<()> {
         let scan = self.scan.clone();
         let config = StreamableHttpClientTransportConfig::with_uri(url)
             .max_concurrent_requests(1)
@@ -198,6 +209,36 @@ impl BoundedHttpClient {
             Err(_) => Err(scan.failure()),
         }
     }
+
+    pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
+        (self.scan.check)().await?;
+        if self.scan.headers.value.bytes() < JSON_OFFLOAD_BYTES {
+            let combined = self.scan.build_authorized_headers(headers.clone())?;
+            *headers = combined;
+            return Ok(());
+        }
+        let permit = self
+            .scan
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let scan = Arc::clone(&self.scan);
+        let worker_alive = self._worker_alive.clone();
+        let sdk = headers.clone();
+        let combined = tokio::task::spawn_blocking(move || {
+            let _worker_alive = worker_alive;
+            let scan = scan;
+            let _permit = permit;
+            let sdk = sdk;
+            scan.build_authorized_headers(sdk)
+        })
+        .await
+        .map_err(|_| ApiError::internal())??;
+        *headers = combined;
+        Ok(())
+    }
 }
 
 fn header_name(name: &str) -> ApiResult<HeaderName> {
@@ -206,7 +247,11 @@ fn header_name(name: &str) -> ApiResult<HeaderName> {
 
 fn header_value(value: &str) -> ApiResult<HeaderValue> {
     validate_http_header_value(value).map_err(|_| ApiError::bad_input())?;
-    let mut value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| ApiError::bad_input())?;
+    sensitive_header_value(value).map_err(|_| ApiError::bad_input())
+}
+
+fn sensitive_header_value(value: &str) -> ApiResult<HeaderValue> {
+    let mut value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| ApiError::internal())?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -268,6 +313,7 @@ pub(super) struct Scan {
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
+    decoded_bytes: AtomicUsize,
     exchange: Mutex<Exchange>,
     catalog: Mutex<Option<Catalog>>,
     cursors: Mutex<BTreeSet<String>>,
@@ -296,6 +342,16 @@ impl Scan {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn record_decoded_bytes(&self, len: usize) -> usize {
+        self.decoded_bytes
+            .fetch_add(len, Ordering::Relaxed)
+            .saturating_add(len)
+    }
+
+    pub(super) fn catalog_bytes(&self) -> usize {
+        self.catalog().as_ref().map_or(0, Catalog::bytes)
+    }
+
     pub(super) fn take_catalog(&self) -> ApiResult<Catalog> {
         self.catalog().take().ok_or_else(invalid)
     }
@@ -304,11 +360,29 @@ impl Scan {
         *self.catalog() = Some(catalog);
     }
 
+    fn is_catalog_closed(&self) -> bool {
+        self.catalog()
+            .as_ref()
+            .is_some_and(|catalog| catalog.closed)
+    }
+
+    fn take_closed_catalog(&self) -> Option<DiscoveredCatalog> {
+        let mut guard = self.catalog();
+        if !guard.as_ref().is_some_and(|catalog| catalog.closed) {
+            return None;
+        }
+        let catalog = guard.take()?;
+        Some(DiscoveredCatalog {
+            json: catalog.json,
+            entries: catalog.entries,
+        })
+    }
+
     fn cleanup_bytes(&self) -> usize {
         self.headers
             .value
             .bytes()
-            .saturating_add(self.catalog().as_ref().map_or(0, Catalog::bytes))
+            .saturating_add(self.catalog_bytes())
             .saturating_add(self.cursors().len().saturating_mul(96))
     }
 
@@ -327,39 +401,37 @@ impl Scan {
         Ok(expected)
     }
 
-    pub(super) async fn authorize(&self, headers: &mut HeaderMap) -> ApiResult<()> {
-        (self.check)().await?;
+    fn build_authorized_headers(&self, mut headers: HeaderMap) -> ApiResult<HeaderMap> {
         let configured = &self.headers.value;
         if configured.literals.is_empty() {
             if let Some((name, secret)) = &configured.auth {
                 headers.try_reserve(1).map_err(|_| ApiError::internal())?;
                 add_header(
-                    headers,
+                    &mut headers,
                     name.clone(),
-                    header_value(secret.expose_secret()).map_err(|_| ApiError::internal())?,
+                    sensitive_header_value(secret.expose_secret())?,
                 )
                 .map_err(|_| ApiError::internal())?;
             }
-            return Ok(());
+            return Ok(headers);
         }
         let mut combined = configured.literals.clone();
         combined
             .try_reserve(headers.len() + usize::from(configured.auth.is_some()))
             .map_err(|_| ApiError::internal())?;
-        for (name, value) in headers.iter() {
-            add_header(&mut combined, name.clone(), value.clone())
-                .map_err(|_| ApiError::internal())?;
+        for (name, value) in headers {
+            let name = name.ok_or_else(ApiError::internal)?;
+            add_header(&mut combined, name, value).map_err(|_| ApiError::internal())?;
         }
         if let Some((name, secret)) = &configured.auth {
             add_header(
                 &mut combined,
                 name.clone(),
-                header_value(secret.expose_secret()).map_err(|_| ApiError::internal())?,
+                sensitive_header_value(secret.expose_secret())?,
             )
             .map_err(|_| ApiError::internal())?;
         }
-        *headers = combined;
-        Ok(())
+        Ok(combined)
     }
 
     pub(super) fn received(&self, names: Vec<String>) {
@@ -377,7 +449,7 @@ impl Scan {
         }
     }
 
-    async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<DiscoveredCatalog> {
+    async fn collect(&self, peer: &Peer<RoleClient>) -> ApiResult<()> {
         let mut params = None;
         for _ in 0..MAX_PAGES {
             *self.exchange() = Exchange::Ready(Expected::List);
@@ -399,15 +471,11 @@ impl Scan {
                 }
             }
             let Some(cursor) = listed.next_cursor else {
-                let catalog = self.take_catalog()?;
-                if !catalog.closed {
-                    self.put_catalog(catalog);
-                    return Err(invalid());
-                }
-                return Ok(DiscoveredCatalog {
-                    json: catalog.json,
-                    entries: catalog.entries,
-                });
+                return if self.is_catalog_closed() {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                };
             };
             if !self.cursors().insert(sha256_hex(cursor.as_bytes())) {
                 return Err(invalid());

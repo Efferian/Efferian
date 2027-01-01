@@ -233,7 +233,7 @@ pub(crate) async fn discover_upstream(
     if catalog.json.len() > MAX_DISCOVERED_BYTES {
         let drop_bytes = cleanup
             .as_ref()
-            .map_or(header_bytes, egress::DiscoveryCleanup::bytes)
+            .map_or(0, egress::DiscoveryCleanup::bytes)
             .saturating_add(catalog.json.len());
         state.drop_cpu((catalog, cleanup), drop_bytes).await;
         return Err(ApiError::new(
@@ -243,14 +243,13 @@ pub(crate) async fn discover_upstream(
     }
     let raw = catalog.json;
     let entries = catalog.entries;
-    let raw_len = raw.len();
     let (now, raw) = match discovery.save(state, credential, raw).await {
         Ok(saved) => saved,
         Err(err) => {
             let drop_bytes = cleanup
                 .as_ref()
-                .map_or(header_bytes, egress::DiscoveryCleanup::bytes)
-                .saturating_add(raw_len);
+                .map_or(0, egress::DiscoveryCleanup::bytes)
+                .saturating_add(entries.len().saturating_mul(96));
             state.drop_cpu((entries, cleanup), drop_bytes).await;
             return Err(err);
         }

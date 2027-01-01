@@ -429,6 +429,14 @@ async fn only_matching_upstream_credentials_are_accepted_and_versions_are_not_fr
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     }
     source["definition"]["spec"]["shared_account_id"] = account.clone();
+    let mut wrong_kind = source.clone();
+    wrong_kind["account"]["kind"] = json!("secret_kv");
+    let (status, error) = hub
+        .request_admin(Method::POST, PLAN, Some(json!({"candidate":wrong_kind})))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["code"], error_codes::INVALID_INPUT);
+    assert_eq!(error["extensions"]["path"], "/candidate/account");
     let report = plan(&hub, &source).await?;
     let request = stage_request(&source, &report);
     let managed = json!({

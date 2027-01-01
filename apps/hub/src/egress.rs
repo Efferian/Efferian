@@ -63,12 +63,11 @@ impl EgressClient {
         if headers.contains_key(HOST) {
             return Err(EgressError::HostOverride);
         }
-        let mut request = self.client.request(method, url).headers(headers);
-        if let Some(body) = body {
-            request = request.body(body);
-        }
-        request
-            .send()
+        let mut request = reqwest::Request::new(method, url);
+        *request.headers_mut() = headers;
+        *request.body_mut() = body;
+        self.client
+            .execute(request)
             .await
             .map_err(|error| EgressError::Http(error.without_url()))
     }

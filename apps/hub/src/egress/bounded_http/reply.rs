@@ -1,6 +1,8 @@
 //! Validate the provider's JSON before rmcp can reinterpret a result or
 //! remove a method. Only the canonical contracts are retained across pages.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use efferian_protocol::{
     DiscoveredUpstreamTool, MAX_DISCOVERED_BYTES, MAX_DISCOVERED_TOOLS, MAX_JSON_DEPTH,
@@ -33,42 +35,58 @@ impl BoundedHttpClient {
         id: &RequestId,
         expected: Expected,
     ) -> ApiResult<Frame> {
-        let mut catalog = match expected {
-            Expected::Discover => None,
-            Expected::List => Some(self.scan.take_catalog()?),
+        let cumulative = self.scan.record_decoded_bytes(raw.len());
+        let catalog_bytes = match expected {
+            Expected::Discover => 0,
+            Expected::List => self.scan.catalog_bytes(),
         };
         let offload = raw.len() >= JSON_OFFLOAD_BYTES
-            || catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.bytes() >= JSON_OFFLOAD_BYTES);
+            || cumulative >= JSON_OFFLOAD_BYTES
+            || catalog_bytes >= JSON_OFFLOAD_BYTES;
         if !offload {
+            let mut catalog = match expected {
+                Expected::Discover => None,
+                Expected::List => Some(self.scan.take_catalog()?),
+            };
             let result = decode(&raw, id, catalog.as_mut());
             if let Some(catalog) = catalog {
                 self.scan.put_catalog(catalog);
             }
             return result;
         }
-        let permit = match self.scan.cpu.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                if let Some(catalog) = catalog {
-                    self.scan.put_catalog(catalog);
-                }
-                return Err(ApiError::internal());
-            }
-        };
+        let permit = self
+            .scan
+            .cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let scan = Arc::clone(&self.scan);
+        let worker_alive = self._worker_alive.clone();
         let id = id.clone();
-        let (result, catalog) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            // Reverse drop order frees `raw`/AST, then `_permit`, then `scan`
+            // (so `worker_done.closed()` only wakes via `_worker_alive` last).
+            let _worker_alive = worker_alive;
+            let scan = scan;
             let _permit = permit;
+            let raw = raw;
+            let mut catalog = match expected {
+                Expected::Discover => None,
+                Expected::List => match scan.take_catalog() {
+                    Ok(catalog) => Some(catalog),
+                    Err(err) => return Err(err),
+                },
+            };
             let result = decode(&raw, &id, catalog.as_mut());
-            (result, catalog)
+            drop(raw);
+            if let Some(catalog) = catalog {
+                scan.put_catalog(catalog);
+            }
+            result
         })
         .await
-        .map_err(|_| ApiError::internal())?;
-        if let Some(catalog) = catalog {
-            self.scan.put_catalog(catalog);
-        }
-        result
+        .map_err(|_| ApiError::internal())?
     }
 }
 

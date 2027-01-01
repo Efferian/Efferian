@@ -87,11 +87,12 @@ impl HubClient {
                 Some(id) => id == result.edition_id || result.version > NonZeroU64::MIN,
             },
         };
-        let active_before = if result.outcome == Outcome::Unchanged {
-            Some(result.edition_id)
-        } else {
-            base
-        };
+        let active_before =
+            if result.outcome == Outcome::Unchanged && base != Some(result.edition_id) {
+                None
+            } else {
+                base
+            };
         if (status == Status::OK) != (result.outcome == Outcome::Unchanged)
             || result.slug != body.slug
             || result.access_revision != body.access_revision
