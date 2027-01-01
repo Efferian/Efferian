@@ -660,13 +660,26 @@ async fn publish_impact_covers_whole_revisions_on_selected_upstreams() -> TestRe
     let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
     exchange(serve, client.publish_profile("reports", &body)).await??;
     too_many.push(unchanged());
-    for bad in [json!([changed, unchanged()]), json!(too_many)] {
+    let added = impact(node(), both.clone());
+    let mut removed = unchanged();
+    removed["after"] = json!([]);
+    for bad in [
+        json!([changed, unchanged()]),
+        json!([unchanged(), added]),
+        json!([removed, unchanged()]),
+        json!(too_many),
+    ] {
         response["impact"] = bad;
         let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
         assert!(matches!(
             exchange(serve, client.publish_profile("reports", &body)).await?,
             Err(ClientError::ResponseMismatch)
         ));
+    }
+    for valid in [json!([changed, added]), json!([removed, changed])] {
+        response["impact"] = valid;
+        let serve = respond(&listener, "201 Created", PUBLISH, response.clone());
+        exchange(serve, client.publish_profile("reports", &body)).await??;
     }
 
     // Tool identity fixes the kind across versions. Definition identity
@@ -798,11 +811,20 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     with_grant["impact"] = impact;
     let serve = respond(&listener, "201 Created", PUBLISH, with_grant.clone());
     exchange(serve, client.publish_profile("reports", &body)).await??;
+    // The global position of "two" can stay at 2 even if this target
+    // previously saw only "two". The first name may have been elsewhere.
+    let mut partial = with_grant.clone();
+    partial["impact"][0]["before"] = json!(["two"]);
+    partial["impact"][0]["changed"] = json!([]);
+    let serve = respond(&listener, "201 Created", PUBLISH, partial);
+    exchange(serve, client.publish_profile("reports", &body)).await??;
     for (field, wrong) in [
         ("after", json!(["two", "one"])),
         ("before", json!(["one"])),
         ("after", json!(["one", "one"])),
         ("changed", json!(["two", "one"])),
+        ("changed", json!([])),
+        ("changed", json!(["two"])),
     ] {
         let mut bad = with_grant.clone();
         bad["impact"][0][field] = wrong;

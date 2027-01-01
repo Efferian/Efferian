@@ -674,7 +674,9 @@ fn published_names_match(
     let mut kinds = BTreeMap::new();
     let mut previous_targets = BTreeMap::<_, Coverage>::new();
     let mut current_targets = BTreeMap::<_, Coverage>::new();
-    let mut changes = BTreeMap::new();
+    // An unchanged name keeps its global position on every visible target.
+    // None records a change, including arrival at or departure from a target.
+    let mut retained_positions = BTreeMap::new();
     for group in groups {
         if group.before.len() > MAX_PROFILE_BINDINGS
             || group.after.len() > order.len()
@@ -708,19 +710,36 @@ fn published_names_match(
                 return false;
             };
             let marked = changed.next_if_eq(&name).is_some();
-            // A retained name changes once, across all shared targets.
-            let valid_change = if before.contains(name) {
-                record(&mut changes, name, marked)
-            } else {
-                !marked
-            };
+            let retained = before.remove(name);
+            let position = (retained && !marked).then_some(index);
             if previous.replace(index).is_some_and(|last| last >= index)
                 || !record(&mut kinds, binding.tool_id, upstream.is_some())
-                || !valid_change
+                || (marked && !retained)
+                || !record(&mut retained_positions, name, position)
             {
                 return false;
             }
             covered.insert(&binding.definition_digest);
+        }
+        for removed in before {
+            if !record(&mut retained_positions, removed, None) {
+                return false;
+            }
+        }
+        // The old list is a subsequence. Leave room for hidden names, but
+        // every visible predecessor needs a slot before an unchanged name.
+        let mut next = 0;
+        for name in &group.before {
+            if let Some(position) = retained_positions[name] {
+                if position < next {
+                    return false;
+                }
+                next = position;
+            }
+            next += 1;
+        }
+        if next > MAX_PROFILE_BINDINGS {
+            return false;
         }
         // Every alias of the same frozen definition travels together, even
         // if the bytes were staged under different IDs or versions.
