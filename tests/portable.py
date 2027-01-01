@@ -1,4 +1,4 @@
-"""Run the public GET and Script examples against one real Hub and two real Nodes."""
+"""Exercise portable tools and reviewed editions with one Hub and two Nodes."""
 
 import base64
 import hashlib
@@ -21,8 +21,10 @@ from pathlib import Path
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "docs/examples/portable"
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(EXAMPLES))
 from stock_server import Inventory
+from profiles import check_profiles, check_projection, check_retention, digest, read, upstream_server
 
 CLI = os.environ["EFFERIAN_CLI_BIN"]
 HUB = os.environ["EFFERIAN_HUB_BIN"]
@@ -30,11 +32,12 @@ NODE = os.environ["EFFERIAN_NODE_BIN"]
 ENV = {"PATH": "/usr/bin:/bin"}
 HUB_DB = "hub/hub.sqlite3"
 INPUT, OUTPUT, DIAGNOSTIC, SECRET, ROTATED = (secrets.token_hex(18) for _ in range(5))
+JOBS_TOKEN, JOBS_ROTATED = (secrets.token_hex(18) for _ in range(2))
 
 
 def private_markers():
     # The marker can start at any offset within a base64-encoded stream.
-    for value in (INPUT, OUTPUT, DIAGNOSTIC, SECRET, ROTATED):
+    for value in (INPUT, OUTPUT, DIAGNOSTIC, SECRET, ROTATED, JOBS_TOKEN, JOBS_ROTATED):
         raw = value.encode()
         yield raw
         for offset in range(3):
@@ -83,6 +86,7 @@ def run(program, *args, data=None, env=ENV, reject=False):
         [program, *args], input=data, capture_output=True, timeout=30, env=env
     )
     check_private(result.stderr, "diagnostics")
+    check_projection(result.stderr)
     if data:
         assert data.strip() not in result.stderr, "Credential appeared in diagnostics"
     assert result.returncode == int(reject), (
@@ -94,12 +98,17 @@ def run(program, *args, data=None, env=ENV, reject=False):
     return result.stdout
 
 
-def cli(*args, **kwargs):
-    output = run(CLI, "--config-dir", "cli", "-o", "json", *args, **kwargs)
+def cli(*args, config="cli", reject=False, **kwargs):
+    output = run(CLI, "--config-dir", config, "-o", "json", *args, reject=reject, **kwargs)
+    if reject:
+        return output
     if args[0] == "test" or "--sensitive" in args:
-        assert all(value.encode() not in output for value in (INPUT, SECRET, ROTATED))
+        assert all(value.encode() not in output for value in (
+            INPUT, SECRET, ROTATED, JOBS_TOKEN, JOBS_ROTATED
+        ))
     else:
         check_private(output, args[0])
+        check_projection(output)
     return json.loads(output)
 
 
@@ -153,20 +162,14 @@ def snapshot(*exclude):
         }
 
 
-def digest(value):
-    encoded = json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(encoded.encode()).hexdigest()
-
-
-def read(path):
-    return json.loads(Path(path).read_bytes())
-
-
 def example(slug):
     return read(f"source/{slug}.example.json")
 
 
 class Hub:
+    cli = staticmethod(cli)
+    snapshot = staticmethod(snapshot)
+
     def __init__(self, process, token):
         listener = wait_for(
             lambda: re.search(r"Hub listening on (127\.0\.0\.1:\d+)", Path("hub.log").read_text()),
@@ -179,7 +182,11 @@ class Hub:
         self.pins = {key: status["admin_status"][key] for key in ("hub_id", "history_id")}
         self.admin = status["identity"]["principal"]["principal_id"]
 
-    def api(self, method, path, body=None, *, status=200, token=None):
+    @staticmethod
+    def rows(sql, *params):
+        return rows(HUB_DB, sql, *params)
+
+    def api(self, method, path, body=None, *, status=200, token=None, discard=False):
         headers = {
             "Authorization": "Bearer " + (token or self.token),
             "X-Efferian-Contract": "2",
@@ -188,14 +195,25 @@ class Hub:
             "Content-Type": "application/json",
         }
         with closing(HTTPConnection(self.address, timeout=15)) as conn:
-            conn.request(method, "/v1/" + path, json.dumps(body) if body else None, headers)
+            raw = json.dumps(body) if body is not None else None
+            conn.request(method, "/v1/" + path, raw, headers)
             response = conn.getresponse()
             assert response.getheader("Cache-Control") == "no-store"
+            allowed = status if isinstance(status, tuple) else (status,)
+            assert response.status in allowed, (method, path, response.status, allowed)
+            if discard:
+                # The commit is durable, but the client never reads the edition ID.
+                response.close()
+                return
             data = response.read()
             if response.status >= 400:
                 assert response.getheader("Content-Type").startswith("application/problem+json")
                 check_private(data, "problem")
-            assert response.status == status, (method, path, response.status, status)
+            if path.startswith(("profiles/", "upstreams/")):
+                check_private(data, "publication and discovery APIs")
+                check_projection(data)
+            if isinstance(status, tuple):
+                return response.status, json.loads(data)
             return json.loads(data)
 
     def enroll(self, label):
@@ -257,6 +275,7 @@ def put_secret(secret, *condition):
 
 def direct_candidate(port, node):
     return {
+        "kind": "managed",
         "definition": {
             "description": "Read stock by SKU",
             "input_schema": read("source/stock.schema.json"),
@@ -288,9 +307,13 @@ def stage(label, name, suffix=""):
         "stage", "-f", f"source/{label}.yaml", "--plan", f"{name}.plan.json", "--out", path
     )
     assert result == read(path) and result["kind"] == "prepared"
+    assert result["prepared_digest"] == digest({
+        key: value for key, value in result.items() if key != "prepared_digest"
+    })
     assert path.stat().st_mode & 0o777 == 0o600
     assert [entry["slug"] for entry in result["entries"]] == ["stock", "summary"]
     for entry in result["entries"]:
+        assert entry["summary"]["kind"] == entry["pins"]["kind"] == "managed"
         [(stored, version, raw)] = rows(
             HUB_DB,
             """SELECT r.definition_digest, t.last_version, r.definition_json
@@ -306,8 +329,9 @@ def stage(label, name, suffix=""):
             "kind": "fixed", "node_ids": entry["pins"]["node_ids"],
         }
         if entry["slug"] == "summary":
-            assert definition["spec"]["code"] == Path("source/summary.py").read_text()
-            assert entry["summary"]["action"]["code_digest"] == digest(definition["spec"]["code"])
+            code = Path("source/summary.py").read_bytes()
+            assert definition["spec"]["code"].encode() == code
+            assert entry["summary"]["action"]["code_sha256"] == hashlib.sha256(code).hexdigest()
     return result["entries"]
 
 
@@ -325,7 +349,10 @@ def prepare(hub, port, a, b, account):
     candidate = direct_candidate(port, a)
     spec = candidate["definition"]["spec"]
     spec["path_segments"][1]["name"] = "item"
-    conditions = {"expected": {"kind": "absent"}, "pins": {"node_ids": [a]}}
+    conditions = {
+        "expected": {"kind": "absent"}, "pins": {"kind": "managed", "node_ids": [a]},
+        "proposed_version": 1,
+    }
     for method, path, extra in [
         ("POST", "tools/stock/plan", {}), ("PUT", "tools/stock", conditions)
     ]:
@@ -333,13 +360,22 @@ def prepare(hub, port, a, b, account):
         assert error["code"] == "invalid_input"
         assert error["extensions"]["path"] == "/candidate/definition/spec/path_segments/1/name"
     spec["path_segments"][1]["name"] = "sku"
-    omitted_pin = {"definition": candidate["definition"], "example": example("stock")}
+    omitted_pin = {k: v for k, v in candidate.items() if k != "pinned_node_ids"}
     expanded = hub.api("POST", "tools/stock/plan", {"candidate": omitted_pin})
     assert expanded["pins"]["node_ids"] == sorted([a, b])
     spec["target_selector"]["tag"] = "other"
     error = hub.api("POST", "tools/stock/plan", {"candidate": candidate}, status=409)
     assert error["code"] == "revision_conflict"
     spec["target_selector"]["tag"] = "stock"
+    untagged = {k: v for k, v in candidate.items() if k != "kind"}
+    for body in [
+        {"candidate": untagged, **conditions},
+        {"candidate": candidate, **conditions, "pins": {"node_ids": [a]}},
+        {"candidate": candidate, "expected": conditions["expected"], "pins": conditions["pins"]},
+    ]:
+        assert hub.api("PUT", "tools/stock", body, status=400)["code"] == "invalid_input"
+    wrong_version = {"candidate": candidate, **conditions, "proposed_version": 2}
+    assert hub.api("PUT", "tools/stock", wrong_version, status=409)["code"] == "revision_conflict"
     unknown = dict(candidate, pinned_node_ids=[f"node_{fresh_id()}"])
     error = hub.api("POST", "tools/stock/plan", {"candidate": unknown}, status=409)
     assert error["code"] == "revision_conflict"
@@ -451,6 +487,7 @@ def exercise(hub, label, node, other):
 def check_access(hub, request, execution):
     cli("principal", "put", "reader", "--kind", "member")
     member = cli("principal", "get", "reader")["principal_id"]
+    reader_token = None
     for principal, scope in [(member, []), (hub.admin, ["--withhold-sensitive"])]:
         token = run(
             CLI, "--config-dir", "cli", "token", "create", principal,
@@ -461,6 +498,15 @@ def check_access(hub, request, execution):
         hub.api("GET", f"executions/{execution}?sensitive=true", status=403, token=token)
         events = hub.api("GET", "events?limit=100", token=token)
         assert "execution." not in json.dumps(events) and execution not in json.dumps(events)
+        if principal == member:
+            reader_token = token
+    return reader_token
+
+
+def check_private_profiles(hub, token):
+    hub.api("GET", "profiles/reports", status=403, token=token)
+    page = hub.api("GET", "events?limit=100&kinds=profile.published", token=token)
+    assert page["items"] == []
 
 
 def check_changes(hub, account, node, request, detail):
@@ -529,9 +575,71 @@ def worker(label, node, work):
     wait_for(lambda: cli("node", "get", node)["live_status"] == "offline")
 
 
+def seed_reviewer():
+    # Grant management is closed. Seed a second human administrator only
+    # in this fresh offline fixture, then issue a token through the real API.
+    principal = f"usr_{fresh_id()}"
+    now = time.time_ns() // 1_000_000
+    with closing(sqlite3.connect(HUB_DB)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            """INSERT INTO principals(principal_id, kind, name, created_at_ms, updated_at_ms)
+               VALUES (?, 'admin', 'reviewer', ?, ?)""",
+            (principal, now, now),
+        )
+        conn.execute(
+            """INSERT INTO grants(grant_id, principal_id, capability, created_by, created_at_ms)
+               VALUES (?, ?, 'admin', ?, ?)""",
+            (f"grnt_{fresh_id()}", principal, principal, now),
+        )
+        conn.execute("UPDATE hub_meta SET access_revision = access_revision + 1")
+    return principal
+
+
+def expire_bodies(node):
+    # Move only retention deadlines in the stopped fixture. All references,
+    # credentials and IDs are real. No SQL writes compete with the Hub.
+    with closing(sqlite3.connect(HUB_DB)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        profile, active = conn.execute(
+            "SELECT profile_id, active_edition_id FROM profiles WHERE slug='reports'"
+        ).fetchone()
+        expired, = conn.execute(
+            "SELECT edition_id FROM profile_editions WHERE profile_id=? AND version=1", (profile,)
+        ).fetchone()
+        reader, = conn.execute("SELECT principal_id FROM principals WHERE name='reader'").fetchone()
+        actor, = conn.execute("SELECT principal_id FROM principals WHERE name='admin'").fetchone()
+        upstream, = conn.execute("SELECT upstream_id FROM upstreams WHERE slug='ci'").fetchone()
+        for edition, target, external in ((expired, node, None), (active, node, None), (None, None, upstream)):
+            conn.execute(
+                """INSERT INTO grants(grant_id,principal_id,profile_id,edition_id,follow,node_id,
+                   upstream_id,capability,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,'invoke',?,?)""",
+                (f"grnt_{fresh_id()}", reader, profile, edition, edition is None, target, external,
+                 actor, time.time_ns() // 1_000_000),
+            )
+        limit = {
+            "profile_id": profile, "edition": {"kind": "edition", "edition_id": expired},
+            "target": {"kind": "node", "node_id": node}, "capability": "invoke",
+        }
+        conn.execute(
+            "UPDATE auth_tokens SET limits_json=? WHERE principal_id=?",
+            (json.dumps([limit]), reader),
+        )
+        conn.execute("UPDATE hub_meta SET access_revision = access_revision + 1")
+        conn.execute("UPDATE profile_editions SET archive_expires_at_ms=0 WHERE archive_expires_at_ms IS NOT NULL")
+        conn.execute("UPDATE tool_revisions SET stage_expires_at_ms=0")
+        retained = set(conn.execute("SELECT tool_id, tool_version FROM executions"))
+        for (bindings,) in conn.execute(
+            "SELECT bindings_json FROM profile_editions WHERE archive_expires_at_ms IS NULL"
+        ):
+            retained.update((item["tool_id"], item["tool_version"]) for item in json.loads(bindings))
+    return expired, active, retained, reader
+
+
 def scenario(inventory):
     validate_offline()
     token = run(HUB, "init", "--state-dir", "hub")
+    reviewer = seed_reviewer()
     with serve(HUB, "hub", "--listen", "127.0.0.1:0") as process:
         hub = Hub(process, token)
         grants = rows(HUB_DB, "SELECT * FROM grants")
@@ -545,12 +653,26 @@ def scenario(inventory):
         creation = put_secret(SECRET)
         account = creation["account"]
         assert creation["outcome"] == "created" and account["secret_version"] == 1
+        assert account["target"] == {"kind": "managed"}
         same = put_secret(SECRET, "--account-id", account["account_id"], "--secret-version", "1")
         assert same == {"outcome": "unchanged", "account": account}
 
         with worker("a", a, work_a):
             prepare(hub, port, a, b, account)
             assert inventory.calls == [] and rows(HUB_DB, "SELECT * FROM executions") == []
+            # Exercise the committed docs/examples/portable/reports.yaml verbatim against a.json.
+            before_example_plan = snapshot()
+            example_plan = cli(
+                "profile", "plan", "-f", "a.json", "--profile", "source/reports.yaml",
+                "--out", "example-reports.release.json",
+            )
+            assert example_plan["outcome"] == "created"
+            assert example_plan["publication"]["slug"] == "reports"
+            assert example_plan["publication"]["expected"] == {"kind": "absent"}
+            assert [b["public_name"] for b in example_plan["publication"]["ordered_bindings"]] == [
+                "daily", "stock"
+            ]
+            assert snapshot() == before_example_plan
             for label in ("a", "b"):
                 assert rows(f"node-{label}/node.sqlite3", "SELECT * FROM execution_receipts") == []
             check_disk()
@@ -558,16 +680,12 @@ def scenario(inventory):
                 # Run A only after B is staged. It must still use revision 1.
                 exercise(hub, "a", a, b)
                 request, detail = exercise(hub, "b", b, a)
-                check_access(hub, request, detail["execution_id"])
+                reader_token = check_access(hub, request, detail["execution_id"])
                 check_changes(hub, account, b, request, detail)
         assert hub.api("POST", "tools/summary/test", request) == detail
         with worker("b", b, work_b):
             assert cli("execution", "get", detail["execution_id"], "--sensitive") == detail
             check_disk()
-        cli("node", "revoke", b)
-        error = hub.api("DELETE", f"nodes/{b}", status=409)
-        assert error["code"] == "resource_in_use"
-
         assert inventory.calls == ["/stock/A1", "/report/A1", "/report/B2"] * 2
         assert inventory.inspections == 2
         assert rows(HUB_DB, "SELECT count(DISTINCT execution_id) FROM executions") == [(4,)]
@@ -576,9 +694,30 @@ def scenario(inventory):
         assert rows(HUB_DB, "SELECT * FROM profiles") == []
         assert rows(HUB_DB, "SELECT * FROM profile_editions") == []
         check_private(json.dumps(hub.api("GET", "events?limit=100")).encode(), "events")
+        other = run(CLI, "--config-dir", "cli", "token", "create", reviewer,
+                    "--label", "review", "--ttl", "15m")
+        cli("auth", "login", "--hub", f"http://{hub.address}", "--token-stdin",
+            config="reviewer", data=other)
+        with worker("a", a, work_a), upstream_server(JOBS_TOKEN) as provider:
+            requests = check_profiles(hub, provider, a, reviewer, other.decode().strip(),
+                                      JOBS_ROTATED, direct_candidate(port, a))
+        assert inventory.calls == ["/stock/A1", "/report/A1", "/report/B2"] * 2 + ["/stock/A1"]
+        assert rows(HUB_DB, "SELECT count(*) FROM executions") == [(5,)]
+        assert rows(HUB_DB, "SELECT * FROM grants") == grants
+        check_private_profiles(hub, reader_token)
+        check_disk()
+    expired, active, retained, reader = expire_bodies(a)
+    Path("hub.log").rename("hub.first.log")
+    with serve(HUB, "hub", "--listen", "127.0.0.1:0") as process:
+        hub = Hub(process, token)
+        wait_for(lambda: set(hub.rows("SELECT tool_id, version FROM tool_revisions")) == retained, process)
+        assert hub.rows("SELECT limits_json FROM auth_tokens WHERE principal_id=?", reader) == [("[]",)]
+        assert hub.rows("SELECT count(*) FROM grants WHERE principal_id=?", reader) == [(2,)]
+        check_retention(hub, requests, expired, active, b)
+        check_private_profiles(hub, reader_token)
     check_disk()
     print(
-        "Portable revisions passed on two Nodes with four executions and six inventory requests",
+        "Two authors, two Nodes, five explicit tests, five discoveries, nine publications and a GC restart passed",
         file=sys.stderr,
     )
 

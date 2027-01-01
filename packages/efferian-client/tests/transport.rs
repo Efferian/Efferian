@@ -27,8 +27,12 @@ use tokio_tungstenite::{
 
 #[path = "transport/history.rs"]
 mod history;
+#[path = "transport/profiles.rs"]
+mod profiles;
 #[path = "transport/tools.rs"]
 mod tools;
+#[path = "transport/upstreams.rs"]
+mod upstreams;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const CA: &[u8] = include_bytes!("fixtures/sdk-ca.pem");
@@ -62,7 +66,7 @@ async fn read_request<T: AsyncRead + Unpin>(stream: &mut T) -> TestResult<String
     }
     if let Ok(length) = request_header(&request, "Content-Length") {
         let length: usize = length.parse()?;
-        assert!(length <= 16 * 1024);
+        assert!(length <= efferian_protocol::MAX_API_BODY_BYTES);
         let mut body = vec![0; length];
         reader.read_exact(&mut body).await?;
         request.push_str(std::str::from_utf8(&body)?);
@@ -693,7 +697,7 @@ async fn event_errors_preserve_rejection_status_and_use_an_idle_timeout() -> Tes
         matches!(client.stream_events(None, &[]).await, Err(ClientError::UnexpectedHttpStatus(status)) if status.as_u16() == 429)
     );
     let mut stream = client.stream_events(None, &[]).await?;
-    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping {}));
+    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping));
     assert!(matches!(
         stream.next_frame().await,
         Err(ClientError::Timeout(_))
@@ -865,7 +869,7 @@ async fn ndjson_handles_split_utf8_terminal_frames_and_bounded_lines() -> TestRe
         .build()?
         .with_api_token(ApiToken::new("api-credential")?);
     let mut stream = client.stream_events(Some(&after), &[]).await?;
-    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping {}));
+    assert_eq!(stream.next_frame().await?, Some(EventStreamFrame::Ping));
     assert_eq!(stream.next_frame().await?, Some(event));
     assert_eq!(
         stream.next_frame().await?,

@@ -34,8 +34,8 @@ pub enum ClientError {
     InvalidPathSegment,
     #[error("invalid Hub request: {0}")]
     InvalidRequest(#[source] ValidationError),
-    #[error("the Hub response does not match the request")]
-    ResponseMismatch,
+    #[error("the Hub response does not match the request: {0}")]
+    ResponseMismatch(&'static str),
     #[error("timeout duration exceeds supported range")]
     InvalidTimeout,
     #[error("invalid CA certificate bundle")]

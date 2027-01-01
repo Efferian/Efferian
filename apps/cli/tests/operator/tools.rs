@@ -1,3 +1,8 @@
+#[path = "mixed.rs"]
+mod mixed;
+#[path = "profiles.rs"]
+mod profiles;
+
 use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
 use efferian_protocol::{
@@ -144,6 +149,19 @@ impl Files {
         assert_eq!(document["contract_version"], 2);
         assert_eq!(document["hub_id"], json!(self.hub.hub_id));
         assert_eq!(document["history_id"], json!(self.hub.history_id));
+        if document["kind"] == "prepared" {
+            let mut unsigned = document.clone();
+            unsigned
+                .as_object_mut()
+                .ok_or("prepared object")?
+                .remove("prepared_digest");
+            assert_eq!(
+                document["prepared_digest"],
+                canonical_json_sha256(&unsigned)?
+            );
+        } else {
+            assert!(document.get("prepared_digest").is_none());
+        }
         assert!(!document.to_string().contains("private-"));
         assert!(!stderr(output).contains("private-"));
         Ok(document)
@@ -182,27 +200,27 @@ fn slug(request: &Request) -> TestResult<&str> {
 
 fn plan_value(request: &Request, nodes: &[NodeId], existing: Option<ToolId>) -> TestResult<Value> {
     let candidate = &request.json()?["candidate"];
+    assert_eq!(candidate["kind"], "managed");
     let mut definition = candidate["definition"].clone();
     definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":nodes});
     let expected = match existing {
         None => json!({"kind":"absent"}),
         Some(id) => json!({"kind":"existing","tool_id":id,"last_version":1}),
     };
-    let mut pins = json!({"node_ids":nodes});
+    let mut pins = json!({"kind":"managed","node_ids":nodes});
     if let Some(account) = candidate.get("account") {
         pins["account"] = account.clone();
     }
-    let budget = if definition["spec"]["kind"] == "http" {
-        json!({"stdout_bytes":4096,"stderr_bytes":0})
-    } else {
-        json!({"stdout_bytes":3072,"stderr_bytes":1024})
+    let budget = match definition["spec"]["kind"].as_str() {
+        Some("http") => json!({"stdout_bytes":4096,"stderr_bytes":0}),
+        Some("ssh") => json!({"stdout_bytes":2048,"stderr_bytes":2048}),
+        _ => json!({"stdout_bytes":3072,"stderr_bytes":1024}),
     };
     Ok(json!({
         "slug":slug(request)?, "expected":expected, "pins":pins,
         "change": if existing.is_some() {"unchanged"} else {"created"},
         "proposed_version":1, "definition_digest":canonical_json_sha256(&definition)?,
-        "runtime_ms":1000, "max_output_bytes":4096,
-        "output_budget":budget,
+        "runtime_ms":1000, "summary":{"kind":"managed", "max_output_bytes":4096, "output_budget":budget},
     }))
 }
 
@@ -229,6 +247,83 @@ fn put_reply(request: &Request, tool_id: ToolId, outcome: &str) -> TestResult<Re
 }
 
 #[test]
+fn plan_requires_a_string_action_kind_before_staging() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let mut plan = f.plan()?;
+    let kind = &mut plan["entries"][0]["summary"]["action"]["kind"];
+    assert_eq!(*kind, "script");
+    *kind = json!(1);
+    f.write("review/plan.json", &plan)?;
+    let (output, requests) = f.stage(|_| Err("unexpected request".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    assert!(!Path::new(&f.path("staged/ready.json")).exists());
+    Ok(())
+}
+
+#[test]
+fn prepared_requires_a_string_action_kind_before_testing() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let mut prepared = f.prepare()?;
+    // Keep the original digest. A numeric variant index would otherwise
+    // serialize back to the same string when the digest is checked.
+    prepared["entries"][0]["summary"]["action"]["kind"] = json!(1);
+    f.write("staged/ready.json", &prepared)?;
+    let (output, requests) = f.test(f.node, |_| Err("unexpected request".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn plan_and_prepared_preserve_the_exact_review_fingerprint() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let prepared = f.prepare()?;
+    let plan = f.read("review/plan.json")?;
+    let digest = &plan["entries"][0]["review_digest"];
+    assert!(efferian_protocol::is_sha256_hex(
+        digest.as_str().ok_or("missing digest")?
+    ));
+    assert_eq!(digest, &prepared["entries"][0]["review_digest"]);
+
+    fs::remove_file(f.path("staged/ready.json"))?;
+    let node = f.node;
+    for missing in [false, true] {
+        let mut bad_plan = plan.clone();
+        let mut bad_prepared = prepared.clone();
+        for doc in [&mut bad_plan, &mut bad_prepared] {
+            let entry = &mut doc["entries"][0];
+            if missing {
+                entry
+                    .as_object_mut()
+                    .ok_or("entry")?
+                    .remove("review_digest");
+            } else {
+                entry["review_digest"] = json!("0".repeat(64));
+            }
+        }
+        f.write("review/plan.json", &bad_plan)?;
+        let (output, requests) = f.stage(move |req| plan_reply(req, &[node], None))?;
+        assert!(!output.status.success());
+        assert!(requests.iter().all(|r| r.method != "PUT"));
+        assert_eq!(requests.is_empty(), missing);
+
+        // A new whole-file digest cannot substitute different managed metadata.
+        bad_prepared
+            .as_object_mut()
+            .ok_or("prepared")?
+            .remove("prepared_digest");
+        bad_prepared["prepared_digest"] = json!(canonical_json_sha256(&bad_prepared)?);
+        f.write("staged/ready.json", &bad_prepared)?;
+        let (output, requests) = f.test(f.node, |_| Err("unexpected request".into()))?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
+        fs::remove_file(f.path("staged/ready.json"))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot() -> TestResult {
     let f = Files::new(&["summary", "second"])?;
     let plan = f.plan()?;
@@ -236,8 +331,8 @@ fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot(
     assert_eq!(plan["entries"][0]["proposed_version"], 1);
     assert_eq!(plan["entries"][0]["summary"]["stdout_bytes"], 3072);
     assert_eq!(
-        plan["entries"][0]["summary"]["action"]["code_digest"],
-        canonical_json_sha256(&json!(CODE))?
+        plan["entries"][0]["summary"]["action"]["code_sha256"],
+        efferian_protocol::sha256_hex(CODE.as_bytes())
     );
     let node = f.node;
     let first = ToolId::new();
@@ -300,7 +395,11 @@ fn retry_after_a_lost_stage_response_keeps_the_reviewed_base_and_input_snapshot(
     assert_eq!(requests.len(), 5);
     for r in &requests[3..] {
         assert_eq!(r.json()?["expected"], json!({"kind":"absent"}));
-        assert_eq!(r.json()?["pins"], json!({"node_ids":[node]}));
+        assert_eq!(
+            r.json()?["pins"],
+            json!({"kind":"managed","node_ids":[node]})
+        );
+        assert_eq!(r.json()?["proposed_version"], 1);
     }
     let (output, requests) = f.stage(|_| Err("unexpected route".into()))?;
     assert!(!output.status.success());
@@ -329,6 +428,8 @@ fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
         ("/entries/0", foreign["entries"][0].clone()),
         ("/entries/0/pins/node_ids", json!([f.node, NodeId::new()])),
         ("/entries/0/tool_version", json!(0)),
+        ("/entries/1/tool_version", json!(2)),
+        ("/entries/1/tool_id", json!(ToolId::new())),
         ("/entries/0/definition_digest", json!("a".repeat(64))),
         ("/entries/1/slug", json!("summary")),
         ("/entries/1/example_digest", json!("b".repeat(64))),
@@ -347,6 +448,15 @@ fn test_rejects_mixed_inputs_pins_and_history_before_any_post() -> TestResult {
         assert!(requests.is_empty(), "{pointer}");
         assert!(!stderr(&output).contains(INPUT));
     }
+    let mut missing = document.clone();
+    missing
+        .as_object_mut()
+        .ok_or("prepared object")?
+        .remove("prepared_digest");
+    f.write("staged/ready.json", &missing)?;
+    let (output, requests) = f.test(f.node, |_| Err("unexpected route".into()))?;
+    assert!(!output.status.success());
+    assert!(requests.is_empty());
     for (field, value) in [("account", Value::Null), ("other", json!(1))] {
         let mut bad = document.clone();
         bad["entries"][0][field] = value;
@@ -431,7 +541,7 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
     ] {
         let account = json!({
             "slug":"reader", "account_id":account_id, "kind":"secret_kv", "secret_version":1,
-            "available":true,
+            "target":{"kind":"managed"},"available":true,
         });
         let (output, requests) = f.hub.run(
             &[base.as_slice(), &flags].concat(),
@@ -452,7 +562,7 @@ fn shared_account_commands_require_explicit_scope_and_never_echo_supplied_materi
         assert_eq!(requests[1].query()["visibility"], "shared");
         assert_eq!(
             requests[1].json()?,
-            json!({"expected":expected,"secret":secret})
+            json!({"expected":expected,"target":{"kind":"managed"},"secret":secret})
         );
         assert_eq!(output_json(&output)?["account"], account);
         assert!(!stderr(&output).contains("confidential-account-value"));
@@ -529,7 +639,7 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
             "200 OK",
             &json!({
                 "slug":"report-reader", "account_id":account_id, "kind":"secret_kv",
-                "secret_version":version, "available":true,
+                "secret_version":version, "target":{"kind":"managed"},"available":true,
             }),
         )
     };
@@ -569,6 +679,35 @@ fn a_new_account_revision_cannot_rebind_a_prepared_test() -> TestResult {
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| r.method == "GET"));
     }
+    // `efferian test` verifies `/v1/info` identity before resolving the shared
+    // account so Hub identity mismatches are never misattributed to the account.
+    let wrong_hub = efferian_protocol::HubId::new();
+    let history = f.hub.history_id;
+    let (output, requests) = f.hub.respond(
+        &[
+            "test",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--tool",
+            "summary",
+            "--node",
+            &node.to_string(),
+        ],
+        &[],
+        Stdio::piped(),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(wrong_hub, history),
+            other => Err(format!("unexpected route after bad info: {other}").into()),
+        },
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 1);
+    let err_text = stderr(&output);
+    assert!(
+        err_text.contains("the Hub ID does not match the pinned identity"),
+        "{err_text}"
+    );
+    assert!(!err_text.contains("shared account"), "{err_text}");
     // Tampering with a non-selected entry's pins.account.kind or mixing
     // secret_version across entries sharing the same account slug fails offline.
     let mut bad_kind = doc.clone();
@@ -624,7 +763,7 @@ fn expanded_tag_size_and_late_validation_errors_block_the_entire_batch() -> Test
     require_success(&output)?;
     let last = requests.last().ok_or("plan")?.json()?;
     assert!(serde_json::to_vec(&last)?.len() <= MAX_API_BODY_BYTES);
-    let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":nodes}});
+    let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"kind":"managed","node_ids":nodes},"proposed_version":1});
     assert!(serde_json::to_vec(&put)?.len() > MAX_API_BODY_BYTES);
     let (output, requests) = f.stage(move |request| plan_reply(request, &nodes, None))?;
     assert!(!output.status.success());
@@ -795,7 +934,7 @@ fn example_test_size_is_checked_before_the_first_write_even_if_every_put_fits() 
             }
         })?;
         let last = requests[2].json()?;
-        let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"node_ids":[node]}});
+        let put = json!({"candidate":last["candidate"],"expected":{"kind":"absent"},"pins":{"kind":"managed","node_ids":[node]},"proposed_version":1});
         assert!(serde_json::to_vec(&put)?.len() <= MAX_API_BODY_BYTES);
         if over == 0 {
             require_success(&output)?;
@@ -1425,7 +1564,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                 "account_id": acct_id,
                 "kind": "secret_kv",
                 "secret_version": returned_version,
-                "available": true
+                "target": {"kind":"managed"}, "available": true
             }
         });
         let status = if outcome == "created" {
@@ -1534,7 +1673,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                     "account_id": colliding_account_id,
                     "kind": "secret_kv",
                     "secret_version": 1,
-                    "available": true,
+                    "target": {"kind":"managed"}, "available": true,
                 }),
             ),
             "/v1/accounts/slug-b" => Reply::json(
@@ -1544,7 +1683,7 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
                     "account_id": colliding_account_id,
                     "kind": "secret_kv",
                     "secret_version": 1,
-                    "available": true,
+                    "target": {"kind":"managed"}, "available": true,
                 }),
             ),
             _ => plan_reply(request, &[acct_node], None),
@@ -1654,6 +1793,267 @@ fn stage_conflict_guidance_and_unverified_info_error_suppression() -> TestResult
             "expected {expected_err:?} for {label}, got: {}",
             stderr(&out)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_stage_never_accepts_the_same_definition_at_a_new_version() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    let node = f.node;
+    let id = ToolId::new();
+    let (output, _) = f.run(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+        ],
+        move |request| plan_reply(request, &[node], Some(id)),
+    )?;
+    require_success(&output)?;
+    for during_inspection in [true, false] {
+        let (output, requests) = f.stage(move |request| {
+            if request.method == "PUT" {
+                let body = request.json()?;
+                assert_eq!(body["proposed_version"], 1);
+                let mut definition = body["candidate"]["definition"].clone();
+                definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+                return Reply::json("200 OK", &json!({
+                    "slug":"summary", "outcome":"unchanged", "tool_id":id, "tool_version":2,
+                    "definition_digest":canonical_json_sha256(&definition)?, "pins":body["pins"],
+                }));
+            }
+            let mut current = plan_value(request, &[node], Some(id))?;
+            if during_inspection {
+                current["expected"]["last_version"] = json!(2);
+                current["proposed_version"] = json!(2);
+            }
+            Reply::json("200 OK", &current)
+        })?;
+        assert!(!output.status.success());
+        assert_eq!(
+            requests.iter().any(|r| r.method == "PUT"),
+            !during_inspection
+        );
+        assert!(fs::read_dir(f.path("staged"))?.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_epipe_leaves_no_plan_file_and_stage_epipe_reports_saved_prepared_digest() -> TestResult {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let f = Files::new(&["summary"])?;
+    let node = f.node;
+    let hub_id = f.hub.hub_id;
+    let history_id = f.hub.history_id;
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = f.hub.respond(
+        &[
+            "plan",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--out",
+            &f.path("review/plan.json"),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            _ => plan_reply(request, &[node], None),
+        },
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !Path::new(&f.path("review/plan.json")).exists(),
+        "plan file must not be published when stdout fails"
+    );
+
+    // Succeed plan normally, then trigger EPIPE on stage stdout: prepared file
+    // is already durably published and stderr must report both path and digest.
+    f.plan()?;
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, _) = f.hub.respond(
+        &[
+            "stage",
+            "-f",
+            &f.path("inputs/deploy.yaml"),
+            "--plan",
+            &f.path("review/plan.json"),
+            "--out",
+            &f.path("staged/ready.json"),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            _ if request.method == "PUT" => put_reply(request, ToolId::new(), "created"),
+            _ => plan_reply(request, &[node], None),
+        },
+    )?;
+    assert!(!output.status.success());
+    let prepared = f.read("staged/ready.json")?;
+    let digest = prepared["prepared_digest"]
+        .as_str()
+        .ok_or("missing prepared_digest")?;
+    let err = stderr(&output);
+    assert!(err.contains("staged/ready.json"), "{err}");
+    assert!(err.contains(digest), "{err}");
+
+    // Trigger EPIPE on `efferian test` stdout after execution finishes: stderr
+    // must report execution_id, request_id, wire state, recovery command, and
+    // no-retry guidance without leaking the execution payload.
+    let exec_id = ExecutionId::new();
+    let admin = identity(PrincipalKind::Admin, f.hub.principal_id, "admin");
+    let secret_payload = json!({
+        "kind": "json_value_and_stderr",
+        "value": {"secret": "private-test-output-marker"},
+        "stderr": "private-test-stderr-marker",
+    });
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    let (output, requests) = f.hub.respond(
+        &[
+            "test",
+            "-f",
+            &f.path("staged/ready.json"),
+            "--tool",
+            "summary",
+            "--node",
+            &node.to_string(),
+            "-o",
+            "json",
+        ],
+        &[],
+        Stdio::from(OwnedFd::from(writer)),
+        move |request| match request.url.path() {
+            "/v1/info" => Reply::info(hub_id, history_id),
+            "/v1/me" => Reply::json("200 OK", &admin),
+            _ => execution(
+                request,
+                exec_id,
+                "succeeded",
+                "available",
+                Some(secret_payload.clone()),
+            ),
+        },
+    )?;
+    assert!(!output.status.success());
+    let test_req = requests
+        .iter()
+        .find(|r| r.url.path().ends_with("/test"))
+        .ok_or("missing /test request")?
+        .json()?;
+    let request_id = test_req["request_id"]
+        .as_str()
+        .ok_or("missing request_id")?;
+    let err = stderr(&output);
+    assert!(err.contains(&exec_id.to_string()), "{err}");
+    assert!(err.contains(request_id), "{err}");
+    assert!(err.contains("state succeeded"), "{err}");
+    assert!(
+        err.contains(&format!("efferian execution get {exec_id} --sensitive")),
+        "{err}"
+    );
+    assert!(err.contains("Do not retry automatically."), "{err}");
+    assert!(!err.contains("private-test-"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn test_and_execution_get_escape_c1_and_bidi_controls_in_text_and_json() -> TestResult {
+    let f = Files::new(&["summary"])?;
+    f.prepare()?;
+    let nasty = "safe-\u{009b}31m-\u{009d}0;title\u{0007}-\u{202e}evil";
+    let exec_id = ExecutionId::new();
+    let payload = json!({
+        "kind": "json_value_and_stderr",
+        "value": {"note": nasty},
+        "stderr": nasty,
+    });
+    for mode in ["text", "json"] {
+        let p = payload.clone();
+        let (output, _) = f.run(
+            &[
+                "test",
+                "-f",
+                &f.path("staged/ready.json"),
+                "--tool",
+                "summary",
+                "--node",
+                &f.node.to_string(),
+                "-o",
+                mode,
+            ],
+            move |r| execution(r, exec_id, "succeeded", "available", Some(p.clone())),
+        )?;
+        require_success(&output)?;
+        let out = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            !out.contains(['\u{009b}', '\u{009d}', '\u{0007}', '\u{202e}']),
+            "raw terminal control leaked in test -o {mode}: {out:?}"
+        );
+        if mode == "json" {
+            let parsed: Value = serde_json::from_str(out)?;
+            assert_eq!(parsed["payload"]["value"]["note"], nasty);
+            assert_eq!(parsed["payload"]["stderr"], nasty);
+        }
+
+        let exec_detail = json!({
+            "hub_id": f.hub.hub_id,
+            "history_id": f.hub.history_id,
+            "origin_history_id": f.hub.history_id,
+            "caller_principal_id": f.hub.principal_id,
+            "request_id": RequestId::new(),
+            "execution_id": exec_id,
+            "invoke_kind": "tool_test",
+            "tool_id": ToolId::new(),
+            "tool_version": 1,
+            "definition_digest": "a".repeat(64),
+            "public_name": "summary",
+            "node_id": f.node,
+            "runtime_ms": 1000,
+            "max_output_bytes": 4096,
+            "output_budget": {"stdout_bytes": 3072, "stderr_bytes": 1024},
+            "revision": 1,
+            "state": "succeeded",
+            "effect_may_have_occurred": true,
+            "summary": {"exit_code": 0, "effect_may_have_occurred": true, "duration_ms": 5, "truncated": false, "stdout_truncated": false, "stderr_truncated": false},
+            "access": "available",
+            "preview_truncated": false,
+            "payload": payload.clone(),
+        });
+        let (get_out, _) = f.hub.run(
+            &[
+                "execution",
+                "get",
+                &exec_id.to_string(),
+                "--sensitive",
+                "-o",
+                mode,
+            ],
+            vec![f.hub.info()?, Reply::json("200 OK", &exec_detail)?],
+        )?;
+        require_success(&get_out)?;
+        let out = std::str::from_utf8(&get_out.stdout)?;
+        assert!(
+            !out.contains(['\u{009b}', '\u{009d}', '\u{0007}', '\u{202e}']),
+            "raw terminal control leaked in execution get -o {mode}: {out:?}"
+        );
+        if mode == "json" {
+            let parsed: Value = serde_json::from_str(out)?;
+            assert_eq!(parsed["payload"]["value"]["note"], nasty);
+        }
     }
     Ok(())
 }

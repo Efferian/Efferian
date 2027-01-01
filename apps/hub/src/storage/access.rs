@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::StorageError;
 use super::actor::WriteTx;
+use super::catalog::grant_bytes;
 use super::events::{RevocationReason, RevocationSignal, id, json, opt_id, scalar};
 use super::next_revision;
 
@@ -259,19 +260,22 @@ impl WriteTx<'_> {
 
     #[allow(dead_code, reason = "Grant management is not exposed yet")]
     pub(crate) fn revoke_grant(&mut self, grant: GrantId) -> Result<bool, StorageError> {
-        let removed: Option<(PrincipalId, String)> = {
-            let mut stmt = self.conn().prepare_cached(
+        let removed: Option<(PrincipalId, String, u64)> = {
+            let mut stmt = self.conn().prepare_cached(concat!(
                 "DELETE FROM grants WHERE grant_id = ?1
                    AND principal_id IS NOT (SELECT gc_purging_principal_id FROM hub_meta WHERE id = 1)
-                 RETURNING principal_id, capability",
-            )?;
-            stmt.query_row([grant.to_string()], |row| Ok((id(row, 0)?, row.get(1)?)))
-                .optional()?
+                 RETURNING principal_id, capability, ", grant_bytes!()
+            ))?;
+            stmt.query_row([grant.to_string()], |row| {
+                Ok((id(row, 0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
         };
-        if let Some((principal, capability)) = removed {
+        if let Some((principal, capability, bytes)) = removed {
             if capability == "admin" {
                 require_global_admin(self.conn())?;
             }
+            self.catalog.release(bytes)?;
             self.bump_access_revision()?;
             let nodes = managed_nodes(self, principal)?;
             stage_cascade(

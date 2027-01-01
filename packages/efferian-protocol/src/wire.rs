@@ -102,15 +102,25 @@ impl ZeroizingBytes {
         self.0.push(byte);
     }
 
-    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::string::FromUtf8Error> {
-        String::from_utf8(std::mem::take(&mut self.0))
+    pub(crate) fn into_utf8_string(mut self) -> Result<String, std::str::Utf8Error> {
+        String::from_utf8(std::mem::take(&mut self.0)).map_err(|err| {
+            let utf8_err = err.utf8_error();
+            let _scrub = Self(err.into_bytes());
+            utf8_err
+        })
     }
 }
 
 impl Zeroize for ZeroizingBytes {
     fn zeroize(&mut self) {
+        #[cfg(test)]
+        let had_bytes = !self.0.is_empty();
         self.0.as_mut_slice().zeroize();
         self.0.spare_capacity_mut().zeroize();
+        #[cfg(test)]
+        if had_bytes && self.0.iter().all(|&b| b == 0) {
+            ZEROIZED_NON_EMPTY_BYTES.with(|count| count.set(count.get() + 1));
+        }
         self.0.clear();
     }
 }
@@ -184,6 +194,8 @@ impl io::Write for ZeroizingBytes {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static ZEROIZED_NON_EMPTY_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     pub(crate) static ZEROIZED_NON_EMPTY_STRINGS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -522,22 +534,65 @@ where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    struct RejectTagVisitor<T> {
+    deserialize_object_checking_tag(deserializer, tag, TagRule::Forbid(forbidden), message)
+}
+
+/// Require a specific tag value while keeping `serde_path_to_error` positioned
+/// on the tag field itself (e.g. `.../spec/kind`).
+pub(crate) fn deserialize_object_requiring_tag<'de, T, D>(
+    deserializer: D,
+    tag: &'static str,
+    required: &'static str,
+    message: &'static str,
+) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    deserialize_object_checking_tag(deserializer, tag, TagRule::Require(required), message)
+}
+
+#[derive(Clone, Copy)]
+enum TagRule {
+    Forbid(&'static str),
+    Require(&'static str),
+}
+
+impl TagRule {
+    fn accepts(self, value: &str) -> bool {
+        match self {
+            Self::Forbid(forbidden) => value != forbidden,
+            Self::Require(required) => value == required,
+        }
+    }
+}
+
+fn deserialize_object_checking_tag<'de, T, D>(
+    deserializer: D,
+    tag: &'static str,
+    rule: TagRule,
+    message: &'static str,
+) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct CheckTagVisitor<T> {
         tag: &'static str,
-        forbidden: &'static str,
+        rule: TagRule,
         message: &'static str,
         target: std::marker::PhantomData<T>,
     }
 
-    struct RejectTagMap<A> {
+    struct CheckTagMap<A> {
         map: A,
         tag: &'static str,
-        forbidden: &'static str,
+        rule: TagRule,
         message: &'static str,
         reading_tag: bool,
     }
 
-    impl<'de, A: MapAccess<'de>> MapAccess<'de> for RejectTagMap<A> {
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for CheckTagMap<A> {
         type Error = A::Error;
 
         fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -574,12 +629,12 @@ where
             seed: V,
         ) -> Result<V::Value, Self::Error> {
             if self.reading_tag {
-                struct ForbidTagSeed<V> {
-                    forbidden: &'static str,
+                struct CheckTagSeed<V> {
+                    rule: TagRule,
                     message: &'static str,
                     inner: V,
                 }
-                impl<'de, V: DeserializeSeed<'de>> DeserializeSeed<'de> for ForbidTagSeed<V> {
+                impl<'de, V: DeserializeSeed<'de>> DeserializeSeed<'de> for CheckTagSeed<V> {
                     type Value = V::Value;
 
                     fn deserialize<D: Deserializer<'de>>(
@@ -587,14 +642,14 @@ where
                         deserializer: D,
                     ) -> Result<Self::Value, D::Error> {
                         let WireString(value) = WireString::deserialize(deserializer)?;
-                        if value == self.forbidden {
+                        if !self.rule.accepts(value.as_ref()) {
                             return Err(serde::de::Error::custom(self.message));
                         }
                         self.inner.deserialize(value.into_deserializer())
                     }
                 }
-                self.map.next_value_seed(ForbidTagSeed {
-                    forbidden: self.forbidden,
+                self.map.next_value_seed(CheckTagSeed {
+                    rule: self.rule,
                     message: self.message,
                     inner: seed,
                 })
@@ -604,7 +659,7 @@ where
         }
     }
 
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for RejectTagVisitor<T> {
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for CheckTagVisitor<T> {
         type Value = T;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -612,19 +667,19 @@ where
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize(MapAccessDeserializer::new(RejectTagMap {
+            T::deserialize(MapAccessDeserializer::new(CheckTagMap {
                 map,
                 tag: self.tag,
-                forbidden: self.forbidden,
+                rule: self.rule,
                 message: self.message,
                 reading_tag: false,
             }))
         }
     }
 
-    deserializer.deserialize_map(RejectTagVisitor {
+    deserializer.deserialize_map(CheckTagVisitor {
         tag,
-        forbidden,
+        rule,
         message,
         target: std::marker::PhantomData,
     })
@@ -664,6 +719,30 @@ where
     let value = std::num::NonZeroU64::deserialize(deserializer)?;
     if value.get() > i64::MAX as u64 {
         return Err(serde::de::Error::custom("version exceeds maximum int64"));
+    }
+    Ok(value)
+}
+
+pub fn deserialize_nonneg_i64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    if value > i64::MAX as u64 {
+        return Err(serde::de::Error::custom("value exceeds maximum int64"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn deserialize_optional_nonneg_i64<'de, D>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    if value.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(serde::de::Error::custom("value exceeds maximum int64"));
     }
     Ok(value)
 }
@@ -764,22 +843,22 @@ macro_rules! strict_enum {
         decode = $decode:ident,
         $(#[$attr:meta])*
         $vis:vis enum $name:ident {
-            $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty $(=> ($($schema:tt)*))?),* $(,)? }),+ $(,)?
+            $($variant:ident $({ $($(#[$field_attr:meta])* $field:ident: $type:ty $(=> ($($schema:tt)*))?),* $(,)? })?),+ $(,)?
         }
     ) => {
         $(#[$attr])*
         #[derive(serde::Serialize)]
         #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)]
         $vis enum $name {
-            $($variant { $($(#[$field_attr])* $field: $type),* }),+
+            $($variant $({ $($(#[$field_attr])* $field: $type),* })?),+
         }
 
         const _: () = {
             $crate::wire::strict_enum!(@wire $decode $tag {
-                $($variant { $($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),* }),+
+                $($variant { $($($(#[$field_attr])* $(#[cfg_attr(feature = "openapi", schema($($schema)*))])? $field: $type),*)? }),+
             });
 
-            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant { $($(#[$field_attr])* $field: $type),* }),+ });
+            $crate::wire::strict_enum!(@decode $decode $tag $name { $($variant $({ $($(#[$field_attr])* $field: $type),* })?),+ });
 
             #[cfg(feature = "openapi")]
             impl utoipa::PartialSchema for $name {
@@ -819,7 +898,7 @@ macro_rules! strict_enum {
 
     (@decode custom $tag:tt $name:ident { $($fields:tt)* }) => {};
 
-    (@decode object $tag:tt $name:ident { $($variant:ident { $($(#[$field_attr:meta])* $field:ident: $type:ty),* }),+ }) => {
+    (@decode object $tag:tt $name:ident { $($variant:ident $({ $($(#[$field_attr:meta])* $field:ident: $type:ty),* })?),+ }) => {
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 struct StreamingVisitor;
@@ -872,16 +951,16 @@ macro_rules! strict_enum {
                                         #[derive(serde::Deserialize)]
                                         #[serde(deny_unknown_fields)]
                                         struct Fields {
-                                            $($(#[$field_attr])* $field: $type),*
+                                            $($($(#[$field_attr])* $field: $type),*)?
                                         }
-                                        let Fields { $($field),* } =
+                                        let Fields { $($($field),*)? } =
                                             serde::Deserialize::deserialize(rest)?;
-                                        Ok($name::$variant { $($field),* })
+                                        Ok($name::$variant $({ $($field),* })?)
                                     }
                                 )+
                             };
                         }
-                        const KNOWN_FIELDS: &[&str] = &[$($(stringify!($field),)*)+];
+                        const KNOWN_FIELDS: &[&str] = &[$($($(stringify!($field),)*)?)+];
                         let wire: Wire = serde::Deserialize::deserialize(
                             serde::de::value::MapAccessDeserializer::new(
                                 $crate::wire::TaggedMap::with_first(
@@ -893,7 +972,7 @@ macro_rules! strict_enum {
                             ),
                         )?;
                         Ok(match wire {
-                            $(Wire::$variant { $($field),* } => $name::$variant { $($field),* }),+
+                            $(Wire::$variant { $($($field),*)? } => $name::$variant $({ $($field),* })?),+
                         })
                     }
                 }
@@ -944,7 +1023,12 @@ pub(crate) enum BoundedJsonError {
 
 /// Check the serialized byte budget without allocating a JSON buffer.
 pub fn json_fits_byte_limit(value: &impl serde::Serialize, limit: usize) -> bool {
-    bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).is_ok()
+    json_byte_len(value, limit).is_some()
+}
+
+/// Return the exact serialized length without allocating or exceeding the limit.
+pub fn json_byte_len(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    bounded_json_len(limit, |writer| serde_json::to_writer(writer, value)).ok()
 }
 
 /// Count the serialized bytes before allocating the final, non-growing buffer.
@@ -999,5 +1083,31 @@ impl std::io::Write for ByteCounter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ZeroizingBytes;
+
+    #[test]
+    fn zeroizing_bytes_into_utf8_string_handles_valid_and_invalid_utf8() {
+        let count = || super::ZEROIZED_NON_EMPTY_BYTES.with(std::cell::Cell::get);
+
+        let before_ok = count();
+        let mut ok = ZeroizingBytes::with_capacity(5);
+        ok.extend_from_slice(b"hello");
+        let ptr = ok.as_ptr();
+        let text = ok.into_utf8_string();
+        assert_eq!(text.as_deref().ok(), Some("hello"));
+        assert_eq!(text.as_ref().ok().map(|s| s.as_ptr()), Some(ptr));
+        assert_eq!(count(), before_ok);
+
+        let before_bad = count();
+        let mut bad = ZeroizingBytes::with_capacity(4);
+        bad.extend_from_slice(&[0xff, 0xfe, b'a']);
+        let err: Result<String, std::str::Utf8Error> = bad.into_utf8_string();
+        assert_eq!(err.err().map(|e| e.valid_up_to()), Some(0));
+        assert_eq!(count(), before_bad + 1);
     }
 }

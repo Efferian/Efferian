@@ -13,6 +13,32 @@ use crate::ValidationError;
 
 pub const MAX_JSON_DEPTH: usize = 64;
 
+/// Check nested container depth directly on an existing `serde_json::Value`.
+pub(crate) fn within_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Object(fields) => {
+            remaining > 0 && fields.values().all(|v| within_depth(v, remaining - 1))
+        }
+        Value::Array(items) => {
+            remaining > 0 && items.iter().all(|v| within_depth(v, remaining - 1))
+        }
+        _ => true,
+    }
+}
+
+/// Normalize floating-point zeros (`0.0` / `-0.0`) to integer `0` so
+/// canonical JSON serialization and `serde_json::Value` equality agree.
+pub(crate) fn normalize_zero_numbers(value: &mut Value) {
+    match value {
+        Value::Object(fields) => fields.values_mut().for_each(normalize_zero_numbers),
+        Value::Array(items) => items.iter_mut().for_each(normalize_zero_numbers),
+        Value::Number(number) if number.as_f64().is_some_and(|v| v == 0.0) => {
+            *number = serde_json::Number::from(0_u64);
+        }
+        _ => {}
+    }
+}
+
 /// Read one complete JSON value with at most 64 nested containers.
 pub fn parse_strict_json(bytes: &[u8]) -> Result<Value, ValidationError> {
     parse::<true>(bytes)

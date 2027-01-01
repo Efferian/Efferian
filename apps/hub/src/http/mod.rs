@@ -1,21 +1,29 @@
 //! HTTP authorization, admission and wire framing for the Hub API.
 
 mod admission;
+mod catalog_schemas;
 mod error;
 mod extract;
 mod headers;
 mod pagination;
+mod profiles;
 mod system;
 mod tools;
+mod upstreams;
 
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use admission::SlotMap;
-use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn_with_state};
+use axum::{
+    Extension, Router,
+    extract::DefaultBodyLimit,
+    middleware::from_fn_with_state,
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
 use efferian_authz::{AuthContext, AuthzError, authorize_admin};
 use efferian_protocol::{PrincipalKind, error_codes as code};
-use http::StatusCode;
+use http::{StatusCode, header::CONTENT_TYPE};
 use tokio::sync::{Semaphore, watch};
 use utoipa_axum::router::OpenApiRouter;
 
@@ -27,7 +35,7 @@ use crate::{
 };
 
 use admission::{Admission, ApiLane};
-use extract::BodyTier;
+use extract::{BodyTier, NoQuery};
 use headers::{HeaderPolicy, single_header};
 
 pub use error::{ApiError, ApiResult};
@@ -44,9 +52,10 @@ pub(crate) use pagination::{
 };
 
 /// Maximum concurrent Application-lane CPU jobs on Tokio's blocking pool.
-/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), and shutdown (1),
-/// total blocking tasks stay strictly below `HUB_MAX_BLOCKING_THREADS` (64),
-/// guaranteeing Control/Auth `ReadPool` snapshots never queue behind app bursts.
+/// Combined with `LiveNodeBridge` (16), `ReadPool` (10), catalog GC (1), and
+/// shutdown (1), total blocking tasks stay strictly below
+/// `HUB_MAX_BLOCKING_THREADS` (64), guaranteeing Control/Auth `ReadPool`
+/// snapshots never queue behind app bursts.
 pub(crate) const MAX_APP_CPU_OFFLOAD: usize = 16;
 
 /// Maximum concurrent large (`>= JSON_OFFLOAD_BYTES`) `ApiJson`/`SizedApiJson`
@@ -93,6 +102,20 @@ impl DecodeBulkhead {
     }
 }
 
+/// Maximum concurrent heavy profile plan/publish inspections so bursts cannot
+/// saturate all 6 `GENERAL_READERS` and starve execution/event/GC reads.
+pub(crate) const MAX_CONCURRENT_PROFILE_REVIEWS: usize = 4;
+
+/// Maximum concurrent heavy catalog detail reads (`GET /v1/upstreams/{slug}`,
+/// `GET /v1/profiles/{slug}`, and upstream tool-refresh snapshots) so bursts
+/// cannot saturate `GENERAL_READERS` or queue large raw blobs ahead of
+/// `cpu_offload`.
+pub(crate) const MAX_CONCURRENT_CATALOG_READS: usize = 4;
+
+/// Maximum concurrent active upstream discoveries per Hub instance (within the
+/// v0 physical-client cap of 512, bounded to keep resident buffers predictable).
+pub(crate) const MAX_CONCURRENT_DISCOVERIES: usize = 64;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub storage: StorageHandle,
@@ -103,6 +126,12 @@ pub(crate) struct AppState {
     pub schemas: Arc<crate::catalog::SchemaCache>,
     pub waiters: crate::execution::detail::WaiterLimits,
     pub cpu_offload: Arc<Semaphore>,
+    #[cfg(test)]
+    cpu_offload_waiters: Arc<std::sync::atomic::AtomicUsize>,
+    pub profile_reviews: Arc<Semaphore>,
+    pub catalog_reads: Arc<Semaphore>,
+    pub discovery_slots: Arc<Semaphore>,
+    egress: Arc<std::sync::OnceLock<crate::egress::EgressClient>>,
     pub large_json_decodes: DecodeBulkhead,
     pub admin_large_json_decodes: DecodeBulkhead,
     shutdown: watch::Sender<bool>,
@@ -120,6 +149,12 @@ impl AppState {
             schemas: Arc::default(),
             waiters: crate::execution::detail::WaiterLimits::new(&config),
             cpu_offload: Arc::new(Semaphore::new(MAX_APP_CPU_OFFLOAD)),
+            #[cfg(test)]
+            cpu_offload_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            profile_reviews: Arc::new(Semaphore::new(MAX_CONCURRENT_PROFILE_REVIEWS)),
+            catalog_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_CATALOG_READS)),
+            discovery_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERIES)),
+            egress: Arc::new(std::sync::OnceLock::new()),
             large_json_decodes: DecodeBulkhead::new(
                 MAX_LARGE_JSON_DECODES,
                 MAX_PENDING_LARGE_JSON_DECODES,
@@ -137,6 +172,43 @@ impl AppState {
         }
     }
 
+    /// Acquire one bulkhead permit while waking immediately on Hub shutdown.
+    pub(crate) async fn acquire_permit(
+        &self,
+        semaphore: &Arc<Semaphore>,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        let mut shutdown = self.shutdown_receiver();
+        if *shutdown.borrow() {
+            return Err(ApiError::overloaded());
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|shutting_down| *shutting_down) => Err(ApiError::overloaded()),
+            permit = Arc::clone(semaphore).acquire_owned() => {
+                permit.map_err(|_| ApiError::internal())
+            }
+        }
+    }
+
+    /// Return the shared per-Hub `EgressClient`, building it once on the CPU
+    /// offload pool so TLS trust-store construction never runs on async workers.
+    pub(crate) async fn egress_client(&self) -> ApiResult<crate::egress::EgressClient> {
+        if let Some(client) = self.egress.get() {
+            return Ok(client.clone());
+        }
+        let policy = self.config.egress_policy();
+        let slot = Arc::clone(&self.egress);
+        self.run_cpu(move || {
+            if let Some(client) = slot.get() {
+                return Ok(client.clone());
+            }
+            let built =
+                crate::egress::EgressClient::new(policy).map_err(|_| ApiError::internal())?;
+            Ok(slot.get_or_init(|| built).clone())
+        })
+        .await?
+    }
+
     /// Runs Application-lane CPU work on Tokio's blocking pool behind a bounded
     /// permit moved into the blocking task so Control/Auth `ReadPool` reads
     /// never queue behind app bursts and disconnected clients cannot pile up
@@ -146,16 +218,38 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        #[cfg(test)]
+        struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+        #[cfg(test)]
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        #[cfg(test)]
+        let _waiter = {
+            self.cpu_offload_waiters
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            WaiterGuard(Arc::clone(&self.cpu_offload_waiters))
+        };
         let permit = Arc::clone(&self.cpu_offload)
             .acquire_owned()
             .await
             .map_err(|_| ApiError::internal())?;
+        #[cfg(test)]
+        drop(_waiter);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
         })
         .await
         .map_err(|_| ApiError::internal())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_offload_waiters(&self) -> usize {
+        self.cpu_offload_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Drops heavy JSON ASTs on the bounded CPU-offload pool when `size_hint`
@@ -180,6 +274,47 @@ impl AppState {
     pub(crate) fn stop(&self) {
         self.shutdown.send_replace(true);
     }
+}
+
+/// Owns a value alongside its bulkhead permit so `value` is always dropped
+/// strictly before `permit` is released — including on `?` errors, panics,
+/// drift retries, and `.await` cancellations.
+pub(crate) struct Held<T, P = tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) value: T,
+    pub(crate) permit: P,
+}
+
+impl<T, P> Held<T, P> {
+    pub(crate) fn new(value: T, permit: P) -> Self {
+        Self { value, permit }
+    }
+
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Held<U, P> {
+        let permit = self.permit;
+        let value = f(self.value);
+        Held { value, permit }
+    }
+
+    pub(crate) fn try_map<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<Held<U, P>> {
+        let permit = self.permit;
+        let value = f(self.value)?;
+        Ok(Held { value, permit })
+    }
+
+    pub(crate) fn finish<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<U> {
+        let _permit = self.permit;
+        f(self.value)
+    }
+
+    /// Return `(permit, value)` so destructuring `let (permit, value) = ...`
+    /// still drops `value` before `permit` under Rust's reverse local drop order.
+    pub(crate) fn into_parts(self) -> (P, T) {
+        (self.permit, self.value)
+    }
+}
+
+fn catalog_json(status: StatusCode, bytes: Vec<u8>) -> Response {
+    (status, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 /// Recheck operational admission inside the write transaction.
@@ -237,16 +372,18 @@ pub(crate) const fn outcome_status(outcome: Outcome) -> StatusCode {
     }
 }
 
-/// Check access against the same snapshot as the catalog or execution record.
+/// Check access and live mode against the same snapshot or transaction as the
+/// catalog or execution record, preserving non-local SQLite failures as fatal
+/// `WriteTxError::Sqlite`.
 pub(crate) fn refresh_admin(
     conn: &rusqlite::Connection,
     credential: &crate::vault::auth::VerifiedCredential<efferian_protocol::TokenId>,
     now_ms: i64,
-) -> ApiResult<AuthContext> {
+) -> Result<AuthContext, WriteTxError<ApiError>> {
     let ctx = crate::vault::auth::refresh_api(conn, credential, now_ms)?;
     authorize_admin(&ctx)?;
     if !is_live(conn)? {
-        return Err(ApiError::admission_closed());
+        return Err(WriteTxError::Domain(ApiError::admission_closed()));
     }
     Ok(ctx)
 }
@@ -331,6 +468,8 @@ fn check_operator_scope(
 fn production_routes() -> RouteGroups {
     system::admin_routes()
         .merge(tools::routes())
+        .merge(upstreams::routes())
+        .merge(profiles::routes())
         .merge(crate::principals::routes())
         .merge(crate::tokens::routes())
         .merge(crate::nodes::routes())
@@ -338,10 +477,10 @@ fn production_routes() -> RouteGroups {
         .merge(super::node_bridge::routes())
 }
 
-fn openapi_doc() -> utoipa::openapi::OpenApi {
+fn openapi_doc() -> Result<utoipa::openapi::OpenApi, &'static str> {
     let (_, mut doc) = production_routes().into_router().split_for_parts();
-    system::complete_operations(&mut doc);
-    doc
+    system::complete_operations(&mut doc, true)?;
+    Ok(doc)
 }
 
 pub fn openapi_bytes() -> Result<Bytes, serde_json::Error> {
@@ -352,7 +491,8 @@ fn production_openapi() -> Result<Arc<system::OpenApiArtifact>, serde_json::Erro
     static ARTIFACT: OnceLock<Result<Arc<system::OpenApiArtifact>, String>> = OnceLock::new();
     ARTIFACT
         .get_or_init(|| {
-            system::OpenApiArtifact::build(&openapi_doc())
+            let doc = openapi_doc().map_err(str::to_owned)?;
+            system::OpenApiArtifact::build(&doc)
                 .map(Arc::new)
                 .map_err(|error| error.to_string())
         })
@@ -430,7 +570,8 @@ fn assemble_routes(
     let artifact = match artifact {
         Some(artifact) => artifact,
         None => {
-            system::complete_operations(&mut doc);
+            system::complete_operations(&mut doc, false)
+                .map_err(|message| serde_json::Error::io(std::io::Error::other(message)))?;
             Arc::new(system::OpenApiArtifact::build(&doc)?)
         }
     };

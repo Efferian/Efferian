@@ -250,11 +250,14 @@ async fn revoke_node(
         .execute_priority(PriorityKind::RevokeNode, move |tx| -> NodeWriteResult<()> {
             require_live(tx)?;
             let ctx = refresh_api(tx.conn(), &credential, tx.now_ms())?;
-            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)?;
-            let stored =
-                stored_node(tx.conn(), node_id)?.ok_or_else(|| point_missing(&ctx, true))?;
+            require_unrestricted_operator(&ctx, OperatorScope::NodeOperator)
+                .map_err(WriteTxError::Domain)?;
+            let stored = stored_node(tx.conn(), node_id)?
+                .ok_or_else(|| WriteTxError::Domain(point_missing(&ctx, true)))?;
             authorize_node_revoke_or_delete(&ctx, &stored.target)?;
-            stored.require_history(tx.history_id)?;
+            stored
+                .require_history(tx.history_id)
+                .map_err(WriteTxError::Domain)?;
             let actor = ActorId::Principal(ctx.caller.principal_id);
             if let Some((node_id, epoch)) = tx.revoke_node(actor, node_id)? {
                 tx.on_commit(move || {
@@ -285,12 +288,21 @@ async fn delete_node(
     ApiPath(node_id): ApiPath<NodeId>,
     _body: EmptyBody,
 ) -> ApiResult<StatusCode> {
+    enum NextPage {
+        Page(
+            crate::http::Held<Vec<references::RevisionPageRow>>,
+            Option<i64>,
+        ),
+        Drifted,
+    }
+
     let history_id = *state.storage.history_id();
     for _ in 0..=MAX_DELETE_RECHECKS {
+        let permit = state.acquire_permit(&state.catalog_reads).await?;
         let credential = caller_credential.clone();
         let clock = Arc::clone(&state.clock);
         let bridge = Arc::clone(&state.bridge);
-        let (proof, credential) = state
+        let (proof, mut held_page, mut next_rowid) = state
             .storage
             .read_snapshot(move |conn| -> ApiResult<_> {
                 let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
@@ -301,10 +313,67 @@ async fn delete_node(
                     node_id,
                     history_id,
                 )?;
-                proof.check_revisions(conn)?;
-                Ok((proof, credential))
+                let (page, next) = references::Revocation::read_revision_page(conn, 0)?;
+                Ok((proof, crate::http::Held::new(page, permit), next))
             })
             .await?;
+
+        let drifted = loop {
+            let permit = if !held_page.value.is_empty() {
+                state
+                    .run_cpu(move || {
+                        let (permit, page) = held_page.into_parts();
+                        references::Revocation::check_revision_page(node_id, page)?;
+                        Ok::<_, ApiError>(permit)
+                    })
+                    .await??
+            } else {
+                held_page.permit
+            };
+            let Some(after) = next_rowid else {
+                drop(permit);
+                break false;
+            };
+            if !state.is_accepting() {
+                return Err(ApiError::overloaded());
+            }
+            let credential = caller_credential.clone();
+            let clock = Arc::clone(&state.clock);
+            let bridge = Arc::clone(&state.bridge);
+            let step = state
+                .storage
+                .read_snapshot(move |conn| -> ApiResult<NextPage> {
+                    let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
+                    let current = references::Revocation::check(
+                        conn,
+                        &ctx,
+                        bridge.as_ref(),
+                        node_id,
+                        history_id,
+                    )?;
+                    if current != proof {
+                        return Ok(NextPage::Drifted);
+                    }
+                    let (next_page, next) =
+                        references::Revocation::read_revision_page(conn, after)?;
+                    Ok(NextPage::Page(
+                        crate::http::Held::new(next_page, permit),
+                        next,
+                    ))
+                })
+                .await?;
+            match step {
+                NextPage::Page(next_held, next) => {
+                    held_page = next_held;
+                    next_rowid = next;
+                }
+                NextPage::Drifted => break true,
+            }
+        };
+        if drifted {
+            continue;
+        }
+        let credential = caller_credential.clone();
 
         // Stage cannot add a reference to a continuously revoked registration.
         // Re-enrollment changes the epoch even if both revocations share a timestamp.

@@ -1,24 +1,17 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use efferian_client::ExecutionQuery;
 use efferian_protocol::{
-    AccountId, AccountPin, DEFAULT_INLINE_WAIT_MS, ExecutionDetail, ExecutionId, ExecutionState,
-    IoMode, NodeId, RequestId, ResultAccess, StoredResult, ToolKind, ToolSpec, ToolTestRequest,
+    AccountTarget, DEFAULT_INLINE_WAIT_MS, ExecutionDetail, ExecutionId, ExecutionState, IoMode,
+    NodeId, RequestId, ResultAccess, StoredResult, ToolKind, ToolPins, ToolSpec, ToolTestRequest,
 };
 
 use super::{
     accounts::SharedAccounts,
     artifacts::{Document, Prepared},
-    fixed_digest,
 };
-use crate::{
-    CliError, Result, Runtime,
-    source::{self, Operation},
-};
+use crate::{CliError, Result, Runtime};
 
 #[derive(Args)]
 pub(crate) struct TestArgs {
@@ -33,26 +26,33 @@ pub(crate) struct TestArgs {
 
 impl TestArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (prepared, deployment) =
-            Document::<Prepared>::load_header(&self.file, &runtime.context, None)?;
-        let (entry, operation) = select(prepared, &deployment, &self.tool)?;
-        if !entry.pins.node_ids.contains(&self.node) {
+        let (entry, operation) =
+            Document::<Prepared>::select_test(&self.file, &runtime.context, &self.tool)?;
+        let ToolPins::Managed { node_ids, account } = entry.pins else {
+            return Err(CliError::message("test requires a managed operation"));
+        };
+        if !node_ids.contains(&self.node) {
             return Err(CliError::message(
                 "selected node is outside the prepared revision",
             ));
         }
+        runtime.client.verify_identity().await?;
         let spec = &operation.definition.spec;
-        if let Some(name) = &operation.account {
+        if let Some(name) = &entry.account {
             let pin = SharedAccounts::default()
-                .resolve(runtime, name, spec.expected_account_kind())
+                .resolve(
+                    runtime,
+                    name,
+                    spec.expected_account_kind(),
+                    AccountTarget::Managed,
+                )
                 .await?;
-            if entry.pins.account != Some(pin) {
+            if account != Some(pin) {
                 return Err(CliError::message(
                     "the prepared account changed. Run plan and stage again",
                 ));
             }
         }
-        runtime.client.verify_identity().await?;
         let caller_principal_id = runtime.client.me().await?.principal.principal_id;
         let request = ToolTestRequest {
             hub_id: runtime.context.hub_id,
@@ -63,7 +63,7 @@ impl TestArgs {
             tool_version: entry.tool_version,
             definition_digest: entry.definition_digest,
             node_id: self.node,
-            account: entry.pins.account,
+            account,
             arguments: operation.example,
             wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
         };
@@ -94,7 +94,14 @@ impl TestArgs {
             )));
         }
         runtime.output.print(&detail).map_err(|error| {
-            CliError::message(format!("could not print execution {id}. {error}"))
+            let state = serde_json::to_value(detail.state)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", detail.state));
+            CliError::message(format!(
+                "could not print execution {id} (request {}, state {state}). Read it with 'efferian execution get {id} --sensitive'. Do not retry automatically. {error}",
+                request.request_id
+            ))
         })?;
         if !detail.state.is_terminal() {
             return Err(CliError::message(format!(
@@ -155,93 +162,6 @@ fn definitely_not_admitted(error: &efferian_client::ClientError) -> bool {
                     | efferian_protocol::error_codes::STORAGE_PRESSURE
             )
     )
-}
-
-fn select(
-    prepared: Document<Prepared>,
-    deployment: &std::path::Path,
-    slug: &str,
-) -> Result<(Prepared, Operation)> {
-    let mut ids = BTreeSet::new();
-    let mut accounts_by_slug: BTreeMap<String, AccountPin> = BTreeMap::new();
-    let mut slugs_by_account: BTreeMap<AccountId, String> = BTreeMap::new();
-    let mut entries = prepared.entries.into_iter();
-    let mut selected = None;
-    let mut count = 0usize;
-    let mut length_mismatch = false;
-    let mut mismatch: Option<CliError> = None;
-    let fingerprint = source::visit_operations(deployment, |operation| {
-        count += 1;
-        let Some(entry) = entries.next() else {
-            length_mismatch = true;
-            return Ok(());
-        };
-        if mismatch.is_some() || length_mismatch {
-            return Ok(());
-        }
-        let account_consistent = match (&entry.account, entry.pins.account) {
-            (Some(name), Some(pin)) => {
-                accounts_by_slug
-                    .insert(name.clone(), pin)
-                    .is_none_or(|prev| prev == pin)
-                    && slugs_by_account
-                        .insert(pin.account_id, name.clone())
-                        .is_none_or(|prev| prev == *name)
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        if entry.slug != operation.slug
-            || entry.account != operation.account
-            || entry.example_digest != operation.example_digest
-            || entry.summary != operation.summary
-            || !account_consistent
-            || entry.pins.account.map(|pin| pin.kind)
-                != operation
-                    .account
-                    .as_ref()
-                    .and_then(|_| operation.definition.spec.expected_account_kind())
-            || !ids.insert(entry.tool_id)
-        {
-            mismatch = Some(CliError::message(format!(
-                "{}: prepared revision does not match the deployment",
-                operation.slug
-            )));
-            return Ok(());
-        }
-        match fixed_digest(
-            &operation.definition,
-            operation.pinned_node_ids.as_deref(),
-            &entry.pins,
-        ) {
-            Ok(digest) if digest == entry.definition_digest => {
-                if entry.slug == slug {
-                    selected = Some((entry, operation));
-                }
-            }
-            Ok(_) | Err(_) => {
-                mismatch = Some(CliError::message(format!(
-                    "{}: prepared revision does not match the deployment",
-                    operation.slug
-                )));
-            }
-        }
-        Ok(())
-    })?;
-    if prepared.fingerprint != fingerprint {
-        return Err(CliError::message(
-            "deployment changed. Run plan and stage again",
-        ));
-    }
-    if length_mismatch || entries.next().is_some() || count == 0 {
-        return Err(CliError::message(
-            "prepared revision does not match the deployment",
-        ));
-    }
-    if let Some(error) = mismatch {
-        return Err(error);
-    }
-    selected.ok_or_else(|| CliError::message("tool is absent from the prepared deployment"))
 }
 
 fn complete_result(spec: &ToolSpec, detail: &ExecutionDetail) -> bool {

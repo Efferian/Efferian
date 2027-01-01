@@ -171,15 +171,9 @@ fn diagnostics_locate_schema_and_examples_without_returning_values() -> Result {
     tool.validate_source(true)?;
     tool.validate_example(&object(json!({"value":"x"}))?)?;
     assert!(tool.validate_source(false).is_err());
-    assert!(
-        tool.validate_managed_example(
-            &object(json!({"value":"x"}))?,
-            None,
-            100,
-            &EgressPolicy::default(),
-        )
-        .is_err()
-    );
+    let checked = tool.check_example(&object(json!({"value":"x"}))?)?;
+    let checked = checked.validate_managed_policy(100, &EgressPolicy::default())?;
+    assert!(checked.validate_managed_example_after_source(None).is_err());
     Ok(())
 }
 
@@ -445,8 +439,10 @@ fn missing_or_foreign_account_material_never_satisfies_a_secret_reference() -> R
         payload: &payload,
     };
     let policy = EgressPolicy::default();
-    let issue = tool
-        .validate_managed_example(&args, Some(account), 100, &policy)
+    let checked = tool.check_example(&args)?;
+    let checked = checked.validate_managed_policy(100, &policy)?;
+    let issue = checked
+        .validate_managed_example_after_source(Some(account))
         .err()
         .ok_or("missing secret resolved")?;
     assert_eq!(issue.error, ValidationError::MissingSecret);
@@ -462,8 +458,10 @@ fn missing_or_foreign_account_material_never_satisfies_a_secret_reference() -> R
             ..account
         },
     ] {
-        let issue = tool
-            .validate_managed_example(&args, Some(account), 100, &policy)
+        let checked = tool.check_example(&args)?;
+        let checked = checked.validate_managed_policy(100, &policy)?;
+        let issue = checked
+            .validate_managed_example_after_source(Some(account))
             .err()
             .ok_or("foreign account accepted")?;
         assert_eq!(issue.error, ValidationError::InvalidAccount);

@@ -189,9 +189,10 @@ impl Fixture {
         let slug = format!("echo-{node}");
         let mut body = json!({
             "expected":{"kind":"absent"},
-            "pins":{"node_ids":[node]},
+            "proposed_version":1,"pins":{"kind":"managed","node_ids":[node]},
             "candidate":{
                 "example":{},
+                "kind":"managed",
                 "definition":{
                     "description":"Bridge fixture tool","input_schema":{"type":"object"},
                     "spec":{"kind":"command","program":"/bin/echo","cwd":"/work","args":[],

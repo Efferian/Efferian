@@ -62,6 +62,9 @@ CREATE INDEX idx_auth_tokens_principal_active
     WHERE revoked_at_ms IS NULL;
 CREATE INDEX idx_auth_tokens_expires ON auth_tokens(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
 CREATE INDEX idx_auth_tokens_revoked ON auth_tokens(revoked_at_ms) WHERE revoked_at_ms IS NOT NULL;
+CREATE INDEX idx_auth_tokens_limits
+    ON auth_tokens(token_id)
+    WHERE limits_json IS NOT NULL AND limits_json != '[]';
 
 CREATE TABLE node_enrollments (
     enrollment_id           TEXT    PRIMARY KEY NOT NULL,
@@ -114,6 +117,7 @@ CREATE TABLE upstreams (
     registration_mode     TEXT    NOT NULL,
     context_approved      INTEGER NOT NULL DEFAULT 0 CHECK (context_approved IN (0, 1)),
     config_version        INTEGER NOT NULL DEFAULT 1 CHECK (config_version > 0),
+    discovery_revision    INTEGER NOT NULL DEFAULT 0 CHECK (discovery_revision >= 0),
     discovered_at_ms      INTEGER,
     disabled_at_ms        INTEGER,
     created_at_ms         INTEGER NOT NULL,
@@ -183,17 +187,20 @@ CREATE INDEX idx_tool_revisions_upstream ON tool_revisions(upstream_id);
 CREATE INDEX idx_tool_revisions_account ON tool_revisions(account_id);
 
 CREATE TABLE profiles (
-    profile_id        TEXT    PRIMARY KEY NOT NULL,
-    slug              TEXT    NOT NULL UNIQUE,
-    active_edition_id TEXT,
-    last_edition_id   TEXT    NOT NULL,
-    last_version      INTEGER NOT NULL CHECK (last_version > 0),
-    deleted_at_ms     INTEGER CHECK (deleted_at_ms IS NULL OR disabled_at_ms IS NOT NULL),
-    disabled_at_ms    INTEGER,
-    created_at_ms     INTEGER NOT NULL,
-    updated_at_ms     INTEGER NOT NULL,
+    profile_id          TEXT    PRIMARY KEY NOT NULL,
+    slug                TEXT    NOT NULL UNIQUE,
+    active_edition_id   TEXT,
+    last_edition_id     TEXT    NOT NULL,
+    previous_edition_id TEXT,
+    last_version        INTEGER NOT NULL CHECK (last_version > 0),
+    deleted_at_ms       INTEGER CHECK (deleted_at_ms IS NULL OR disabled_at_ms IS NOT NULL),
+    disabled_at_ms      INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
     CHECK ((active_edition_id IS NULL AND disabled_at_ms IS NOT NULL)
         OR (active_edition_id IS NOT NULL AND active_edition_id = last_edition_id AND disabled_at_ms IS NULL)),
+    CHECK ((last_version = 1 AND previous_edition_id IS NULL)
+        OR (last_version > 1 AND previous_edition_id IS NOT NULL AND previous_edition_id != last_edition_id)),
     FOREIGN KEY (profile_id, active_edition_id)
         REFERENCES profile_editions(profile_id, edition_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED
 );

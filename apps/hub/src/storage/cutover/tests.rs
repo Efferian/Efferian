@@ -1,9 +1,8 @@
-use std::{convert::Infallible, num::NonZeroU64};
+use std::convert::Infallible;
 
 use efferian_protocol::{
-    DiscoveryMode, ExecutionId, ExecutionMode, HistoryId, HubId, InvokeKind,
-    PreparedArgumentsDigest, PublicationBinding, RequestDigestInput, RequestId, Target,
-    compute_request_digest,
+    DiscoveryMode, ExecutionId, ExecutionMode, InvokeKind, PreparedArgumentsDigest,
+    PublicationBinding, RequestDigestInput, RequestId, Target, compute_request_digest,
 };
 use rusqlite::params;
 
@@ -14,13 +13,17 @@ use crate::storage::{
     tests::{Fixture, TestResult},
 };
 
+fn validate_base(tx: &WriteTx<'_>, plan: &Publication) -> Result<(), PlanError> {
+    let guard = PublicationGuard::normalize(&mut plan.clone())?;
+    guard.check_base(tx.publication_head(&guard, &plan.slug)?, false)
+}
+
 fn plan(f: &Fixture) -> Publication {
     Publication {
         hub_id: f.hub_id,
         history_id: f.history_id,
         slug: "demo".to_owned(),
-        profile: ProfileTarget::CreateIfAbsent {},
-        base: EditionBase::Absent {},
+        expected: ProfileExpected::Absent,
         access_revision: 0,
         discovery_mode: DiscoveryMode::Full,
         ordered_bindings: vec![PublicationBinding {
@@ -81,28 +84,24 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
     })?;
     handle.execute_work(0, move |tx| {
         let changes = tx.conn().total_changes();
-        assert!(tx.validate_publication_plan(&new).is_ok());
-        assert!(matches!(tx.validate_publication_plan(&Publication {
-            base: EditionBase::Edition { edition_id }, ..new.clone()
-        }), Err(PlanError::InvalidShape)));
-        assert!(matches!(tx.validate_publication_plan(&Publication {
+        assert!(validate_base(tx, &new).is_ok());
+        assert!(matches!(validate_base(tx, &Publication {
             hub_id: HubId::new(), ..new.clone()
         }), Err(PlanError::HubIdentityMismatch)));
-        assert!(matches!(tx.validate_publication_plan(&Publication {
+        assert!(matches!(validate_base(tx, &Publication {
             history_id: HistoryId::new(), ..new.clone()
         }), Err(PlanError::HistoryChanged)));
         assert_eq!(tx.conn().total_changes(), changes);
 
         tx.bump_access_revision()?;
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::AccessRevisionConflict)));
-        let new = Publication { access_revision: 1, ..new };
-        assert!(tx.validate_publication_plan(&new).is_ok());
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::AccessRevisionConflict)));
+        let mut new = Publication { access_revision: 1, ..new };
+        assert!(validate_base(tx, &new).is_ok());
         let existing = Publication {
-            profile: ProfileTarget::Existing { profile_id },
-            base: EditionBase::Edition { edition_id },
+            expected: ProfileExpected::Existing { profile_id, edition_id },
             ..new.clone()
         };
-        assert!(matches!(tx.validate_publication_plan(&existing), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &existing), Err(PlanError::BaseEditionConflict)));
 
         // No archived body is needed to validate a disabled profile's base.
         tx.conn().execute(
@@ -111,14 +110,14 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             params![profile_id.to_string(), edition_id.to_string()],
         )?;
         let changes = tx.conn().total_changes();
-        assert!(tx.validate_publication_plan(&existing).is_ok());
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::BaseEditionConflict)));
+        assert!(validate_base(tx, &existing).is_ok());
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::BaseEditionConflict)));
         for stale in [
             Publication { slug: "other".to_owned(), ..existing.clone() },
-            Publication { profile: ProfileTarget::Existing { profile_id: ProfileId::new() }, ..existing.clone() },
-            Publication { base: EditionBase::Edition { edition_id: EditionId::new() }, ..existing.clone() },
+            Publication { expected: ProfileExpected::Existing { profile_id: ProfileId::new(), edition_id }, ..existing.clone() },
+            Publication { expected: ProfileExpected::Existing { profile_id, edition_id: EditionId::new() }, ..existing.clone() },
         ] {
-            assert!(matches!(tx.validate_publication_plan(&stale), Err(PlanError::BaseEditionConflict)));
+            assert!(matches!(validate_base(tx, &stale), Err(PlanError::BaseEditionConflict)));
         }
         assert_eq!(tx.conn().total_changes(), changes);
 
@@ -129,6 +128,61 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             params![edition_id.to_string(), profile_id.to_string(), tx.history_id.to_string(), caller.to_string(), bindings],
         )?;
         tx.conn().execute("UPDATE profiles SET active_edition_id = last_edition_id, disabled_at_ms = NULL", [])?;
+        assert!(PublicationGuard::normalize(&mut new).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
+        // On version 1, an equal-content Existing retry must name the exact v1
+        // edition ID; on version > 1, it must name either the active edition ID
+        // or the immediate previous_edition_id (never an unrelated edition ID).
+        let mut existing_same = existing.clone();
+        assert!(PublicationGuard::normalize(&mut existing_same).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
+        let prev_edition = EditionId::new();
+        let mut existing_prev = Publication {
+            expected: ProfileExpected::Existing {
+                profile_id,
+                edition_id: prev_edition,
+            },
+            ..existing.clone()
+        };
+        let mut existing_unrelated = Publication {
+            expected: ProfileExpected::Existing {
+                profile_id,
+                edition_id: EditionId::new(),
+            },
+            ..existing.clone()
+        };
+        assert!(matches!(
+            PublicationGuard::normalize(&mut existing_prev).and_then(|guard| {
+                guard.check_base(tx.publication_head(&guard, "demo")?, true)
+            }),
+            Err(PlanError::BaseEditionConflict)
+        ));
+        tx.conn().execute(
+            "UPDATE profiles SET previous_edition_id = ?1, last_version = 2",
+            [prev_edition.to_string()],
+        )?;
+        assert!(PublicationGuard::normalize(&mut existing_prev).and_then(|guard| {
+            guard.check_base(tx.publication_head(&guard, "demo")?, true)
+        }).is_ok());
+        assert!(matches!(
+            PublicationGuard::normalize(&mut existing_unrelated).and_then(|guard| {
+                guard.check_base(tx.publication_head(&guard, "demo")?, true)
+            }),
+            Err(PlanError::BaseEditionConflict)
+        ));
+        // A stale Absent plan cannot borrow an active edition once version > 1.
+        assert!(matches!(
+            PublicationGuard::normalize(&mut new).and_then(|guard| {
+                guard.check_base(tx.publication_head(&guard, "demo")?, true)
+            }),
+            Err(PlanError::BaseEditionConflict)
+        ));
+        tx.conn().execute(
+            "UPDATE profiles SET previous_edition_id = NULL, last_version = 1",
+            [],
+        )?;
         let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
             tx.insert_execution(caller, NewExecutionWrite {
                 execution_id: ExecutionId::new(),
@@ -215,8 +269,8 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
 
         // A retained tombstone blocks both changing and reusing the name.
         tx.conn().execute("UPDATE profiles SET active_edition_id = NULL, disabled_at_ms = 1, deleted_at_ms = 1", [])?;
-        assert!(matches!(tx.validate_publication_plan(&existing), Err(PlanError::BaseEditionConflict)));
-        assert!(matches!(tx.validate_publication_plan(&new), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &existing), Err(PlanError::BaseEditionConflict)));
+        assert!(matches!(validate_base(tx, &new), Err(PlanError::BaseEditionConflict)));
         Ok::<_, WriteTxError<InvokeWriteError>>(())
     }).await?;
     assert_eq!(handle.status_snapshot().await?.events_head_seq, 0);
@@ -241,7 +295,7 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
         .execute_work(0, move |tx| {
             let changes = tx.conn().total_changes();
             assert!(matches!(
-                tx.validate_publication_plan(&new),
+                validate_base(tx, &new),
                 Err(PlanError::AdmissionClosed)
             ));
             assert_eq!(
@@ -274,6 +328,90 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
         })
         .await?;
     assert_eq!(handle.status_snapshot().await?.events_head_seq, 0);
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_head_fails_closed_on_corrupt_active_and_deleted_invariants() -> TestResult {
+    let fixture = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = fixture.start()?;
+    let profile_id = ProfileId::new();
+    let ed1 = EditionId::new();
+    let ed2 = EditionId::new();
+    let admin = fixture.principal;
+    let history = fixture.history_id;
+    handle
+        .execute_work(0, move |tx| {
+            let conn = tx.conn();
+            conn.execute(
+                "INSERT INTO profiles (profile_id, slug, active_edition_id, last_edition_id,
+                                       last_version, disabled_at_ms, deleted_at_ms,
+                                       created_at_ms, updated_at_ms)
+                 VALUES (?1, 'corrupt-head', ?2, ?2, 1, NULL, NULL, 1, 1)",
+                params![profile_id.to_string(), ed1.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO profile_editions (edition_id, profile_id, history_id, version,
+                                               discovery_mode, bindings_json, dependencies_json,
+                                               published_by, published_at_ms, archive_expires_at_ms)
+                 VALUES (?1, ?2, ?3, 1, 'full', '[]', '{}', ?4, 1, NULL),
+                        (?5, ?2, ?3, 2, 'full', '[]', '{}', ?4, 2, 999999)",
+                params![
+                    ed1.to_string(),
+                    profile_id.to_string(),
+                    history.to_string(),
+                    admin.to_string(),
+                    ed2.to_string(),
+                ],
+            )?;
+            assert!(ProfileHead::read(conn, "corrupt-head")?.is_some());
+
+            // Corrupt 1: enabled profile with active_edition_id != last_edition_id.
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            conn.execute(
+                "UPDATE profiles SET active_edition_id = ?1 WHERE profile_id = ?2",
+                params![ed2.to_string(), profile_id.to_string()],
+            )?;
+            assert!(matches!(
+                ProfileHead::read(conn, "corrupt-head"),
+                Err(rusqlite::Error::InvalidColumnType(1, _, _))
+            ));
+
+            // Corrupt 2: deleted profile with disabled_at_ms IS NULL.
+            conn.execute(
+                "UPDATE profiles SET active_edition_id = ?1, disabled_at_ms = NULL, deleted_at_ms = 5
+                 WHERE profile_id = ?2",
+                params![ed1.to_string(), profile_id.to_string()],
+            )?;
+            assert!(matches!(
+                ProfileHead::read(conn, "corrupt-head"),
+                Err(rusqlite::Error::InvalidColumnType(1, _, _))
+            ));
+
+            // Corrupt 3: version 1 with non-null previous_edition_id, version 2
+            // with null previous_edition_id, and previous_edition_id == last_edition_id.
+            for (ver, prev) in [
+                (1i64, Some(ed2.to_string())),
+                (2i64, None),
+                (2i64, Some(ed1.to_string())),
+            ] {
+                conn.execute(
+                    "UPDATE profiles SET active_edition_id = ?1, disabled_at_ms = NULL,
+                                         deleted_at_ms = NULL, last_version = ?2,
+                                         previous_edition_id = ?3
+                     WHERE profile_id = ?4",
+                    params![ed1.to_string(), ver, prev, profile_id.to_string()],
+                )?;
+                assert!(matches!(
+                    ProfileHead::read(conn, "corrupt-head"),
+                    Err(rusqlite::Error::InvalidColumnType(3, _, _))
+                ));
+            }
+            conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

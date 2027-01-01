@@ -15,7 +15,7 @@ fn enrollment_exchange_requires_an_explicit_unambiguous_intent() -> Result {
     #[cfg(feature = "openapi")]
     let validator = support::schema_validator::<ExchangeEnrollment>()?;
     for (exchange, wire) in [
-        (ExchangeEnrollment::New {}, json!({"kind":"new"})),
+        (ExchangeEnrollment::New, json!({"kind":"new"})),
         (
             ExchangeEnrollment::Rotate {
                 expected_node_id: node_id,
@@ -75,11 +75,11 @@ fn grants_bind_whole_limits_and_tokens_bound_their_count() -> Result {
         capability: AccessCapability::Invoke,
     };
     for entry in [
-        GrantEntry::Admin {},
+        GrantEntry::Admin,
         GrantEntry::Limit { limit },
         GrantEntry::Limit {
             limit: Limit {
-                edition: EditionSelector::Follow {},
+                edition: EditionSelector::Follow,
                 target: Target::Upstream {
                     upstream_id: UpstreamId::new(),
                 },
@@ -152,25 +152,41 @@ fn publication_shape_validation() -> Result {
         hub_id: HubId::new(),
         history_id: HistoryId::new(),
         slug: "demo".into(),
-        profile: ProfileTarget::CreateIfAbsent {},
-        base: EditionBase::Absent {},
+        expected: ProfileExpected::Absent,
         access_revision: 0,
         discovery_mode: DiscoveryMode::Full,
         ordered_bindings: vec![],
         dependencies: PublicationDependencies::default(),
     };
+    assert!(plan.validate_shape().is_err());
+    plan.ordered_bindings.push(binding());
     plan.validate_shape()?;
-    plan.base = EditionBase::Edition {
+    plan.expected = ProfileExpected::Existing {
+        profile_id: ProfileId::new(),
         edition_id: EditionId::new(),
     };
-    assert!(plan.validate_shape().is_err());
-    plan.profile = ProfileTarget::Existing {
-        profile_id: ProfileId::new(),
-    };
     plan.validate_shape()?;
-    plan.base = EditionBase::Absent {};
-    assert!(plan.validate_shape().is_err());
-    plan.profile = ProfileTarget::CreateIfAbsent {};
+    let existing_wire = json!(plan);
+    assert_eq!(
+        serde_json::from_value::<Publication>(existing_wire.clone())?,
+        plan
+    );
+    #[cfg(feature = "openapi")]
+    assert!(support::schema_validator::<Publication>()?.is_valid(&existing_wire));
+    for invalid_expected in [
+        json!({"kind":"absent","profile_id":ProfileId::new()}),
+        json!({"kind":"existing","profile_id":ProfileId::new()}),
+        json!({"kind":"existing","edition_id":EditionId::new()}),
+        json!({"kind":"create_if_absent"}),
+    ] {
+        let mut wire = existing_wire.clone();
+        wire["expected"] = invalid_expected;
+        assert!(serde_json::from_value::<Publication>(wire).is_err());
+    }
+    let mut huge_rev = existing_wire.clone();
+    huge_rev["access_revision"] = json!(u64::MAX);
+    assert!(serde_json::from_value::<Publication>(huge_rev).is_err());
+    plan.expected = ProfileExpected::Absent;
     plan.slug = "Invalid".into();
     assert!(plan.validate_shape().is_err());
     plan.slug = "demo".into();
@@ -202,10 +218,21 @@ fn publication_shape_validation() -> Result {
     ] {
         let mut bad = plan.clone();
         bad.dependencies.selected_upstreams[0].contract_digest = invalid.clone();
-        assert!(bad.validate_shape().is_err());
+        let issue = bad
+            .validate_shape()
+            .err()
+            .ok_or("accepted bad contract_digest")?;
+        assert_eq!(
+            issue.path,
+            "/dependencies/selected_upstreams/0/contract_digest"
+        );
         let mut bad = plan.clone();
         bad.ordered_bindings[0].definition_digest = invalid;
-        assert!(bad.validate_shape().is_err());
+        let issue = bad
+            .validate_shape()
+            .err()
+            .ok_or("accepted bad definition_digest")?;
+        assert_eq!(issue.path, "/ordered_bindings/0/definition_digest");
     }
     plan.ordered_bindings = (0..MAX_PROFILE_BINDINGS)
         .map(|i| PublicationBinding {
@@ -216,6 +243,48 @@ fn publication_shape_validation() -> Result {
     plan.validate_shape()?;
     plan.ordered_bindings.push(binding);
     assert!(plan.validate_shape().is_err());
+    Ok(())
+}
+
+#[test]
+fn profile_edition_composition_byte_limit_matches_serialized_composition() -> Result {
+    for (mode, deps) in [
+        (DiscoveryMode::Full, PublicationDependencies::default()),
+        (
+            DiscoveryMode::Curated,
+            PublicationDependencies {
+                static_accounts: vec![StaticAccountDependency {
+                    account_id: AccountId::new(),
+                    secret_version: NonZeroU64::MIN,
+                }],
+                selected_upstreams: vec![UpstreamContractDependency {
+                    upstream_id: UpstreamId::new(),
+                    contract_digest: "c0".repeat(32),
+                }],
+            },
+        ),
+    ] {
+        let edition = ProfileEdition {
+            profile_id: ProfileId::new(),
+            edition_id: EditionId::new(),
+            history_id: HistoryId::new(),
+            version: NonZeroU64::MIN,
+            discovery_mode: mode,
+            published_by: PrincipalId::new_user(),
+            published_at_ms: 1,
+            archive_expires_at_ms: None,
+            ordered_bindings: vec![PublicationBinding {
+                description_override: Some("Summary".into()),
+                curated_featured: true,
+                inline_wait_ms: Some(15_000),
+                ..binding()
+            }],
+            dependencies: deps,
+        };
+        let exact_len = serde_json::to_vec(&edition.composition())?.len();
+        assert!(edition.composition_fits_byte_limit(exact_len));
+        assert!(!edition.composition_fits_byte_limit(exact_len - 1));
+    }
     Ok(())
 }
 
@@ -248,7 +317,7 @@ fn positive_version_fields() -> Result {
         let mut wire = json!(data);
         assert_eq!(wire[field], 1);
         assert!(serde_json::from_value::<T>(wire.clone()).is_ok());
-        for invalid in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("1"), json!(u64::MAX)] {
             wire[field] = invalid;
             assert!(serde_json::from_value::<T>(wire.clone()).is_err());
         }
@@ -269,6 +338,126 @@ fn positive_version_fields() -> Result {
     check(binding(), "tool_version", false)?;
     check(fact(), "tool_version", false)?;
     check(fact(), "credential_version", true)?;
+
+    // Non-negative int64 wire fields reject u64::MAX across events, results, and bridge frames.
+    let overflow = (i64::MAX as u64) + 1;
+    let summary_bad = json!({
+        "duration_ms": overflow,
+        "truncated": false,
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+    });
+    assert!(serde_json::from_value::<ExecutionSummary>(summary_bad).is_err());
+
+    let hub_id = HubId::new();
+    let history_id = HistoryId::new();
+    let event_ok = EventEnvelope {
+        seq: 1,
+        event_id: EventId::new(),
+        source_id: hub_id,
+        history_id,
+        revision: Some(i64::MAX as u64),
+        actor_id: ActorId::Hub(hub_id),
+        created_at_ms: 100,
+        event: Event::ExecutionFinished(ExecutionEventPayload {
+            execution_id: ExecutionId::new(),
+            origin_history_id: history_id,
+            state: ExecutionState::Succeeded,
+            profile_id: None,
+            edition_id: None,
+            tool_id: ToolId::new(),
+            public_name: "run".into(),
+            node_id: Some(NodeId::new()),
+            upstream_id: None,
+            exit_code: Some(0),
+            error_code: None,
+            duration_ms: Some(i64::MAX as u64),
+        }),
+    };
+    let mut wire_event = serde_json::to_value(&event_ok)?;
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event.clone()).is_ok());
+    wire_event["revision"] = json!(overflow);
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event.clone()).is_err());
+    wire_event["revision"] = json!(1);
+    wire_event["payload"]["duration_ms"] = json!(overflow);
+    assert!(serde_json::from_value::<EventEnvelope>(wire_event).is_err());
+
+    let ack_bad = json!({
+        "hub_id": hub_id,
+        "history_id": history_id,
+        "node_id": NodeId::new(),
+        "session_epoch": overflow,
+    });
+    assert!(serde_json::from_value::<HelloAckPayload>(ack_bad).is_err());
+
+    let frame_ok = serde_json::to_vec(&json!({
+        "v": 2,
+        "epoch": i64::MAX as u64,
+        "kind": "sync_complete",
+        "payload": {},
+    }))?;
+    assert_eq!(
+        decode_bridge_frame(&frame_ok, BridgeReceiver::Hub)?.epoch,
+        i64::MAX as u64
+    );
+    let frame_bad = serde_json::to_vec(&json!({
+        "v": 2,
+        "epoch": overflow,
+        "kind": "sync_complete",
+        "payload": {},
+    }))?;
+    assert_eq!(
+        decode_bridge_frame(&frame_bad, BridgeReceiver::Hub),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    assert!(
+        encode_bridge_frame(&BridgeEnvelope {
+            epoch: i64::MAX as u64,
+            message: BridgeMessage::SyncComplete(SyncCompletePayload {}),
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        encode_bridge_frame(&BridgeEnvelope {
+            epoch: overflow,
+            message: BridgeMessage::SyncComplete(SyncCompletePayload {}),
+        }),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    let receipt = ExecuteResPayload {
+        execution_id: ExecutionId::new(),
+        request_key: RequestKey {
+            origin_history_id: history_id,
+            caller_principal_id: PrincipalId::new_user(),
+            request_id: RequestId::new(),
+        },
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: 1,
+        stdout_b64: None,
+        stderr_b64: None,
+    };
+    assert!(encode_execute_res_frame(i64::MAX as u64, &receipt, None, None).is_ok());
+    assert_eq!(
+        encode_execute_res_frame(overflow, &receipt, None, None),
+        Err(BridgeCodecError::InvalidFrame)
+    );
+    for bad_hub in [
+        "https://hub.example/\u{202e}evil",
+        "https://hub.example/\u{200f}path",
+        "https://hub.example/\u{2028}line",
+    ] {
+        assert!(parse_hub_base_url(bad_hub, false).is_err(), "{bad_hub:?}");
+    }
     Ok(())
 }
 
@@ -348,5 +537,191 @@ fn hub_modes_agree_on_disk_and_on_the_wire() -> Result {
     for text in ["", "Live", "live ", "unknown"] {
         assert!(text.parse::<HubMode>().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn review_normalizes_defaults_and_sets_without_sorting_bindings() -> Result {
+    let upstream_id = UpstreamId::new();
+    let account_id = AccountId::new();
+    let first = binding();
+    let mut second = first.clone();
+    second.public_name = "Tool".into();
+    second.inline_wait_ms = Some(15_000);
+    let mut request = ProfilePlanRequest {
+        discovery_mode: DiscoveryMode::Curated,
+        ordered_bindings: vec![first, second],
+        dependencies: PublicationDependencies {
+            static_accounts: vec![StaticAccountDependency {
+                account_id,
+                secret_version: NonZeroU64::MIN,
+            }],
+            selected_upstreams: ["fe", "ab"]
+                .map(|v| UpstreamContractDependency {
+                    upstream_id,
+                    contract_digest: v.repeat(32),
+                })
+                .into(),
+        },
+    };
+    request.normalize()?;
+    assert_eq!(request.ordered_bindings[0].public_name, "tool");
+    assert_eq!(request.ordered_bindings[0].inline_wait_ms, Some(15_000));
+    assert_eq!(
+        request.dependencies.selected_upstreams[0].contract_digest,
+        "ab".repeat(32)
+    );
+    let mut retry = request.clone();
+    retry.ordered_bindings[1].inline_wait_ms = None;
+    retry.dependencies.selected_upstreams.reverse();
+    retry.normalize()?;
+    assert_eq!(retry, request);
+    retry.ordered_bindings.reverse();
+    retry.normalize()?;
+    assert_ne!(retry, request);
+    for version in [1, 2] {
+        let mut bad = request.clone();
+        bad.dependencies
+            .static_accounts
+            .push(StaticAccountDependency {
+                account_id,
+                secret_version: NonZeroU64::new(version).ok_or("invalid version")?,
+            });
+        assert!(bad.normalize().is_err());
+    }
+    let mut bad = request.clone();
+    bad.dependencies
+        .selected_upstreams
+        .push(request.dependencies.selected_upstreams[1].clone());
+    assert!(bad.normalize().is_err());
+
+    for field in ["static_accounts", "selected_upstreams"] {
+        let mut wire = json!(request);
+        wire["dependencies"]
+            .as_object_mut()
+            .ok_or("dependencies")?
+            .remove(field);
+        assert!(serde_json::from_value::<ProfilePlanRequest>(wire).is_err());
+    }
+    for (field, value) in [
+        ("description_override", Value::Null),
+        ("inline_wait_ms", Value::Null),
+        ("tool_version", json!(1_u64 << 63)),
+        ("tool_version", json!(1.0)),
+        ("tool", json!("latest")),
+    ] {
+        let mut wire = json!(request);
+        wire["ordered_bindings"][0][field] = value;
+        assert!(serde_json::from_value::<ProfilePlanRequest>(wire).is_err());
+    }
+    for name in RESERVED_CONTROL_TOOL_NAMES
+        .into_iter()
+        .chain(["", ".", "..", "a/b", "α"])
+    {
+        let mut bad = request.clone();
+        bad.ordered_bindings[0].public_name = name.into();
+        assert!(bad.normalize().is_err());
+    }
+    request.ordered_bindings[0].description_override = Some(" \t".into());
+    assert!(request.normalize().is_err());
+    Ok(())
+}
+
+#[test]
+fn expected_account_kind_covers_all_tool_kinds_and_upstream_account_modes() -> Result {
+    assert_eq!(
+        ToolKind::Command.expected_account_kind(),
+        AccountKind::SecretKv
+    );
+    assert_eq!(
+        ToolKind::Script.expected_account_kind(),
+        AccountKind::SecretKv
+    );
+    assert_eq!(
+        ToolKind::Http.expected_account_kind(),
+        AccountKind::HttpAuth
+    );
+    assert_eq!(ToolKind::Ssh.expected_account_kind(), AccountKind::SshKey);
+    assert_eq!(
+        ToolKind::UpstreamRef.expected_account_kind(),
+        AccountKind::HttpAuth
+    );
+
+    let target = TargetSelector::Fixed {
+        node_ids: vec![NodeId::new()],
+    };
+    let command = ToolSpec::Command {
+        program: "/bin/echo".into(),
+        io: IoMode::Text,
+        args: vec![],
+        cwd: "/tmp".into(),
+        env: Default::default(),
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let script = ToolSpec::Script {
+        interpreter: "/bin/sh".into(),
+        code: "echo ok".into(),
+        io: IoMode::Text,
+        args: vec![],
+        cwd: "/tmp".into(),
+        env: Default::default(),
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let http = ToolSpec::Http {
+        method: HttpMethod::Get,
+        base_url: "https://example.test".into(),
+        path_segments: vec![],
+        query: Default::default(),
+        headers: Default::default(),
+        body: None,
+        account_id: None,
+        target_selector: target.clone(),
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let ssh = ToolSpec::Ssh {
+        host: "example.test".into(),
+        port: 22,
+        user: "ops".into(),
+        command: "/bin/true".into(),
+        args: vec![],
+        known_hosts_file: "/etc/ssh/known_hosts".into(),
+        account_id: None,
+        identity_file: None,
+        target_selector: target,
+        runtime_ms: 1000,
+        max_output_bytes: 1024,
+    };
+    let upstream = |account_mode, shared_account_id| ToolSpec::UpstreamRef {
+        upstream_id: UpstreamId::new(),
+        upstream_tool_name: "ping".into(),
+        account_mode,
+        shared_account_id,
+        runtime_ms: 1000,
+    };
+
+    assert_eq!(command.expected_account_kind(), Some(AccountKind::SecretKv));
+    assert_eq!(script.expected_account_kind(), Some(AccountKind::SecretKv));
+    assert_eq!(http.expected_account_kind(), Some(AccountKind::HttpAuth));
+    assert_eq!(ssh.expected_account_kind(), Some(AccountKind::SshKey));
+    assert_eq!(
+        upstream(UpstreamAccountMode::None, None).expected_account_kind(),
+        None
+    );
+    assert_eq!(
+        upstream(UpstreamAccountMode::CallerBound, None).expected_account_kind(),
+        None
+    );
+    assert_eq!(
+        upstream(UpstreamAccountMode::SharedAccount, Some(AccountId::new()))
+            .expected_account_kind(),
+        Some(AccountKind::HttpAuth)
+    );
     Ok(())
 }

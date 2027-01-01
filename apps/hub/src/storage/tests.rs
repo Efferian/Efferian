@@ -11,7 +11,7 @@ use efferian_protocol::{
     ExecutionSummary, HistoryId, HubId, HubMode, InvokeKind, NodeId, PrincipalId, ProfileId,
     RequestDigestInput, RequestId, RequestKey, Target, TargetSelector, TerminalExecutionState,
     TokenId, ToolDefinition, ToolId, ToolSpec, UpstreamAccountMode, UpstreamId,
-    canonical_json_sha256, compute_request_digest,
+    compute_request_digest,
 };
 use futures_util::poll;
 use rusqlite::{Connection, params};
@@ -256,27 +256,26 @@ pub(super) fn seed_revision(
         ..
     } = &spec
     {
-        let contract = serde_json::json!({"name": upstream_tool_name, "inputSchema": schema});
-        let digest = canonical_json_sha256(&contract)?;
+        let discovered = DiscoveredUpstreamTool {
+            name: upstream_tool_name.clone(),
+            description: None,
+            input_schema: schema.clone(),
+            output_schema: None,
+            annotations: None,
+        };
+        let digest = discovered.contract_digest()?;
         conn.execute(
             "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, discovered_at_ms,
-                 discovered_tools_json, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'explicit', 0, ?4, 0, 0)",
+                 discovered_tools_json, discovery_revision, context_approved, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'streamable_http', 0, ?4, 1, 1, 0, 0)",
             params![
                 upstream_id.to_string(),
                 format!("provider-{version}"),
                 format!("https://provider-{version}.example.test"),
-                serde_json::to_string(&[contract])?
+                String::from_utf8(efferian_protocol::canonical_json_bytes(&serde_json::json!([discovered]))?)?
             ],
         )?;
-        let discovered = DiscoveredUpstreamTool {
-            upstream_id: *upstream_id,
-            tool_name: upstream_tool_name.clone(),
-            description: None,
-            input_schema: schema.clone(),
-            annotations: None,
-        };
-        (Some(discovered), Some(digest))
+        (Some((*upstream_id, discovered)), Some(digest))
     } else {
         (None, None)
     };
@@ -286,16 +285,32 @@ pub(super) fn seed_revision(
         annotations: None,
         spec,
     };
-    let frozen =
-        definition.freeze_revision(discovered.as_ref(), 30_000, 30_000, &Default::default())?;
-    let data = serde_json::to_value(frozen.definition)?;
-    let digest = canonical_json_sha256(&data)?;
+    let frozen = definition.freeze_revision(
+        discovered.as_ref().map(|(id, tool)| (*id, tool)),
+        30_000,
+        30_000,
+        &Default::default(),
+    )?;
+    let data = String::from_utf8(frozen.canonical_bytes()?)?;
+    let digest = efferian_protocol::sha256_hex(data.as_bytes());
     conn.execute(
         "INSERT INTO tool_revisions(tool_id, version, definition_digest, input_schema_sha256,
             upstream_id, contract_digest, account_id, created_at_ms, stage_expires_at_ms, definition_json)
          VALUES (?1, ?2, ?3, ?4, json_extract(?5, '$.spec.upstream_id'), ?6,
-            json_extract(?5, '$.spec.account_id'), 0, 100000, ?5)",
-        params![tool.to_string(), version, digest, frozen.input_schema_sha256, data.to_string(), contract_digest],
+            ?7, 0, 100000, ?5)",
+        params![
+            tool.to_string(),
+            version,
+            digest,
+            frozen.input_schema_sha256(),
+            data,
+            contract_digest,
+            frozen
+                .definition()
+                .spec
+                .account_id()
+                .map(|id| id.to_string()),
+        ],
     )?;
     Ok(digest)
 }
@@ -1136,7 +1151,8 @@ async fn profile_replay_uses_the_original_edition_after_publication_and_restart(
             params![next.to_string(),profile.to_string()],
         )?;
         tx.conn().execute(
-            "UPDATE profiles SET active_edition_id = ?1, last_edition_id = ?1, last_version = 2 WHERE profile_id = ?2",
+            "UPDATE profiles SET previous_edition_id = last_edition_id, active_edition_id = ?1,
+                last_edition_id = ?1, last_version = 2 WHERE profile_id = ?2",
             params![next.to_string(),profile.to_string()],
         )?;
         Ok::<_, WriteTxError<Infallible>>(())
@@ -3156,6 +3172,58 @@ async fn cancelled_stream_catchup_retains_sub_semaphore_permit_until_worker_exit
     }
     tokio::time::timeout(TIMEOUT, third_stream).await??;
     assert!(third_entered.load(Ordering::SeqCst));
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_decoder_rejects_mismatched_edition_id_column_on_profile_and_other_events()
+-> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let (handle, runtime) = f.start()?;
+    let actor = efferian_protocol::ActorId::Principal(f.principal);
+    let profile = f.seed_profile(&handle).await?;
+    let node = f.node;
+    let edition = f.edition_id;
+
+    // 1. profile.published with edition_id = NULL must fail closed as InvalidDatabase.
+    handle
+        .execute_work(0, move |tx| {
+            tx.append_event(actor, efferian_protocol::Event::ProfilePublished(profile))?;
+            tx.conn().execute(
+                "UPDATE events SET edition_id = NULL WHERE kind = 'profile.published'",
+                [],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let err = handle.read_events(None, None, 10).await;
+    assert!(matches!(
+        err,
+        Err(EventsReadError::Storage(StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(..)
+        )))
+    ));
+
+    // 2. Non-execution, non-profile.published event with edition_id IS NOT NULL must also fail closed.
+    handle
+        .execute_work(0, move |tx| {
+            tx.conn().execute("DELETE FROM events", [])?;
+            tx.append_event(actor, efferian_protocol::Event::NodeConnected(node))?;
+            tx.conn().execute(
+                "UPDATE events SET edition_id = ?1 WHERE kind = 'node.connected'",
+                [edition.to_string()],
+            )?;
+            Ok::<_, WriteTxError<Infallible>>(())
+        })
+        .await?;
+    let err = handle.read_events(None, None, 10).await;
+    assert!(matches!(
+        err,
+        Err(EventsReadError::Storage(StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(..)
+        )))
+    ));
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }

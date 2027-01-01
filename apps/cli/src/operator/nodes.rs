@@ -125,5 +125,5 @@ fn enrollment_instructions(context: &Context, replace: bool) {
     if context.ca_cert_pem.is_some() {
         notice.push_str("Include --ca-cert PATH to the CA bundle on the target host.\n");
     }
-    efferian_platform::stderr::write_stderr_bounded(&notice, std::time::Duration::from_millis(100));
+    crate::support::write_stderr_safe(&notice);
 }

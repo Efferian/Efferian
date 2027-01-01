@@ -97,6 +97,37 @@ efferian stage -f source/b.yaml --plan b.plan.json --out b.prepared.json
 jq '.entries[] | {slug,tool_id,tool_version,pins}' a.prepared.json b.prepared.json
 ```
 
+### Review and publish a profile
+
+The [profile file](examples/portable/reports.yaml) lists two public names in presentation order. Plan A after staging B. Check the revision numbers, Node IDs, paths and script hash in the report. The planned tools still point to A.
+
+```bash
+efferian profile plan -f a.prepared.json --profile source/reports.yaml \
+  --out a.release.json -o json | tee a.review.json
+jq '.diff.revisions[] | {tool_version,node_ids,details}' a.review.json
+```
+
+Once the report matches your intent, publish A. Repeating that request returns the same edition. Review B against A before switching.
+
+```bash
+efferian publish -f a.prepared.json --plan a.release.json -o json | tee a.issued.json
+first=$(jq -er .edition_id a.issued.json)
+efferian publish -f a.prepared.json --plan a.release.json -o json | \
+  jq -e --arg id "$first" '.outcome == "unchanged" and .edition_id == $id'
+efferian profile plan -f b.prepared.json --profile source/reports.yaml \
+  --out b.release.json -o json | tee b.review.json
+jq '.diff.bindings, .impact' b.review.json
+```
+
+Check that the targets move to B. The first edition remains readable by its ID after the change.
+
+```bash
+efferian publish -f b.prepared.json --plan b.release.json -o json
+efferian profile get reports --edition-id "$first" -o json
+```
+
+Publication does not run either tool or issue grants. See [Profile editions](profile-editions.md) for mixed deployments, conflicts, archive retention and disabling a profile.
+
 ### Run the four explicit tests
 
 Check for `ready` before sending work. The loop waits until both Nodes finish syncing. The first pair below intentionally uses version 1 after version 2 was stored.
@@ -132,7 +163,7 @@ wait "$inventory_pid" || true
 
 ## Authoring rules
 
-The deployment lists `operations` in order and defines a `bindings` map. An operation needs a unique `name` (a lowercase slug), a nonblank `description`, `input` and `example` files, `runtime_ms`, `max_output_bytes` and exactly one action. It may add `annotations`, `selector` and an appropriate shared `account`. Relative file names resolve from the file containing the reference. The CLI reads regular UTF-8 files and preserves the exact script text.
+The deployment lists `operations` in order and defines a `bindings` map. A managed operation needs a unique `name` (a lowercase slug), a nonblank `description`, `input` and `example` files, `runtime_ms`, `max_output_bytes` and exactly one action. It may add `annotations`, `selector` and an appropriate shared `account`. Relative file names resolve from the file containing the reference. The CLI reads regular UTF-8 files and preserves the exact script text. The same deployment can include [upstream references](profile-editions.md#prepare-a-reference) with their own fields.
 
 - Use one YAML document per file. Unknown fields, duplicate keys, anchors, aliases, merges, tags and template substitutions are rejected. Use ordinary JSON for schema and example files. Duplicate JSON object keys are invalid. Integer literals without a decimal point or exponent must fit signed/unsigned 64-bit integers (`i64`/`u64`), and floating-point literals must preserve their exact decimal value under IEEE-754 `f64` shortest-roundtrip formatting (with integer-valued float literals in `[i64::MIN, 2^64)` and `|v| >= 2^53` matching their exact 64-bit integer value); represent arbitrary-precision decimals as strings.
 - Supply `node_ids` in the deployment or a `selector` on the operation. Examples are `{kind: tag, tag: stock}` and `{kind: fixed, node_ids: […]}`. Without explicit IDs a tag selects all matching, non-revoked registrations, including offline Nodes. With both, every explicit ID must match. The Hub freezes a sorted set of 1–64 different IDs. Each operation has one set of resolved paths and credentials for the whole selection.
@@ -180,9 +211,9 @@ All six operations require a live Hub, a full human administrator and [both inst
 | Method and path | Request and result |
 | --- | --- |
 | `GET /v1/accounts/{slug}?visibility=shared` | Read metadata without opening the secret. |
-| `PUT /v1/accounts/{slug}?visibility=shared` | Send `expected` and `secret`. Create with `{"kind":"absent"}` or rotate with `kind: existing`, `account_id` and `secret_version`. |
-| `POST /v1/tools/{slug}/plan` | Send `candidate` with the resolved definition and example, plus any explicit Node IDs and account pin. Receive the current base, predicted change and fixed dependencies. |
-| `PUT /v1/tools/{slug}` | Send that candidate with the reviewed `expected` and `pins`. Get the stored ID, version, digest and actual pins. Creation returns 201, update or no change returns 200. |
+| `PUT /v1/accounts/{slug}?visibility=shared` | Send `expected`, `secret` and a fixed `target` of `{"kind":"managed"}` or `{"kind":"upstream","upstream_id":"…"}`. Create with `{"kind":"absent"}` or rotate with `kind: existing`, `account_id` and `secret_version`. |
+| `POST /v1/tools/{slug}/plan` | Send a `candidate` with `kind: managed`, resolved definition, example, any explicit Node IDs and account pin. For `kind: upstream`, send the reference definition, selected contract digest and any account pin. Receive the current base, predicted change and fixed dependencies. |
+| `PUT /v1/tools/{slug}` | Send that candidate with the reviewed `expected`, `pins` (same `kind`) and `proposed_version`. Get the stored ID, version, digest and actual pins. Creation returns 201, update or no change returns 200. |
 | `POST /v1/tools/{slug}/test` | Send one exact revision, Node, request identity, any account pin and an arguments object. Active work returns 202. A terminal result returns 200 even if the action failed. |
 | `GET /v1/executions/{id}` | Read one test. Defaults to `sensitive=false`. Returns 200 for active or terminal work. |
 
@@ -190,6 +221,8 @@ Planning and staging operate on the whole deployment in order. The CLI checks al
 
 Both local artifacts use a relative deployment path and include fingerprints, IDs, budgets and versions. Neither contains the example, script body or secret material. The CLI writes a new file atomically with mode `0600` and refuses to replace an existing path. Fingerprints detect changes but do not authenticate the author. Keep the sources and artifacts under trusted control.
 
+Each plan and prepared entry requires a `review_digest` for the [fields displayed during profile review](profile-editions.md#review-and-publish). The prepared file also requires a `prepared_digest` covering the whole deployment. If the Hub collects a staged revision before it is used, repeat plan and stage. The previous request cannot recreate it under another version.
+
 Both execution operations accept `wait_ms` from 0 to 25000 and default to 0. The CLI creates a new UUIDv7 request ID per explicit test and never retries the POST. On an uncertain response keep the request ID. **Running the CLI test again asks for another execution.** A direct client can resubmit the exact original request with the same history, caller and request ID, changing only the wait. An accepted matching request returns the recorded execution under current permissions. Changed arguments, revision, target or account pin conflict with that key. New keys must be at most 24 hours old and no more than five minutes ahead of Hub time.
 
-This build has no publishing, grant management, profile invocation, general execution list, lookup by request key, cancellation endpoint or MCP service. It never switches a test to a newer revision or another Node.
+Only managed revisions support tests. This build has no grant management, profile invocation, general execution list, lookup by request key, cancellation endpoint or MCP service. It never switches a test to a newer revision or another Node.

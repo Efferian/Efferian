@@ -3,12 +3,13 @@
 mod access;
 mod actor;
 mod catalog;
-mod cutover;
+pub(crate) mod cutover;
 mod events;
 mod executions;
 mod lifecycle;
 mod maintenance;
 mod readers;
+mod retention;
 
 pub use access::{PrincipalLiveness, principal_liveness, read_principal};
 pub use actor::{ExecutionSnapshot, ShutdownReport, StorageHandle, StorageRuntime};

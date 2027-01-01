@@ -9,8 +9,8 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, EgressPolicy, NodeId, TargetSelector, ToolCandidate, ToolDefinition, ToolId,
-    ToolKind, compute_input_schema_sha256, error_codes, verify_deterministic_pattern,
+    AccountId, DiscoveredUpstreamTool, EgressPolicy, NodeId, TargetSelector, ToolDefinition,
+    ToolId, ToolKind, compute_input_schema_sha256, error_codes, verify_deterministic_pattern,
 };
 use hashlink::LruCache;
 use http::StatusCode;
@@ -493,31 +493,41 @@ impl SchemaCache {
 
     /// Synchronously validates a candidate's source invariants and compiles
     /// its Draft 2020-12 schema for immediate example validation.
-    pub(super) fn check_candidate_sync(
-        candidate: ToolCandidate,
-    ) -> ApiResult<(ToolCandidate, CompiledSchema)> {
-        let has_account = candidate.definition.spec.account_id().is_some();
-        let summary = candidate
-            .definition
+    pub(super) fn check_candidate_sync(definition: &ToolDefinition) -> ApiResult<CompiledSchema> {
+        let has_account = definition.spec.account_id().is_some();
+        let summary = definition
             .validate_source_with_summary(has_account)
             .map_err(|issue| {
                 invalid_input(format!("/candidate/definition{}", issue.path))
                     .with_validation_error(issue.error)
             })?;
-        let schema = candidate
-            .definition
+        let schema = definition
             .input_schema
             .as_ref()
             .ok_or_else(ApiError::internal)?;
-        let validator = compile(schema)?;
-        Ok((
-            candidate,
-            CompiledSchema {
-                validator,
-                has_union: summary.has_union,
-                has_patterns: summary.pattern_count > 0,
-            },
-        ))
+        Ok(CompiledSchema {
+            validator: compile(schema)?,
+            has_union: summary.has_union,
+            has_patterns: summary.pattern_count > 0,
+        })
+    }
+
+    /// The frozen contract has already passed the structural budgets. Compile
+    /// and discard each validator in turn under the same permit as managed
+    /// examples. Do not copy provider-controlled paths into diagnostics.
+    pub(super) fn check_upstream_schemas(tool: &DiscoveredUpstreamTool) -> ApiResult<()> {
+        for (schema, field) in [
+            (Some(&tool.input_schema), "input_schema"),
+            (tool.output_schema.as_ref(), "output_schema"),
+        ] {
+            if let Some(schema) = schema {
+                compile(schema).map_err(|_| {
+                    invalid_input(format!("/candidate/definition/{field}"))
+                        .with_detail("invalid JSON schema")
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Compiles and caches an immutable revision on the dedicated compiler
@@ -729,6 +739,9 @@ fn run_compile_revision(
     #[cfg(test)] compiles: &AtomicUsize,
     #[cfg(test)] before_compile: Option<&CompileHook>,
 ) -> ApiResult<(Arc<CompiledSchema>, String)> {
+    if efferian_protocol::first_lossy_json_number_offset(raw.as_bytes()).is_some() {
+        return Err(conflict());
+    }
     let definition: ToolDefinition = serde_json::from_str(&raw).map_err(|_| conflict())?;
     let schema = definition.input_schema.as_ref().ok_or_else(conflict)?;
     if definition.kind() != target.expected_kind
@@ -2221,6 +2234,35 @@ mod tests {
             "two 33-pool cloned patternProperties schemas must evict the older entry under MAX_CACHE_BYTES"
         );
         assert!(cache.get(tool_b, version, "b", &digest_b).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compile_revision_rejects_lossy_json_numbers_without_caching() -> TestResult {
+        let cache = SchemaCache::with_limits(MAX_SCHEMAS, MAX_CACHE_BYTES);
+        let tool_id = ToolId::new();
+        let version = NonZeroU64::MIN;
+        let node = NodeId::new();
+        // Build the request directly from a schema whose JSON contains a lossy
+        // binary64 number so `req.schema_digest` matches (unmasking the
+        // `first_lossy_json_number_offset` guard ahead of digest verification).
+        let lossy_schema: Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"n":{"type":"number","minimum":1.0000000000000001e18}},"additionalProperties":false}"#,
+        )?;
+        let (req, digest) =
+            make_compile_request(tool_id, version, "lossy-def", node, lossy_schema)?;
+        assert!(efferian_protocol::first_lossy_json_number_offset(req.raw.as_bytes()).is_some());
+        let err = cache
+            .compile_revision(req)
+            .await
+            .err()
+            .ok_or("expected 409 on lossy JSON number in raw revision")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::CONFLICT
+        );
+        assert!(cache.get(tool_id, version, "lossy-def", &digest).is_none());
+        assert_eq!(cache.compile_count(), 0);
         Ok(())
     }
 }

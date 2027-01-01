@@ -1,15 +1,19 @@
 mod accounts;
 mod inputs;
+mod publication;
+mod retention;
 mod stage;
+mod upstream_tools;
 
 use axum::http::{Method, StatusCode};
 use efferian_protocol::{NodeId, error_codes};
+pub(super) use publication::planned_profile;
 use serde_json::{Value, json};
 
 use crate::{
     config::Config,
     storage::StorageError,
-    test_support::{TestHub, TestResult},
+    test_support::{TestHub, TestResult, pause_writer, wait_for_queue},
 };
 
 const ACCOUNT: &str = "/v1/accounts/reader?visibility=shared";
@@ -54,8 +58,26 @@ async fn fixture(config: Config) -> TestResult<(TestHub, NodeId)> {
     Ok((hub, node_id))
 }
 
+async fn fill_blue_group(hub: &TestHub) -> TestResult {
+    hub.write(|conn| {
+        let mut insert = conn.prepare(
+            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, tags_json,
+                                created_at_ms, updated_at_ms)
+             SELECT ?1, ?1, history_id, ?1, '[\"blue\"]', 1, 1 FROM hub_meta",
+        )?;
+        for _ in 1..64 {
+            insert.execute([NodeId::new().to_string()])?;
+        }
+        crate::storage::bump_access_revision(conn, 1000)?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 fn script(code: &str) -> Value {
     json!({
+        "kind":"managed",
         "definition": {
             "description":"Summarize stock",
             "input_schema":{"type":"object"},
@@ -79,7 +101,7 @@ async fn plan(hub: &TestHub, candidate: &Value) -> TestResult<Value> {
 }
 
 fn stage_request(candidate: &Value, plan: &Value) -> Value {
-    json!({"candidate":candidate, "expected":plan["expected"], "pins":plan["pins"]})
+    json!({"candidate":candidate, "expected":plan["expected"], "proposed_version":plan["proposed_version"], "pins":plan["pins"]})
 }
 
 async fn put(hub: &TestHub, request: &Value) -> TestResult<(StatusCode, Value)> {
@@ -92,7 +114,7 @@ fn assert_conflict((status, body): (StatusCode, Value)) {
     assert_eq!(body["code"], error_codes::REVISION_CONFLICT);
 }
 
-async fn counts(hub: &TestHub) -> TestResult<[i64; 9]> {
+pub(super) async fn counts(hub: &TestHub) -> TestResult<[i64; 9]> {
     Ok(hub
         .state
         .storage
@@ -121,4 +143,27 @@ async fn counts(hub: &TestHub) -> TestResult<[i64; 9]> {
             .map_err(StorageError::from)
         })
         .await?)
+}
+
+/// Complete both read snapshots before either savepoint. The second
+/// command must see the mutation in the same writer transaction.
+async fn after_mutation<T>(
+    hub: &TestHub,
+    operation: impl Future<Output = TestResult<(StatusCode, Value)>>,
+    mutation: impl Future<Output = TestResult<T>>,
+) -> TestResult<(StatusCode, Value)> {
+    let storage = &hub.state.storage;
+    let (release, blocker) = pause_writer(storage).await?;
+    let run = async {
+        wait_for_queue(storage, 1).await?;
+        operation.await
+    };
+    let resume = async {
+        wait_for_queue(storage, 2).await?;
+        release.send(()).map_err(|_| "paused writer stopped")?;
+        blocker.await?;
+        TestResult::Ok(())
+    };
+    let (_, response, _) = tokio::try_join!(mutation, run, resume)?;
+    Ok(response)
 }

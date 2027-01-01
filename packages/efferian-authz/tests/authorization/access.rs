@@ -186,7 +186,7 @@ fn no_execution_or_profile_visibility_from_staged_grants() {
             profile_id: Some(access.profile_id),
             edition_id: match access.edition {
                 EditionSelector::Edition { edition_id } => Some(edition_id),
-                EditionSelector::Follow {} => None,
+                EditionSelector::Follow => None,
             },
             node_id: match access.target {
                 Target::Node { node_id } => Some(node_id),

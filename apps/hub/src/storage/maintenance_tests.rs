@@ -108,7 +108,11 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
         })
         .await?;
 
-    // Inject unforecast page allocations in the same savepoint.
+    // Inject unforecast page allocations in the same savepoint, including
+    // the journal head, staged event and access revision.
+    let mut events = handle.subscribe_events()?;
+    let author = efferian_protocol::ActorId::Principal(f.principal);
+    let node = f.node;
     let (entered, observed) = tokio::sync::oneshot::channel();
     let denied = handle
         .execute_work(bytes, move |tx| {
@@ -117,14 +121,16 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
                     definition_bytes: 2,
                     new_tool: true,
                 },
-                |conn| {
-                    conn.execute(
-                    "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
-                                          sealed_secret_blob, created_at_ms, updated_at_ms)
-                     SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
-                            zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
-                    [45 * PAGE_SIZE],
-                )?;
+                |tx| {
+                    tx.conn().execute(
+                        "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
+                                              sealed_secret_blob, created_at_ms, updated_at_ms)
+                         SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
+                                zeroblob(?1), 0, 0 FROM accounts WHERE slug = 'pressure'",
+                        [45 * PAGE_SIZE],
+                    )?;
+                    tx.bump_access_revision()?;
+                    tx.append_event(author, efferian_protocol::Event::NodeConnected(node))?;
                     let _ = entered.send(());
                     Ok(())
                 },
@@ -140,6 +146,18 @@ async fn catalog_pressure_includes_indexes_rechecks_pages_and_wakes_expiry() -> 
     let status = handle.status_snapshot().await?;
     assert_eq!(status.page_count - status.freelist_count, used);
     assert_eq!(status.storage_pressure, StoragePressure::Normal);
+    assert_eq!(status.access_revision, 0);
+    assert_eq!(status.events_head_seq, 0);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    handle
+        .execute_work(0, |tx| {
+            assert_eq!(tx.catalog, CatalogUsage::read(tx.conn())?);
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await?;
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
     Ok(())
 }
@@ -610,7 +628,12 @@ async fn agent_purge_checks_all_restrict_edges_and_resumes_after_reopen() -> Tes
         params![PrincipalId::new_user().to_string(), eligible],
     )?;
     let before = conn.total_changes();
-    assert!(gc_transaction(conn, |tx| purge_agent_children(tx, 20))?);
+    let mut catalog = CatalogUsage::read(conn)?;
+    assert!(gc_transaction(conn, |tx| purge_agent_children(
+        tx,
+        20,
+        &mut catalog
+    ))?);
     assert_eq!(conn.total_changes() - before, 32);
     drop(db);
 
@@ -715,6 +738,7 @@ fn agent_gc_counts_revisions_within_each_batch_and_rolls_back_together() -> Test
     };
     assert!(gc_transaction(conn, |tx| claim_agent(tx, 1, 0))?);
     assert_eq!(snapshot()?, [41, 41, 41, 1, 1]);
+    let mut catalog = CatalogUsage::read(conn)?;
     // Final deletion also clears the claim marker via ON DELETE SET NULL.
     for (changes, expected) in [
         (32, [9, 41, 41, 1, 1]),
@@ -728,14 +752,18 @@ fn agent_gc_counts_revisions_within_each_batch_and_rolls_back_together() -> Test
     ] {
         let initial = snapshot()?;
         let failed = gc_transaction(conn, |tx| {
-            purge_agent_children(tx, 2)?;
+            let mut scratch = catalog;
+            purge_agent_children(tx, 2, &mut scratch)?;
+            assert_eq!(scratch, CatalogUsage::read(tx)?);
             assert_eq!(snapshot()?, expected);
             Err::<(), _>(rusqlite::Error::InvalidQuery)
         });
         assert!(failed.is_err());
         assert_eq!(snapshot()?, initial);
         let before = conn.total_changes();
-        let pending = gc_transaction(conn, |tx| purge_agent_children(tx, 2))?;
+        assert_eq!(catalog, CatalogUsage::read(conn)?);
+        let pending = gc_transaction(conn, |tx| purge_agent_children(tx, 2, &mut catalog))?;
+        assert_eq!(catalog, CatalogUsage::read(conn)?);
         assert_eq!(conn.total_changes() - before, changes);
         assert_eq!(pending, expected[3] == 1);
         assert_eq!(snapshot()?, expected);
@@ -1314,12 +1342,23 @@ fn catalog_reclamation_wakes_scheduled_steps_without_retriggering_exhausted_soft
     // full-index soft scans on every writer turn.
     f.set_wall_ms(100_000);
     m.scheduled_steps.clear();
+    let mut wake = m.catalog_wake.subscribe();
     m.request_reclamation();
     for step in GcStep::SCHEDULED {
         assert!(m.scheduled_steps.contains(&step), "missing scheduled step");
     }
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
+    for _ in GcStep::SCHEDULED {
+        m.tick(&db, Duration::ZERO, false)?;
+    }
+    assert!(wake.has_changed()?);
+    assert_eq!(*wake.borrow_and_update(), 100_000);
+    // A repeat rejection alone must not start another full binding scan.
     m.request_reclamation();
+    for _ in GcStep::SCHEDULED {
+        m.tick(&db, Duration::ZERO, false)?;
+    }
+    assert!(!wake.has_changed()?);
     assert_eq!(m.soft, SoftState::Exhausted { at_hard: false });
     assert!(has_blob(conn)?);
 
@@ -1801,8 +1840,8 @@ async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged()
                         definition_bytes: 2,
                         new_tool: true,
                     },
-                    |conn| {
-                        conn.execute(
+                    |tx| {
+                        tx.conn().execute(
                             "INSERT INTO accounts(account_id, slug, owner_principal_id, visibility, kind,
                                                   sealed_secret_blob, created_at_ms, updated_at_ms)
                              SELECT 'extra', 'extra', owner_principal_id, 'shared', 'secret_kv',
@@ -1836,5 +1875,138 @@ async fn rejected_storage_pressure_batch_leaves_wal_and_data_version_unchanged()
     );
     drop(ro);
     assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reclamation_request_latches_scheduled_gc_and_slug_only_overflow_does_not_wake_gc()
+-> TestResult {
+    let f = Fixture::create(StorageConfig {
+        max_catalog_slugs: 1, // Fixture already has 1 tool slug ('example').
+        ..StorageConfig::default()
+    })?;
+    let db = f.open(OpenMode::Offline)?;
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    // First request_reclamation enqueues scheduled GC; a repeat while latched must NOT
+    // re-enqueue another 7 IMMEDIATE transactions until pressure clears or hard-escalates.
+    maintenance.request_reclamation();
+    let queued_first = maintenance.scheduled_steps.len();
+    assert!(queued_first > 0);
+    maintenance.scheduled_steps.clear();
+    maintenance.request_reclamation();
+    assert_eq!(
+        maintenance.scheduled_steps.len(),
+        0,
+        "repeated request_reclamation must stay latched until reclamation progresses"
+    );
+    // Escalating via request_hard_reclamation DOES enqueue scheduled reclamation even when latched.
+    maintenance.request_hard_reclamation();
+    assert!(!maintenance.scheduled_steps.is_empty());
+    drop(db);
+
+    // Slug-only overflow must NOT trigger catalog_wake (reclamation cannot free slugs).
+    let (handle, runtime) = f.start()?;
+    assert!(!handle.catalog_wake.has_changed()?);
+    let denied = handle
+        .execute_work(64, |tx| {
+            tx.write_catalog(
+                CatalogWrite::Revision {
+                    definition_bytes: 10,
+                    new_tool: true,
+                },
+                |_| Ok(()),
+            )?;
+            Ok::<_, WriteTxError<std::convert::Infallible>>(())
+        })
+        .await;
+    assert!(matches!(
+        denied,
+        Err(WriteError::Storage(StorageError::StoragePressure))
+    ));
+    assert!(
+        !handle.catalog_wake.has_changed()?,
+        "slug-only overflow must not wake catalog GC"
+    );
+    assert!(matches!(runtime.shutdown().await, ShutdownReport::Complete));
+    Ok(())
+}
+
+#[test]
+fn purge_lane_reclaiming_grants_clears_pressure_latch_and_wakes_catalog_gc() -> TestResult {
+    let f = Fixture::create(StorageConfig::default())?;
+    let db = f.open(OpenMode::Serve)?;
+    let conn = &db.conn;
+    let agent = PrincipalId::new_agent();
+    let principal = agent.to_string();
+    let profile = ProfileId::new().to_string();
+    let upstream = UpstreamId::new().to_string();
+    conn.execute(
+        "INSERT INTO principals(principal_id, kind, name, managed_by_principal_id, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'agent', '~purging:agent', ?2, -1, 0, 0)",
+        params![principal, f.principal.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO profiles(profile_id, slug, last_edition_id, last_version, disabled_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'archived-purge', ?2, 1, 0, 0, 0)",
+        params![profile, EditionId::new().to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO upstreams(upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
+         VALUES (?1, 'purge-up', 'https://example.test', 'streamable_http', 0, 0)",
+        [&upstream],
+    )?;
+    conn.execute(
+        "INSERT INTO grants(grant_id, principal_id, profile_id, follow, upstream_id, capability, created_by, created_at_ms)
+         VALUES (?1, ?2, ?3, 1, ?4, 'invoke', ?2, 0)",
+        params![GrantId::new().to_string(), principal, profile, upstream],
+    )?;
+    conn.execute(
+        "UPDATE hub_meta SET gc_purging_principal_id = ?1 WHERE id = 1",
+        [&principal],
+    )?;
+
+    let mut maintenance = Maintenance::new(
+        &db,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    )?;
+    let mut wake = maintenance.catalog_wake.subscribe();
+    let bytes_before = maintenance.catalog.bytes;
+
+    // Latch `catalog_pressure_seen` and clear pending flags so only GcLane::Purge
+    // reclaiming the grant can clear the latch and wake catalog GC.
+    maintenance.request_reclamation();
+    maintenance.scheduled_steps.clear();
+    maintenance.catalog_pending = false;
+    let _ = wake.borrow_and_update();
+    maintenance.request_reclamation();
+    assert!(
+        maintenance.scheduled_steps.is_empty(),
+        "pressure latch must remain active before Purge reclaims bytes"
+    );
+    assert!(!wake.has_changed()?);
+
+    maintenance.tick(&db, Duration::ZERO, false)?;
+    assert!(
+        maintenance.catalog.bytes < bytes_before,
+        "GcLane::Purge must reduce catalog bytes when deleting grants"
+    );
+    assert!(
+        !maintenance.catalog_pressure_seen,
+        "GcLane::Purge must clear catalog_pressure_seen after reclaiming grant bytes"
+    );
+    assert!(
+        wake.has_changed()?,
+        "GcLane::Purge must wake catalog GC when grant bytes are reclaimed"
+    );
+    maintenance.request_reclamation();
+    assert!(
+        !maintenance.scheduled_steps.is_empty(),
+        "cleared pressure latch must allow subsequent reclamation requests"
+    );
     Ok(())
 }

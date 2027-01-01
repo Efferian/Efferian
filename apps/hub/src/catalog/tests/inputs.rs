@@ -12,6 +12,7 @@ async fn api_repeats_offline_checks_before_writing() -> TestResult {
         spec["runtime_ms"] = json!(1000);
         spec["max_output_bytes"] = json!(4096);
         let candidate = json!({
+            "kind":"managed",
             "definition":{"description":"Stock", "input_schema":case["schema"], "spec":spec},
             "example":case["example"],
         });
@@ -25,7 +26,7 @@ async fn api_repeats_offline_checks_before_writing() -> TestResult {
             .await?;
         assert_eq!(counts(&hub).await?, before);
         let write = json!({
-            "candidate":candidate, "expected":{"kind":"absent"}, "pins":{"node_ids":[node]},
+            "candidate":candidate, "expected":{"kind":"absent"}, "proposed_version":1,"pins":{"kind":"managed","node_ids":[node]},
         });
         let stage = hub.request_admin(Method::PUT, &path, Some(write)).await?;
         let mut after = before;
@@ -76,7 +77,9 @@ async fn direct_requests_reject_duplicate_keys_unsupported_kinds_and_missing_mod
             (
                 Method::PUT,
                 PUT,
-                format!(r#","expected":{{"kind":"absent"}},"pins":{{"node_ids":["{node}"]}}"#),
+                format!(
+                    r#","expected":{{"kind":"absent"}},"proposed_version":1,"pins":{{"kind":"managed","node_ids":["{node}"]}}"#
+                ),
             ),
         ] {
             let raw = format!(r#"{{"candidate":{invalid}{extra}}}"#);
@@ -101,12 +104,14 @@ async fn planning_enforces_local_policy_and_collisions_without_resolving_dns() -
         let (hub, _) = fixture(config).await?;
         let body = json!({
             "expected":{"kind":"absent"},
+            "target":{"kind":"managed"},
             "secret":{"kind":"http_auth","auth":{"kind":"header","name":"X-Key","value":"key-material"}},
         });
         let (status, data) = hub.request_admin(Method::PUT, ACCOUNT, Some(body)).await?;
         assert_eq!(status, StatusCode::CREATED);
         let account_id = &data["account"]["account_id"];
         let mut candidate = json!({
+            "kind":"managed",
             "definition":{
                 "description":"Read stock","input_schema":{"type":"object"},
                 "spec":{
@@ -213,7 +218,7 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
                 Some(json!({
                     "candidate": candidate,
                     "expected": {"kind": "absent"},
-                    "pins": {"node_ids": bad_pins},
+                    "proposed_version":1,"pins":{"kind":"managed","node_ids": bad_pins},
                 })),
             )
             .await?;
@@ -237,6 +242,7 @@ async fn pins_duplicates_and_incompatible_account_kind_return_400_before_409() -
     // 3. Incompatible candidate.account.kind returns 400 even with stale/absent account.
     let bogus_account = AccountId::new();
     let http_wrong_kind = json!({
+        "kind":"managed",
         "definition": {
             "description": "HTTP",
             "input_schema": {"type": "object"},
@@ -400,6 +406,7 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     //    on `cpu_offload` when `read_snapshot` rejects the caller.
     let account_req: AccountPutRequest = serde_json::from_value(json!({
         "expected": {"kind": "absent"},
+        "target":{"kind":"managed"},
         "secret": {"kind": "secret_kv", "entries": {"k": "v"}}
     }))?;
     let held = hub
@@ -441,7 +448,7 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
     let mut put_bytes = serde_json::to_vec(&json!({
         "candidate": candidate,
         "expected": {"kind": "absent"},
-        "pins": {"node_ids": []}
+        "proposed_version":1,"pins":{"kind":"managed","node_ids": []}
     }))?;
     if put_bytes.len() < crate::http::JSON_OFFLOAD_BYTES {
         put_bytes.resize(crate::http::JSON_OFFLOAD_BYTES, b' ');
@@ -565,6 +572,7 @@ async fn large_rejected_account_and_tool_drops_use_cpu_offload() -> TestResult {
             "extra": (0..4000).map(|_| json!({"a": 0})).collect::<Vec<_>>(),
             "kind": "absent"
         },
+        "target":{"kind":"managed"},
         "secret": {"kind": "secret_kv", "entries": {"k": "v"}}
     });
     let (status, body) = hub
@@ -779,6 +787,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         ("2001:db8::1", "https://[2001:db8::1]/api"),
     ] {
         let candidate = json!({
+            "kind":"managed",
             "definition": {
                 "description": "SSRF check",
                 "input_schema": {"type": "object"},
@@ -804,7 +813,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
                 json!({
                     "candidate": candidate,
                     "expected": {"kind": "absent"},
-                    "pins": {"node_ids": [node]}
+                    "proposed_version":1,"pins":{"kind":"managed","node_ids": [node]}
                 }),
             ),
         ] {
@@ -827,7 +836,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     let deep_68 = format!("{}{}", "[".repeat(68), "]".repeat(68));
     let expected_depth_64 = format!("/candidate/example/a{}", "/0".repeat(63));
     let raw_plan_body = format!(
-        r#"{{"candidate":{{"definition":{{"description":"Deep","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"a":{deep_68}}}}}}}"#
+        r#"{{"candidate":{{"kind":"managed","definition":{{"description":"Deep","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"a":{deep_68}}}}}}}"#
     );
     let (status, body) = hub
         .request_bytes(
@@ -849,11 +858,11 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         let value_first = format!(r#"{{"value":{nested},"kind":"literal_json"}}"#);
         for body_json in [&kind_first, &value_first] {
             let candidate_json = format!(
-                r#"{{"definition":{{"description":"Deep body","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}"#
+                r#"{{"kind":"managed","definition":{{"description":"Deep body","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}"#
             );
             let plan_raw = format!(r#"{{"candidate":{candidate_json}}}"#);
             let put_raw = format!(
-                r#"{{"candidate":{candidate_json},"expected":{{"kind":"absent"}},"pins":{{"node_ids":["{node}"]}}}}"#
+                r#"{{"candidate":{candidate_json},"expected":{{"kind":"absent"}},"proposed_version":1,"pins":{{"kind":"managed","node_ids":["{node}"]}}}}"#
             );
             for (method, path, raw) in [
                 (Method::POST, PLAN, plan_raw),
@@ -943,7 +952,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         ),
     ] {
         let raw = format!(
-            r#"{{"candidate":{{"definition":{{"description":"Deep sibling","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}}}"#
+            r#"{{"candidate":{{"kind":"managed","definition":{{"description":"Deep sibling","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_json},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{}}}}}}"#
         );
         let (status, body) = hub
             .request_bytes(Method::POST, PLAN, &hub.admin_token, raw.into_bytes())
@@ -999,7 +1008,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
         ),
     ] {
         let raw = format!(
-            r#"{{"candidate":{{"definition":{{"description":"EOF deep","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_prefix}"#
+            r#"{{"candidate":{{"kind":"managed","definition":{{"description":"EOF deep","input_schema":{{"type":"object"}},"spec":{{"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"headers":{{}},"body":{body_prefix}"#
         );
         let (status, body) = hub
             .request_bytes(Method::POST, PLAN, &hub.admin_token, raw.into_bytes())
@@ -1013,7 +1022,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     //     rejects at `/candidate/definition/spec/body` even when `spec.kind`
     //     appears later alongside a duplicate header entry.
     let raw_scalar_body = format!(
-        r#"{{"candidate":{{"definition":{{"description":"Scalar body","input_schema":{{"type":"object"}},"spec":{{"method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"body":null,"headers":{{"a":{{"kind":"literal","value":"1"}},"a":{{"kind":"literal","value":"2"}}}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096,"kind":"http"}}}},"example":{{}}}}}}"#
+        r#"{{"candidate":{{"kind":"managed","definition":{{"description":"Scalar body","input_schema":{{"type":"object"}},"spec":{{"method":"POST","base_url":"https://example.com","path_segments":[],"query":{{}},"body":null,"headers":{{"a":{{"kind":"literal","value":"1"}},"a":{{"kind":"literal","value":"2"}}}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096,"kind":"http"}}}},"example":{{}}}}}}"#
     );
     let (status, body) = hub
         .request_bytes(
@@ -1038,6 +1047,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             PLAN,
             Some(json!({
                 "candidate": {
+                    "kind":"managed",
                     "definition": {
                         "description": "HTTP path parent",
                         "input_schema": {
@@ -1076,6 +1086,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             PLAN,
             Some(json!({
                 "candidate": {
+                    "kind":"managed",
                     "definition": {
                         "description": "Command argv NUL",
                         "input_schema": {
@@ -1116,6 +1127,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             PLAN,
             Some(json!({
                 "candidate": {
+                    "kind":"managed",
                     "definition": {
                         "description": "Exact multipleOf",
                         "input_schema": {
@@ -1150,6 +1162,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
             PLAN,
             Some(json!({
                 "candidate": {
+                    "kind":"managed",
                     "definition": {
                         "description": "Exact multipleOf ok",
                         "input_schema": {
@@ -1177,7 +1190,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let lossy_raw = format!(
-        r#"{{"candidate":{{"definition":{{"description":"Lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":1000000000000000128,"multipleOf":1000000000000000100}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":1.0000000000000001e18}}}}}}"#
+        r#"{{"candidate":{{"kind":"managed","definition":{{"description":"Lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":1000000000000000128,"multipleOf":1000000000000000100}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":1.0000000000000001e18}}}}}}"#
     );
     let (status, body) = hub
         .request_bytes(Method::POST, PLAN, &hub.admin_token, lossy_raw.into_bytes())
@@ -1187,7 +1200,7 @@ async fn union_oom_guard_deterministic_dfa_regex_and_static_validation_detail() 
     assert_eq!(body["extensions"]["path"], "/candidate/example/x");
 
     let neg_lossy_raw = format!(
-        r#"{{"candidate":{{"definition":{{"description":"Neg lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":-9223372036854775808,"multipleOf":1000}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":-9.223372036854776e18}}}}}}"#
+        r#"{{"candidate":{{"kind":"managed","definition":{{"description":"Neg lossy split","input_schema":{{"type":"object","required":["x"],"properties":{{"x":{{"const":-9223372036854775808,"multipleOf":1000}}}}}},"spec":{{"kind":"command","program":"echo","cwd":"/work","args":[],"io":"text","env":{{}},"target_selector":{{"kind":"fixed","node_ids":["{node}"]}},"runtime_ms":1000,"max_output_bytes":4096}}}},"example":{{"x":-9.223372036854776e18}}}}}}"#
     );
     let (status, body) = hub
         .request_bytes(

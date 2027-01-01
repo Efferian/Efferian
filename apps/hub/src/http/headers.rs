@@ -122,6 +122,8 @@ pub(super) fn requires_pins(method: &Method, path: &str) -> bool {
         || (matches!(*method, Method::GET | Method::HEAD)
             && (path == BRIDGE_PATH
                 || has_single_segment_after(path, "/v1/accounts/")
+                || has_single_segment_after(path, "/v1/upstreams/")
+                || has_single_segment_after(path, "/v1/profiles/")
                 || has_single_segment_after(path, "/v1/executions/")))
 }
 

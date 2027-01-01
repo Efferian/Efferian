@@ -316,7 +316,7 @@ async fn check_closed_routes(server: &Server, info: &HubInfo, bearer: &str) {
     let client = client();
     let sdk = server.sdk(info, bearer);
     let before = sdk.admin_status().await.unwrap();
-    for path in ["/mcp/ci", "/v1/profiles/ci/publish"] {
+    for path in ["/mcp/ci", "/v1/profiles/ci/invoke"] {
         let post = || {
             client
                 .post(format!("http://{}{path}", server.addr))

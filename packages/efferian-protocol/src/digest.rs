@@ -19,6 +19,50 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, DigestError> {
     Ok(serde_json::to_vec(&SortedJson(value))?)
 }
 
+/// Checks whether the raw compact `serde_json` encoding of `value` matches
+/// `expected` byte-for-byte without allocating an intermediate output buffer.
+/// Does not recursively sort nested `serde_json::Value` maps or normalize
+/// `-0.0`/`0.0`; callers must pass a canonically ordered type such as
+/// `BTreeMap<String, String>` or a struct with lexicographically ordered scalar
+/// fields.
+pub fn compact_json_matches(value: &impl Serialize, expected: &[u8]) -> Result<bool, DigestError> {
+    struct ExactMatchWriter<'a> {
+        remaining: &'a [u8],
+        mismatch: bool,
+    }
+
+    impl io::Write for ExactMatchWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(rest) = self.remaining.strip_prefix(buf) else {
+                self.mismatch = true;
+                return Err(io::Error::other("canonical mismatch"));
+            };
+            self.remaining = rest;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = ExactMatchWriter {
+        remaining: expected,
+        mismatch: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(writer.remaining.is_empty()),
+        Err(_) if writer.mismatch => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Checks whether the canonical JSON encoding of `value` matches `expected`
+/// byte-for-byte without allocating an intermediate output buffer.
+pub(crate) fn canonical_json_matches(value: &Value, expected: &[u8]) -> Result<bool, DigestError> {
+    compact_json_matches(&SortedJson(value), expected)
+}
+
 /// Incremental SHA-256 hasher for canonical JSON documents built piece by piece.
 #[derive(Default)]
 pub struct CanonicalHasher(Sha256);
@@ -56,6 +100,15 @@ impl CanonicalHasher {
             written: 0,
         };
         serde_json::to_writer(&mut writer, text)?;
+        Ok(())
+    }
+
+    pub(crate) fn update_serialized(&mut self, value: &impl Serialize) -> Result<(), DigestError> {
+        let mut writer = Sha256Writer {
+            hasher: &mut self.0,
+            written: 0,
+        };
+        serde_json::to_writer(&mut writer, value)?;
         Ok(())
     }
 
@@ -240,4 +293,50 @@ pub fn compute_request_digest(input: &RequestDigestInput<'_>) -> Result<String, 
 
 pub fn compute_input_schema_sha256(schema: &Value) -> Result<String, DigestError> {
     canonical_json_sha256(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::{Serialize, Serializer};
+
+    use super::{DigestError, compact_json_matches};
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    #[test]
+    fn compact_json_matches_checks_exact_bytes_and_propagates_errors() {
+        let headers = BTreeMap::from([("a", "1"), ("b", "2")]);
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2"}"#),
+            Ok(true)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2"} "#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a":"1","b":"2""#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"a": "1","b":"2"}"#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&headers, br#"{"b":"2","a":"1"}"#),
+            Ok(false)
+        ));
+        assert!(matches!(
+            compact_json_matches(&FailingSerialize, b"{}"),
+            Err(DigestError::Serialization(_))
+        ));
+    }
 }

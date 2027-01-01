@@ -375,7 +375,7 @@ fn validate_enrollment_row(
         .ok_or(CredentialError::Unauthenticated)?;
 
     let admin = issuer.kind == PrincipalKind::Admin
-        && grant_views(conn, issuer.principal_id)?.contains(&GrantEntry::Admin {});
+        && grant_views(conn, issuer.principal_id)?.contains(&GrantEntry::Admin);
     match (row.name, row.node_id) {
         (Some(name), None)
             if (admin && row.managed_by.is_none())
@@ -511,7 +511,7 @@ fn read_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantEntry> {
         Capability::Admin
             if (profile, edition, follow, node, upstream) == (None, None, 0, None, None) =>
         {
-            return Ok(GrantEntry::Admin {});
+            return Ok(GrantEntry::Admin);
         }
         Capability::Admin => return Err(invalid_text_msg(0, "invalid administrator grant")),
         Capability::Discover => AccessCapability::Discover,
@@ -520,7 +520,7 @@ fn read_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantEntry> {
     let profile_id = profile.ok_or_else(|| invalid_text_msg(1, "missing grant profile"))?;
     let edition = match (edition, follow) {
         (Some(edition_id), 0) => EditionSelector::Edition { edition_id },
-        (None, 1) => EditionSelector::Follow {},
+        (None, 1) => EditionSelector::Follow,
         _ => return Err(invalid_text_msg(2, "invalid grant edition")),
     };
     let target = match (node, upstream) {

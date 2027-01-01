@@ -58,7 +58,7 @@ strict_struct! {
         pub exit_code: Option<i32>,
         #[serde(default, deserialize_with = "crate::result::deserialize_error_code", skip_serializing_if = "Option::is_none")]
         pub error_code: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_optional_nonneg_i64", skip_serializing_if = "Option::is_none")]
         pub duration_ms: Option<u64>,
     }
 }
@@ -133,7 +133,11 @@ struct WireEvent<T> {
     source_kind: SourceKind,
     source_id: HubId,
     history_id: HistoryId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::wire::deserialize_optional_nonneg_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
     revision: Option<u64>,
     kind: EventKind,
     aggregate_type: AggregateType,
@@ -256,7 +260,7 @@ strict_enum! {
             event: EventEnvelope,
             next_cursor: String => (pattern = "^cur2_[A-Za-z0-9_-]{1,507}$", max_length = 512),
         },
-        Ping {},
+        Ping,
         ResyncRequired {
             oldest_available_seq: i64,
             latest_seq: i64,

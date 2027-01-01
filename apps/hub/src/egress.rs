@@ -1,8 +1,10 @@
 //! HTTP transport for Hub upstreams with URL and connection-time address checks.
 
-pub(crate) mod bounded_http;
+mod bounded_http;
 
-use std::sync::{Arc, OnceLock};
+pub(crate) use bounded_http::{DiscoveryCleanup, DiscoveryHeaders, discover};
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use efferian_protocol::{
@@ -17,13 +19,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IDLE_PER_HOST: usize = 32;
 
 #[derive(Clone)]
-struct EgressClient {
+pub(crate) struct EgressClient {
     client: Client,
     policy: Arc<EgressPolicy>,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum EgressError {
+pub(crate) enum EgressError {
     #[error("the TLS provider must be installed before starting Hub egress")]
     MissingTlsProvider,
     #[error("cannot initialize Hub egress: {0}")]
@@ -37,7 +39,7 @@ pub enum EgressError {
 }
 
 impl EgressClient {
-    fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
+    pub(crate) fn new(policy: EgressPolicy) -> Result<Self, EgressError> {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             return Err(EgressError::MissingTlsProvider);
         }
@@ -48,8 +50,36 @@ impl EgressClient {
         Ok(Self { client, policy })
     }
 
+    /// Validate the target URL and assemble an outbound request without
+    /// rehashing `headers` or performing network I/O (safe to run on
+    /// `cpu_offload`).
+    fn prepare_request(
+        &self,
+        method: Method,
+        raw_url: &str,
+        headers: HeaderMap,
+        body: Option<Body>,
+    ) -> Result<reqwest::Request, EgressError> {
+        let url = validate_egress_url(raw_url, &self.policy, EgressUrlMode::RequireHttpsByDefault)?;
+        if headers.contains_key(HOST) {
+            return Err(EgressError::HostOverride);
+        }
+        let mut request = reqwest::Request::new(method, url);
+        *request.headers_mut() = headers;
+        *request.body_mut() = body;
+        Ok(request)
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<Response, EgressError> {
+        self.client
+            .execute(request)
+            .await
+            .map_err(|error| EgressError::Http(error.without_url()))
+    }
+
     /// Send to an upstream selected by URL. The URL supplies the HTTP authority
     /// and the TLS identity for the same connection.
+    #[cfg(test)]
     async fn send(
         &self,
         method: Method,
@@ -57,18 +87,8 @@ impl EgressClient {
         headers: HeaderMap,
         body: Option<Body>,
     ) -> Result<Response, EgressError> {
-        let url = validate_egress_url(raw_url, &self.policy, EgressUrlMode::RequireHttpsByDefault)?;
-        if headers.contains_key(HOST) {
-            return Err(EgressError::HostOverride);
-        }
-        let mut request = self.client.request(method, url).headers(headers);
-        if let Some(body) = body {
-            request = request.body(body);
-        }
-        request
-            .send()
-            .await
-            .map_err(|error| EgressError::Http(error.without_url()))
+        let request = self.prepare_request(method, raw_url, headers, body)?;
+        self.execute(request).await
     }
 }
 
@@ -90,11 +110,6 @@ fn client_builder(policy: Arc<EgressPolicy>, resolver: Arc<dyn Resolve>) -> Clie
 
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 
-fn dns_lookup_slots() -> &'static Arc<tokio::sync::Semaphore> {
-    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
-}
-
 struct SystemResolver {
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -102,7 +117,7 @@ struct SystemResolver {
 impl SystemResolver {
     fn new() -> Self {
         Self {
-            slots: Arc::clone(dns_lookup_slots()),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
         }
     }
 }

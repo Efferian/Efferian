@@ -45,9 +45,16 @@ post /v1/enrollment/exchange
 get /v1/bridge/connect
 get /v1/accounts/{slug}
 put /v1/accounts/{slug}
+get /v1/upstreams/{slug}
+put /v1/upstreams/{slug}
+post /v1/upstreams/{slug}/discover
 post /v1/tools/{slug}/plan
 put /v1/tools/{slug}
 post /v1/tools/{slug}/test
+post /v1/profiles/{slug}/plan
+post /v1/profiles/{slug}/publish
+get /v1/profiles/{slug}
+post /v1/profiles/{slug}/disable
 get /v1/executions/{id}
 get /v1/events
 get /v1/events/stream";
@@ -147,7 +154,7 @@ impl Contract {
         let paths = self.document["paths"]
             .as_object()
             .ok_or("missing OpenAPI paths")?;
-        assert_eq!(paths.len(), 25);
+        assert_eq!(paths.len(), 31);
         let mut operations = BTreeSet::new();
         for (path, item) in paths {
             for (method, definition) in item.as_object().ok_or("invalid path item")? {
@@ -163,9 +170,9 @@ impl Contract {
         }
         assert_eq!(operations, OPERATIONS.lines().map(String::from).collect());
         let ids: Vec<_> = self.operations().map(|(id, _)| id).collect();
-        assert_eq!(ids.len(), 30, "frozen OpenAPI operation count");
+        assert_eq!(ids.len(), 37, "frozen OpenAPI operation count");
         let expected: BTreeMap<_, _> = ids.into_iter().map(|id| (id.to_owned(), 1)).collect();
-        assert_eq!(expected.len(), 30, "OpenAPI operation IDs must be unique");
+        assert_eq!(expected.len(), 37, "OpenAPI operation IDs must be unique");
         assert_eq!(
             self.covered, expected,
             "each documented operation must be called exactly once"
@@ -287,6 +294,16 @@ impl Contract {
                     );
                     (json!(value), vec![json!("private")])
                 }
+                "edition_id" => {
+                    assert_ne!(
+                        parameter["required"], true,
+                        "{id} edition filter must be optional"
+                    );
+                    (
+                        json!(value),
+                        vec![json!(1), json!("1"), json!(fixtures::PROFILE)],
+                    )
+                }
                 "wait_ms" => (json!(value.parse::<u32>()?), vec![json!(-1), json!(25001)]),
                 "sensitive" => (json!(value.parse::<bool>()?), vec![json!("true")]),
                 _ => continue,
@@ -404,7 +421,11 @@ impl Contract {
         let pinned = op.method != "get"
             || matches!(
                 op.path,
-                "/v1/bridge/connect" | "/v1/accounts/{slug}" | "/v1/executions/{id}"
+                "/v1/bridge/connect"
+                    | "/v1/accounts/{slug}"
+                    | "/v1/executions/{id}"
+                    | "/v1/upstreams/{slug}"
+                    | "/v1/profiles/{slug}"
             );
         let declared = op.definition["parameters"]
             .as_array()

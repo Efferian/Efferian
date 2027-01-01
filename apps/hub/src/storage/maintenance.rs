@@ -12,15 +12,17 @@ use efferian_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
+use tokio::sync::watch;
 use utoipa::ToSchema;
 
 use super::access::bump_access_revision;
 use super::actor::{MAX_WORK_BYTES, WriteTx, WriteTxError};
+use super::catalog::{CatalogUsage, grant_bytes};
 use super::lifecycle::{OpenedDb, WAL_FILE, WalCheckpointOutcome, truncate_checkpoint};
 use super::next_revision;
 use super::{PAGE_SIZE, StorageConfig, StorageError, StorageHandle};
 
-const GC_ROWS: usize = 32;
+pub(super) const GC_ROWS: usize = 32;
 const PRUNE_EVENTS_LIMIT: usize = GC_ROWS - 1;
 const REACTIVE_VACUUM_MIN_FREE_PAGES: u32 = 64;
 const SAMPLE_COMMITS: usize = 100;
@@ -285,6 +287,10 @@ enum SoftState {
 }
 
 pub(super) struct Maintenance {
+    pub(super) catalog: CatalogUsage,
+    pub(super) catalog_wake: watch::Sender<i64>,
+    catalog_pending: bool,
+    catalog_pressure_seen: bool,
     wal_path: PathBuf,
     next_wal_truncate: Option<Duration>,
     next_gc: Duration,
@@ -314,6 +320,13 @@ impl Maintenance {
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
         let used_percent = Pages::read(&db.conn)?.percent(db.config.max_page_count);
         let purge_pending = purging_principal(&db.conn)?.is_some();
+        let catalog_pending = db.hub_mode == HubMode::Live
+            && db.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM profile_editions WHERE archive_expires_at_ms <= ?1)
+                 OR EXISTS(SELECT 1 FROM tool_revisions WHERE stage_expires_at_ms <= ?1)",
+                [db.clock.wall_now_ms()],
+                |row| row.get::<_, bool>(0),
+            )?;
         let soft = if used_percent >= 75 {
             SoftState::Active {
                 defer_next_work: true,
@@ -323,13 +336,21 @@ impl Maintenance {
             SoftState::Idle
         };
         Ok(Self {
+            catalog: CatalogUsage::read(&db.conn)?,
+            catalog_wake: watch::channel(0).0,
+            catalog_pending,
+            catalog_pressure_seen: false,
             wal_path: db.lock.path().join(WAL_FILE),
             next_wal_truncate: None,
             next_gc: db
                 .clock
                 .monotonic_now()?
                 .saturating_add(db.config.gc_interval),
-            scheduled_steps: VecDeque::new(),
+            scheduled_steps: if catalog_pending {
+                VecDeque::from([GcStep::Executions])
+            } else {
+                VecDeque::new()
+            },
             held_lanes: [false; GcLane::COUNT],
             purge_pending,
             reactive_vacuum_pending: false,
@@ -366,7 +387,19 @@ impl Maintenance {
     /// interval elapses or actual usage crosses >= 85% so repeated catalog
     /// rejections cannot force full-index soft scans on every writer turn.
     pub(super) fn request_reclamation(&mut self) {
-        self.enqueue_scheduled();
+        // A succession of rejected writes must not continually rescan every
+        // binding or re-queue all scheduled GC steps. A periodic tick or an
+        // actual release rearms this signal.
+        if !self.catalog_pressure_seen {
+            self.catalog_pending = true;
+            self.catalog_pressure_seen = true;
+            self.enqueue_scheduled();
+        }
+    }
+
+    pub(super) fn catalog_reclaimed(&mut self) {
+        self.reactive_vacuum_pending = true;
+        self.catalog_pressure_seen = false;
     }
 
     /// A projected hard-pressure rejection (`actual < 85%`, `projected >= 85%`
@@ -378,6 +411,7 @@ impl Maintenance {
     pub(super) fn request_hard_reclamation(&mut self) {
         match self.soft {
             SoftState::Idle | SoftState::Exhausted { at_hard: false } => {
+                self.request_reclamation();
                 self.enqueue_scheduled();
                 self.soft = SoftState::Active {
                     defer_next_work: true,
@@ -386,6 +420,7 @@ impl Maintenance {
             }
             SoftState::Active { force_hard, .. } => {
                 if !force_hard {
+                    self.request_reclamation();
                     self.enqueue_scheduled();
                 }
                 self.soft = SoftState::Active {
@@ -472,7 +507,18 @@ impl Maintenance {
 
     fn sample(&mut self, db: &OpenedDb) -> rusqlite::Result<Pages> {
         let pages = Pages::read(&db.conn)?;
+        let previous = self.used_percent;
         self.used_percent = pages.percent(db.config.max_page_count);
+        let crossed = (previous < 75 && self.used_percent >= 75)
+            || (previous < 85 && self.used_percent >= 85);
+        if db.hub_mode == HubMode::Live && crossed {
+            // A result write may cross a watermark without a catalog request.
+            self.catalog_pending = true;
+            self.catalog_pressure_seen = true;
+            if !self.scheduled_steps.contains(&GcStep::Executions) {
+                self.scheduled_steps.push_back(GcStep::Executions);
+            }
+        }
         if (self.used_percent < 65
             && !matches!(
                 self.soft,
@@ -525,6 +571,8 @@ impl Maintenance {
         let periodic_due = now >= self.next_gc;
         if periodic_due {
             self.next_gc = now.saturating_add(db.config.gc_interval);
+            self.catalog_pending = true;
+            self.catalog_pressure_seen = false;
             self.held_lanes = [false; GcLane::COUNT];
             self.purge_pending = purging_principal(&db.conn)?.is_some();
             self.enqueue_scheduled();
@@ -555,6 +603,18 @@ impl Maintenance {
                     self.gc_errors.fetch_add(1, Ordering::Relaxed);
                     self.held_lanes[index] = true;
                 }
+            }
+        }
+        // Let terminal metadata expire before inspecting archives and stages.
+        // Do not wait for a reader on the SQLite thread. A watch channel
+        // coalesces all intervening ticks while the previous scan runs.
+        if self.catalog_pending
+            && (!self.scheduled_steps.contains(&GcStep::Executions)
+                || self.held_lanes[GcLane::Scheduled as usize])
+        {
+            self.catalog_pending = false;
+            if db.hub_mode == HubMode::Live {
+                self.catalog_wake.send_replace(db.clock.wall_now_ms());
             }
         }
         if wrote_wal || periodic_due || self.next_wal_truncate.is_some_and(|retry| now >= retry) {
@@ -591,7 +651,14 @@ impl Maintenance {
         let now = db.clock.wall_now_ms();
         match lane {
             GcLane::Purge => {
-                self.purge_pending = gc_transaction(conn, |tx| purge_agent_children(tx, now))?;
+                let mut catalog = self.catalog;
+                self.purge_pending =
+                    gc_transaction(conn, |tx| purge_agent_children(tx, now, &mut catalog))?;
+                if catalog.bytes < self.catalog.bytes {
+                    self.catalog_pressure_seen = false;
+                    self.catalog_pending = true;
+                }
+                self.catalog = catalog;
                 self.reactive_vacuum_pending = true;
                 self.sample(db)?;
             }
@@ -729,6 +796,15 @@ impl Maintenance {
             self.purge_pending = changed != 0;
         }
         if changed != 0 {
+            // Even after a pressure pass found nothing, physical removal of
+            // terminal metadata or result blobs can free capacity or make an
+            // archive/stage eligible.
+            if matches!(step, GcStep::Results | GcStep::Executions) {
+                self.catalog_pressure_seen = false;
+            }
+            if step == GcStep::Executions {
+                self.catalog_pending = true;
+            }
             if step != GcStep::Agent {
                 self.scheduled_steps.push_back(step);
             }
@@ -1014,7 +1090,11 @@ fn claim_agent(conn: &Connection, now: i64, cutoff: i64) -> rusqlite::Result<boo
     Ok(true)
 }
 
-fn purge_agent_children(conn: &Connection, now: i64) -> rusqlite::Result<bool> {
+fn purge_agent_children(
+    conn: &Connection,
+    now: i64,
+    catalog: &mut CatalogUsage,
+) -> rusqlite::Result<bool> {
     let Some(principal) = purging_principal(conn)? else {
         return Ok(false);
     };
@@ -1025,18 +1105,29 @@ fn purge_agent_children(conn: &Connection, now: i64) -> rusqlite::Result<bool> {
     if tokens.execute(params![principal, GC_ROWS])? != 0 {
         return Ok(true);
     }
-    for query in [
+    // Reserve one row for the revision. Empty batches don't change access.
+    let mut grants = conn.prepare_cached(concat!(
         "DELETE FROM grants WHERE grant_id IN (
-             SELECT grant_id FROM grants WHERE principal_id = ?1 LIMIT ?2)",
-        "DELETE FROM account_bindings WHERE rowid IN (
+             SELECT grant_id FROM grants WHERE principal_id = ?1 LIMIT ?2)
+         RETURNING ",
+        grant_bytes!()
+    ))?;
+    let mut removed = false;
+    for bytes in grants.query_map(params![principal, GC_ROWS - 1], |row| row.get::<_, u64>(0))? {
+        catalog.release(bytes?)?;
+        removed = true;
+    }
+    if removed
+        || conn
+            .prepare_cached(
+                "DELETE FROM account_bindings WHERE rowid IN (
              SELECT rowid FROM account_bindings WHERE principal_id = ?1 LIMIT ?2)",
-    ] {
-        let mut stmt = conn.prepare_cached(query)?;
-        // Reserve one row for the revision. Empty batches don't change access.
-        if stmt.execute(params![principal, GC_ROWS - 1])? != 0 {
-            bump_access_revision(conn, now)?;
-            return Ok(true);
-        }
+            )?
+            .execute(params![principal, GC_ROWS - 1])?
+            != 0
+    {
+        bump_access_revision(conn, now)?;
+        return Ok(true);
     }
     let mut delete = conn.prepare_cached("DELETE FROM principals WHERE principal_id = ?1")?;
     if delete.execute([&principal])? != 0 {

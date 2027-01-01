@@ -36,6 +36,8 @@ macro_rules! check {
     };
 }
 
+#[path = "contract/publication.rs"]
+mod publication;
 #[path = "contract/tools.rs"]
 mod tools;
 
@@ -48,6 +50,7 @@ async fn sdk_exchanges_all_openapi_operations() -> TestResult {
     tokens(&mut contract, &client).await?;
     events(&mut contract, &client).await?;
     tools::exercise(&mut contract, &client).await?;
+    publication::exercise(&mut contract, &client).await?;
     contract.assert_complete()?;
     Ok(())
 }
@@ -170,7 +173,7 @@ async fn nodes(contract: &mut Contract, client: &HubClient) -> TestResult {
         "post_v1_enrollment_exchange",
         200,
         Expected::default().preflight().body(json!({"kind": "new"})),
-        client.exchange_enrollment(&enrollment_token, &ExchangeEnrollment::New {})
+        client.exchange_enrollment(&enrollment_token, &ExchangeEnrollment::New)
     );
     assert_eq!(exchanged.node_id, node_id);
     assert_eq!(exchanged.node_token.expose_secret(), NODE_TOKEN);
@@ -305,7 +308,7 @@ async fn events(contract: &mut Contract, client: &HubClient) -> TestResult {
     );
     assert!(matches!(
         stream.next_frame().await?,
-        Some(EventStreamFrame::Ping {})
+        Some(EventStreamFrame::Ping)
     ));
     let frame = stream
         .next_frame()
@@ -420,5 +423,55 @@ fn token_scope_preserves_an_empty_filter_and_rejects_obsolete_selectors() -> Tes
         old[field] = json!([]);
         assert!(dto::<MintToken>(&old).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn client_dto_reexports_complete_public_closure_and_bounds_access_revision() -> TestResult {
+    // Verify a consumer using ONLY `efferian_client::*` can reference every
+    // public field, credential, event, and error type without `efferian_protocol`.
+    use efferian_client::{
+        ActorId, AdminStatus, BodyTruncationReason, EnvBinding, Event, EventId, EventsPage,
+        ExecutionEventPayload, HttpBodyBinding, HttpMethod, OutputBudget, ProblemDetails,
+        ResultLossReason, SecretString, SshKeyError, SsrfError, ToolValidationError, TraceId,
+        ValidationError,
+    };
+
+    let _secret = SecretString::new("token");
+    let _method = HttpMethod::Get;
+    let _env = EnvBinding::Literal { value: "x".into() };
+    let _body = HttpBodyBinding::LiteralText { value: "x".into() };
+    let _actor = ActorId::Principal(efferian_client::PrincipalId::new_user());
+    let _event_id = EventId::new();
+    let _trace_id = TraceId::new();
+    let _problem = ProblemDetails::new(400, "invalid_input", "Bad Request", false, _trace_id);
+    let _val_err = ValidationError::RuntimeLimit;
+    fn _accepts_closure(
+        _: (
+            &OutputBudget,
+            &BodyTruncationReason,
+            &ResultLossReason,
+            &Event,
+            &ExecutionEventPayload,
+            &SshKeyError,
+            &SsrfError,
+            &ToolValidationError,
+        ),
+    ) {
+    }
+
+    // AdminStatus.access_revision, AdminStatus.gc_error_count, and EventsPage.access_revision
+    // reject values exceeding i64::MAX.
+    let mut status = response("AdminStatus", 200)?;
+    status["access_revision"] = json!(u64::MAX);
+    assert!(dto::<AdminStatus>(&status).is_err());
+
+    let mut status = response("AdminStatus", 200)?;
+    status["gc_error_count"] = json!(u64::MAX);
+    assert!(dto::<AdminStatus>(&status).is_err());
+
+    let mut page = response("EventsPage", 200)?;
+    page["access_revision"] = json!(u64::MAX);
+    assert!(dto::<EventsPage>(&page).is_err());
     Ok(())
 }

@@ -29,10 +29,12 @@ pub struct AdminStatus {
     pub hub_id: HubId,
     pub history_id: HistoryId,
     pub mode: HubMode,
+    #[serde(deserialize_with = "efferian_protocol::deserialize_nonneg_i64")]
     pub access_revision: u64,
     pub history_floor_seq: i64,
     #[serde(flatten)]
     pub storage: StorageStatus,
+    #[serde(deserialize_with = "efferian_protocol::deserialize_nonneg_i64")]
     pub gc_error_count: u64,
     pub online_nodes_count: usize,
     pub upstream_pool_connections: usize,

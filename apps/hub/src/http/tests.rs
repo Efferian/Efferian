@@ -1472,7 +1472,7 @@ fn app_cpu_offload_bulkhead_preserves_control_lane_under_capped_blocking_pool() 
 
 #[tokio::test]
 async fn openapi_metadata_caps_extensions_and_live_response_schemas() {
-    let doc_value: serde_json::Value = serde_json::to_value(openapi_doc()).unwrap();
+    let doc_value: serde_json::Value = serde_json::to_value(openapi_doc().unwrap()).unwrap();
     for (path, path_item) in doc_value["paths"].as_object().unwrap() {
         for method in ["get", "post", "put", "delete", "patch"] {
             if let Some(op) = path_item.get(method) {
@@ -1993,6 +1993,13 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         (Method::POST, "/v1/tools/BAD_SLUG/plan"),
         (Method::PUT, "/v1/tools/BAD_SLUG"),
         (Method::POST, "/v1/tools/BAD_SLUG/test"),
+        (Method::GET, "/v1/profiles/BAD_SLUG"),
+        (Method::POST, "/v1/profiles/BAD_SLUG/plan"),
+        (Method::POST, "/v1/profiles/BAD_SLUG/publish"),
+        (Method::POST, "/v1/profiles/BAD_SLUG/disable"),
+        (Method::GET, "/v1/upstreams/BAD_SLUG"),
+        (Method::PUT, "/v1/upstreams/BAD_SLUG"),
+        (Method::POST, "/v1/upstreams/BAD_SLUG/discover"),
         (Method::GET, "/v1/principals/BAD..NAME!"),
         (Method::PUT, "/v1/principals/BAD..NAME!"),
         (Method::GET, bad_wait_path.as_str()),
@@ -2009,7 +2016,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     //    parent key name (directly or nested) must still report the exact
     //    offending descendant pointer, while streaming struct unknown fields
     //    and scalar mismatches skip sibling AST materialization.
-    let same_name_expected = br#"{"expected":{"expected":1,"kind":"absent"},"secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#;
+    let same_name_expected = br#"{"expected":{"expected":1,"kind":"absent"},"target":{"kind":"managed"},"secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#;
     let mut req = fixture.request(
         Method::PUT,
         "/v1/accounts/same-name?visibility=shared",
@@ -2022,7 +2029,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     let body = problem(resp, StatusCode::BAD_REQUEST, code::INVALID_INPUT).await;
     assert_eq!(body.extensions["path"], "/expected/expected");
 
-    let nested_spec = br#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"body":{"spec":1,"kind":"literal_json","value":{}},"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
+    let nested_spec = br#"{"candidate":{"kind":"managed","definition":{"description":"d","input_schema":{"type":"object"},"spec":{"body":{"spec":1,"kind":"literal_json","value":{}},"kind":"http","method":"POST","base_url":"https://example.com","path_segments":[],"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
     let mut req = fixture.request(
         Method::POST,
         "/v1/tools/same-name/plan",
@@ -2038,7 +2045,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         "/candidate/definition/spec/body/spec"
     );
 
-    let env_same_name = br#"{"candidate":{"definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"command","program":"/bin/echo","cwd":"/tmp","io":"text","env":{"FOO":{"FOO":1,"kind":"literal","value":"x"}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
+    let env_same_name = br#"{"candidate":{"kind":"managed","definition":{"description":"d","input_schema":{"type":"object"},"spec":{"kind":"command","program":"/bin/echo","cwd":"/tmp","io":"text","env":{"FOO":{"FOO":1,"kind":"literal","value":"x"}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"tag","tag":"a"}}},"example":{}}}"#;
     let mut req = fixture.request(
         Method::POST,
         "/v1/tools/env-same/plan",
@@ -2089,19 +2096,19 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         (
             Method::PUT,
             "/v1/accounts/k1?visibility=shared",
-            br#"{"expected":{"bogus":1,"kind":"absent"},"kind":"hijack","secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#.as_slice(),
+            br#"{"expected":{"bogus":1,"kind":"absent"},"kind":"hijack","target":{"kind":"managed"},"secret":{"kind":"secret_kv","entries":{"K":"v"}}}"#.as_slice(),
             "/expected/bogus",
         ),
         (
             Method::POST,
             "/v1/tools/k2/plan",
-            br#"{"candidate":{"definition":{"spec":{"bogus":1,"kind":"command"},"kind":"hijack"},"example":{}}}"#.as_slice(),
+            br#"{"candidate":{"kind":"managed","definition":{"spec":{"bogus":1,"kind":"command"},"kind":"hijack"},"example":{}}}"#.as_slice(),
             "/candidate/definition/spec/bogus",
         ),
         (
             Method::POST,
             "/v1/tools/k3/plan",
-            br#"{"candidate":{"definition":{"spec":{"kind":"http","query":{"filter":{"bogus":1,"kind":"literal","value":"a"},"kind":"hijack"},"kind":"http","base_url":"https://example.com","method":"GET","path_segments":[],"headers":{},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"fixed","node_ids":[]}}},"example":{}}}"#.as_slice(),
+            br#"{"candidate":{"kind":"managed","definition":{"spec":{"kind":"http","query":{"filter":{"bogus":1,"kind":"literal","value":"a"},"kind":"hijack"},"kind":"http","base_url":"https://example.com","method":"GET","path_segments":[],"headers":{},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{"kind":"fixed","node_ids":[]}}},"example":{}}}"#.as_slice(),
             "/candidate/definition/spec/query/filter/bogus",
         ),
     ] {
@@ -2157,7 +2164,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
     }
     seq_args.push_str(r#"{"value":123,"kind":"literal"}]"#);
     let seq_body = format!(
-        r#"{{"candidate":{{"definition":{{"description":"seq tail","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","io":"text","args":{seq_args},"cwd":"/","env":{{}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{{"kind":"fixed","node_ids":[]}}}}}},"example":{{}}}}}}"#
+        r#"{{"candidate":{{"kind":"managed","definition":{{"description":"seq tail","input_schema":{{"type":"object"}},"spec":{{"kind":"command","program":"echo","io":"text","args":{seq_args},"cwd":"/","env":{{}},"runtime_ms":1000,"max_output_bytes":1024,"target_selector":{{"kind":"fixed","node_ids":[]}}}}}},"example":{{}}}}}}"#
     );
     let mut seq_req = fixture.request(
         Method::POST,
@@ -2180,7 +2187,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
         &[extract::TargetSegment::Key("candidate")],
     ));
     assert!(!extract::target_is_non_kind_first_enum(
-        br#"{"candidate":{"definition":{"spec":{"kind":"http","body":{"kind":"json","value":[1,2,3]}}}}}"#,
+        br#"{"candidate":{"kind":"managed","definition":{"spec":{"kind":"http","body":{"kind":"json","value":[1,2,3]}}}}}"#,
         &[
             extract::TargetSegment::Key("candidate"),
             extract::TargetSegment::Key("definition"),
@@ -2199,7 +2206,7 @@ async fn api_json_offloads_at_threshold_and_small_routes_enforce_role_before_bod
 fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
     use admission::RouteAuth;
 
-    let doc = openapi_doc();
+    let doc = openapi_doc().unwrap();
     let public_or_other = [
         "/v1/health",
         "/v1/info",
@@ -2211,14 +2218,22 @@ fn every_openapi_api_route_has_explicit_pre_slot_auth_policy() {
         let is_get = matches!(*method, Method::GET | Method::HEAD);
         match (method, path) {
             (_, "/v1/admin/status") if is_get => Some(RouteAuth::Admin),
-            (_, "/v1/accounts/{slug}") if is_get || *method == Method::PUT => {
+            (_, "/v1/accounts/{slug}" | "/v1/upstreams/{slug}")
+                if is_get || *method == Method::PUT =>
+            {
                 Some(RouteAuth::Admin)
             }
-            (m, "/v1/tools/{slug}/plan" | "/v1/tools/{slug}/test") if *m == Method::POST => {
-                Some(RouteAuth::Admin)
-            }
+            (
+                m,
+                "/v1/tools/{slug}/plan"
+                | "/v1/tools/{slug}/test"
+                | "/v1/profiles/{slug}/plan"
+                | "/v1/profiles/{slug}/publish"
+                | "/v1/profiles/{slug}/disable"
+                | "/v1/upstreams/{slug}/discover",
+            ) if *m == Method::POST => Some(RouteAuth::Admin),
             (m, "/v1/tools/{slug}") if *m == Method::PUT => Some(RouteAuth::Admin),
-            (_, "/v1/executions/{id}") if is_get => Some(RouteAuth::Admin),
+            (_, "/v1/executions/{id}" | "/v1/profiles/{slug}") if is_get => Some(RouteAuth::Admin),
             (m, "/v1/nodes/{id}/reenroll-tokens") if *m == Method::POST => Some(RouteAuth::Admin),
             (_, "/v1/nodes") if is_get => Some(RouteAuth::NodeList),
             (_, "/v1/nodes/{id}") if is_get => Some(RouteAuth::NodeRead),
@@ -2535,6 +2550,29 @@ async fn route_authorization_runs_before_slot_reservation_and_pins_match_single_
         code::TOKEN_NARROWED,
     )
     .await;
+    for (caller, status, code) in [
+        (
+            &fixture.api,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::OVERLOADED,
+        ),
+        (
+            &member_hdr,
+            StatusCode::FORBIDDEN,
+            code::ADMIN_HUMAN_REQUIRED,
+        ),
+        (&narrowed_hdr, StatusCode::FORBIDDEN, code::TOKEN_NARROWED),
+    ] {
+        let (polls, body) = counted_body();
+        let req = fixture.request(
+            Method::POST,
+            "/v1/profiles/demo/disable",
+            Some(caller),
+            body,
+        );
+        problem(send(app.clone(), req).await, status, code).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+    }
     control_gate.release.notify_one();
     assert_eq!(ctrl_holder.await.unwrap().status(), StatusCode::NO_CONTENT);
 
@@ -2714,7 +2752,7 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
             Method::PUT,
             "/v1/accounts/isolated?visibility=shared",
             format!(
-                r#"{{"expected":{{"kind":"absent"}},"secret":{{"kind":"secret_kv","entries":{{"K":"{}"}}}}}}"#,
+                r#"{{"expected":{{"kind":"absent"}},"target":{{"kind":"managed"}},"secret":{{"kind":"secret_kv","entries":{{"K":"{}"}}}}}}"#,
                 "v".repeat(JSON_OFFLOAD_BYTES + 256)
             ),
         ),
@@ -2747,6 +2785,11 @@ async fn large_json_decode_bulkheads_shed_pending_and_isolate_admin_accounts() {
         (Method::POST, "/v1/tokens"),
         (Method::POST, "/v1/enrollment/tokens"),
         (Method::PUT, "/v1/accounts/isolated2?visibility=shared"),
+        (Method::POST, "/v1/profiles/demo/plan"),
+        (Method::POST, "/v1/profiles/demo/publish"),
+        (Method::POST, "/v1/profiles/demo/disable"),
+        (Method::PUT, "/v1/upstreams/ci"),
+        (Method::POST, "/v1/upstreams/ci/discover"),
     ] {
         let (polls, body) = counted_body();
         let mut req = fixture.request(method, path, Some(&admin_hdr), body);

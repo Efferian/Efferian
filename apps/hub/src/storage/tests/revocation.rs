@@ -628,6 +628,7 @@ async fn exact_grant_revoke_invalidates_access_once_and_token_revoke_does_not() 
                         pin.map(|id| id.to_string()), pin.is_none(), node.to_string()],
             )?;
             }
+            tx.reload_catalog_usage()?;
             Ok::<_, WriteTxError<Infallible>>(())
         })
         .await?;

@@ -35,7 +35,14 @@ pub fn parse_hub_base_url(raw: &str, allow_insecure_http: bool) -> Result<Url, V
         || authority.contains(['@', '%'])
         || location.contains("//")
         || raw.contains(['?', '#', '\\'])
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || raw.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
     {
         return Err(invalid);
     }
@@ -558,14 +565,21 @@ pub fn validate_node_tag(tag: &str) -> Result<(), ValidationError> {
     )
 }
 
-pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
+/// Upstream method names are independent of the public profile namespace.
+pub fn validate_upstream_tool_name(name: &str) -> Result<(), ValidationError> {
     if !(1..=128).contains(&name.len())
         || matches!(name, "." | "..")
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || RESERVED_CONTROL_TOOL_NAMES.contains(&name)
     {
+        return Err(ValidationError::InvalidField("upstream tool name"));
+    }
+    Ok(())
+}
+
+pub fn validate_public_tool_name(name: &str) -> Result<(), ValidationError> {
+    if validate_upstream_tool_name(name).is_err() || RESERVED_CONTROL_TOOL_NAMES.contains(&name) {
         return Err(ValidationError::InvalidField("public tool name"));
     }
     Ok(())

@@ -1,7 +1,9 @@
 mod resolve;
+mod revision;
 mod source;
 
-pub use resolve::CheckedExample;
+pub use resolve::{CheckedExample, PolicyCheckedExample};
+pub use revision::{DiscoveredUpstreamTool, ToolRevisionDefinition};
 
 use crate::wire::strict_enum;
 
@@ -14,7 +16,6 @@ use crate::{
     HttpBodyBinding, HttpMethod, IoMode, NodeId, OutputBudget, ToolKind, UpstreamAccountMode,
     UpstreamId, ValidationError,
     action::validate_runtime_structure,
-    compute_input_schema_sha256,
     validate::*,
     wire::{BoundedJsonError, bounded_json_len, strict_struct},
 };
@@ -143,11 +144,11 @@ strict_enum! {
         },
         UpstreamRef {
             upstream_id: UpstreamId,
-            upstream_tool_name: String,
+            upstream_tool_name: String => (min_length = 1, max_length = 128, pattern = "^(?!\\.{1,2}$)[a-zA-Z0-9._-]+$"),
             account_mode: UpstreamAccountMode,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            shared_account_id: Option<AccountId>,
-            runtime_ms: u64 => (minimum = 1, maximum = 86_400_000),
+            #[serde(default, deserialize_with = "crate::wire::deserialize_present", skip_serializing_if = "Option::is_none")]
+            shared_account_id: Option<AccountId> => (nullable = false),
+            runtime_ms: u64 => (minimum = 1, maximum = 300_000),
         },
     }
 }
@@ -160,12 +161,23 @@ impl ToolSpec {
         }
     }
 
+    /// Static account kind permitted for [`Self::account_id`], or `None` when
+    /// `UpstreamAccountMode::None` or `UpstreamAccountMode::CallerBound`
+    /// forbids a static account binding.
     pub const fn expected_account_kind(&self) -> Option<AccountKind> {
         match self {
-            Self::Command { .. } | Self::Script { .. } => Some(AccountKind::SecretKv),
-            Self::Http { .. } => Some(AccountKind::HttpAuth),
-            Self::Ssh { .. } => Some(AccountKind::SshKey),
-            Self::UpstreamRef { .. } => None,
+            Self::UpstreamRef {
+                account_mode: UpstreamAccountMode::None | UpstreamAccountMode::CallerBound,
+                ..
+            } => None,
+            Self::UpstreamRef {
+                account_mode: UpstreamAccountMode::SharedAccount,
+                ..
+            }
+            | Self::Command { .. }
+            | Self::Script { .. }
+            | Self::Http { .. }
+            | Self::Ssh { .. } => Some(self.kind().expected_account_kind()),
         }
     }
 
@@ -277,22 +289,6 @@ impl ToolSpec {
     }
 }
 
-/// The authoritative discovery metadata for one exact upstream tool.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiscoveredUpstreamTool {
-    pub upstream_id: UpstreamId,
-    pub tool_name: String,
-    pub description: Option<String>,
-    pub input_schema: Value,
-    pub annotations: Option<ToolAnnotations>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolRevisionDefinition {
-    pub definition: ToolDefinition,
-    pub input_schema_sha256: String,
-}
-
 /// An account selected by the launcher after authorization and opened by its vault.
 #[derive(Clone, Copy, Debug)]
 pub struct ManagedAccount<'a> {
@@ -328,15 +324,14 @@ impl ToolDefinition {
             .map(drop)
     }
 
-    /// Validate an authored definition and return the validated
-    /// [`InputSchemaSummary`] for managed tools without re-analyzing the schema.
-    pub fn validate_with_summary(
+    /// Validate only the Hub's mutable live runtime and egress policy against
+    /// an already structurally valid (e.g. frozen) definition.
+    pub fn validate_live_policy(
         &self,
         max_runtime_ms: u64,
         upstream_hard_timeout_ms: u64,
         policy: &EgressPolicy,
-    ) -> Result<Option<InputSchemaSummary>, ValidationError> {
-        let summary = self.validate_structure_with_summary()?;
+    ) -> Result<(), ValidationError> {
         let limit = if self.kind() == ToolKind::UpstreamRef {
             max_runtime_ms.min(upstream_hard_timeout_ms)
         } else {
@@ -353,6 +348,78 @@ impl ToolDefinition {
         {
             validate_http_base_url(base_url, policy, account_id.is_some())?;
         }
+        Ok(())
+    }
+
+    /// Validate an authored upstream reference with exact field-level paths,
+    /// without touching any discovery catalog or database state.
+    pub fn validate_upstream_authored(
+        &self,
+        max_runtime_ms: u64,
+        upstream_hard_timeout_ms: u64,
+    ) -> Result<(), crate::ToolValidationError> {
+        use crate::{ToolValidationError, validation_error::at};
+
+        let ToolSpec::UpstreamRef {
+            upstream_tool_name,
+            account_mode,
+            shared_account_id,
+            runtime_ms,
+            ..
+        } = &self.spec
+        else {
+            return Err(ToolValidationError::new(
+                "/spec/kind",
+                ValidationError::InvalidField("upstream tool kind"),
+            ));
+        };
+        validate_definition_size(self).map_err(at(""))?;
+        if self.input_schema.is_some() {
+            return Err(ToolValidationError::new(
+                "/input_schema",
+                ValidationError::InvalidField("authored upstream input schema"),
+            ));
+        }
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|s| !has_description_text(s))
+        {
+            return Err(ToolValidationError::new(
+                "/description",
+                ValidationError::InvalidField("tool description"),
+            ));
+        }
+        validate_upstream_tool_name(upstream_tool_name).map_err(at("/spec/upstream_tool_name"))?;
+        validate_runtime_structure(*runtime_ms, 0).map_err(at("/spec/runtime_ms"))?;
+        let limit = max_runtime_ms
+            .min(upstream_hard_timeout_ms)
+            .min(DEFAULT_UPSTREAM_HARD_TIMEOUT_MS);
+        if *runtime_ms > limit {
+            return Err(ToolValidationError::new(
+                "/spec/runtime_ms",
+                ValidationError::RuntimeLimit,
+            ));
+        }
+        if (*account_mode == UpstreamAccountMode::SharedAccount) != shared_account_id.is_some() {
+            return Err(ToolValidationError::new(
+                "/spec/shared_account_id",
+                ValidationError::InvalidAccount,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate an authored definition and return the validated
+    /// [`InputSchemaSummary`] for managed tools without re-analyzing the schema.
+    pub fn validate_with_summary(
+        &self,
+        max_runtime_ms: u64,
+        upstream_hard_timeout_ms: u64,
+        policy: &EgressPolicy,
+    ) -> Result<Option<InputSchemaSummary>, ValidationError> {
+        let summary = self.validate_structure_with_summary()?;
+        self.validate_live_policy(max_runtime_ms, upstream_hard_timeout_ms, policy)?;
         Ok(summary)
     }
 
@@ -365,106 +432,20 @@ impl ToolDefinition {
     fn validate_structure_with_summary(
         &self,
     ) -> Result<Option<InputSchemaSummary>, ValidationError> {
-        let ToolSpec::UpstreamRef {
-            upstream_tool_name,
-            account_mode,
-            shared_account_id,
-            runtime_ms,
-            ..
-        } = &self.spec
-        else {
-            return self
-                .validate_source_with_summary(self.spec.account_id().is_some())
-                .map(Some)
-                .map_err(|issue| issue.error);
-        };
-        validate_definition_size(self)?;
-        validate_runtime_structure(*runtime_ms, 0)?;
-        if self.input_schema.is_some() {
-            return Err(ValidationError::InvalidField(
-                "authored upstream input schema",
-            ));
+        if matches!(self.spec, ToolSpec::UpstreamRef { .. }) {
+            self.validate_upstream_authored(
+                DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+                DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+            )
+            .map_err(|issue| issue.error)?;
+            return Ok(None);
         }
-        if upstream_tool_name.trim().is_empty()
-            || upstream_tool_name
-                .bytes()
-                .any(|byte| byte.is_ascii_control())
-        {
-            return Err(ValidationError::InvalidField("upstream tool name"));
-        }
-        if (*account_mode == UpstreamAccountMode::SharedAccount) != shared_account_id.is_some() {
-            return Err(ValidationError::InvalidAccount);
-        }
-        Ok(None)
+        self.validate_source_with_summary(self.spec.account_id().is_some())
+            .map(Some)
+            .map_err(|issue| issue.error)
     }
+}
 
-    /// Snapshot the schema used by this revision and hash the exact stored value.
-    pub fn freeze_revision(
-        &self,
-        discovered: Option<&DiscoveredUpstreamTool>,
-        max_runtime_ms: u64,
-        upstream_hard_timeout_ms: u64,
-        policy: &EgressPolicy,
-    ) -> Result<ToolRevisionDefinition, ValidationError> {
-        self.validate(max_runtime_ms, upstream_hard_timeout_ms, policy)?;
-        let mut definition = self.clone();
-        if let ToolSpec::UpstreamRef {
-            upstream_id,
-            upstream_tool_name,
-            ..
-        } = &self.spec
-        {
-            let discovered = discovered
-                .filter(|tool| {
-                    tool.upstream_id == *upstream_id && tool.tool_name == *upstream_tool_name
-                })
-                .ok_or(ValidationError::MissingUpstreamTool)?;
-            if !discovered.input_schema.is_object() {
-                return Err(ValidationError::InvalidField("discovered input schema"));
-            }
-            validate_input_schema_structure(&discovered.input_schema)?;
-            // Measure the authored object plus precisely the fields discovery supplies
-            // before allocating owned copies of any upstream-controlled material.
-            #[derive(serde::Serialize)]
-            struct Snapshot<'a> {
-                #[serde(flatten)]
-                authored: &'a ToolDefinition,
-                input_schema: &'a Value,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                description: Option<&'a str>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                annotations: Option<&'a ToolAnnotations>,
-            }
-            let snapshot = Snapshot {
-                authored: self,
-                input_schema: &discovered.input_schema,
-                description: discovered
-                    .description
-                    .as_deref()
-                    .filter(|_| self.description.is_none()),
-                annotations: discovered
-                    .annotations
-                    .as_ref()
-                    .filter(|_| self.annotations.is_none()),
-            };
-            validate_definition_size(&snapshot)?;
-            definition.input_schema = Some(snapshot.input_schema.clone());
-            if let Some(description) = snapshot.description {
-                definition.description = Some(description.to_owned());
-            }
-            if let Some(annotations) = snapshot.annotations {
-                definition.annotations = Some(annotations.clone());
-            }
-        }
-        let schema = definition
-            .input_schema
-            .as_ref()
-            .ok_or(ValidationError::InvalidField("input schema"))?;
-        let input_schema_sha256 =
-            compute_input_schema_sha256(schema).map_err(|_| ValidationError::InvalidJson)?;
-        Ok(ToolRevisionDefinition {
-            definition,
-            input_schema_sha256,
-        })
-    }
+pub fn has_description_text(s: &str) -> bool {
+    s.chars().any(|ch| !ch.is_whitespace() && ch != '\u{FEFF}')
 }

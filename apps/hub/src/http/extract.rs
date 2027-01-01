@@ -135,6 +135,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ApiResourceName {
 
 pub struct ApiQuery<T>(pub T);
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NoQuery {}
+
 impl<S, T> FromRequestParts<S> for ApiQuery<T>
 where
     S: Send + Sync,
@@ -158,28 +162,22 @@ pub(crate) struct SizedApiJson<T>(pub T, pub usize);
 /// `PUT /tools`) that reserves a `candidate_pending` slot before reading body
 /// bytes so slow-trickle bursts fail fast with `503 overloaded` and zero bytes
 /// buffered, and `bytes` always drops before `pending` releases the queue slot.
-pub(crate) struct CandidateRawJson {
-    bytes: ZeroizingBytes,
-    pending: tokio::sync::OwnedSemaphorePermit,
-}
+pub(crate) struct CandidateRawJson(super::Held<ZeroizingBytes>);
 
 impl CandidateRawJson {
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.0.value.len()
     }
 
-    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
-        (self.bytes, self.pending)
+    pub(crate) fn into_parts(self) -> (tokio::sync::OwnedSemaphorePermit, ZeroizingBytes) {
+        self.0.into_parts()
     }
 
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8], pending: tokio::sync::OwnedSemaphorePermit) -> Self {
         let mut buf = ZeroizingBytes::with_capacity(bytes.len());
         let _ = buf.append_capped(bytes, bytes.len(), bytes.len());
-        Self {
-            bytes: buf,
-            pending,
-        }
+        Self(super::Held::new(buf, pending))
     }
 }
 
@@ -192,7 +190,7 @@ impl FromRequest<AppState> for CandidateRawJson {
         let declared = declared_length(request.headers(), limit)?;
         let pending = state.schemas.try_reserve_candidate_pending()?;
         let bytes = read_bounded_json_body(request, declared, limit).await?;
-        Ok(Self { bytes, pending })
+        Ok(Self(super::Held::new(bytes, pending)))
     }
 }
 
@@ -200,18 +198,15 @@ impl FromRequest<AppState> for CandidateRawJson {
 /// acceptance and reserves a `test_prepare_pending` slot before reading body
 /// bytes so slow-trickle bursts fail fast with `503` and zero bytes buffered,
 /// and `bytes` always drops before `pending` releases the queue slot.
-pub(crate) struct TestRawJson {
-    bytes: ZeroizingBytes,
-    pending: tokio::sync::OwnedSemaphorePermit,
-}
+pub(crate) struct TestRawJson(super::Held<ZeroizingBytes>);
 
 impl TestRawJson {
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.0.value.len()
     }
 
-    pub(crate) fn into_parts(self) -> (ZeroizingBytes, tokio::sync::OwnedSemaphorePermit) {
-        (self.bytes, self.pending)
+    pub(crate) fn into_parts(self) -> (tokio::sync::OwnedSemaphorePermit, ZeroizingBytes) {
+        self.0.into_parts()
     }
 }
 
@@ -227,7 +222,7 @@ impl FromRequest<AppState> for TestRawJson {
         }
         let pending = state.schemas.try_reserve_test_prepare_pending()?;
         let bytes = read_bounded_json_body(request, declared, limit).await?;
-        Ok(Self { bytes, pending })
+        Ok(Self(super::Held::new(bytes, pending)))
     }
 }
 
@@ -267,21 +262,14 @@ where
     }
 }
 
-/// Owns a raw request body alongside its optional pending decode permit so
-/// `bytes` always drops before `_pending` releases the queue slot.
-struct HeldDecodeBody {
-    bytes: ZeroizingBytes,
-    _pending: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-/// Owns a large raw request body alongside both active and pending bulkhead
-/// permits so `bytes` is completely scrubbed and freed before either slot is
-/// released, including on dropped closures.
-struct HeldActiveDecode {
-    bytes: ZeroizingBytes,
-    _active: tokio::sync::OwnedSemaphorePermit,
-    _pending: Option<tokio::sync::OwnedSemaphorePermit>,
-}
+type HeldDecodeBody = super::Held<ZeroizingBytes, Option<tokio::sync::OwnedSemaphorePermit>>;
+type HeldActiveDecode = super::Held<
+    ZeroizingBytes,
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ),
+>;
 
 async fn read_bounded_json_body(
     request: Request,
@@ -333,10 +321,7 @@ async fn read_raw_api_json(
             append_zeroizing_capped(&mut bytes, data, cap_ceiling, limit)?;
         }
     }
-    Ok(HeldDecodeBody {
-        bytes,
-        _pending: pending,
-    })
+    Ok(super::Held::new(bytes, pending))
 }
 
 async fn extract_api_json<T>(request: Request, state: &AppState) -> ApiResult<(ApiJson<T>, usize)>
@@ -349,9 +334,9 @@ where
         &state.large_json_decodes
     };
     let held = read_raw_api_json(request, bulkhead).await?;
-    let body_len = held.bytes.len();
+    let body_len = held.value.len();
     let value = if body_len < super::JSON_OFFLOAD_BYTES {
-        decode_api_json(held.bytes)?
+        held.finish(decode_api_json)?
     } else {
         let mut shutdown = state.shutdown_receiver();
         let active = tokio::select! {
@@ -359,20 +344,10 @@ where
             _ = shutdown.wait_for(|stopped| *stopped) => return Err(ApiError::overloaded()),
             permit = bulkhead.acquire_active() => permit?,
         };
-        let HeldDecodeBody { bytes, _pending } = held;
-        let held_active = HeldActiveDecode {
-            bytes,
-            _active: active,
-            _pending,
-        };
+        let (pending, bytes) = held.into_parts();
+        let held_active: HeldActiveDecode = super::Held::new(bytes, (active, pending));
         state
-            .run_cpu(move || {
-                let held_active = held_active;
-                let result = decode_api_json(held_active.bytes);
-                drop(held_active._active);
-                drop(held_active._pending);
-                result
-            })
+            .run_cpu(move || held_active.finish(decode_api_json))
             .await??
     };
     Ok((value, body_len))
@@ -819,6 +794,12 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor<'_> {
                 return Err(serde::de::Error::custom("duplicate object key"));
             }
             let value = match (self.0, key.as_str()) {
+                (EnvelopePos::Candidate, "definition") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Definition, self.1))?
+                }
+                (EnvelopePos::Definition, "spec") => {
+                    map.next_value_seed(EnvelopeSeed(EnvelopePos::Spec, self.1))?
+                }
                 (EnvelopePos::Spec, "body") => {
                     map.next_value_seed(EnvelopeSeed(EnvelopePos::Body, self.1))?
                 }
@@ -835,8 +816,8 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor<'_> {
 
 /// Zero-AST streaming probe checking whether the JSON object at `segments` is
 /// a non-kind-first tagged enum (its first key is NOT `"kind"` and a later key
-/// IS `"kind"`). Rejects non-enum structs (such as `/candidate`,
-/// `/candidate/definition`, and root structs missing a field) as well as
+/// IS `"kind"`). Rejects non-enum structs (such as `/candidate/definition`
+/// and root structs missing a field) as well as
 /// already-streamed kind-first tagged enums without allocating any `Value` AST.
 pub(super) fn target_is_non_kind_first_enum(bytes: &[u8], segments: &[TargetSegment<'_>]) -> bool {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
@@ -1221,6 +1202,7 @@ fn refine_json_rejection<T: DeserializeOwned>(
         return ApiError::bad_input().with_extension("path", primary_path.into());
     }
     let target_envelope = match primary_path.as_str() {
+        "/candidate" => Some(EnvelopePos::Candidate),
         "/candidate/definition/spec" => Some(EnvelopePos::Spec),
         "/candidate/definition/spec/body" => Some(EnvelopePos::Body),
         _ => None,

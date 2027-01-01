@@ -123,12 +123,18 @@ pub(super) fn explicit_route_auth(method: &Method, path: &str) -> Option<RouteAu
     let is_get = matches!(*method, Method::GET | Method::HEAD);
     match (s0, s1, s2) {
         ("admin", Some("status"), None) if is_get => Some(RouteAuth::Admin),
-        ("accounts", Some(_), None) if is_get || *method == Method::PUT => Some(RouteAuth::Admin),
-        ("tools", Some(_), Some("plan" | "test")) if *method == Method::POST => {
+        ("accounts" | "upstreams", Some(_), None) if is_get || *method == Method::PUT => {
+            Some(RouteAuth::Admin)
+        }
+        ("tools", Some(_), Some("plan" | "test"))
+        | ("upstreams", Some(_), Some("discover"))
+        | ("profiles", Some(_), Some("plan" | "publish" | "disable"))
+            if *method == Method::POST =>
+        {
             Some(RouteAuth::Admin)
         }
         ("tools", Some(_), None) if *method == Method::PUT => Some(RouteAuth::Admin),
-        ("executions", Some(_), None) if is_get => Some(RouteAuth::Admin),
+        ("profiles" | "executions", Some(_), None) if is_get => Some(RouteAuth::Admin),
         ("nodes", Some(_), Some("reenroll-tokens")) if *method == Method::POST => {
             Some(RouteAuth::Admin)
         }
@@ -207,16 +213,16 @@ pub(super) async fn api(
             })
             .await?
     };
+    // Enforce already-computed route authorization before recovery-mode gating
+    // and lane or per-principal slots so unauthorized or narrowed callers
+    // consistently get `403` instead of `503` (matching `refresh_admin`).
+    if let Some(policy) = explicit_route_auth(request.method(), request.uri().path()) {
+        policy.check(&authenticated)?;
+    }
     if admission.state.storage.hub_mode() != HubMode::Live
         && requires_live(request.method(), request.uri().path())
     {
         return Err(ApiError::admission_closed());
-    }
-    // Enforce already-computed route authorization before reserving lane or
-    // per-principal slots so unauthorized or narrowed callers consistently get
-    // `403` instead of retryable `503 overloaded` under load.
-    if let Some(policy) = explicit_route_auth(request.method(), request.uri().path()) {
-        policy.check(&authenticated)?;
     }
     let principal_id = authenticated.principal_id;
     let is_global_admin = authenticated.is_global_admin();

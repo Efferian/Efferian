@@ -1,0 +1,9 @@
+slug: reports
+discovery_mode: curated
+bindings:
+  - tool: summary
+    public_name: daily
+    curated_featured: true
+  - tool: stock
+    public_name: stock
+    execution_mode: async

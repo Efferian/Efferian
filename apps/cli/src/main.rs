@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, process::ExitCode, time::Duration};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use efferian_client::{ClientError, HubClient};
@@ -82,6 +82,14 @@ enum Command {
     Stage(tools::StageArgs),
     /// Run one prepared example on an exact node. This can have external effects.
     Test(tools::TestArgs),
+    /// Review, inspect or disable one profile.
+    #[command(subcommand)]
+    Profile(tools::ProfileCommand),
+    /// Publish exactly the edition reviewed with profile plan.
+    Publish(tools::PublishArgs),
+    /// Register an upstream or explicitly discover its tools.
+    #[command(subcommand)]
+    Upstream(tools::UpstreamCommand),
     /// Manage shared tool accounts.
     #[command(subcommand)]
     Account(tools::AccountCommand),
@@ -122,6 +130,9 @@ impl Cli {
             Command::Plan(args) => args.run(&connect()?).await,
             Command::Stage(args) => args.run(&connect()?).await,
             Command::Test(args) => args.run(&connect()?).await,
+            Command::Profile(command) => command.run(&connect()?).await,
+            Command::Publish(args) => args.run(&connect()?).await,
+            Command::Upstream(command) => command.run(&connect()?).await,
             Command::Execution(command) => command.run(&connect()?).await,
             Command::Events(args) => args.run(&connect()?.client).await,
         }
@@ -145,10 +156,7 @@ fn main() -> ExitCode {
             };
         }
         Err(error) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &error.to_string(),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&error.to_string());
             return ExitCode::from(2);
         }
     };
@@ -156,10 +164,7 @@ fn main() -> ExitCode {
         return match source::check(&file, cli.output) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                efferian_platform::stderr::write_stderr_bounded(
-                    &format!("error: {error}\n"),
-                    Duration::from_millis(100),
-                );
+                support::write_stderr_safe(&format!("error: {error}\n"));
                 ExitCode::FAILURE
             }
         };
@@ -168,10 +173,7 @@ fn main() -> ExitCode {
         .install_default()
         .is_err()
     {
-        efferian_platform::stderr::write_stderr_bounded(
-            "error: a TLS provider was already installed at startup\n",
-            Duration::from_millis(100),
-        );
+        support::write_stderr_safe("error: a TLS provider was already installed at startup\n");
         return ExitCode::FAILURE;
     }
     let runtime = match std::panic::catch_unwind(|| {
@@ -181,17 +183,11 @@ fn main() -> ExitCode {
     }) {
         Ok(Ok(runtime)) => runtime,
         Ok(Err(error)) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &format!("error: {error}\n"),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&format!("error: {error}\n"));
             return ExitCode::FAILURE;
         }
         Err(_) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                "error: failed to start CLI async runtime\n",
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe("error: failed to start CLI async runtime\n");
             return ExitCode::FAILURE;
         }
     };
@@ -199,10 +195,7 @@ fn main() -> ExitCode {
     match runtime.block_on(cli.run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            efferian_platform::stderr::write_stderr_bounded(
-                &format!("error: {error}\n"),
-                Duration::from_millis(100),
-            );
+            support::write_stderr_safe(&format!("error: {error}\n"));
             ExitCode::FAILURE
         }
     }

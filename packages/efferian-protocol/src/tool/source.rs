@@ -25,7 +25,31 @@ impl ToolDefinition {
         &self,
         has_account: bool,
     ) -> Result<InputSchemaSummary, ToolValidationError> {
-        validate_definition_size(self).map_err(at(""))?;
+        let Some(summary) = self.validate_managed_inner(has_account, true)? else {
+            return Err(ToolValidationError::new(
+                "/input_schema",
+                ValidationError::InvalidField("input schema"),
+            ));
+        };
+        Ok(summary)
+    }
+
+    /// Fast structural validation for stored managed revisions (no schema
+    /// complexity walk or regex compilation).
+    pub(crate) fn validate_managed_structure(&self) -> Result<(), ValidationError> {
+        self.validate_managed_inner(self.spec.account_id().is_some(), false)
+            .map(drop)
+            .map_err(|issue| issue.error)
+    }
+
+    fn validate_managed_inner(
+        &self,
+        has_account: bool,
+        check_schema_details: bool,
+    ) -> Result<Option<InputSchemaSummary>, ToolValidationError> {
+        if check_schema_details {
+            validate_definition_size(self).map_err(at(""))?;
+        }
         let spec = &self.spec;
         let selector = spec.target_selector().ok_or_else(|| {
             ToolValidationError::new(
@@ -37,7 +61,7 @@ impl ToolDefinition {
         if self
             .description
             .as_ref()
-            .is_none_or(|s| !s.chars().any(|ch| !ch.is_whitespace() && ch != '\u{FEFF}'))
+            .is_none_or(|s| !super::has_description_text(s))
         {
             return Err(ToolValidationError::new(
                 "/description",
@@ -50,8 +74,20 @@ impl ToolDefinition {
                 ValidationError::InvalidField("input schema"),
             )
         })?;
-        let summary =
-            summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?;
+        let summary = if check_schema_details {
+            Some(summarize_input_schema(schema).map_err(|issue| issue.under("input_schema"))?)
+        } else {
+            if !schema
+                .as_object()
+                .is_some_and(|obj| obj.get("type").and_then(Value::as_str) == Some("object"))
+            {
+                return Err(ToolValidationError::new(
+                    "/input_schema",
+                    ValidationError::InvalidField("input schema"),
+                ));
+            }
+            None
+        };
         let output = spec.max_output_bytes().unwrap_or_default();
         validate_runtime_structure(spec.runtime_ms(), output).map_err(|error| {
             let path = if error == ValidationError::RuntimeLimit {
@@ -158,6 +194,14 @@ impl ToolDefinition {
                 match body {
                     Some(HttpBodyBinding::ArgText { name }) => fields.required(name, true),
                     Some(HttpBodyBinding::ArgJson { name }) => fields.required(name, false),
+                    Some(HttpBodyBinding::LiteralJson { value })
+                        if !crate::strict_json::within_depth(value, crate::MAX_JSON_DEPTH) =>
+                    {
+                        Err(ToolValidationError::new(
+                            "/value",
+                            ValidationError::InvalidField("HTTP JSON body depth"),
+                        ))
+                    }
                     _ => Ok(()),
                 }
                 .map_err(|issue| issue.under("body").under("spec"))

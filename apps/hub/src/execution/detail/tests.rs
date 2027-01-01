@@ -489,6 +489,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
             "/v1/tools/big-out",
             Some(json!({
                 "candidate":{
+                    "kind":"managed",
                     "definition":{
                         "description":"Large text output",
                         "input_schema":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},
@@ -504,7 +505,7 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
                     "example":arguments
                 },
                 "expected":{"kind":"absent"},
-                "pins":{"node_ids":[node_id],"account":account}
+                "proposed_version":1,"pins":{"kind":"managed","node_ids":[node_id],"account":account}
             })),
         )
         .await?;
@@ -990,6 +991,369 @@ async fn sensitive_read_uses_cpu_offload_at_threshold() -> TestResult {
         revoked_resp.1
     );
     assert_eq!(*progress.borrow(), (base_off + 2, base_rec + 1));
+
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn detail_read_and_node_receipt_enforce_bulkheads_cancellation_sql_guards_and_offload()
+-> TestResult {
+    let f = Fixture::start(8, 8).await?;
+    let node_id = f.request.node_id;
+    let account = f.request.account.ok_or("missing account pin")?;
+    let arguments = f.request.arguments.clone();
+    // Stage a real tool whose definition exceeds JSON_OFFLOAD_BYTES (4 KiB) so
+    // both `apply_node_result`'s `OutputSpec::parse` and `detail::read`'s
+    // `RawDetail::parse` exercise the `cpu_offload` path.
+    let (status, tool_resp) = f
+        .hub
+        .request_admin(
+            Method::PUT,
+            "/v1/tools/offload-def",
+            Some(json!({
+                "candidate": {
+                    "kind": "managed",
+                    "definition": {
+                        "description": "d".repeat(6 * 1024),
+                        "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]},
+                        "spec": {
+                            "kind": "command", "io": "text", "program": "/bin/cat", "cwd": "/work", "args": [],
+                            "env": {"TOKEN": {"kind": "secret", "key": "token"}},
+                            "account_id": account.account_id,
+                            "target_selector": {"kind": "fixed", "node_ids": [node_id]},
+                            "runtime_ms": 30000, "max_output_bytes": 65536
+                        }
+                    },
+                    "account": account,
+                    "example": arguments
+                },
+                "expected": {"kind": "absent"},
+                "proposed_version": 1,
+                "pins": {"kind": "managed", "node_ids": [node_id], "account": account}
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{tool_resp}");
+    let tool: efferian_protocol::ToolPutResponse = serde_json::from_value(tool_resp)?;
+    let saved_def: String = f
+        .hub
+        .state
+        .storage
+        .read_snapshot({
+            let tid = tool.tool_id.to_string();
+            move |conn| {
+                Ok::<_, crate::http::ApiError>(conn.query_row(
+                    "SELECT definition_json FROM tool_revisions WHERE tool_id = ?1",
+                    [tid],
+                    |row| row.get(0),
+                )?)
+            }
+        })
+        .await?;
+    assert!(saved_def.len() >= crate::http::JSON_OFFLOAD_BYTES);
+
+    let req = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest.clone(),
+        ..f.request.clone()
+    };
+    let (status, accepted) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/offload-def/test",
+            Some(serde_json::to_value(&req)?),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id: ExecutionId = serde_json::from_value(accepted["execution_id"].clone())?;
+
+    // 1. `apply_node_result` offloads `OutputSpec::parse` when definition >= 4 KiB,
+    //    even for a tiny `< 4 KiB` stdout receipt where `prepare_and_seal_result`
+    //    runs inline (so `OutputSpec::parse` is the sole `cpu_offload` user).
+    let req_small = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest.clone(),
+        ..f.request.clone()
+    };
+    let (st_small, acc_small) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/offload-def/test",
+            Some(serde_json::to_value(&req_small)?),
+        )
+        .await?;
+    assert_eq!(st_small, StatusCode::ACCEPTED, "{acc_small}");
+    let id_small: ExecutionId = serde_json::from_value(acc_small["execution_id"].clone())?;
+    let small_meta = ExecuteResPayload {
+        execution_id: id_small,
+        request_key: req_small.request_key(),
+        state: TerminalExecutionState::Succeeded,
+        effect_may_have_occurred: true,
+        exit_code: Some(0),
+        http_status: None,
+        error_code: None,
+        error_message: None,
+        stdout_b64: None,
+        stderr_b64: None,
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        body_truncation_reason: None,
+        loss_reason: None,
+        finished_at_ms: req_small.request_id.timestamp_ms(),
+    };
+    let small_frame = encode_execute_res_frame(1, &small_meta, Some(b"ok"), None)?;
+    let BridgeMessage::ExecuteRes(small_receipt) =
+        decode_bridge_frame(&small_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    let cpu_total = f.hub.state.cpu_offload.available_permits();
+    let cpu_held = Arc::clone(&f.hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut finish_small = Box::pin(f.finish(small_receipt));
+    assert!(
+        timeout(Duration::from_millis(100), &mut finish_small)
+            .await
+            .is_err(),
+        "apply_node_result must offload OutputSpec::parse for >= 4 KiB definition"
+    );
+    drop(cpu_held);
+    timeout(SHORT, finish_small).await??;
+
+    // Now finish a second execution with a 6 KiB stdout payload for detail::read
+    // bulkhead, cancellation, and SQL guard tests below.
+    let big_stdout = vec![b'q'; 6 * 1024];
+    let mut receipt_meta = small_meta;
+    receipt_meta.execution_id = id;
+    receipt_meta.request_key = req.request_key();
+    let raw_frame = encode_execute_res_frame(1, &receipt_meta, Some(&big_stdout), None)?;
+    let BridgeMessage::ExecuteRes(receipt) =
+        decode_bridge_frame(&raw_frame, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    f.finish(receipt).await?;
+
+    // 2. `catalog_reads` bounds BOTH `sensitive=false` and `sensitive=true`.
+    let initial_reads = f.hub.state.catalog_reads.available_permits();
+    for query in ["", "?sensitive=true"] {
+        let reads_held = Arc::clone(&f.hub.state.catalog_reads)
+            .acquire_many_owned(initial_reads as u32)
+            .await?;
+        let path = format!("/v1/executions/{id}{query}");
+        let mut read_fut = Box::pin(f.hub.request_admin(Method::GET, &path, None));
+        assert!(
+            timeout(Duration::from_millis(100), &mut read_fut)
+                .await
+                .is_err(),
+            "{query}: detail::read must block while catalog_reads is saturated"
+        );
+        assert_eq!(f.hub.state.cpu_offload_waiters(), 0);
+        drop(reads_held);
+        let (st, body) = timeout(SHORT, read_fut).await??;
+        assert_eq!(st, StatusCode::OK, "{query}: {body}");
+        assert_eq!(f.hub.state.catalog_reads.available_permits(), initial_reads);
+    }
+
+    // 3. Mid-`run_cpu(build)` cancellation holds `catalog_reads` while parked
+    //    and releases cleanly once dropped.
+    let mut progress = f.hub.state.waiters.subscribe_detail_progress();
+    let (base_off, _) = *progress.borrow_and_update();
+    let mut cpu_held = Arc::clone(&f.hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let path = format!("/v1/executions/{id}?sensitive=true");
+    let mut cancel_fut = Box::pin(f.hub.request_admin(Method::GET, &path, None));
+    // First cpu_offload waiter is `RawDetail::parse` (6 KiB definition);
+    // release 1 slot so it advances into `run_cpu(build)`.
+    tokio::select! {
+        res = &mut cancel_fut => return Err(format!("cancelled read finished before parse offload: {res:?}").into()),
+        res = timeout(SHORT, async {
+            while f.hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    let reacquire = Arc::clone(&f.hub.state.cpu_offload).acquire_owned();
+    tokio::pin!(reacquire);
+    assert!(futures_util::poll!(&mut reacquire).is_pending());
+    drop(cpu_held.split(1).ok_or("missing cpu permit")?);
+    let regained = tokio::select! {
+        res = &mut cancel_fut => return Err(format!("cancelled read finished during parse offload: {res:?}").into()),
+        res = timeout(SHORT, &mut reacquire) => res??,
+    };
+    cpu_held.merge(regained);
+    timeout(SHORT, async {
+        tokio::select! {
+            biased;
+            res = progress.wait_for(|(o, _)| *o > base_off) => res.map(|_| ()).map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into),
+            res = &mut cancel_fut => Err(format!("cancelled read finished early: {res:?}").into()),
+        }
+    })
+    .await??;
+    assert_eq!(
+        f.hub.state.catalog_reads.available_permits(),
+        initial_reads - 1
+    );
+    drop(cancel_fut);
+    drop(cpu_held);
+    timeout(SHORT, async {
+        while f.hub.state.catalog_reads.available_permits() != initial_reads {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // 4. SQL guards in `detail::read` reject non-blob `sealed_result_blob`,
+    //    oversized `summary_json`, and oversized `definition_json` with 500.
+    let saved_row: (String, Vec<u8>) = f
+        .hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            Ok::<_, crate::http::ApiError>(conn.query_row(
+                "SELECT summary_json, sealed_result_blob FROM executions WHERE execution_id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await?;
+    // 4a. Text instead of BLOB in `sealed_result_blob` -> 500.
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE executions
+                 SET sealed_result_blob = 'not-a-blob', result_bytes = length('not-a-blob')
+                 WHERE execution_id = ?1",
+                [id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (st, _) = f
+        .hub
+        .request_admin(
+            Method::GET,
+            &format!("/v1/executions/{id}?sensitive=true"),
+            None,
+        )
+        .await?;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // 4b. Oversized valid JSON `summary_json` (> MAX_API_BODY_BYTES) -> 500
+    //     specifically via SQL `octet_length` guard (valid whitespace-padded JSON
+    //     would parse to 200 OK if the SQL guard were removed).
+    let restore_blob = saved_row.1.clone();
+    let padded_summary = format!(
+        "{}{}",
+        " ".repeat(efferian_protocol::MAX_API_BODY_BYTES + 16),
+        saved_row.0
+    );
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE executions
+                 SET sealed_result_blob = ?1, result_bytes = length(?1), summary_json = ?2
+                 WHERE execution_id = ?3",
+                rusqlite::params![restore_blob, padded_summary, id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (st, _) = f
+        .hub
+        .request_admin(Method::GET, &format!("/v1/executions/{id}"), None)
+        .await?;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // 4c. Oversized valid JSON `definition_json` (> MAX_TOOL_DEFINITION_BYTES) ->
+    //     500 on `detail::read` AND `Unavailable` on `apply_node_result`
+    //     specifically via SQL `octet_length` guards.
+    let restore_summary = saved_row.0;
+    let tid_oversize = tool.tool_id.to_string();
+    let padded_oversize_def = format!(
+        "{}{}",
+        " ".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 16),
+        saved_def
+    );
+    let padded_oversize_def2 = padded_oversize_def.clone();
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE executions SET summary_json = ?1 WHERE execution_id = ?2",
+                rusqlite::params![restore_summary, id.to_string()],
+            )?;
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+                rusqlite::params![padded_oversize_def, tid_oversize],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (st, _) = f
+        .hub
+        .request_admin(Method::GET, &format!("/v1/executions/{id}"), None)
+        .await?;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Also verify `apply_node_result` fails closed with `Unavailable` on an
+    // active execution referencing an oversized valid JSON `definition_json`.
+    let tid_restore = tool.tool_id.to_string();
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+                rusqlite::params![saved_def, tid_restore],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let req2 = ToolTestRequest {
+        request_id: RequestId::new(),
+        tool_id: tool.tool_id,
+        tool_version: tool.tool_version,
+        definition_digest: tool.definition_digest,
+        ..f.request.clone()
+    };
+    let (st2, acc2) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            "/v1/tools/offload-def/test",
+            Some(serde_json::to_value(&req2)?),
+        )
+        .await?;
+    assert_eq!(st2, StatusCode::ACCEPTED, "{acc2}");
+    let id2: ExecutionId = serde_json::from_value(acc2["execution_id"].clone())?;
+    let tid_oversize2 = tool.tool_id.to_string();
+    f.hub
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+                rusqlite::params![padded_oversize_def2, tid_oversize2],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let mut meta2 = receipt_meta;
+    meta2.execution_id = id2;
+    meta2.request_key = req2.request_key();
+    let frame2 = encode_execute_res_frame(1, &meta2, Some(b"ok"), None)?;
+    let BridgeMessage::ExecuteRes(receipt2) =
+        decode_bridge_frame(&frame2, BridgeReceiver::Hub)?.message
+    else {
+        return Err("expected ExecuteRes".into());
+    };
+    assert_eq!(f.finish(receipt2).await, Err(NodeReceiptError::Unavailable));
 
     f.hub.shutdown().await;
     Ok(())

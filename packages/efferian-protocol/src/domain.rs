@@ -39,7 +39,7 @@ strict_enum! {
     decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ExchangeEnrollment {
-        New {},
+        New,
         Rotate { expected_node_id: NodeId },
     }
 }
@@ -86,7 +86,7 @@ strict_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum EditionSelector {
         Edition { edition_id: EditionId },
-        Follow {},
+        Follow,
     }
 }
 
@@ -113,7 +113,7 @@ strict_enum! {
     decode = object,
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum GrantEntry {
-        Admin {},
+        Admin,
         Limit { limit: Limit },
     }
 }
@@ -203,6 +203,17 @@ wire_enum! {
         Http => "http",
         Ssh => "ssh",
         UpstreamRef => "upstream_ref",
+    }
+}
+
+impl ToolKind {
+    /// Account kind used by tools of this family whenever an account is bound.
+    pub const fn expected_account_kind(self) -> AccountKind {
+        match self {
+            Self::Command | Self::Script => AccountKind::SecretKv,
+            Self::Http | Self::UpstreamRef => AccountKind::HttpAuth,
+            Self::Ssh => AccountKind::SshKey,
+        }
     }
 }
 
@@ -342,11 +353,12 @@ strict_struct! {
         pub edition_id: Option<EditionId>,
         pub public_name: String,
         pub tool_id: ToolId,
+        #[serde(deserialize_with = "crate::wire::deserialize_version")]
         pub tool_version: NonZeroU64 => (value_type = u64, minimum = 1),
         pub target: Target,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub account_id: Option<AccountId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "crate::wire::deserialize_optional_version", skip_serializing_if = "Option::is_none")]
         pub credential_version: Option<NonZeroU64> => (value_type = Option<u64>, minimum = 1),
     }
 }

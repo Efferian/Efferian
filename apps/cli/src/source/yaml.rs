@@ -4,15 +4,17 @@ use std::{
 };
 
 use efferian_protocol::{
-    ArgBinding, EnvBinding, HttpBodyBinding, HttpMethod, IoMode, KindFirstValue, MAX_JSON_DEPTH,
-    NodeId, TargetSelector, ToolAnnotations, ToolSpec, deserialize_object,
-    deserialize_strict_json_with_depth, is_exact_json_number, validate_resource_name,
-    validate_slug,
+    ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EnvBinding, HttpBodyBinding, HttpMethod, IoMode,
+    KindFirstValue, MAX_JSON_DEPTH, NodeId, TargetSelector, ToolAnnotations, ToolSpec,
+    UpstreamAccountMode, deserialize_object, deserialize_strict_json_with_depth,
+    is_exact_json_number, validate_resource_name, validate_slug, validate_upstream_tool_name,
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::{Inputs, invalid, resolve_relative};
+use super::{
+    Inputs, Operation, OperationBody, SourceSummary, UpstreamSource, invalid, resolve_relative,
+};
 use crate::{Result, support::present};
 
 // Account for the 3 fixed wrapper containers (`operation -> http -> body`)
@@ -28,7 +30,7 @@ impl<'de> Deserialize<'de> for StrictYaml {
     }
 }
 
-pub(super) fn document(bytes: &[u8], path: &str) -> Result<Value> {
+pub(crate) fn document(bytes: &[u8], path: &str) -> Result<Value> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid(path, "expected UTF-8 YAML"))?;
     let options = serde_saphyr::options! {
         budget: serde_saphyr::budget! {
@@ -239,7 +241,7 @@ fn template_path(value: &Value) -> Option<String> {
     }
 }
 
-pub(super) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(value: &Value, context: &str) -> Result<T> {
     use serde_path_to_error::Segment;
     serde_path_to_error::deserialize(KindFirstValue(value)).map_err(|error| {
         let mut path = String::new();
@@ -322,6 +324,80 @@ impl Deployment {
         let slug = self.resolve(name, "/account")?;
         validate_slug(&slug).map_err(|error| invalid("/account", error))?;
         Ok(Some(slug))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UpstreamFile {
+    name: String,
+    runtime_ms: u64,
+    #[serde(deserialize_with = "deserialize_object")]
+    upstream_ref: UpstreamRef,
+    #[serde(default, deserialize_with = "present")]
+    account: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    annotations: Option<ToolAnnotations>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpstreamRef {
+    upstream: String,
+    tool_name: String,
+    account_mode: UpstreamAccountMode,
+}
+
+impl UpstreamFile {
+    pub fn resolve(self, deployment: &Deployment) -> Result<Operation> {
+        let UpstreamRef {
+            upstream,
+            tool_name,
+            account_mode,
+        } = self.upstream_ref;
+        let upstream = deployment.resolve(&upstream, "/upstream_ref/upstream")?;
+        validate_slug(&upstream).map_err(|error| invalid("/upstream_ref/upstream", error))?;
+        validate_upstream_tool_name(&tool_name)
+            .map_err(|error| invalid("/upstream_ref/tool_name", error))?;
+        if !(1..=DEFAULT_UPSTREAM_HARD_TIMEOUT_MS).contains(&self.runtime_ms) {
+            return Err(invalid("/runtime_ms", "invalid upstream runtime limit"));
+        }
+        if self
+            .description
+            .as_deref()
+            .is_some_and(|s| !efferian_protocol::has_description_text(s))
+        {
+            return Err(invalid("/description", "expected a nonempty description"));
+        }
+        let account = deployment.account(self.account.as_deref())?;
+        if account.is_some() != (account_mode == UpstreamAccountMode::SharedAccount) {
+            return Err(invalid(
+                "/account",
+                "only shared_account requires an account",
+            ));
+        }
+        let source = UpstreamSource {
+            upstream,
+            tool_name,
+            account_mode,
+            runtime_ms: self.runtime_ms,
+            description: self.description,
+            annotations: self.annotations,
+        };
+        source.check_plan_size()?;
+        Ok(Operation {
+            slug: self.name,
+            account,
+            summary: SourceSummary::Upstream {
+                upstream: source.upstream.clone(),
+                tool_name: source.tool_name.clone(),
+                account_mode,
+                runtime_ms: source.runtime_ms,
+            },
+            body: OperationBody::Upstream(source),
+        })
     }
 }
 

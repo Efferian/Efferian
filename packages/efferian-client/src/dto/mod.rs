@@ -4,9 +4,24 @@ mod identity;
 mod system;
 
 pub use efferian_protocol::{
-    AccountExpected, AccountPin, AccountPutRequest, AccountPutResponse, ExecutionDetail, Outcome,
-    SharedAccount, ToolCandidate, ToolExpected, ToolPins, ToolPlan, ToolPlanRequest,
-    ToolPutRequest, ToolPutResponse, ToolTestRequest,
+    AccessCapability, AccountExpected, AccountId, AccountKind, AccountPin, AccountPutRequest,
+    AccountPutResponse, AccountSecretPayload, AccountTarget, ActorId, ArgBinding, BindingChange,
+    BindingReview, BodyTruncationReason, Capability, DisableProfileRequest, DisableProfileResponse,
+    DiscoveredUpstreamTool, DiscoveryMode, EditionId, EditionSelector, EnrollmentId, EnvBinding,
+    Event, EventEnvelope, EventId, EventKind, EventStreamFrame, ExchangeEnrollment,
+    ExecutionDetail, ExecutionEventPayload, ExecutionId, ExecutionMode, ExecutionState,
+    ExecutionSummary, GrantId, GrantImpact, HistoryId, HttpAuthSecret, HttpBodyBinding, HttpMethod,
+    HubId, HubMode, InvokeKind, IoMode, Limit, NodeId, Outcome, OutputBudget, PlatformOs,
+    PrincipalId, PrincipalKind, ProblemDetails, ProfileDiff, ProfileEdition, ProfileExpected,
+    ProfileId, ProfilePlan, ProfilePlanRequest, ProfileState, Publication, PublicationBinding,
+    PublicationDependencies, PublishResponse, RegistrationMode, RequestId, ResultAccess,
+    ResultLossReason, RevisionDetails, RevisionReview, SecretString, SharedAccount, SshKeyError,
+    SsrfError, StaticAccountDependency, StoredResult, Target, TargetImpact, TargetSelector,
+    TokenId, ToolAnnotations, ToolCandidate, ToolDefinition, ToolExpected, ToolId, ToolKind,
+    ToolPins, ToolPlan, ToolPlanRequest, ToolPutRequest, ToolPutResponse, ToolSpec, ToolSummary,
+    ToolTestRequest, ToolValidationError, TraceId, Upstream, UpstreamAccountMode, UpstreamContract,
+    UpstreamContractDependency, UpstreamDetail, UpstreamDiscoverRequest, UpstreamExpected,
+    UpstreamId, UpstreamPutRequest, UpstreamPutResponse, ValidationError,
 };
 pub use identity::*;
 pub use system::*;

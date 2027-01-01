@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
@@ -7,8 +8,9 @@ use std::{
 };
 
 use efferian_protocol::{
-    API_CONTRACT_VERSION, HistoryId, HubId, Outcome, ToolExpected, ToolId, ToolPins,
-    deserialize_object, json_fits_byte_limit,
+    API_CONTRACT_VERSION, HistoryId, HubId, Outcome, RevisionDetails, RevisionFields,
+    ToolDefinition, ToolExpected, ToolId, ToolPins, canonical_json_sha256,
+    compute_input_schema_sha256, deserialize_object, json_fits_byte_limit,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -21,6 +23,7 @@ use crate::{
 
 pub(super) trait Entry {
     const KIND: &'static str;
+    const SEALED: bool;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +37,12 @@ pub(super) struct Document<T> {
     pub fingerprint: String,
     #[serde(deserialize_with = "read_entries")]
     pub entries: Vec<T>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prepared_digest: Option<String>,
 }
 
 // Require named fields even where Serde would accept a positional array.
@@ -61,10 +70,22 @@ pub(super) struct Planned {
         skip_serializing_if = "Option::is_none"
     )]
     pub account: Option<String>,
-    pub example_digest: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub example_digest: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_approved: Option<bool>,
     #[serde(deserialize_with = "deserialize_object")]
     pub summary: SourceSummary,
     pub definition_digest: String,
+    pub review_digest: String,
     pub pins: ToolPins,
     pub expected: ToolExpected,
     pub change: Outcome,
@@ -82,22 +103,70 @@ pub(super) struct Prepared {
         skip_serializing_if = "Option::is_none"
     )]
     pub account: Option<String>,
-    pub example_digest: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub example_digest: Option<String>,
     #[serde(deserialize_with = "deserialize_object")]
     pub summary: SourceSummary,
     pub definition_digest: String,
+    pub review_digest: String,
     pub pins: ToolPins,
     pub tool_id: ToolId,
     #[serde(deserialize_with = "efferian_protocol::deserialize_version")]
     pub tool_version: NonZeroU64,
 }
 
+// A definition digest covers private authoring data that the Hub omits from
+// profile reports. Seal the public fields separately while the exact method
+// is still available. Assigned IDs and target pins are checked directly.
+pub(super) fn review_digest(
+    input_schema_sha256: &str,
+    runtime_ms: u64,
+    max_output_bytes: Option<u32>,
+    details: &RevisionDetails,
+    field_digests: &BTreeMap<String, String>,
+) -> Result<String> {
+    let fields = serde_json::to_value((
+        input_schema_sha256,
+        runtime_ms,
+        max_output_bytes,
+        details,
+        field_digests,
+    ))?;
+    canonical_json_sha256(&fields).map_err(|_| CliError::message("invalid review fields"))
+}
+
+pub(super) fn managed_review_digest(definition: &ToolDefinition) -> Result<String> {
+    let invalid = || CliError::message("invalid managed review fields");
+    let schema = definition.input_schema.as_ref().ok_or_else(invalid)?;
+    let inputs = compute_input_schema_sha256(schema).map_err(|_| invalid())?;
+    let fields = RevisionFields::project_managed(definition).map_err(|_| invalid())?;
+    review_digest(
+        &inputs,
+        definition.spec.runtime_ms(),
+        definition.spec.max_output_bytes(),
+        &fields.details,
+        &fields.field_digests,
+    )
+}
+
 impl Entry for Planned {
     const KIND: &'static str = "plan";
+    const SEALED: bool = false;
 }
 
 impl Entry for Prepared {
     const KIND: &'static str = "prepared";
+    const SEALED: bool = true;
+}
+
+/// A checked reference list, without any of the executable inputs.
+pub(super) struct Verified {
+    pub entries: Vec<Prepared>,
+    pub prepared_digest: String,
 }
 
 impl<T: Entry> Document<T> {
@@ -108,25 +177,16 @@ impl<T: Entry> Document<T> {
         entries: Vec<T>,
         out: &Destination,
     ) -> Result<Self> {
-        let deployment = absolute_name(deployment)?;
-        let shared = deployment
-            .components()
-            .zip(out.dir.components())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut relative = PathBuf::new();
-        for _ in out.dir.components().skip(shared) {
-            relative.push("..");
-        }
-        relative.extend(deployment.components().skip(shared));
         Ok(Self {
             kind: T::KIND.to_owned(),
             contract_version: API_CONTRACT_VERSION,
             hub_id: context.hub_id,
             history_id: context.history_id,
-            deployment: relative,
+            deployment: out.relative_path(deployment)?,
             fingerprint,
             entries,
+            // The preview must charge the final digest before the first PUT.
+            prepared_digest: T::SEALED.then(|| "0".repeat(64)),
         })
     }
 
@@ -138,12 +198,9 @@ impl<T: Entry> Document<T> {
     where
         T: DeserializeOwned,
     {
-        let bytes = read_regular_file(path, MAX_DEPLOYMENT_BYTES as u64)?;
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        let document: Self = deserialize_object(&mut decoder)
-            .and_then(|value| decoder.end().map(|()| value))
-            .map_err(|_| CliError::message("invalid plan or prepared file"))?;
+        let document: Self = read_document(path, "invalid plan or prepared file")?;
         if document.kind != T::KIND
+            || document.prepared_digest.is_some() != T::SEALED
             || document.contract_version != API_CONTRACT_VERSION
             || document.hub_id != context.hub_id
             || document.history_id != context.history_id
@@ -169,21 +226,67 @@ impl<T: Entry> Document<T> {
     where
         T: Serialize,
     {
-        if !json_fits_byte_limit(self, MAX_DEPLOYMENT_BYTES) {
-            return Err(CliError::message("cannot encode the file within 16 MiB"));
-        }
-        Ok(())
+        check_size(self)
     }
 }
 
-fn parent(path: &Path) -> &Path {
+impl Document<Prepared> {
+    fn compute_digest(&self) -> Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| CliError::message("invalid prepared file"))?;
+        object.remove("prepared_digest");
+        canonical_json_sha256(&value)
+            .map_err(|_| CliError::message("could not hash the prepared file"))
+    }
+
+    pub fn seal(&mut self) -> Result<()> {
+        self.prepared_digest = Some(self.compute_digest()?);
+        Ok(())
+    }
+
+    pub fn prepared_digest(&self) -> Option<&str> {
+        self.prepared_digest.as_deref()
+    }
+
+    pub fn checked(self) -> Result<Verified> {
+        let digest = self.compute_digest()?;
+        if self.prepared_digest.as_deref() != Some(&digest) {
+            return Err(CliError::message(
+                "prepared digest mismatch. Run plan and stage again",
+            ));
+        }
+        Ok(Verified {
+            entries: self.entries,
+            prepared_digest: digest,
+        })
+    }
+}
+
+pub(super) fn read_document<T: DeserializeOwned>(path: &Path, invalid: &'static str) -> Result<T> {
+    let bytes = read_regular_file(path, MAX_DEPLOYMENT_BYTES as u64)?;
+    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+    deserialize_object(&mut decoder)
+        .and_then(|value| decoder.end().map(|()| value))
+        .map_err(|_| CliError::message(invalid))
+}
+
+fn check_size(document: &impl Serialize) -> Result<()> {
+    if !json_fits_byte_limit(document, MAX_DEPLOYMENT_BYTES) {
+        return Err(CliError::message("cannot encode the file within 16 MiB"));
+    }
+    Ok(())
+}
+
+pub(super) fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
 // Resolve the parent directory so relative paths compare the same deployment file.
-fn absolute_name(path: &Path) -> Result<PathBuf> {
+pub(super) fn absolute_name(path: &Path) -> Result<PathBuf> {
     if !crate::source::is_file_path_syntax(path) {
         return Err(CliError::message("expected a file name"));
     }
@@ -234,8 +337,23 @@ impl Destination {
         Ok(output)
     }
 
-    pub fn publish(mut self, document: &Document<impl Entry + Serialize>) -> Result<()> {
-        document.check_size()?;
+    pub fn relative_path(&self, path: &Path) -> Result<PathBuf> {
+        let path = absolute_name(path)?;
+        let shared = path
+            .components()
+            .zip(self.dir.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in self.dir.components().skip(shared) {
+            relative.push("..");
+        }
+        relative.extend(path.components().skip(shared));
+        Ok(relative)
+    }
+
+    pub fn publish(mut self, document: &impl Serialize) -> Result<()> {
+        check_size(document)?;
         {
             let mut writer = BufWriter::new(&mut self.file);
             serde_json::to_writer(&mut writer, document)?;

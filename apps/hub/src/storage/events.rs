@@ -3,8 +3,9 @@ use std::str::FromStr;
 
 use efferian_authz::{AuthContext, EventAuthTarget};
 use efferian_protocol::{
-    ActorId, AggregateId, AggregateType, Event, EventEnvelope, EventId, EventKind,
-    ExecutionEventPayload, ExecutionState, GrantId, HistoryId, HubId, NodeId, PrincipalId, TokenId,
+    ActorId, AggregateId, AggregateType, EditionId, Event, EventEnvelope, EventId, EventKind,
+    ExecutionEventPayload, ExecutionState, GrantId, HistoryId, HubId, NodeId, PrincipalId,
+    ProfileId, TokenId,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
@@ -36,6 +37,7 @@ impl RevocationSignal {
 
     pub(crate) fn affects_identity(&self, principal_id: PrincipalId, token_id: TokenId) -> bool {
         match self.reason {
+            RevocationReason::ProfileDisabled(_) | RevocationReason::EditionExpired(_, _) => false,
             RevocationReason::TokenRevoked(revoked) => revoked == token_id,
             RevocationReason::PrincipalDisabled(_)
             | RevocationReason::GrantRevoked(_)
@@ -48,6 +50,8 @@ impl RevocationSignal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevocationReason {
+    ProfileDisabled(ProfileId),
+    EditionExpired(ProfileId, EditionId),
     TokenRevoked(TokenId),
     PrincipalDisabled(PrincipalId),
     GrantRevoked(GrantId),
@@ -180,6 +184,20 @@ pub(super) fn insert_event(
             "{}".to_owned()
         }
         Event::ProfilePublished(profile_id) => {
+            // Capture the active pointer in the same savepoint as the switch.
+            // Catch-up must still work after GC has removed this edition.
+            auth.edition_id = Some(
+                conn.prepare_cached(
+                    "SELECT e.edition_id FROM profiles p JOIN profile_editions e
+                 ON e.profile_id = p.profile_id AND e.edition_id = p.active_edition_id
+                 WHERE p.profile_id = ?1 AND e.history_id = ?2 AND e.version = p.last_version
+                   AND e.archive_expires_at_ms IS NULL",
+                )?
+                .query_row(
+                    params![profile_id.to_string(), history_id.to_string()],
+                    |row| id(row, 0),
+                )?,
+            );
             auth.profile_id = Some(*profile_id);
             "{}".to_owned()
         }
@@ -484,7 +502,7 @@ fn read_event_with_auth(
                 || auth.caller_principal_id.is_some()
                 || auth.owner_at_accept.is_some()
                 || auth.upstream_id.is_some()
-                || auth.edition_id.is_some()
+                || auth.edition_id.is_some() != (kind == EventKind::ProfilePublished)
             {
                 return Err(invalid_text_msg(9, "unexpected execution projection"));
             }

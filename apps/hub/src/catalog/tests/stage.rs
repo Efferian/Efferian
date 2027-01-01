@@ -1,11 +1,6 @@
 use efferian_protocol::{TargetSelector, ToolDefinition, ToolId, canonical_json_sha256};
-use rusqlite::params;
 
 use super::*;
-use crate::{
-    storage::bump_access_revision,
-    test_support::{pause_writer, wait_for_queue},
-};
 
 async fn stored(hub: &TestHub) -> TestResult<Vec<(u64, String, String, i64, i64)>> {
     Ok(hub
@@ -46,7 +41,7 @@ async fn writes_canonical_fixed_revisions_and_reuses_only_the_current_body() -> 
     assert_eq!(first["proposed_version"], 1);
     assert_eq!(first["change"], "created");
     assert_eq!(
-        first["output_budget"],
+        first["summary"]["output_budget"],
         json!({"stdout_bytes":3072,"stderr_bytes":1024})
     );
     assert_eq!(counts(&hub).await?, before);
@@ -85,7 +80,10 @@ async fn writes_canonical_fixed_revisions_and_reuses_only_the_current_body() -> 
     candidate["definition"]["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":ids});
     let equal = plan(&hub, &candidate).await?;
     assert_eq!(equal["change"], "unchanged");
-    assert_eq!(equal["output_budget"], first["output_budget"]);
+    assert_eq!(
+        equal["summary"]["output_budget"],
+        first["summary"]["output_budget"]
+    );
     assert_eq!(
         put(&hub, &stage_request(&candidate, &equal)).await?.1["outcome"],
         "unchanged"
@@ -106,7 +104,8 @@ async fn writes_canonical_fixed_revisions_and_reuses_only_the_current_body() -> 
     assert_conflict(put(&hub, &stage_request(&changed_kind, &equal)).await?);
     assert_eq!(stored(&hub).await?, rows);
     candidate["definition"]["spec"]["cwd"] = json!("/elsewhere");
-    let changed = stage_request(&candidate, &equal);
+    assert_conflict(put(&hub, &stage_request(&candidate, &equal)).await?);
+    let changed = stage_request(&candidate, &plan(&hub, &candidate).await?);
     let (status, changed_result) = put(&hub, &changed).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(changed_result["tool_version"], 2);
@@ -173,9 +172,8 @@ async fn racing_author_updates_create_exactly_one_next_version() -> TestResult {
         (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)
     ));
 
-    let v1 = plan(&hub, &initial).await?;
-    let a = stage_request(&script("second"), &v1);
-    let b = stage_request(&script("other"), &v1);
+    let a = stage_request(&script("second"), &plan(&hub, &script("second")).await?);
+    let b = stage_request(&script("other"), &plan(&hub, &script("other")).await?);
     let (left, right) = tokio::try_join!(put(&hub, &a), put(&hub, &b))?;
     let (winner, loser, request) = if left.0 == StatusCode::OK {
         (left, right, a)
@@ -187,7 +185,7 @@ async fn racing_author_updates_create_exactly_one_next_version() -> TestResult {
     assert_eq!(put(&hub, &request).await?.1["outcome"], "unchanged");
     assert_eq!(stored(&hub).await?.len(), 2);
 
-    let same = stage_request(&script("third"), &plan(&hub, &initial).await?);
+    let same = stage_request(&script("third"), &plan(&hub, &script("third")).await?);
     let (a, b) = tokio::try_join!(put(&hub, &same), put(&hub, &same))?;
     assert_eq!(a.1["tool_version"], 3);
     assert_eq!(b.1["tool_version"], 3);
@@ -195,29 +193,6 @@ async fn racing_author_updates_create_exactly_one_next_version() -> TestResult {
     assert_eq!(stored(&hub).await?.len(), 3);
     hub.shutdown().await;
     Ok(())
-}
-
-/// Queue both commands behind a paused writer. The stage must rely on facts
-/// rechecked by its savepoint rather than just its earlier read snapshot.
-pub(super) async fn after_mutation<T>(
-    hub: &TestHub,
-    request: &Value,
-    mutation: impl Future<Output = TestResult<T>>,
-) -> TestResult<(StatusCode, Value)> {
-    let storage = &hub.state.storage;
-    let (release, blocker) = pause_writer(storage).await?;
-    let stage = async {
-        wait_for_queue(storage, 1).await?;
-        put(hub, request).await
-    };
-    let resume = async {
-        wait_for_queue(storage, 2).await?;
-        release.send(()).map_err(|_| "paused writer stopped")?;
-        blocker.await?;
-        TestResult::Ok(())
-    };
-    let (_, response, _) = tokio::try_join!(mutation, stage, resume)?;
-    Ok(response)
 }
 
 #[tokio::test]
@@ -228,19 +203,19 @@ async fn tag_expansion_is_checked_after_the_last_registration_in_the_batch() -> 
     let write = stage_request(&candidate, &base);
     let unrelated = ticket(&hub, "other", "green").await?;
     let mutation = exchange(&hub, &unrelated);
-    let created = after_mutation(&hub, &write, mutation).await?;
+    let created = after_mutation(&hub, put(&hub, &write), mutation).await?;
     assert_eq!(created.0, StatusCode::CREATED);
     assert_eq!(created.1["pins"]["node_ids"], json!([a]));
 
     // A changed target set blocks even a replay of an equal definition.
     let matched = ticket(&hub, "matching", "blue").await?;
-    assert_conflict(after_mutation(&hub, &write, exchange(&hub, &matched)).await?);
+    assert_conflict(after_mutation(&hub, put(&hub, &write), exchange(&hub, &matched)).await?);
     assert_conflict(put(&hub, &write).await?);
     let mut pinned = candidate.clone();
     pinned["pinned_node_ids"] = json!([a]);
     let pinned_write = stage_request(&pinned, &base);
     let another = ticket(&hub, "another", "blue").await?;
-    let replay = after_mutation(&hub, &pinned_write, exchange(&hub, &another)).await?;
+    let replay = after_mutation(&hub, put(&hub, &pinned_write), exchange(&hub, &another)).await?;
     assert_eq!(replay.1["outcome"], "unchanged");
     assert_eq!(stored(&hub).await?.len(), 1);
     let (status, _) = hub
@@ -255,19 +230,7 @@ async fn tag_expansion_is_checked_after_the_last_registration_in_the_batch() -> 
 #[tokio::test]
 async fn tag_expansion_stops_at_sixty_five_and_explicit_ids_still_work() -> TestResult {
     let (hub, a) = fixture(Config::default()).await?;
-    hub.write(|conn| {
-        let mut insert = conn.prepare(
-            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, tags_json,
-                                created_at_ms, updated_at_ms)
-             SELECT ?1, ?1, history_id, ?1, '[\"blue\"]', 1, 1 FROM hub_meta",
-        )?;
-        for _ in 1..64 {
-            insert.execute(params![NodeId::new().to_string()])?;
-        }
-        bump_access_revision(conn, 1000)?;
-        Ok(())
-    })
-    .await?;
+    fill_blue_group(&hub).await?;
     let mut candidate = script("first");
     let full = plan(&hub, &candidate).await?;
     assert_eq!(
@@ -315,7 +278,7 @@ async fn revocation_after_read_validation_prevents_the_catalog_write() -> TestRe
         conn.execute("UPDATE auth_tokens SET revoked_at_ms = 1000", [])?;
         Ok(())
     });
-    let (status, error) = after_mutation(&hub, &request, revoke).await?;
+    let (status, error) = after_mutation(&hub, put(&hub, &request), revoke).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error["code"], error_codes::UNAUTHENTICATED);
     assert_eq!(counts(&hub).await?, before);
@@ -344,7 +307,8 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
         let put_req = json!({
             "candidate": candidate,
             "expected": {"kind":"absent"},
-            "pins": {"node_ids": [node]},
+            "proposed_version": 1,
+            "pins": {"kind":"managed", "node_ids": [node]},
         });
         let (status, error) = put(&hub, &put_req).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -362,6 +326,7 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
     let future_req = json!({
         "candidate": cand_a,
         "expected": {"kind":"existing","tool_id": tool_id, "last_version": 999_999},
+        "proposed_version": 1,
         "pins": plan_v1["pins"],
     });
     assert_conflict(put(&hub, &future_req).await?);
@@ -389,6 +354,7 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
     let stale_v1 = json!({
         "candidate": cand_a,
         "expected": {"kind":"existing","tool_id": tool_id, "last_version": 1},
+        "proposed_version": 3,
         "pins": plan_v3["pins"],
     });
     assert_conflict(put(&hub, &stale_v1).await?);
@@ -396,6 +362,55 @@ async fn put_unchanged_checks_expected_version_and_rejects_bad_referenced_subsch
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay_v2_to_v3["outcome"], "unchanged");
     assert_eq!(replay_v2_to_v3["tool_version"], 3);
+
+    // Managed `PreparedTool::finish` runs 400 `validate_managed_example_after_source`
+    // (missing secret key) BEFORE `current` (500) and `resolved_targets` (409).
+    let (status, acc) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/stage-kv?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "managed"},
+                "secret": {"kind": "secret_kv", "entries": {"OTHER": "val"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{acc}");
+    let acc_id: efferian_protocol::AccountId =
+        serde_json::from_value(acc["account"]["account_id"].clone())?;
+    let mut bad_secret_cand = script("body-a");
+    bad_secret_cand["account"] = json!({
+        "account_id": acc_id,
+        "kind": "secret_kv",
+        "secret_version": 1,
+    });
+    bad_secret_cand["definition"]["spec"]["account_id"] = json!(acc_id);
+    bad_secret_cand["definition"]["spec"]["env"] =
+        json!({"NEEDED": {"kind": "secret", "key": "MISSING_KEY"}});
+    // Corrupt current revision AND revoke all nodes to prove 400 still wins.
+    hub.write(|conn| {
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = 'not-json' WHERE version = 3",
+            [],
+        )?;
+        conn.execute("UPDATE nodes SET revoked_at_ms = 1", [])?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::POST,
+            PLAN,
+            Some(json!({"candidate": bad_secret_cand})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], error_codes::INVALID_INPUT);
+    assert_eq!(
+        err["extensions"]["path"],
+        "/candidate/definition/spec/env/NEEDED"
+    );
 
     hub.shutdown().await;
     Ok(())

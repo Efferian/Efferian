@@ -14,12 +14,22 @@ use crate::{
     validate_egress_url, validate_egress_url_syntax,
 };
 
-/// Remaining resolved-action budget and HTTP URL captured by
-/// [`ToolDefinition::check_example`] so the Hub can apply account and egress
-/// checks without re-running field substitution.
-pub struct CheckedExample {
+/// Remaining resolved-action budget bound by borrow to the checked
+/// [`ToolDefinition`] so callers cannot substitute another definition or mutate
+/// fields before [`CheckedExample::validate_managed_policy`] runs.
+#[derive(Debug)]
+pub struct CheckedExample<'a> {
+    definition: &'a ToolDefinition,
     remaining: usize,
-    http_url: Option<String>,
+}
+
+/// Type-state proof bound by borrow to the checked [`ToolDefinition`] that
+/// [`CheckedExample::validate_managed_policy`] succeeded before account and
+/// action-budget checks run.
+#[derive(Debug)]
+pub struct PolicyCheckedExample<'a> {
+    definition: &'a ToolDefinition,
+    remaining: usize,
 }
 
 /// An action can be fully checked during planning, before execution IDs exist.
@@ -33,19 +43,16 @@ struct ResolvedTool {
 
 impl ToolDefinition {
     /// After source and schema validation, check the concrete substitutions and
-    /// return the remaining action budget and resolved HTTP URL.
+    /// return a borrow-bound [`CheckedExample`] carrying the remaining action
+    /// budget.
     pub fn check_example(
         &self,
         arguments: &Map<String, Value>,
-    ) -> Result<CheckedExample, ToolValidationError> {
+    ) -> Result<CheckedExample<'_>, ToolValidationError> {
         let resolved = self.resolve_fields(arguments, None)?;
-        let http_url = match resolved.action {
-            ResolvedAction::Http { url, .. } => Some(url),
-            _ => None,
-        };
         Ok(CheckedExample {
+            definition: self,
             remaining: resolved.remaining,
-            http_url,
         })
     }
 
@@ -57,59 +64,75 @@ impl ToolDefinition {
     ) -> Result<(), ToolValidationError> {
         self.check_example(arguments).map(drop)
     }
+}
 
-    /// Check a managed example against the Hub's policy and authorized account.
-    pub fn validate_managed_example(
-        &self,
-        arguments: &Map<String, Value>,
-        account: Option<ManagedAccount<'_>>,
+impl<'a> CheckedExample<'a> {
+    /// Check runtime and HTTP egress policy on the borrowed source- and
+    /// example-checked managed definition, returning a [`PolicyCheckedExample`]
+    /// for [`PolicyCheckedExample::validate_managed_example_after_source`].
+    pub fn validate_managed_policy(
+        self,
         max_runtime_ms: u64,
         policy: &EgressPolicy,
-    ) -> Result<(), ToolValidationError> {
-        self.resolve_bound(arguments, account, max_runtime_ms, policy, true)
-            .map(drop)
+    ) -> Result<PolicyCheckedExample<'a>, ToolValidationError> {
+        let spec = &self.definition.spec;
+        if spec.runtime_ms() > max_runtime_ms {
+            return Err(ToolValidationError::new(
+                "/spec/runtime_ms",
+                ValidationError::RuntimeLimit,
+            ));
+        }
+        if let ToolSpec::Http {
+            base_url,
+            account_id,
+            ..
+        } = spec
+        {
+            validate_http_base_url(base_url, policy, account_id.is_some())
+                .map_err(at("/spec/base_url"))?;
+        }
+        Ok(PolicyCheckedExample {
+            definition: self.definition,
+            remaining: self.remaining,
+        })
     }
+}
 
-    /// Apply selector, runtime, account-budget and egress checks after
-    /// `validate_source` and [`ToolDefinition::check_example`] have already run.
+impl PolicyCheckedExample<'_> {
+    /// Apply selector, account-binding, auth-header collision and action-budget
+    /// checks after `validate_source`, [`ToolDefinition::check_example`] and
+    /// [`CheckedExample::validate_managed_policy`] have already run.
     pub fn validate_managed_example_after_source(
-        &self,
-        checked: CheckedExample,
+        self,
         account: Option<ManagedAccount<'_>>,
-        max_runtime_ms: u64,
-        policy: &EgressPolicy,
     ) -> Result<(), ToolValidationError> {
-        let selector = self.spec.target_selector().ok_or_else(|| {
+        let spec = &self.definition.spec;
+        let selector = spec.target_selector().ok_or_else(|| {
             ToolValidationError::new(
                 "/spec/kind",
                 ValidationError::InvalidField("managed tool kind"),
             )
         })?;
         selector.validate().map_err(at("/spec/target_selector"))?;
-        if self.spec.runtime_ms() > max_runtime_ms {
-            return Err(ToolValidationError::new(
-                "/spec/runtime_ms",
-                ValidationError::RuntimeLimit,
-            ));
-        }
-        let payload = self.validate_managed_account(account)?;
-        let mut remaining = checked.remaining;
-        match &self.spec {
+        let payload = self.definition.validate_managed_account(account)?;
+        let mut remaining = self.remaining;
+        match spec {
             ToolSpec::Command { env, .. } | ToolSpec::Script { env, .. } => {
-                if let Some(AccountSecretPayload::SecretKv { entries }) = payload {
-                    for (name, binding) in env {
-                        if let EnvBinding::Secret { key } = binding {
-                            let item = |error| {
-                                ToolValidationError::new("", error)
-                                    .under(name)
-                                    .under("env")
-                                    .under("spec")
-                            };
-                            let value = entries
-                                .get(key)
-                                .ok_or_else(|| item(ValidationError::MissingSecret))?;
-                            spend_action_bytes(&mut remaining, value.len()).map_err(item)?;
-                        }
+                for (name, binding) in env {
+                    if let EnvBinding::Secret { key } = binding {
+                        let item = |error| {
+                            ToolValidationError::new("", error)
+                                .under(name)
+                                .under("env")
+                                .under("spec")
+                        };
+                        let Some(AccountSecretPayload::SecretKv { entries }) = payload else {
+                            return Err(item(ValidationError::MissingSecret));
+                        };
+                        let value = entries
+                            .get(key)
+                            .ok_or_else(|| item(ValidationError::MissingSecret))?;
+                        spend_action_bytes(&mut remaining, value.len()).map_err(item)?;
                     }
                 }
             }
@@ -120,15 +143,6 @@ impl ToolDefinition {
                     auth.resolve_header(&mut remaining)
                         .map_err(at("/spec/account_id"))?;
                 }
-                let url = checked.http_url.as_deref().ok_or_else(|| {
-                    ToolValidationError::new(
-                        "/spec/base_url",
-                        ValidationError::InvalidField("HTTP URL"),
-                    )
-                })?;
-                validate_egress_url(url, policy, http_egress_mode(payload.is_some()))
-                    .map_err(ValidationError::from)
-                    .map_err(at("/spec/base_url"))?;
             }
             ToolSpec::Ssh { .. } => {
                 if let Some(AccountSecretPayload::SshKey { private_key_pem }) = payload {
@@ -145,7 +159,9 @@ impl ToolDefinition {
         }
         Ok(())
     }
+}
 
+impl ToolDefinition {
     /// Resolve a managed definition against user arguments and the authorized account.
     pub fn resolve_managed(
         &self,

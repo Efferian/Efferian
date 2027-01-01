@@ -30,28 +30,91 @@ pub(crate) enum Output {
     Json,
 }
 
-impl Output {
-    pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
-        match self {
-            Self::Text => {
-                let text = Zeroizing::new(
-                    serde_saphyr::to_string(value)
-                        .map_err(|_| CliError::message("could not encode command output"))?,
-                );
-                io::stdout().lock().write_all(text.as_bytes())?;
-            }
-            Self::Json => {
-                let mut stdout = io::stdout().lock();
-                serde_json::to_writer_pretty(&mut stdout, value)?;
-                writeln!(stdout)?;
-            }
+fn terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn write_terminal_safe(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        if ch != '\n' && terminal_control(ch) {
+            out.write_all(&text.as_bytes()[start..index])?;
+            write!(out, "\\u{:04x}", ch as u32)?;
+            start = index + ch.len_utf8();
         }
+    }
+    out.write_all(&text.as_bytes()[start..])
+}
+
+pub(crate) fn write_stderr_safe(text: &str) {
+    let mut safe = Zeroizing::new(Vec::with_capacity(text.len()));
+    let _ = write_terminal_safe(&mut *safe, text);
+    if let Ok(escaped) = std::str::from_utf8(&safe) {
+        efferian_platform::stderr::write_stderr_bounded(
+            escaped,
+            std::time::Duration::from_millis(100),
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::write_terminal_safe;
+
+    #[test]
+    fn write_terminal_safe_escapes_c0_del_c1_bidi_and_line_separators()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        write_terminal_safe(
+            &mut out,
+            "ok\n\x1b\x07\x7f\u{009b}\u{202e}\u{2028}\u{2029}end",
+        )?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "ok\n\\u001b\\u0007\\u007f\\u009b\\u202e\\u2028\\u2029end"
+        );
+        Ok(())
+    }
+}
+
+impl Output {
+    // Escape terminal controls and direction overrides in both text and JSON
+    // output even when the serializer permits them as literal Unicode. Keep
+    // JSON reversible for downstream tools.
+    pub(crate) fn print(&self, value: &impl Serialize) -> Result<()> {
+        let text = match self {
+            Self::Text => Zeroizing::new(
+                serde_saphyr::to_string_with_options(
+                    value,
+                    serde_saphyr::ser_options! { prefer_block_scalars: false },
+                )
+                .map_err(|_| CliError::message("could not encode command output"))?,
+            ),
+            Self::Json => Zeroizing::new(serde_json::to_string_pretty(value)?),
+        };
+        let mut out = io::stdout().lock();
+        write_terminal_safe(&mut out, &text)?;
+        if !text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        out.flush()?;
         Ok(())
     }
 
     pub(crate) fn done(self) -> Result<()> {
         self.print(&serde_json::json!({ "status": "ok" }))
     }
+}
+
+pub(crate) fn parse_positive_i64(value: &str) -> std::result::Result<std::num::NonZeroU64, String> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid version: expected an integer in 1..={}", i64::MAX))?;
+    if !(1..=i64::MAX as u64).contains(&parsed) {
+        return Err(format!("version must be in 1..={}", i64::MAX));
+    }
+    std::num::NonZeroU64::new(parsed).ok_or_else(|| format!("version must be in 1..={}", i64::MAX))
 }
 
 #[derive(Args, Debug, Default)]
@@ -295,7 +358,7 @@ const MAX_PROBLEM_TEXT_BYTES: usize = 256;
 pub(crate) fn sanitize_problem_text(raw: &str) -> String {
     let mut clean = String::with_capacity(raw.len().min(MAX_PROBLEM_TEXT_BYTES));
     for ch in raw.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        if terminal_control(ch) {
             let escaped_len: usize = ch.escape_default().map(char::len_utf8).sum();
             if clean.len() + escaped_len > MAX_PROBLEM_TEXT_BYTES {
                 return clean;
@@ -364,7 +427,7 @@ mod tests {
     fn format_client_error_surfaces_sanitized_path_and_detail() {
         let mut problem =
             ProblemDetails::new(400, "invalid_input", "Bad Request", false, TraceId::new())
-                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3");
+                .with_detail("invalid runtime limit\x1b[31m\u{2028}line2\u{2029}line3\u{202e}");
         problem.extensions.insert(
             "path".into(),
             json!("/candidate/definition/spec/runtime_ms"),
@@ -383,6 +446,8 @@ mod tests {
         assert!(!formatted.contains('\x1b'), "{formatted}");
         assert!(!formatted.contains('\u{2028}'), "{formatted}");
         assert!(!formatted.contains('\u{2029}'), "{formatted}");
+        assert!(!formatted.contains('\u{202e}'), "{formatted}");
+        assert!(formatted.contains("\\u{202e}"), "{formatted}");
         assert!(formatted.contains("\\u{2028}"), "{formatted}");
         assert!(formatted.contains("\\u{2029}"), "{formatted}");
 

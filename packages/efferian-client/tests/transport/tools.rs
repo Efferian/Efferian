@@ -48,10 +48,12 @@ async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> Tes
     let (listener, client) = setup(pins).await?;
     let mut account = json!({
         "slug":"reports", "account_id":AccountId::new(), "secret_version":2,
+        "target":{"kind":"managed"},
         "kind":"secret_kv", "available":true
     });
     let body: AccountPutRequest = serde_json::from_value(json!({
         "expected":{"kind":"existing", "account_id":AccountId::new(), "secret_version":1},
+        "target":{"kind":"managed"},
         "secret":{"kind":"secret_kv", "entries":{"token":"confidential-token"}}
     }))?;
     assert!(!format!("{body:?}").contains("confidential-token"));
@@ -67,7 +69,7 @@ async fn shared_account_rejects_misdirected_or_secret_bearing_responses() -> Tes
     };
     assert!(matches!(
         exchange(serve, client.put_shared_account("reports", &body)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     account["secret"] = json!("confidential-token");
     let serve = respond(
@@ -244,7 +246,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     };
     assert!(matches!(
         exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     let mut metadata = detail.clone();
     metadata["access"] = json!("withheld");
@@ -252,10 +254,18 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         .as_object_mut()
         .ok_or("missing metadata")?
         .remove("payload");
-    let serve = respond(&listener, "200 OK", "GET /v1/executions/", metadata);
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", metadata.clone());
     let protected = exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await??;
     assert!(protected.payload.is_none());
     assert_eq!(protected.state, ExecutionState::Succeeded);
+
+    let mut bad_digest = metadata;
+    bad_digest["definition_digest"] = json!("not-a-sha256");
+    let serve = respond(&listener, "200 OK", "GET /v1/executions/", bad_digest);
+    assert!(matches!(
+        exchange(serve, client.get_execution(id, &ExecutionQuery::default())).await?,
+        Err(ClientError::ResponseMismatch("execution metadata"))
+    ));
     let query = ExecutionQuery {
         sensitive: true,
         ..Default::default()
@@ -263,7 +273,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     let get = || respond(&listener, "200 OK", "GET /v1/executions/", detail.clone());
     assert!(matches!(
         exchange(get(), client.get_execution(ExecutionId::new(), &query)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
     let complete = exchange(get(), client.get_execution(id, &query)).await??;
     assert!(!format!("{complete:?}").contains("private-output"));
@@ -279,7 +289,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
     let serve = respond(&listener, "200 OK", "GET /v1/executions/", incomplete);
     assert!(matches!(
         exchange(serve, client.get_execution(id, &query)).await?,
-        Err(ClientError::ResponseMismatch)
+        Err(ClientError::ResponseMismatch(_))
     ));
 
     for (field, wrong) in [
@@ -298,7 +308,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
             .await?
             .err()
             .ok_or("accepted an unrelated test response")?;
-        assert!(matches!(error, ClientError::ResponseMismatch), "{field}");
+        assert!(matches!(error, ClientError::ResponseMismatch(_)), "{field}");
         assert!(!format!("{error} {error:?}").contains("private-output"));
     }
 
@@ -412,7 +422,7 @@ async fn execution_responses_are_bound_to_the_request_and_disclosure_choice() ->
         assert!(
             matches!(
                 exchange(serve, client.get_execution(id, &query)).await?,
-                Err(ClientError::ResponseMismatch)
+                Err(ClientError::ResponseMismatch(_))
             ),
             "expected ResponseMismatch for {label}"
         );
@@ -493,7 +503,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
     let v1 = NonZeroU64::new(1).ok_or("v1")?;
     let v2 = NonZeroU64::new(2).ok_or("v2")?;
     let v3 = NonZeroU64::new(3).ok_or("v3")?;
-    let candidate = ToolCandidate {
+    let candidate = ToolCandidate::Managed {
         definition: ToolDefinition {
             description: Some("put transition test".into()),
             input_schema: Some(json!({ "type": "object" })),
@@ -516,24 +526,29 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
         account: None,
         pinned_node_ids: None,
     };
-    let pins = ToolPins {
+    let pins = ToolPins::Managed {
         node_ids: vec![node_id],
         account: None,
     };
-    let pins_json = json!({ "node_ids": [node_id] });
+    let digest =
+        efferian_protocol::canonical_json_sha256(&serde_json::to_value(candidate.definition())?)?;
+    let pins_json = json!({ "kind":"managed", "node_ids": [node_id] });
 
-    // Absent -> Created/Unchanged requires tool_version == 1; Updated or v2 must fail.
+    // Absent -> Created/Unchanged requires version 1 and the matching status.
     for (idx, (outcome, version, status)) in [
         ("updated", 1u64, "200 OK"),
         ("created", 2u64, "201 Created"),
         ("unchanged", 2u64, "200 OK"),
+        ("created", 1u64, "200 OK"),
+        ("unchanged", 1u64, "201 Created"),
     ]
     .into_iter()
     .enumerate()
     {
         let request = ToolPutRequest {
             candidate: candidate.clone(),
-            expected: ToolExpected::Absent {},
+            expected: ToolExpected::Absent,
+            proposed_version: v1,
             pins: pins.clone(),
         };
         let body = json!({
@@ -541,7 +556,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             "tool_id": tool_id,
             "slug": "demo",
             "tool_version": version,
-            "definition_digest": "a".repeat(64),
+            "definition_digest": digest,
             "pins": pins_json,
         });
         let serve = async {
@@ -554,18 +569,19 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             return Err("invalid Absent transition must fail".into());
         };
         assert!(
-            matches!(err, ClientError::ResponseMismatch),
+            matches!(err, ClientError::ResponseMismatch(_)),
             "unexpected error for Absent->{outcome}@v{version}: {err:?}"
         );
     }
 
     // Existing(tool_id, v1) -> mismatched tool_id, Created, Unchanged@v3, or
-    // Updated@v1 must all be rejected; Updated@v2 succeeds.
+    // Updated@v1 must all be rejected. A repeat must preserve the proposed version.
     for (resp_id, outcome, version) in [
         (other_tool_id, "updated", 2u64),
         (tool_id, "created", 1u64),
         (tool_id, "unchanged", v3.get()),
         (tool_id, "updated", 1u64),
+        (tool_id, "unchanged", 1u64),
     ] {
         let request = ToolPutRequest {
             candidate: candidate.clone(),
@@ -574,13 +590,14 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
                 last_version: v1,
             },
             pins: pins.clone(),
+            proposed_version: v2,
         };
         let body = json!({
             "outcome": outcome,
             "tool_id": resp_id,
             "slug": "demo",
             "tool_version": version,
-            "definition_digest": "a".repeat(64),
+            "definition_digest": digest,
             "pins": pins_json,
         });
         let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", body);
@@ -588,7 +605,7 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             return Err("invalid Existing transition must fail".into());
         };
         assert!(
-            matches!(err, ClientError::ResponseMismatch),
+            matches!(err, ClientError::ResponseMismatch(_)),
             "unexpected error for Existing->{outcome}@v{version}: {err:?}"
         );
     }
@@ -600,17 +617,465 @@ async fn put_tool_validates_expected_outcome_and_version_transitions() -> TestRe
             last_version: v1,
         },
         pins,
+        proposed_version: v2,
     };
     let ok_body = json!({
         "outcome": "updated",
         "tool_id": tool_id,
         "slug": "demo",
         "tool_version": v2,
-        "definition_digest": "a".repeat(64),
+        "definition_digest": digest,
         "pins": pins_json,
     });
-    let ok_serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", ok_body);
+    let ok_serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", ok_body.clone());
     let resp = exchange(ok_serve, client.put_tool("demo", &ok_req)).await??;
     assert_eq!(resp.tool_version, v2);
+    let mut repeated = ok_body;
+    repeated["outcome"] = json!("unchanged");
+    let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", repeated.clone());
+    exchange(serve, client.put_tool("demo", &ok_req)).await??;
+    let stale = ToolPutRequest {
+        proposed_version: v1,
+        ..ok_req
+    };
+    let serve = respond(&listener, "200 OK", "PUT /v1/tools/demo", repeated);
+    assert!(matches!(
+        exchange(serve, client.put_tool("demo", &stale)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting() -> TestResult {
+    use efferian_client::ToolPlanRequest;
+    use efferian_protocol::canonical_json_sha256;
+
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let node = NodeId::new();
+    let mut definition = json!({
+        "description":"Inspect status", "input_schema":{"type":"object"},
+        "spec":{"kind":"command","program":"status","cwd":"/srv","args":[],"env":{},
+            "io":"text","runtime_ms":1000,"max_output_bytes":1024,
+            "target_selector":{"kind":"tag","tag":"assigned"}}
+    });
+    let body: ToolPlanRequest = serde_json::from_value(json!({
+        "candidate":{"kind":"managed","definition":definition,"pinned_node_ids":[node],"example":{}}
+    }))?;
+    let path = "POST /v1/tools/demo/plan ";
+    let mut plan = json!({
+        "slug":"demo","expected":{"kind":"absent"},"proposed_version":1,
+        "change":"created","runtime_ms":1000,
+        "pins":{"kind":"managed","node_ids":[node]},
+        "summary":{"kind":"managed","max_output_bytes":1024,
+            "output_budget":body.candidate.definition().spec.output_budget()}
+    });
+    definition["spec"]["target_selector"] = json!({"kind":"fixed","node_ids":[node]});
+    plan["definition_digest"] = json!(canonical_json_sha256(&definition)?);
+    let serve = async {
+        preflight(&listener, &pins.info()).await?;
+        respond(&listener, "200 OK", path, plan.clone()).await
+    };
+    exchange(serve, client.plan_tool("demo", &body)).await??;
+    plan["definition_digest"] = json!("c".repeat(64));
+    let serve = respond(&listener, "200 OK", path, plan.clone());
+    assert!(matches!(
+        exchange(serve, client.plan_tool("demo", &body)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
+    let wrong = json!([NodeId::new()]);
+    plan["pins"]["node_ids"] = wrong.clone();
+    definition["spec"]["target_selector"]["node_ids"] = wrong;
+    plan["definition_digest"] = json!(canonical_json_sha256(&definition)?);
+    let serve = respond(&listener, "200 OK", path, plan);
+    assert!(matches!(
+        exchange(serve, client.plan_tool("demo", &body)).await?,
+        Err(ClientError::ResponseMismatch(_))
+    ));
+
+    // Local pre-network validation rejects invalid plan_tool, put_tool and
+    // test_tool payloads before any socket connection is attempted.
+    use efferian_client::{ToolCandidate, ToolExpected, ToolPins, ToolPutRequest};
+    use efferian_protocol::{AccountKind, AccountPin, UpstreamId};
+
+    let (idle_listener, idle_client) = setup(pins).await?;
+    let over_i64 = NonZeroU64::new((i64::MAX as u64) + 1).ok_or("version")?;
+    let bad_plan_account = match body.candidate.clone() {
+        ToolCandidate::Managed {
+            definition,
+            pinned_node_ids,
+            example,
+            ..
+        } => ToolCandidate::Managed {
+            definition,
+            pinned_node_ids,
+            example,
+            account: Some(AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            }),
+        },
+        other => other,
+    };
+    let bad_plan_kind = ToolCandidate::Upstream {
+        definition: body.candidate.definition().clone(),
+        contract_digest: "a".repeat(64),
+        account: None,
+    };
+    for candidate in [bad_plan_account, bad_plan_kind] {
+        assert!(matches!(
+            idle_client
+                .plan_tool("demo", &ToolPlanRequest { candidate })
+                .await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    let valid_pins = ToolPins::Managed {
+        node_ids: vec![node],
+        account: None,
+    };
+    let mut two_nodes = [NodeId::new(), NodeId::new()];
+    two_nodes.sort();
+    let bad_puts = [
+        // proposed_version > i64::MAX
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: valid_pins.clone(),
+            proposed_version: over_i64,
+        },
+        // impossible expected/proposed_version pair
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: valid_pins.clone(),
+            proposed_version: NonZeroU64::new(2).ok_or("v2")?,
+        },
+        // candidate / pins variant mismatch
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Upstream {
+                upstream_id: UpstreamId::new(),
+                contract_digest: "a".repeat(64),
+                account: None,
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // unsorted node_ids in Managed pins
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Managed {
+                node_ids: vec![two_nodes[1], two_nodes[0]],
+                account: None,
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // pins.account() != candidate.account()
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Managed {
+                node_ids: vec![node],
+                account: Some(AccountPin {
+                    account_id: AccountId::new(),
+                    kind: AccountKind::SecretKv,
+                    secret_version: NonZeroU64::MIN,
+                }),
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // account secret_version > i64::MAX (matched on spec, candidate and pins
+        // so `validate_candidate_wire` rejects it rather than account mismatch)
+        {
+            let over_pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            };
+            let mut over_candidate = body.candidate.clone();
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut over_candidate
+            {
+                definition.spec.set_account_id(Some(over_pin.account_id))?;
+                *account = Some(over_pin);
+            }
+            ToolPutRequest {
+                candidate: over_candidate,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(over_pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream candidate + pins mismatch on upstream_id (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let digest = "a".repeat(64);
+            let up_cand = ToolCandidate::Upstream {
+                definition: efferian_protocol::ToolDefinition {
+                    description: None,
+                    input_schema: None,
+                    annotations: None,
+                    spec: efferian_protocol::ToolSpec::UpstreamRef {
+                        upstream_id: up_id,
+                        upstream_tool_name: "ping".into(),
+                        account_mode: efferian_protocol::UpstreamAccountMode::None,
+                        shared_account_id: None,
+                        runtime_ms: 1000,
+                    },
+                },
+                contract_digest: digest.clone(),
+                account: None,
+            };
+            ToolPutRequest {
+                candidate: up_cand,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: efferian_protocol::UpstreamId::new(),
+                    contract_digest: digest,
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream candidate + pins mismatch on contract_digest (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let up_cand = ToolCandidate::Upstream {
+                definition: efferian_protocol::ToolDefinition {
+                    description: None,
+                    input_schema: None,
+                    annotations: None,
+                    spec: efferian_protocol::ToolSpec::UpstreamRef {
+                        upstream_id: up_id,
+                        upstream_tool_name: "ping".into(),
+                        account_mode: efferian_protocol::UpstreamAccountMode::None,
+                        shared_account_id: None,
+                        runtime_ms: 1000,
+                    },
+                },
+                contract_digest: "a".repeat(64),
+                account: None,
+            };
+            ToolPutRequest {
+                candidate: up_cand,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "b".repeat(64),
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream None/CallerBound cannot carry an HttpAuth pin (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::HttpAuth,
+                secret_version: NonZeroU64::MIN,
+            };
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::None,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::HttpAuth,
+                secret_version: NonZeroU64::MIN,
+            };
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::CallerBound,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Managed Command cannot carry an SshKey pin (rejected pre-network)
+        {
+            let bad_pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SshKey,
+                secret_version: NonZeroU64::MIN,
+            };
+            let mut wrong_managed = body.candidate.clone();
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut wrong_managed
+            {
+                definition.spec.set_account_id(Some(bad_pin.account_id))?;
+                *account = Some(bad_pin);
+            }
+            ToolPutRequest {
+                candidate: wrong_managed,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(bad_pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Managed Command with mismatched spec.account_id vs candidate.account
+        {
+            let pin = AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: NonZeroU64::MIN,
+            };
+            let mut mismatched = body.candidate.clone();
+            if let ToolCandidate::Managed {
+                definition,
+                account,
+                ..
+            } = &mut mismatched
+            {
+                definition.spec.set_account_id(Some(AccountId::new()))?;
+                *account = Some(pin);
+            }
+            ToolPutRequest {
+                candidate: mismatched,
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Managed {
+                    node_ids: vec![node],
+                    account: Some(pin),
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+        // Upstream SharedAccount requires shared_account_id (rejected pre-network)
+        {
+            let up_id = efferian_protocol::UpstreamId::new();
+            ToolPutRequest {
+                candidate: ToolCandidate::Upstream {
+                    definition: efferian_protocol::ToolDefinition {
+                        description: None,
+                        input_schema: None,
+                        annotations: None,
+                        spec: efferian_protocol::ToolSpec::UpstreamRef {
+                            upstream_id: up_id,
+                            upstream_tool_name: "ping".into(),
+                            account_mode: efferian_protocol::UpstreamAccountMode::SharedAccount,
+                            shared_account_id: None,
+                            runtime_ms: 1000,
+                        },
+                    },
+                    contract_digest: "a".repeat(64),
+                    account: None,
+                },
+                expected: ToolExpected::Absent,
+                pins: ToolPins::Upstream {
+                    upstream_id: up_id,
+                    contract_digest: "a".repeat(64),
+                    account: None,
+                },
+                proposed_version: NonZeroU64::MIN,
+            }
+        },
+    ];
+    for req in &bad_puts {
+        assert!(matches!(
+            idle_client.put_tool("demo", req).await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    for req in &bad_puts[bad_puts.len() - 5..] {
+        assert!(matches!(
+            idle_client
+                .plan_tool(
+                    "demo",
+                    &ToolPlanRequest {
+                        candidate: req.candidate.clone(),
+                    }
+                )
+                .await,
+            Err(ClientError::InvalidRequest(
+                efferian_protocol::ValidationError::InvalidAccount
+            ))
+        ));
+    }
+    let valid_test = sample_test(pins);
+    let bad_tests = [
+        ToolTestRequest {
+            tool_version: over_i64,
+            ..valid_test.clone()
+        },
+        ToolTestRequest {
+            definition_digest: "not-hex".into(),
+            ..valid_test.clone()
+        },
+        ToolTestRequest {
+            account: Some(AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            }),
+            ..valid_test
+        },
+    ];
+    for req in &bad_tests {
+        assert!(matches!(
+            idle_client.test_tool("demo", req).await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
+    assert!(
+        matches!(idle_listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
     Ok(())
 }

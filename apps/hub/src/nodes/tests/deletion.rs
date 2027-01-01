@@ -368,6 +368,7 @@ async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> Tes
             StatusCode::OK
         );
         let candidate = json!({
+            "kind":"managed",
             "definition": command_definition(json!({"kind":"fixed","node_ids":[node]})),
             "example": {}
         });
@@ -388,7 +389,7 @@ async fn reenroll_stage_and_revoke_at_same_timestamp_invalidates_delete() -> Tes
                 Some(json!({
                     "candidate":candidate,
                     "expected":plan["expected"],
-                    "pins":plan["pins"],
+                    "proposed_version":plan["proposed_version"], "pins":plan["pins"],
                 })),
             )
             .await?;
@@ -417,18 +418,41 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
     let other = enroll(&hub, "other").await?;
     let admin = hub.hub.admin_id;
     let upstream_tool = ToolId::new().to_string();
-    let upstream_id = efferian_protocol::UpstreamId::new().to_string();
-    let upstream_def = json!({
-        "description": "External upstream tool",
-        "spec": {
-            "kind": "upstream_ref",
-            "upstream_tool_name": "ping"
-        }
-    });
+    let upstream_id_typed = efferian_protocol::UpstreamId::new();
+    let upstream_id = upstream_id_typed.to_string();
+    let discovered = efferian_protocol::DiscoveredUpstreamTool {
+        name: "ping".into(),
+        description: Some("External upstream tool".into()),
+        input_schema: json!({"type": "object"}),
+        output_schema: Some(json!({"type": "object"})),
+        annotations: None,
+    };
+    let frozen_upstream = efferian_protocol::ToolDefinition {
+        description: Some("Local description".into()),
+        input_schema: None,
+        annotations: None,
+        spec: efferian_protocol::ToolSpec::UpstreamRef {
+            upstream_id: upstream_id_typed,
+            upstream_tool_name: "ping".into(),
+            account_mode: efferian_protocol::UpstreamAccountMode::None,
+            shared_account_id: None,
+            runtime_ms: 1_000,
+        },
+    }
+    .freeze_revision(
+        Some((upstream_id_typed, &discovered)),
+        300_000,
+        300_000,
+        &efferian_protocol::EgressPolicy::default(),
+    )
+    .map_err(|issue| issue.error)?;
+    let frozen_json = String::from_utf8(frozen_upstream.canonical_bytes()?)?;
+    let frozen_digest = frozen_upstream.definition_digest()?;
+    let contract_digest = discovered.contract_digest()?;
     hub.write(move |conn| {
         conn.execute(
             "INSERT INTO upstreams (upstream_id, slug, url, registration_mode, created_at_ms, updated_at_ms)
-             VALUES (?1, 'ext', 'https://example.com/mcp', 'static', 1, 1)",
+             VALUES (?1, 'ext', 'https://example.com/mcp', 'streamable_http', 1, 1)",
             params![upstream_id],
         )?;
         conn.execute(
@@ -439,8 +463,15 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
         conn.execute(
             "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
                                          upstream_id, contract_digest, created_at_ms, stage_expires_at_ms, definition_json)
-             VALUES (?1, 1, 'digest', 'schema', ?2, 'contract', 1, 50000, ?3)",
-            params![upstream_tool, upstream_id, upstream_def.to_string()],
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, 1, 50000, ?6)",
+            params![
+                upstream_tool,
+                frozen_digest,
+                frozen_upstream.input_schema_sha256(),
+                upstream_id,
+                contract_digest,
+                frozen_json
+            ],
         )?;
         Ok(())
     })
@@ -529,6 +560,130 @@ async fn delete_allows_upstream_ref_revisions_and_fails_closed_on_stringified_se
         );
         assert_resource_in_use(resp);
     }
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_paginates_by_bytes_rejects_oversized_and_retries_mid_scan_drift() -> TestResult {
+    let hub = Fixture::new(Config::default()).await?;
+    let target = enroll(&hub, "target-node").await?;
+    let other = enroll(&hub, "other-node").await?;
+    let admin = hub.hub.admin_id;
+    let pad = "p".repeat(200 * 1024);
+
+    // 1. Insert 4 x ~200 KiB revisions (800 KiB total > 512 KiB PAGE_BYTES),
+    //    with the boundary 3rd row (i == 2, where 600 KiB > 512 KiB triggers
+    //    the page break) referencing `target`, proving boundary rows are never
+    //    skipped across PAGE_BYTES page breaks.
+    let tool_ids: Vec<String> = (0..4).map(|_| ToolId::new().to_string()).collect();
+    let tids = tool_ids.clone();
+    hub.write(move |conn| {
+        for (i, tid) in tids.iter().enumerate() {
+            let node = if i == 2 { target } else { other };
+            let def = json!({
+                "description": pad,
+                "spec": {
+                    "kind": "command",
+                    "target_selector": {"kind": "fixed", "node_ids": [node]},
+                }
+            });
+            conn.execute(
+                "INSERT INTO tools (tool_id, slug, kind, created_by, last_version, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'command', ?3, 1, 1, 1)",
+                params![tid, format!("big-ref-{i}"), admin.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO tool_revisions (tool_id, version, definition_digest, input_schema_sha256,
+                                             created_at_ms, stage_expires_at_ms, definition_json)
+                 VALUES (?1, 1, 'digest', 'schema', 1, 50000, ?2)",
+                params![tid, def.to_string()],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        hub.revoke(target, &hub.hub.admin_token).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_resource_in_use(hub.delete(target).await?);
+
+    // 2. Oversized `definition_json` (> MAX_TOOL_DEFINITION_BYTES) must return
+    //    NULL from SQL guard and fail closed with 409 `resource_in_use`.
+    let oversized_tid = tool_ids[2].clone();
+    hub.write(move |conn| {
+        let huge = json!({
+            "description": "x".repeat(efferian_protocol::MAX_TOOL_DEFINITION_BYTES + 128),
+            "spec": {
+                "kind": "command",
+                "target_selector": {"kind": "fixed", "node_ids": [other]},
+            }
+        });
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+            params![huge.to_string(), oversized_tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert_resource_in_use(hub.delete(target).await?);
+
+    // 3. Replace the boundary 3rd revision with a valid 200 KiB revision targeting
+    //    `other`, then trigger mid-pagination `access_revision` drift while
+    //    `delete_node` holds `catalog_reads` and waits on `cpu_offload` for page 1;
+    //    it must retry, return 204, and release `catalog_reads`.
+    let valid_tid = tool_ids[2].clone();
+    hub.write(move |conn| {
+        let valid = json!({
+            "description": "y".repeat(200 * 1024),
+            "spec": {
+                "kind": "command",
+                "target_selector": {"kind": "fixed", "node_ids": [other]},
+            }
+        });
+        conn.execute(
+            "UPDATE tool_revisions SET definition_json = ?1 WHERE tool_id = ?2",
+            params![valid.to_string(), valid_tid],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    let initial_reads = hub.hub.state.catalog_reads.available_permits();
+    let cpu_total = hub.hub.state.cpu_offload.available_permits();
+    let cpu_held = std::sync::Arc::clone(&hub.hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut del_fut = Box::pin(hub.delete(target));
+    tokio::select! {
+        res = &mut del_fut => return Err(format!("delete finished early: {res:?}").into()),
+        res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while hub.hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    assert_eq!(
+        hub.hub.state.catalog_reads.available_permits(),
+        initial_reads - 1
+    );
+    hub.hub
+        .state
+        .storage
+        .execute_work(64, |tx| {
+            tx.bump_access_revision()?;
+            Ok::<_, crate::storage::WriteTxError<crate::http::ApiError>>(())
+        })
+        .await?;
+    drop(cpu_held);
+    let (status, body) = del_fut.await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        hub.hub.state.catalog_reads.available_permits(),
+        initial_reads
+    );
+
     hub.shutdown().await;
     Ok(())
 }
