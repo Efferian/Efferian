@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::{ManagedAccount, ToolDefinition, ToolSpec};
+use super::{ManagedAccount, ToolDefinition, ToolKind, ToolSpec};
 use crate::validation_error::{ToolValidationError, at};
 use crate::{
     AccountSecretPayload, ArgBinding, EgressPolicy, EnvBinding, ExecuteReqPayload, ExecutionId,
@@ -19,6 +19,7 @@ use crate::{
 /// checks without re-running field substitution.
 #[derive(Debug)]
 pub struct CheckedExample {
+    kind: ToolKind,
     remaining: usize,
     http_url: Option<String>,
 }
@@ -27,6 +28,8 @@ pub struct CheckedExample {
 /// on a [`CheckedExample`] before account and action-budget checks run.
 #[derive(Debug)]
 pub struct PolicyCheckedExample {
+    kind: ToolKind,
+    has_account: bool,
     remaining: usize,
 }
 
@@ -52,6 +55,7 @@ impl ToolDefinition {
             _ => None,
         };
         Ok(CheckedExample {
+            kind: self.kind(),
             remaining: resolved.remaining,
             http_url,
         })
@@ -75,7 +79,7 @@ impl ToolDefinition {
         max_runtime_ms: u64,
         policy: &EgressPolicy,
     ) -> Result<PolicyCheckedExample, ToolValidationError> {
-        if matches!(self.spec, ToolSpec::UpstreamRef { .. }) {
+        if matches!(self.spec, ToolSpec::UpstreamRef { .. }) || checked.kind != self.kind() {
             return Err(ToolValidationError::new(
                 "/spec/kind",
                 ValidationError::InvalidField("managed tool kind"),
@@ -87,6 +91,7 @@ impl ToolDefinition {
                 ValidationError::RuntimeLimit,
             ));
         }
+        let has_account = self.spec.account_id().is_some();
         if matches!(self.spec, ToolSpec::Http { .. }) {
             let url = checked.http_url.as_deref().ok_or_else(|| {
                 ToolValidationError::new(
@@ -94,15 +99,13 @@ impl ToolDefinition {
                     ValidationError::InvalidField("HTTP URL"),
                 )
             })?;
-            validate_egress_url(
-                url,
-                policy,
-                http_egress_mode(self.spec.account_id().is_some()),
-            )
-            .map_err(ValidationError::from)
-            .map_err(at("/spec/base_url"))?;
+            validate_egress_url(url, policy, http_egress_mode(has_account))
+                .map_err(ValidationError::from)
+                .map_err(at("/spec/base_url"))?;
         }
         Ok(PolicyCheckedExample {
+            kind: checked.kind,
+            has_account,
             remaining: checked.remaining,
         })
     }
@@ -115,6 +118,18 @@ impl ToolDefinition {
         checked: PolicyCheckedExample,
         account: Option<ManagedAccount<'_>>,
     ) -> Result<(), ToolValidationError> {
+        if checked.kind != self.kind() {
+            return Err(ToolValidationError::new(
+                "/spec/kind",
+                ValidationError::InvalidField("managed tool kind"),
+            ));
+        }
+        if checked.has_account != self.spec.account_id().is_some() {
+            return Err(ToolValidationError::new(
+                "/spec/account_id",
+                ValidationError::InvalidAccount,
+            ));
+        }
         let selector = self.spec.target_selector().ok_or_else(|| {
             ToolValidationError::new(
                 "/spec/kind",

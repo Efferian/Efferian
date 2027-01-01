@@ -152,6 +152,13 @@ impl PublicationBinding {
         }
         Ok(())
     }
+
+    /// Whether this binding is both structurally valid and normalized for
+    /// persisted profile editions (`Auto` always has an explicit wait).
+    pub fn is_normalized(&self) -> bool {
+        self.validate_shape().is_ok()
+            && (self.execution_mode != ExecutionMode::Auto || self.inline_wait_ms.is_some())
+    }
 }
 
 pub fn validate_publication_bindings(
@@ -246,9 +253,7 @@ fn is_normalized_composition(
 ) -> bool {
     validate_publication_bindings(bindings).is_ok()
         && dependencies.validate().is_ok()
-        && bindings
-            .iter()
-            .all(|b| b.execution_mode != ExecutionMode::Auto || b.inline_wait_ms.is_some())
+        && bindings.iter().all(PublicationBinding::is_normalized)
         && dependencies
             .static_accounts
             .windows(2)

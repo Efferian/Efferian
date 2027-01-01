@@ -85,6 +85,7 @@ impl HubClient {
         body: &ToolPlanRequest,
     ) -> Result<ToolPlan, ClientError> {
         check_slug(slug)?;
+        validate_candidate_wire(&body.candidate)?;
         let request = self
             .catalog_request(Method::POST, &["tools", slug, "plan"], body)
             .await?;
@@ -108,22 +109,7 @@ impl HubClient {
         body: &ToolPutRequest,
     ) -> Result<ToolPutResponse, ClientError> {
         check_slug(slug)?;
-        let expected_version_ok = match body.expected {
-            ToolExpected::Absent => true,
-            ToolExpected::Existing { last_version, .. } => {
-                i64::try_from(last_version.get()).is_ok()
-            }
-        };
-        let candidate_account_ok = match &body.candidate {
-            ToolCandidate::Managed { account, .. } | ToolCandidate::Upstream { account, .. } => {
-                account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
-            }
-        };
-        let pins_account_ok = match &body.pins {
-            ToolPins::Managed { account, .. } | ToolPins::Upstream { account, .. } => {
-                account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
-            }
-        };
+        validate_candidate_wire(&body.candidate)?;
         let predicts_any = body
             .expected
             .predicts(Outcome::Created, body.proposed_version)
@@ -133,14 +119,29 @@ impl HubClient {
             || body
                 .expected
                 .predicts(Outcome::Unchanged, body.proposed_version);
-        if !expected_version_ok
-            || i64::try_from(body.proposed_version.get()).is_err()
-            || !candidate_account_ok
-            || !pins_account_ok
-            || matches!(body.candidate, ToolCandidate::Managed { .. })
-                != matches!(body.pins, ToolPins::Managed { .. })
-            || !predicts_any
-        {
+        let pins_ok = match (&body.candidate, &body.pins) {
+            (ToolCandidate::Managed { .. }, ToolPins::Managed { node_ids, account }) => {
+                (1..=efferian_protocol::MAX_FIXED_TARGET_NODES).contains(&node_ids.len())
+                    && node_ids.windows(2).all(|pair| pair[0] < pair[1])
+                    && account.is_none_or(|pin| i64::try_from(pin.secret_version.get()).is_ok())
+            }
+            (
+                ToolCandidate::Upstream { .. },
+                ToolPins::Upstream {
+                    contract_digest,
+                    account,
+                    ..
+                },
+            ) => {
+                is_sha256_hex(contract_digest)
+                    && account.is_none_or(|pin| {
+                        pin.kind == efferian_protocol::AccountKind::HttpAuth
+                            && i64::try_from(pin.secret_version.get()).is_ok()
+                    })
+            }
+            _ => false,
+        };
+        if !predicts_any || !pins_ok || body.pins.account() != body.candidate.account() {
             return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
                 "tool write request",
             )));
@@ -359,6 +360,42 @@ fn summary_matches(spec: &ToolSpec, summary: &ToolSummary) -> bool {
         ) => upstream_tool_name == tool_name && account_mode == mode,
         _ => false,
     }
+}
+
+fn validate_candidate_wire(candidate: &ToolCandidate) -> Result<(), ClientError> {
+    if candidate
+        .account()
+        .is_some_and(|pin| i64::try_from(pin.secret_version.get()).is_err())
+    {
+        return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
+            "account secret version",
+        )));
+    }
+    match candidate {
+        ToolCandidate::Managed { definition, .. } => {
+            if matches!(definition.spec, ToolSpec::UpstreamRef { .. }) {
+                return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
+                    "tool candidate kind",
+                )));
+            }
+        }
+        ToolCandidate::Upstream {
+            definition,
+            contract_digest,
+            account,
+        } => {
+            if !matches!(definition.spec, ToolSpec::UpstreamRef { .. })
+                || definition.input_schema.is_some()
+                || !is_sha256_hex(contract_digest)
+                || account.is_some_and(|pin| pin.kind != efferian_protocol::AccountKind::HttpAuth)
+            {
+                return Err(ClientError::InvalidRequest(ValidationError::InvalidField(
+                    "upstream tool candidate",
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn revision_matches(candidate: &ToolCandidate, pins: &ToolPins, digest: &str) -> bool {

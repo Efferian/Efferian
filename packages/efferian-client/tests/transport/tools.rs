@@ -694,17 +694,50 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
         Err(ClientError::ResponseMismatch(_))
     ));
 
-    // Local pre-network validation rejects invalid put_tool and test_tool
-    // payloads before any socket connection is attempted.
-    use efferian_client::{ToolExpected, ToolPins, ToolPutRequest};
+    // Local pre-network validation rejects invalid plan_tool, put_tool and
+    // test_tool payloads before any socket connection is attempted.
+    use efferian_client::{ToolCandidate, ToolExpected, ToolPins, ToolPutRequest};
     use efferian_protocol::{AccountKind, AccountPin, UpstreamId};
 
     let (idle_listener, idle_client) = setup(pins).await?;
     let over_i64 = NonZeroU64::new((i64::MAX as u64) + 1).ok_or("version")?;
+    let bad_plan_account = match body.candidate.clone() {
+        ToolCandidate::Managed {
+            definition,
+            pinned_node_ids,
+            example,
+            ..
+        } => ToolCandidate::Managed {
+            definition,
+            pinned_node_ids,
+            example,
+            account: Some(AccountPin {
+                account_id: AccountId::new(),
+                kind: AccountKind::SecretKv,
+                secret_version: over_i64,
+            }),
+        },
+        other => other,
+    };
+    let bad_plan_kind = ToolCandidate::Upstream {
+        definition: body.candidate.definition().clone(),
+        contract_digest: "a".repeat(64),
+        account: None,
+    };
+    for candidate in [bad_plan_account, bad_plan_kind] {
+        assert!(matches!(
+            idle_client
+                .plan_tool("demo", &ToolPlanRequest { candidate })
+                .await,
+            Err(ClientError::InvalidRequest(_))
+        ));
+    }
     let valid_pins = ToolPins::Managed {
         node_ids: vec![node],
         account: None,
     };
+    let mut two_nodes = [NodeId::new(), NodeId::new()];
+    two_nodes.sort();
     let bad_puts = [
         // proposed_version > i64::MAX
         ToolPutRequest {
@@ -728,6 +761,30 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
                 upstream_id: UpstreamId::new(),
                 contract_digest: "a".repeat(64),
                 account: None,
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // unsorted node_ids in Managed pins
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Managed {
+                node_ids: vec![two_nodes[1], two_nodes[0]],
+                account: None,
+            },
+            proposed_version: NonZeroU64::MIN,
+        },
+        // pins.account() != candidate.account()
+        ToolPutRequest {
+            candidate: body.candidate.clone(),
+            expected: ToolExpected::Absent,
+            pins: ToolPins::Managed {
+                node_ids: vec![node],
+                account: Some(AccountPin {
+                    account_id: AccountId::new(),
+                    kind: AccountKind::SecretKv,
+                    secret_version: NonZeroU64::MIN,
+                }),
             },
             proposed_version: NonZeroU64::MIN,
         },

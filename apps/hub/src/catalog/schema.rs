@@ -739,6 +739,9 @@ fn run_compile_revision(
     #[cfg(test)] compiles: &AtomicUsize,
     #[cfg(test)] before_compile: Option<&CompileHook>,
 ) -> ApiResult<(Arc<CompiledSchema>, String)> {
+    if efferian_protocol::first_lossy_json_number_offset(raw.as_bytes()).is_some() {
+        return Err(conflict());
+    }
     let definition: ToolDefinition = serde_json::from_str(&raw).map_err(|_| conflict())?;
     let schema = definition.input_schema.as_ref().ok_or_else(conflict)?;
     if definition.kind() != target.expected_kind

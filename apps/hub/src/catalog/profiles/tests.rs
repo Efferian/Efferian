@@ -38,7 +38,7 @@ async fn prepare(
     let slug = publication.slug.clone();
     let publication = Arc::new(publication);
     let mut cached_previous = None;
-    let (write, response) = inspect_attempt(
+    let held = inspect_attempt(
         &hub.state,
         &proof,
         &slug,
@@ -48,7 +48,7 @@ async fn prepare(
     )
     .await?
     .ok_or("unexpected drift during test prepare")?;
-    Ok((write, response))
+    Ok(held.value)
 }
 
 #[tokio::test]
@@ -574,7 +574,8 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     };
 
     // 2a. discovery_revision drifts between Ready snapshot and DiscoverySnapshot stream:
-    //     plan_profile retries cleanly and releases its permit.
+    //     also update the upstream URL (without touching access_revision) so the
+    //     returned address proves the retry actually ran after StreamRead::Drifted.
     let cpu_held = Arc::clone(&hub.state.cpu_offload)
         .acquire_many_owned(cpu_total as u32)
         .await?;
@@ -599,7 +600,8 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     );
     hub.write(move |conn| {
         conn.execute(
-            "UPDATE upstreams SET discovery_revision = discovery_revision + 1
+            "UPDATE upstreams SET url = 'https://stream-v2.example/mcp',
+                                  discovery_revision = discovery_revision + 1
              WHERE upstream_id = ?1",
             [upstream_id.to_string()],
         )?;
@@ -609,6 +611,11 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     drop(cpu_held);
     let up_plan: ProfilePlan = serde_json::from_slice(&up_plan_fut.await?)?;
     assert_eq!(up_plan.outcome, Outcome::Created);
+    assert!(matches!(
+        &up_plan.diff.revisions[0].details,
+        efferian_protocol::RevisionDetails::UpstreamRef { address, .. }
+            if address == "https://stream-v2.example/mcp"
+    ));
     assert_eq!(
         hub.state.profile_reviews.available_permits(),
         initial_reviews
@@ -652,17 +659,189 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         .ok_or("expected 409 when access_revision drifts during stream")?;
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), http::StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    let problem: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
     assert_eq!(
         hub.state.profile_reviews.available_permits(),
         initial_reviews
     );
 
-    // 3. Deferred revision-row chunking (> 1 MiB combined definition_json across
-    //    5 bound revisions) succeeds end-to-end on both plan and publish.
-    let mut big_bindings = Vec::new();
-    let pad = "a".repeat(220 * 1024);
-    for i in 0..5 {
+    // 2c. Active RowsStep::Stream error (500 in DiscoverySnapshot::decode_verified)
+    //     and cancellation mid-stream both release profile_reviews permits cleanly.
+    let saved_catalog: String = hub
+        .state
+        .storage
+        .read_snapshot(move |conn| {
+            Ok::<_, ApiError>(conn.query_row(
+                "SELECT discovered_tools_json FROM upstreams WHERE upstream_id = ?1",
+                [upstream_id.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_tools_json = 'not-json' WHERE upstream_id = ?1",
+            [upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let err = plan_profile(&hub.state, &proof, "up-profile".into(), up_req.clone(), 0)
+        .await
+        .err()
+        .ok_or("expected 500 on corrupt discovery catalog during stream")?;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(err).status(),
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
+    );
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_tools_json = ?1 WHERE upstream_id = ?2",
+            params![saved_catalog, upstream_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    // Mid-stream cancellation drops Held<InspectionStream> cleanly and releases
+    // the profile_reviews permit without leaking or panicking.
+    let cpu_held = Arc::clone(&hub.state.cpu_offload)
+        .acquire_many_owned(cpu_total as u32)
+        .await?;
+    let mut cancel_fut = Box::pin(plan_profile(
+        &hub.state,
+        &proof,
+        "up-profile".into(),
+        up_req.clone(),
+        0,
+    ));
+    tokio::select! {
+        res = &mut cancel_fut => return Err(format!("cancelled plan finished early: {res:?}").into()),
+        res = tokio::time::timeout(Duration::from_secs(3), async {
+            while hub.state.cpu_offload_waiters() < 1 {
+                tokio::task::yield_now().await;
+            }
+        }) => res?,
+    }
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews - 1
+    );
+    drop(cancel_fut);
+    drop(cpu_held);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hub.state.profile_reviews.available_permits() != initial_reviews {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        hub.state.profile_reviews.available_permits(),
+        initial_reviews
+    );
+
+    // 3. Deferred upstream metadata (`deferred_destinations` + `needs_deferred_dest`
+    //    inline row re-queue) AND multi-chunk `read_row_chunk` (> 2 MiB across
+    //    10 managed revisions + 1 upstream revision whose upstream headers ~100 KiB
+    //    overflow INLINE_REVIEW_BYTES) succeed end-to-end on both plan and publish.
+    let mut big_headers = serde_json::Map::new();
+    for h in 0..32 {
+        big_headers.insert(format!("x-pad-{h:02}"), serde_json::json!("v".repeat(3000)));
+    }
+    let (status, big_up_resp) = hub
+        .request_admin(
+            axum::http::Method::PUT,
+            "/v1/upstreams/big-headers-up",
+            Some(serde_json::json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://big-headers.example/mcp",
+                "headers": big_headers,
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::CREATED, "{big_up_resp}");
+    let big_up_id: UpstreamId =
+        serde_json::from_value(big_up_resp["upstream"]["upstream_id"].clone())?;
+    let big_up_digest = discovered.contract_digest()?;
+    let big_up_catalog = serde_json::to_string(&[&discovered])?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET discovered_tools_json = ?1, discovered_at_ms = 1000,
+                                  discovery_revision = 1 WHERE upstream_id = ?2",
+            params![big_up_catalog, big_up_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let big_up_def = serde_json::json!({
+        "description": "Small inline upstream tool",
+        "spec": {
+            "kind": "upstream_ref",
+            "upstream_id": big_up_id,
+            "upstream_tool_name": "ping",
+            "account_mode": "none",
+            "runtime_ms": 1000,
+        }
+    });
+    let (status, big_up_plan) = hub
+        .request_admin(
+            axum::http::Method::POST,
+            "/v1/tools/big-up-ping/plan",
+            Some(serde_json::json!({
+                "candidate": {
+                    "kind": "upstream",
+                    "definition": big_up_def,
+                    "contract_digest": big_up_digest,
+                }
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::OK, "{big_up_plan}");
+    let (status, big_up_put) = hub
+        .request_admin(
+            axum::http::Method::PUT,
+            "/v1/tools/big-up-ping",
+            Some(serde_json::json!({
+                "candidate": {
+                    "kind": "upstream",
+                    "definition": big_up_def,
+                    "contract_digest": big_up_digest,
+                },
+                "expected": big_up_plan["expected"],
+                "pins": big_up_plan["pins"],
+                "proposed_version": big_up_plan["proposed_version"],
+            })),
+        )
+        .await?;
+    assert_eq!(status, http::StatusCode::CREATED, "{big_up_put}");
+
+    // Place the small upstream tool FIRST so it fits into `inline_rows`, followed
+    // by 4 x 240 KiB managed tools (filling ~960 KiB of the 1 MiB inline budget so
+    // the ~100 KiB upstream metadata overflows into `deferred_destinations`, forcing
+    // `needs_deferred_dest` re-queue!), plus 6 more 220 KiB managed tools so
+    // `read_row_chunk` executes multiple 1 MiB chunks.
+    let mut big_bindings = vec![PublicationBinding {
+        public_name: "big_up_ping".into(),
+        tool_id: serde_json::from_value(big_up_put["tool_id"].clone())?,
+        tool_version: serde_json::from_value(big_up_put["tool_version"].clone())?,
+        definition_digest: serde_json::from_value(big_up_put["definition_digest"].clone())?,
+        execution_mode: ExecutionMode::Auto,
+        inline_wait_ms: Some(15_000),
+        curated_featured: false,
+        description_override: None,
+    }];
+    let pad_240 = "a".repeat(240 * 1024);
+    let pad_220 = "b".repeat(220 * 1024);
+    for i in 0..10 {
         let slug = format!("big-tool-{i}");
+        let pad = if i < 4 { &pad_240 } else { &pad_220 };
         let def = serde_json::json!({
             "description": pad,
             "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
@@ -717,12 +896,20 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         ordered_bindings: big_bindings,
         dependencies: PublicationDependencies {
             static_accounts: Vec::new(),
-            selected_upstreams: Vec::new(),
+            selected_upstreams: vec![UpstreamContractDependency {
+                upstream_id: big_up_id,
+                contract_digest: big_up_digest,
+            }],
         },
     };
     let big_plan_bytes = plan_profile(&hub.state, &proof, "big-profile".into(), big_req, 0).await?;
     let big_plan: ProfilePlan = serde_json::from_slice(&big_plan_bytes)?;
-    assert_eq!(big_plan.diff.revisions.len(), 5);
+    assert_eq!(big_plan.diff.revisions.len(), 11);
+    assert!(big_plan.diff.revisions.iter().any(|rev| matches!(
+        &rev.details,
+        efferian_protocol::RevisionDetails::UpstreamRef { address, .. }
+            if address == "https://big-headers.example/mcp"
+    )));
     let (big_outcome, _) = publish_profile(
         &hub.state,
         &proof,
@@ -744,11 +931,6 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
     let mut oversized_pub = plan.clone();
     oversized_pub.slug = "oversized-conflict".into();
     oversized_pub.expected = ProfileExpected::Absent;
-    oversized_pub.access_revision = hub
-        .state
-        .storage
-        .read_snapshot(|conn| Ok::<_, ApiError>(access_revision(conn)?))
-        .await?;
     oversized_pub.ordered_bindings[0].description_override = Some("x".repeat(MAX_API_BODY_BYTES));
     // Revoke all nodes (and keep oversized_pub.access_revision aligned with the
     // new revision so the ONLY conflict is the revoked node in check_nodes!).
@@ -790,6 +972,65 @@ async fn profile_inspection_drift_deferred_chunks_and_conflict_before_too_large(
         let problem: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(problem["code"], error_codes::REVISION_CONFLICT);
     }
+
+    // 5. White-box check for deferred `grants_too_large` (500 -> 409 -> 413)
+    //    and corrupt `previous.dependencies` failing closed with 500 ahead of 409/413.
+    let head_slug = plan.slug.clone();
+    let policy = hub.state.config.egress_policy();
+    let max_rt = hub.state.config.max_runtime_ms;
+    let plan_bindings = plan.ordered_bindings.clone();
+    let plan_deps = plan.dependencies.clone();
+    hub.state
+        .storage
+        .read_snapshot(move |conn| {
+            let head = ProfileHead::read(conn, &head_slug)?.ok_or_else(ApiError::internal)?;
+            let prev = RawEdition::read(conn, head, head.last_edition_id)?.decode()?;
+            // 5a. Clean grants_too_large -> 413 body_too_large.
+            let raw = revisions::read_raw(conn, &plan_bindings, &plan_deps, Some(&prev), false)?;
+            let mut budget = review::Budget::default();
+            let mut checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
+            checked.prepare_upstreams()?;
+            let err = checked
+                .finish(&plan_deps)
+                .err()
+                .ok_or_else(ApiError::internal)?;
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                http::StatusCode::PAYLOAD_TOO_LARGE
+            );
+            // 5b. Stale client digest beats grants_too_large -> 409 revision_conflict.
+            let mut stale = plan_bindings.clone();
+            stale[0].definition_digest = "0".repeat(64);
+            let raw = revisions::read_raw(conn, &stale, &plan_deps, Some(&prev), false)?;
+            let mut budget = review::Budget::default();
+            let mut checked = raw.verify_inline(max_rt, &policy, &mut budget, true)?;
+            checked.prepare_upstreams()?;
+            let err = checked
+                .finish(&plan_deps)
+                .err()
+                .ok_or_else(ApiError::internal)?;
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                http::StatusCode::CONFLICT
+            );
+            // 5c. Corrupt previous.dependencies fails closed with 500 ahead of 409/413.
+            let mut bad_prev = prev;
+            bad_prev.dependencies.static_accounts.push(
+                efferian_protocol::StaticAccountDependency {
+                    account_id: efferian_protocol::AccountId::new(),
+                    secret_version: NonZeroU64::MIN,
+                },
+            );
+            let err = revisions::read_raw(conn, &stale, &plan_deps, Some(&bad_prev), false)
+                .err()
+                .ok_or_else(ApiError::internal)?;
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            Ok::<_, ApiError>(())
+        })
+        .await?;
 
     hub.shutdown().await;
     Ok(())

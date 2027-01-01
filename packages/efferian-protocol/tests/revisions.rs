@@ -404,6 +404,101 @@ fn revision_fields_project_managed_rejects_upstream_and_frozen_review_inherits_m
     };
     assert_eq!(err.path, "/spec/kind");
 
+    // CheckedExample / PolicyCheckedExample must reject cross-kind misuse and
+    // post-policy account_id mutation (e.g. Plain -> RequireHttpsByDefault).
+    let cmd_checked = managed.check_example(&serde_json::Map::new())?;
+    let mut http_plain = ToolDefinition {
+        description: Some("plain http".into()),
+        annotations: None,
+        input_schema: Some(
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
+        spec: ToolSpec::Http {
+            method: HttpMethod::Get,
+            base_url: "http://public.example/api".into(),
+            path_segments: vec![ArgBinding::Arg { name: "".into() }],
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            account_id: None,
+            target_selector: TargetSelector::Fixed {
+                node_ids: vec![nodes[0]],
+            },
+            runtime_ms: 1000,
+            max_output_bytes: 1024,
+        },
+    };
+    assert!(
+        http_plain
+            .validate_managed_policy(cmd_checked, 1000, &EgressPolicy::default())
+            .is_err()
+    );
+    let mut http_args = serde_json::Map::new();
+    http_args.insert("".into(), json!("seg"));
+    let http_checked = http_plain.check_example(&http_args)?;
+    let policy_checked =
+        http_plain.validate_managed_policy(http_checked, 1000, &EgressPolicy::default())?;
+    // Mutating account_id after Plain egress check must fail in after_source.
+    if let ToolSpec::Http { account_id, .. } = &mut http_plain.spec {
+        *account_id = Some(AccountId::new());
+    }
+    assert!(
+        http_plain
+            .validate_managed_example_after_source(policy_checked, None)
+            .is_err()
+    );
+
+    // RevisionReview::validate accepts Arg { name: "" } in Http.path_segments
+    // (matching ToolDefinition) and rejects oversized Http URLs.
+    let mut http_review = RevisionReview {
+        tool_id: ToolId::new(),
+        tool_version: std::num::NonZeroU64::MIN,
+        definition_digest: "a".repeat(64),
+        input_schema_sha256: "b".repeat(64),
+        runtime_ms: 1000,
+        node_ids: vec![nodes[0]],
+        max_output_bytes: Some(1024),
+        account_id: None,
+        details: RevisionDetails::Http {
+            method: HttpMethod::Get,
+            base_url: "https://api.example/v1".into(),
+            path_segments: vec![ArgBinding::Arg { name: "".into() }],
+        },
+        field_digests: ["annotations", "body", "description", "headers", "query"]
+            .into_iter()
+            .map(|k| (k.to_owned(), "c".repeat(64)))
+            .collect(),
+    };
+    http_review.validate()?;
+    if let RevisionDetails::Http { base_url, .. } = &mut http_review.details {
+        *base_url = format!("https://api.example/{}", "a".repeat(70_000));
+    }
+    assert!(http_review.validate().is_err());
+
+    // canonical_bytes rejects lossy numbers and UpstreamRef decode requires type=object.
+    let mut lossy_def = managed.clone();
+    lossy_def.input_schema = Some(serde_json::from_str(
+        r#"{"type":"object","properties":{"n":{"type":"number","minimum":1.0000000000000001e18}}}"#,
+    )?);
+    let frozen_lossy = lossy_def.freeze_revision(None, 1000, 1000, &EgressPolicy::default())?;
+    assert!(frozen_lossy.canonical_bytes().is_err());
+
+    let bad_up_bytes = serde_json::to_vec(&json!({
+        "contract_digest": "a".repeat(64),
+        "spec": {
+            "kind": "upstream_ref",
+            "upstream_id": UpstreamId::new(),
+            "upstream_tool_name": "ping",
+            "account_mode": "none",
+            "runtime_ms": 1000,
+        },
+        "upstream": {
+            "name": "ping",
+            "input_schema": {"type": "string"}
+        }
+    }))?;
+    assert!(ToolRevisionDefinition::decode(&bad_up_bytes, ToolKind::UpstreamRef).is_err());
+
     // Http LiteralJson enforces MAX_JSON_DEPTH (64 allowed, 65 rejected) and
     // preserves exact PartialEq round-trip including 0.0/-0.0 normalization.
     let nested = |depth: usize| {

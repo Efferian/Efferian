@@ -370,7 +370,7 @@ struct UpstreamHeaderCheck {
 }
 
 struct AccountSnapshot {
-    upstream: Option<Option<UpstreamHeaderCheck>>,
+    upstream: Option<ApiResult<Option<UpstreamHeaderCheck>>>,
     current: ApiResult<Option<(SharedAccount, Option<Vec<u8>>)>>,
 }
 
@@ -381,25 +381,29 @@ impl PreparedAccount {
         expected: AccountExpected,
         kind: AccountKind,
         target: AccountTarget,
-    ) -> ApiResult<AccountSnapshot> {
+    ) -> AccountSnapshot {
         let upstream = if let AccountTarget::Upstream { upstream_id } = target {
             let row = conn
                 .prepare_cached(
                     "SELECT disabled_at_ms IS NULL,
-                            CASE WHEN octet_length(headers_template_json) <= ?2
+                            CASE WHEN typeof(headers_template_json) = 'text'
+                                  AND octet_length(headers_template_json) <= ?2
                                  THEN headers_template_json END
                      FROM upstreams WHERE upstream_id = ?1",
-                )?
-                .query_row(
-                    params![upstream_id.to_string(), MAX_API_BODY_BYTES],
-                    |row| {
-                        Ok(UpstreamHeaderCheck {
-                            available: row.get(0)?,
-                            raw_headers: row.get(1)?,
-                        })
-                    },
                 )
-                .optional()?;
+                .and_then(|mut stmt| {
+                    stmt.query_row(
+                        params![upstream_id.to_string(), MAX_API_BODY_BYTES],
+                        |row| {
+                            Ok(UpstreamHeaderCheck {
+                                available: row.get(0)?,
+                                raw_headers: row.get(1)?,
+                            })
+                        },
+                    )
+                    .optional()
+                })
+                .map_err(ApiError::from);
             Some(row)
         } else {
             None
@@ -424,10 +428,10 @@ impl PreparedAccount {
                         Ok(bytes) => Some(bytes),
                         Err(WriteTxError::Domain(_)) => None,
                         Err(err) => {
-                            return Ok(AccountSnapshot {
+                            return AccountSnapshot {
                                 upstream,
                                 current: Err(err.into()),
-                            });
+                            };
                         }
                     }
                 } else {
@@ -436,7 +440,7 @@ impl PreparedAccount {
                 Ok(Some((account, sealed)))
             }
         };
-        Ok(AccountSnapshot { upstream, current })
+        AccountSnapshot { upstream, current }
     }
 
     fn finish(
@@ -450,15 +454,14 @@ impl PreparedAccount {
     ) -> ApiResult<Self> {
         let mut upstream_conflict = false;
         if let Some(upstream_row) = snapshot.upstream {
-            match upstream_row {
+            match upstream_row? {
                 None => upstream_conflict = true,
                 Some(UpstreamHeaderCheck {
                     available,
                     raw_headers,
                 }) => {
                     let raw = raw_headers.ok_or_else(ApiError::internal)?;
-                    let headers: BTreeMap<String, String> =
-                        serde_json::from_str(&raw).map_err(|_| ApiError::internal())?;
+                    let headers = super::upstreams::parse_canonical_headers(&raw)?;
                     if !available {
                         upstream_conflict = true;
                     } else if auth_header.is_some_and(|name| {
@@ -562,7 +565,13 @@ pub(crate) async fn put_account(
         .storage
         .read_snapshot(move |conn| {
             refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            PreparedAccount::snapshot(conn, &lookup_slug, expected, kind, target)
+            Ok::<_, ApiError>(PreparedAccount::snapshot(
+                conn,
+                &lookup_slug,
+                expected,
+                kind,
+                target,
+            ))
         })
         .await
     {

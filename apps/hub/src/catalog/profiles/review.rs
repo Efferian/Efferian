@@ -157,18 +157,18 @@ pub(super) fn revision(
 }
 
 pub(in crate::catalog) const GRANTS_ACTIVE_SQL: &str =
-    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id, g.follow
      FROM grants g JOIN hub_meta h ON h.id = 1
      WHERE g.profile_id = ?1 AND g.edition_id IS NULL
        AND g.principal_id IS NOT h.gc_purging_principal_id
      UNION ALL
-     SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+     SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id, g.follow
      FROM grants g JOIN hub_meta h ON h.id = 1
      WHERE g.profile_id = ?1 AND g.edition_id = ?2
        AND g.principal_id IS NOT h.gc_purging_principal_id";
 
 pub(in crate::catalog) const GRANTS_FOLLOW_SQL: &str =
-    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id
+    "SELECT g.grant_id, g.principal_id, g.capability, g.edition_id, g.node_id, g.upstream_id, g.follow
      FROM grants g JOIN hub_meta h ON h.id = 1
      WHERE g.profile_id = ?1 AND g.edition_id IS NULL
        AND g.principal_id IS NOT h.gc_purging_principal_id";
@@ -206,15 +206,17 @@ pub(super) fn grants(
             (None, Some(upstream_id)) => Target::Upstream { upstream_id },
             _ => return Err(ApiError::internal()),
         };
-        let edition = opt_id(row, 3)?;
+        let (selector, stays_active) = match (opt_id(row, 3)?, row.get::<_, i64>(6)?) {
+            (None, 1) => (EditionSelector::Follow, true),
+            (Some(edition_id), 0) => (EditionSelector::Edition { edition_id }, unchanged),
+            _ => return Err(ApiError::internal()),
+        };
         let grant = GrantImpact {
             grant_id: id(row, 0)?,
             principal_id: id(row, 1)?,
             capability: scalar(row, 2)?,
-            selector: edition.map_or(EditionSelector::Follow, |edition_id| {
-                EditionSelector::Edition { edition_id }
-            }),
-            stays_active: edition.is_none() || unchanged,
+            selector,
+            stays_active,
         };
         has_grants = true;
         if too_large {
@@ -434,7 +436,9 @@ pub(super) fn project(
 
 #[cfg(test)]
 mod tests {
-    use efferian_protocol::{EditionId, GrantId, PrincipalId};
+    use std::num::NonZeroU64;
+
+    use efferian_protocol::{EditionId, GrantId, PrincipalId, ProfileId};
 
     use super::*;
 
@@ -467,6 +471,67 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grants_overflow_clears_groups_and_keeps_validating_trailing_rows()
+    -> crate::test_support::TestResult {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE hub_meta (id INTEGER PRIMARY KEY, gc_purging_principal_id TEXT);
+             INSERT INTO hub_meta (id, gc_purging_principal_id) VALUES (1, NULL);
+             CREATE TABLE grants (
+                 grant_id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL,
+                 principal_id TEXT NOT NULL,
+                 capability TEXT NOT NULL,
+                 edition_id TEXT,
+                 node_id TEXT,
+                 upstream_id TEXT,
+                 follow INTEGER NOT NULL
+             );",
+        )?;
+        let profile_id = ProfileId::new();
+        let active_edition = EditionId::new();
+        let head = ProfileHead {
+            profile_id,
+            last_edition_id: active_edition,
+            last_version: NonZeroU64::MIN,
+            disabled_at_ms: None,
+            deleted: false,
+        };
+        let principal = PrincipalId::new_user().to_string();
+        let node = NodeId::new().to_string();
+        let g1 = GrantId::new().to_string();
+        let g2 = GrantId::new().to_string();
+        conn.execute(
+            "INSERT INTO grants (grant_id, profile_id, principal_id, capability, edition_id, node_id, upstream_id, follow)
+             VALUES (?1, ?2, ?3, 'discover', NULL, ?4, NULL, 1),
+                    (?5, ?2, ?3, 'invoke', NULL, ?4, NULL, 1)",
+            params![g1, profile_id.to_string(), principal, node, g2],
+        )?;
+
+        let mut budget = Budget(RESPONSE_BYTES - 10);
+        let scan = grants(&conn, Some(head), false, &mut budget)?;
+        assert!(scan.too_large);
+        assert!(scan.has_grants);
+        assert!(scan.groups.is_empty());
+
+        // Corrupt trailing row after overflow: must still fail closed with 500
+        // rather than letting 413 mask catalog corruption.
+        conn.execute(
+            "UPDATE grants SET follow = 0 WHERE grant_id = ?1",
+            params![g2],
+        )?;
+        let mut budget = Budget(RESPONSE_BYTES - 10);
+        let err = grants(&conn, Some(head), false, &mut budget)
+            .err()
+            .ok_or("expected 500 on corrupt trailing grant row")?;
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
         Ok(())
     }
 }

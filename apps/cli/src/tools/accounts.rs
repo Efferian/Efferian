@@ -152,7 +152,11 @@ impl SharedAccounts {
         let account = if let Some(account) = self.by_slug.get(slug) {
             account
         } else {
-            let account = runtime.client.get_shared_account(slug).await?;
+            let account = runtime
+                .client
+                .get_shared_account(slug)
+                .await
+                .map_err(|error| CliError::message(format!("shared account {slug}: {error}")))?;
             if !account.available {
                 return Err(CliError::message(format!(
                     "shared account {slug} is unavailable"

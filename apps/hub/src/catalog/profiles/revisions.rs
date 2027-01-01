@@ -10,19 +10,19 @@ use std::{
 };
 
 use efferian_protocol::{
-    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS,
+    AccountId, AccountKind, AccountPin, AccountTarget, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, EditionId,
     EgressPolicy, MAX_API_BODY_BYTES, MAX_HTTP_URL_BYTES, MAX_TOOL_DEFINITION_BYTES, NodeId,
     ProfileEdition, PublicationBinding, PublicationDependencies, RevisionReview, SsrfError,
     TargetSelector, ToolId, ToolKind, ToolRevisionDefinition, ToolSpec, Upstream,
     UpstreamContractDependency, UpstreamId, ValidationError, sha256_hex,
 };
-use rusqlite::{Connection, Statement, params};
+use rusqlite::{Connection, Statement, params, types::ValueRef};
 
 use super::{ApiError, ApiResult, RESPONSE_BYTES, conflict, review};
 use crate::{
     catalog::{
         accounts::check_account,
-        upstreams::{self, DiscoveryProof, RawMetadataRead, RawRegistration},
+        upstreams::{self, DiscoveryProof, RawMetadataRead, RawRegistration, VerifiedDiscovery},
     },
     storage::{WriteTxError, opt_id, scalar},
 };
@@ -150,17 +150,17 @@ pub(super) struct RawRow {
     payload: RowPayload,
 }
 
-pub(super) struct DeferredRow {
+struct DeferredRow {
     key: Key,
     current_digest: Option<String>,
     previous_digest: Option<String>,
     was_active: bool,
 }
 
-pub(super) struct DeferredDestination {
-    pub upstream_id: UpstreamId,
-    pub is_current: bool,
-    pub proof: DiscoveryProof,
+struct DeferredDestination {
+    upstream_id: UpstreamId,
+    is_current: bool,
+    proof: DiscoveryProof,
 }
 
 pub(super) struct RawRevisions {
@@ -171,13 +171,14 @@ pub(super) struct RawRevisions {
     inline_destinations: Vec<(bool, RawRegistration)>,
     deferred_destinations: VecDeque<DeferredDestination>,
     upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
+    previous_edition_id: Option<EditionId>,
     preview: bool,
 }
 
-pub(super) struct PendingUpstream {
-    pub upstream_id: UpstreamId,
-    pub proof: DiscoveryProof,
-    pub methods: Vec<(String, String)>,
+struct PendingUpstream {
+    upstream_id: UpstreamId,
+    proof: DiscoveryProof,
+    methods: Vec<(String, String)>,
 }
 
 pub(super) struct RowsChecked {
@@ -190,8 +191,9 @@ pub(super) struct RowsChecked {
     deferred_destinations: VecDeque<DeferredDestination>,
     deferred_rows: VecDeque<DeferredRow>,
     upstream_proofs: Vec<(UpstreamId, DiscoveryProof)>,
+    pending_upstreams: VecDeque<PendingUpstream>,
     selected: BTreeSet<UpstreamContractDependency>,
-    upstreams_prepared: bool,
+    previous_edition_id: Option<EditionId>,
     preview: bool,
     has_conflict: bool,
     too_large: bool,
@@ -209,43 +211,55 @@ impl RowsChecked {
         !self.deferred_destinations.is_empty()
     }
 
-    pub(super) fn take_deferred_destinations(&mut self) -> VecDeque<DeferredDestination> {
-        std::mem::take(&mut self.deferred_destinations)
-    }
-
-    pub(super) fn restore_deferred_destinations(&mut self, pending: VecDeque<DeferredDestination>) {
-        self.deferred_destinations = pending;
-    }
-
     pub(super) fn has_deferred_rows(&self) -> bool {
         !self.deferred_rows.is_empty()
     }
 
-    pub(super) fn take_deferred_rows(&mut self) -> VecDeque<DeferredRow> {
-        std::mem::take(&mut self.deferred_rows)
+    pub(super) fn has_pending_upstreams(&self) -> bool {
+        !self.pending_upstreams.is_empty()
     }
 
-    pub(super) fn restore_deferred_rows(&mut self, pending: VecDeque<DeferredRow>) {
-        self.deferred_rows = pending;
+    pub(super) fn has_current_nodes(&self) -> bool {
+        !self.current_nodes.is_empty()
     }
 
-    pub(super) fn current_nodes(&self) -> Vec<NodeId> {
-        self.current_nodes.iter().copied().collect()
-    }
-
-    pub(super) fn has_conflict(&self) -> bool {
-        self.has_conflict
+    pub(super) fn take_current_nodes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.current_nodes)
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn record_conflict(&mut self) {
         self.has_conflict = true;
     }
 
-    pub(super) fn record_upstream(&mut self, proof: Option<DiscoveryProof>) {
-        match proof {
-            Some(proof) => self.proofs.discoveries.push(proof),
-            None => self.has_conflict = true,
-        }
+    /// Lower-bound heap footprint of structures retained inside `RowsChecked`
+    /// that are not accounted for in `review::Budget`, so `drop_stream` always
+    /// offloads large drops away from the Tokio reactor.
+    pub(super) fn retained_bytes_hint(&self) -> usize {
+        self.destinations_bytes
+            .saturating_add(self.facts.targets.len().saturating_mul(128))
+            .saturating_add(self.current_nodes.len().saturating_mul(32))
+            .saturating_add(self.deferred_rows.len().saturating_mul(128))
+            .saturating_add(
+                self.deferred_destinations
+                    .len()
+                    .saturating_mul(size_of::<DeferredDestination>()),
+            )
+            .saturating_add(self.methods.len().saturating_mul(192))
+            .saturating_add(self.pending_upstreams.len().saturating_mul(256))
+    }
+
+    fn mark_conflict(&mut self) {
+        self.has_conflict = true;
+        self.destinations.clear();
+        self.facts.reviews.clear();
+    }
+
+    fn mark_too_large(&mut self) {
+        self.too_large = true;
+        self.destinations.clear();
+        self.facts.reviews.clear();
     }
 
     fn record_destination(&mut self, upstream: Upstream) {
@@ -256,28 +270,61 @@ impl RowsChecked {
             .destinations_bytes
             .saturating_add(upstream.address.len() + 250);
         if self.destinations_bytes > RESPONSE_BYTES {
-            self.too_large = true;
-            self.destinations.clear();
-            self.facts.reviews.clear();
+            self.mark_too_large();
             return;
         }
         self.destinations.insert(upstream.upstream_id, upstream);
+    }
+
+    /// Read up to 1 MiB of deferred upstream registration metadata on
+    /// `ReadPool`, returning `Ok(None)` when a concurrent update changed an
+    /// upstream's `DiscoveryProof`.
+    pub(super) fn read_destination_chunk(
+        &mut self,
+        conn: &Connection,
+    ) -> ApiResult<Option<Vec<(bool, RawRegistration)>>> {
+        let mut chunk = Vec::new();
+        let mut chunk_bytes = 0usize;
+        while let Some(front) = self.deferred_destinations.front() {
+            let remaining = if chunk.is_empty() {
+                MAX_HTTP_URL_BYTES + MAX_API_BODY_BYTES
+            } else {
+                INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
+            };
+            match upstreams::raw_metadata_bounded(conn, front.upstream_id, remaining)? {
+                RawMetadataRead::Deferred(_) => {
+                    if chunk.is_empty() {
+                        return Err(ApiError::internal());
+                    }
+                    break;
+                }
+                RawMetadataRead::Inline(raw_reg, used) => {
+                    if raw_reg.proof != front.proof {
+                        return Ok(None);
+                    }
+                    let item = self
+                        .deferred_destinations
+                        .pop_front()
+                        .ok_or_else(ApiError::internal)?;
+                    chunk_bytes += used;
+                    chunk.push((item.is_current, raw_reg));
+                }
+            }
+        }
+        Ok(Some(chunk))
     }
 
     pub(super) fn verify_destinations(
         &mut self,
         chunk: Vec<(bool, RawRegistration)>,
         policy: &EgressPolicy,
-        clear_when_done: bool,
     ) -> ApiResult<()> {
         for (is_current, raw_reg) in chunk {
             if is_current {
                 let need_public = self.preview && !self.has_conflict && !self.too_large;
                 let (live_ok, public) = raw_reg.verify_for_profile(policy, need_public)?;
                 if !live_ok {
-                    self.has_conflict = true;
-                    self.destinations.clear();
-                    self.facts.reviews.clear();
+                    self.mark_conflict();
                 } else if let Some(upstream) = public {
                     self.record_destination(upstream);
                 }
@@ -288,11 +335,68 @@ impl RowsChecked {
                 }
             }
         }
-        if clear_when_done && self.deferred_destinations.is_empty() && self.deferred_rows.is_empty()
-        {
-            self.destinations.clear();
-        }
         Ok(())
+    }
+
+    /// Read up to 1 MiB of deferred revision `definition_json` rows on
+    /// `ReadPool`, returning `Ok(None)` when concurrent GC or tool disablement
+    /// drifted a row. Missing revisions of a still-existing historical edition
+    /// always fail closed with 500.
+    pub(super) fn read_row_chunk(&mut self, conn: &Connection) -> ApiResult<Option<Vec<RawRow>>> {
+        let mut stmt = conn.prepare_cached(ROW_SQL)?;
+        let mut chunk = Vec::new();
+        let mut chunk_bytes = 0usize;
+        while let Some(front) = self.deferred_rows.front() {
+            let remaining = if chunk.is_empty() {
+                MAX_TOOL_DEFINITION_BYTES
+            } else {
+                INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
+            };
+            match probe_row(&mut stmt, front.key, remaining, false)? {
+                RowProbe::Missing => {
+                    if front.previous_digest.is_some() {
+                        // A historical edition with 0 grants can be replaced,
+                        // archived, and collected without bumping access_revision.
+                        // Only return 500 if the retained edition still exists.
+                        let still_retained = match self.previous_edition_id {
+                            Some(edition_id) => conn
+                                .prepare_cached(
+                                    "SELECT 1 FROM profile_editions WHERE edition_id = ?1",
+                                )?
+                                .exists([edition_id.to_string()])?,
+                            None => true,
+                        };
+                        if still_retained {
+                            return Err(ApiError::internal());
+                        }
+                    }
+                    return Ok(None);
+                }
+                RowProbe::Deferred { .. } => {
+                    if chunk.is_empty() {
+                        return Err(ApiError::internal());
+                    }
+                    break;
+                }
+                RowProbe::Inline(payload, used) => {
+                    if front.current_digest.is_some() && payload.active != front.was_active {
+                        return Ok(None);
+                    }
+                    let item = self
+                        .deferred_rows
+                        .pop_front()
+                        .ok_or_else(ApiError::internal)?;
+                    chunk_bytes += used;
+                    chunk.push(RawRow {
+                        key: item.key,
+                        current_digest: item.current_digest,
+                        previous_digest: item.previous_digest,
+                        payload,
+                    });
+                }
+            }
+        }
+        Ok(Some(chunk))
     }
 
     pub(super) fn verify_row_chunk(
@@ -346,16 +450,12 @@ impl RowsChecked {
             return Err(ApiError::internal());
         }
         if row.current_digest.as_deref().is_some_and(|d| d != digest) {
-            self.has_conflict = true;
-            self.destinations.clear();
-            self.facts.reviews.clear();
+            self.mark_conflict();
             return Ok(());
         }
         if row.current_digest.is_some() {
             if !payload.active {
-                self.has_conflict = true;
-                self.destinations.clear();
-                self.facts.reviews.clear();
+                self.mark_conflict();
             }
             if let Err(error) = revision.definition().validate_live_policy(
                 max_runtime_ms,
@@ -367,9 +467,7 @@ impl RowsChecked {
                     | ValidationError::Egress(
                         SsrfError::DisallowedIp(_) | SsrfError::InsecureHttpForbidden,
                     ) => {
-                        self.has_conflict = true;
-                        self.destinations.clear();
-                        self.facts.reviews.clear();
+                        self.mark_conflict();
                     }
                     _ => return Err(ApiError::internal()),
                 }
@@ -397,9 +495,7 @@ impl RowsChecked {
             let projection =
                 review::revision(row.key.0, row.key.1, digest, revision, &nodes, destination)?;
             if budget.charge(&projection).is_err() {
-                self.too_large = true;
-                self.destinations.clear();
-                self.facts.reviews.clear();
+                self.mark_too_large();
             } else {
                 self.facts.reviews.push(projection);
             }
@@ -415,11 +511,10 @@ impl RowsChecked {
         Ok(())
     }
 
-    pub(super) fn take_upstreams(&mut self) -> ApiResult<Vec<PendingUpstream>> {
-        self.upstreams_prepared = true;
+    pub(super) fn prepare_upstreams(&mut self) -> ApiResult<()> {
         let proofs = std::mem::take(&mut self.upstream_proofs);
         let mut methods = std::mem::take(&mut self.methods);
-        let mut upstreams = Vec::with_capacity(proofs.len());
+        self.pending_upstreams.reserve(proofs.len());
         for (upstream_id, proof) in proofs {
             let list = methods.remove(&upstream_id).unwrap_or_default();
             self.selected
@@ -430,7 +525,7 @@ impl RowsChecked {
                             contract_digest: contract_digest.clone(),
                         }),
                 );
-            upstreams.push(PendingUpstream {
+            self.pending_upstreams.push_back(PendingUpstream {
                 upstream_id,
                 proof,
                 methods: list,
@@ -439,12 +534,43 @@ impl RowsChecked {
         if !methods.is_empty() {
             return Err(ApiError::internal());
         }
-        Ok(upstreams)
+        Ok(())
     }
 
-    pub(super) fn finish(mut self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
-        if !self.upstreams_prepared {
-            let _ = self.take_upstreams()?;
+    pub(super) fn peek_upstream(&self) -> ApiResult<(UpstreamId, DiscoveryProof)> {
+        let front = self
+            .pending_upstreams
+            .front()
+            .ok_or_else(ApiError::internal)?;
+        Ok((front.upstream_id, front.proof))
+    }
+
+    pub(super) fn verify_next_upstream(&mut self, verified: VerifiedDiscovery) -> ApiResult<()> {
+        let pending = self
+            .pending_upstreams
+            .pop_front()
+            .ok_or_else(ApiError::internal)?;
+        if !self.has_conflict && !pending.methods.is_empty() {
+            let pairs = pending
+                .methods
+                .iter()
+                .map(|(name, digest)| (name.as_str(), digest.as_str()));
+            match verified.check_contracts(pairs)? {
+                Some(proof) => self.proofs.discoveries.push(proof),
+                None => self.mark_conflict(),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, dependencies: &PublicationDependencies) -> ApiResult<Checked> {
+        if !self.deferred_destinations.is_empty()
+            || !self.deferred_rows.is_empty()
+            || !self.upstream_proofs.is_empty()
+            || !self.pending_upstreams.is_empty()
+            || !self.methods.is_empty()
+        {
+            return Err(ApiError::internal());
         }
         if self.has_conflict {
             return Err(conflict());
@@ -473,11 +599,17 @@ enum RowProbe {
         kind: ToolKind,
         active: bool,
         upstream_id: Option<UpstreamId>,
+        contract_digest: Option<String>,
         account_id: Option<AccountId>,
     },
 }
 
-fn probe_row(stmt: &mut Statement<'_>, key: Key, remaining_bytes: usize) -> ApiResult<RowProbe> {
+fn probe_row(
+    stmt: &mut Statement<'_>,
+    key: Key,
+    remaining_bytes: usize,
+    need_contract_digest: bool,
+) -> ApiResult<RowProbe> {
     let mut query_rows = stmt.query(params![
         key.0.to_string(),
         key.1.get(),
@@ -489,19 +621,15 @@ fn probe_row(stmt: &mut Statement<'_>, key: Key, remaining_bytes: usize) -> ApiR
     };
     let kind: ToolKind = scalar(row, 0)?;
     let active: bool = row.get(1)?;
-    let definition_digest: String = row.get(2)?;
-    let input_schema_sha256: String = row.get(3)?;
     let upstream_id: Option<UpstreamId> = opt_id(row, 4)?;
-    let contract_digest: Option<String> = row.get(5)?;
+    let has_contract = !matches!(row.get_ref(5)?, ValueRef::Null);
     let account_id: Option<AccountId> = opt_id(row, 6)?;
     let def_len: usize = row.get(7)?;
-    let definition_json: Option<String> = row.get(8)?;
-    drop(query_rows);
 
     match (
         kind == ToolKind::UpstreamRef,
         upstream_id.is_some(),
-        contract_digest.is_some(),
+        has_contract,
     ) {
         (true, true, true) | (false, false, false) => {}
         _ => return Err(ApiError::internal()),
@@ -510,14 +638,27 @@ fn probe_row(stmt: &mut Statement<'_>, key: Key, remaining_bytes: usize) -> ApiR
         return Err(ApiError::internal());
     }
     if def_len > remaining_bytes {
+        let contract_digest = if need_contract_digest && has_contract {
+            Some(row.get::<_, String>(5)?)
+        } else {
+            None
+        };
+        drop(query_rows);
         return Ok(RowProbe::Deferred {
             kind,
             active,
             upstream_id,
+            contract_digest,
             account_id,
         });
     }
-    let definition_json = definition_json.ok_or_else(ApiError::internal)?;
+    let definition_digest: String = row.get(2)?;
+    let input_schema_sha256: String = row.get(3)?;
+    let contract_digest: Option<String> = row.get(5)?;
+    let definition_json: String = row
+        .get::<_, Option<String>>(8)?
+        .ok_or_else(ApiError::internal)?;
+    drop(query_rows);
     Ok(RowProbe::Inline(
         RowPayload {
             kind,
@@ -571,6 +712,8 @@ pub(super) fn read_raw(
     let mut accounts = BTreeMap::new();
     let mut current_upstreams = BTreeSet::new();
     let mut previous_upstreams = BTreeSet::new();
+    let mut prev_accounts = BTreeSet::new();
+    let mut prev_upstream_deps = BTreeSet::new();
 
     for binding in ordered_bindings {
         let key = (binding.tool_id, binding.tool_version);
@@ -581,41 +724,65 @@ pub(super) fn read_raw(
             continue;
         }
         let previous_digest = before_digests.remove(&key).map(str::to_owned);
+        let is_previous = previous_digest.is_some();
         let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
-        let (kind, upstream_id, account_id) = match probe_row(&mut stmt, key, remaining)? {
-            RowProbe::Missing => {
-                if previous_digest.is_some() {
-                    return Err(ApiError::internal());
+        let (kind, upstream_id, contract_digest, account_id) =
+            match probe_row(&mut stmt, key, remaining, is_previous)? {
+                RowProbe::Missing => {
+                    if is_previous {
+                        return Err(ApiError::internal());
+                    }
+                    plan_conflict = true;
+                    continue;
                 }
-                plan_conflict = true;
-                continue;
+                RowProbe::Inline(payload, used) => {
+                    inline_bytes += used;
+                    let meta = (
+                        payload.kind,
+                        payload.upstream_id,
+                        if is_previous {
+                            payload.contract_digest.clone()
+                        } else {
+                            None
+                        },
+                        payload.account_id,
+                    );
+                    inline_rows.push(RawRow {
+                        key,
+                        current_digest: Some(binding.definition_digest.clone()),
+                        previous_digest,
+                        payload,
+                    });
+                    meta
+                }
+                RowProbe::Deferred {
+                    kind,
+                    active,
+                    upstream_id,
+                    contract_digest,
+                    account_id,
+                } => {
+                    deferred_rows.push_back(DeferredRow {
+                        key,
+                        current_digest: Some(binding.definition_digest.clone()),
+                        previous_digest,
+                        was_active: active,
+                    });
+                    (kind, upstream_id, contract_digest, account_id)
+                }
+            };
+        if is_previous {
+            if let Some(acc_id) = account_id {
+                prev_accounts.insert(acc_id);
             }
-            RowProbe::Inline(payload, used) => {
-                inline_bytes += used;
-                let meta = (payload.kind, payload.upstream_id, payload.account_id);
-                inline_rows.push(RawRow {
-                    key,
-                    current_digest: Some(binding.definition_digest.clone()),
-                    previous_digest,
-                    payload,
+            if let Some(up_id) = upstream_id {
+                let digest = contract_digest.ok_or_else(ApiError::internal)?;
+                prev_upstream_deps.insert(UpstreamContractDependency {
+                    upstream_id: up_id,
+                    contract_digest: digest,
                 });
-                meta
             }
-            RowProbe::Deferred {
-                kind,
-                active,
-                upstream_id,
-                account_id,
-            } => {
-                deferred_rows.push_back(DeferredRow {
-                    key,
-                    current_digest: Some(binding.definition_digest.clone()),
-                    previous_digest,
-                    was_active: active,
-                });
-                (kind, upstream_id, account_id)
-            }
-        };
+        }
         if let Some(id) = upstream_id {
             current_upstreams.insert(id);
         }
@@ -649,36 +816,70 @@ pub(super) fn read_raw(
     // fail closed with 500 ahead of any deferred 409 conflict.
     for (key, prev_digest) in before_digests {
         let remaining = INLINE_REVIEW_BYTES.saturating_sub(inline_bytes);
-        let upstream_id = match probe_row(&mut stmt, key, remaining)? {
-            RowProbe::Missing => return Err(ApiError::internal()),
-            RowProbe::Inline(payload, used) => {
-                inline_bytes += used;
-                let id = payload.upstream_id;
-                inline_rows.push(RawRow {
-                    key,
-                    current_digest: None,
-                    previous_digest: Some(prev_digest.to_owned()),
-                    payload,
-                });
-                id
-            }
-            RowProbe::Deferred {
-                active,
-                upstream_id,
-                ..
-            } => {
-                deferred_rows.push_back(DeferredRow {
-                    key,
-                    current_digest: None,
-                    previous_digest: Some(prev_digest.to_owned()),
-                    was_active: active,
-                });
-                upstream_id
-            }
-        };
-        if preview && let Some(id) = upstream_id {
-            previous_upstreams.insert(id);
+        let (upstream_id, contract_digest, account_id) =
+            match probe_row(&mut stmt, key, remaining, true)? {
+                RowProbe::Missing => return Err(ApiError::internal()),
+                RowProbe::Inline(payload, used) => {
+                    inline_bytes += used;
+                    let meta = (
+                        payload.upstream_id,
+                        payload.contract_digest.clone(),
+                        payload.account_id,
+                    );
+                    inline_rows.push(RawRow {
+                        key,
+                        current_digest: None,
+                        previous_digest: Some(prev_digest.to_owned()),
+                        payload,
+                    });
+                    meta
+                }
+                RowProbe::Deferred {
+                    active,
+                    upstream_id,
+                    contract_digest,
+                    account_id,
+                    ..
+                } => {
+                    deferred_rows.push_back(DeferredRow {
+                        key,
+                        current_digest: None,
+                        previous_digest: Some(prev_digest.to_owned()),
+                        was_active: active,
+                    });
+                    (upstream_id, contract_digest, account_id)
+                }
+            };
+        if let Some(acc_id) = account_id {
+            prev_accounts.insert(acc_id);
         }
+        if let Some(up_id) = upstream_id {
+            let digest = contract_digest.ok_or_else(ApiError::internal)?;
+            prev_upstream_deps.insert(UpstreamContractDependency {
+                upstream_id: up_id,
+                contract_digest: digest,
+            });
+            if preview {
+                previous_upstreams.insert(up_id);
+            }
+        }
+    }
+
+    // Verify retained historical dependencies 1-to-1 against `tool_revisions`
+    // before any 409 or 413 can mask a corrupt `profile_editions.dependencies_json`.
+    if let Some(edition) = previous
+        && (prev_accounts.into_iter().ne(edition
+            .dependencies
+            .static_accounts
+            .iter()
+            .map(|a| a.account_id))
+            || prev_upstream_deps.into_iter().ne(edition
+                .dependencies
+                .selected_upstreams
+                .iter()
+                .cloned()))
+    {
+        return Err(ApiError::internal());
     }
 
     if accounts.len() != dependencies.static_accounts.len() {
@@ -748,89 +949,9 @@ pub(super) fn read_raw(
         inline_destinations,
         deferred_destinations,
         upstream_proofs,
+        previous_edition_id: previous.map(|e| e.edition_id),
         preview,
     })
-}
-
-/// Read up to 1 MiB of deferred upstream registration metadata, returning
-/// `Ok(None)` when a concurrent update changed an upstream's `DiscoveryProof`.
-pub(super) fn read_destination_chunk(
-    conn: &Connection,
-    pending: &mut VecDeque<DeferredDestination>,
-) -> ApiResult<Option<Vec<(bool, RawRegistration)>>> {
-    let mut chunk = Vec::new();
-    let mut chunk_bytes = 0usize;
-    while let Some(front) = pending.front() {
-        let remaining = if chunk.is_empty() {
-            MAX_HTTP_URL_BYTES + MAX_API_BODY_BYTES
-        } else {
-            INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
-        };
-        match upstreams::raw_metadata_bounded(conn, front.upstream_id, remaining)? {
-            RawMetadataRead::Deferred(_) => {
-                if chunk.is_empty() {
-                    return Err(ApiError::internal());
-                }
-                break;
-            }
-            RawMetadataRead::Inline(raw_reg, used) => {
-                if raw_reg.proof != front.proof {
-                    return Ok(None);
-                }
-                let item = pending.pop_front().ok_or_else(ApiError::internal)?;
-                chunk_bytes += used;
-                chunk.push((item.is_current, raw_reg));
-            }
-        }
-    }
-    Ok(Some(chunk))
-}
-
-/// Read up to 1 MiB of deferred revision `definition_json` rows, returning
-/// `Ok(None)` when concurrent unused-revision GC or tool disablement drifted
-/// a current row. Missing retained historical rows always fail closed with 500.
-pub(super) fn read_row_chunk(
-    conn: &Connection,
-    pending: &mut VecDeque<DeferredRow>,
-) -> ApiResult<Option<Vec<RawRow>>> {
-    let mut stmt = conn.prepare_cached(ROW_SQL)?;
-    let mut chunk = Vec::new();
-    let mut chunk_bytes = 0usize;
-    while let Some(front) = pending.front() {
-        let remaining = if chunk.is_empty() {
-            MAX_TOOL_DEFINITION_BYTES
-        } else {
-            INLINE_REVIEW_BYTES.saturating_sub(chunk_bytes)
-        };
-        match probe_row(&mut stmt, front.key, remaining)? {
-            RowProbe::Missing => {
-                if front.previous_digest.is_some() {
-                    return Err(ApiError::internal());
-                }
-                return Ok(None);
-            }
-            RowProbe::Deferred { .. } => {
-                if chunk.is_empty() {
-                    return Err(ApiError::internal());
-                }
-                break;
-            }
-            RowProbe::Inline(payload, used) => {
-                if front.current_digest.is_some() && payload.active != front.was_active {
-                    return Ok(None);
-                }
-                let item = pending.pop_front().ok_or_else(ApiError::internal)?;
-                chunk_bytes += used;
-                chunk.push(RawRow {
-                    key: item.key,
-                    current_digest: item.current_digest,
-                    previous_digest: item.previous_digest,
-                    payload,
-                });
-            }
-        }
-    }
-    Ok(Some(chunk))
 }
 
 impl RawRevisions {
@@ -858,13 +979,14 @@ impl RawRevisions {
             deferred_destinations: self.deferred_destinations,
             deferred_rows: self.deferred_rows,
             upstream_proofs: self.upstream_proofs,
+            pending_upstreams: VecDeque::new(),
             selected: BTreeSet::new(),
-            upstreams_prepared: false,
+            previous_edition_id: self.previous_edition_id,
             preview: self.preview,
             has_conflict: self.plan_conflict,
             too_large: grants_too_large,
         };
-        state.verify_destinations(self.inline_destinations, policy, false)?;
+        state.verify_destinations(self.inline_destinations, policy)?;
 
         let mut requeued = Vec::new();
         for row in self.inline_rows {

@@ -334,6 +334,9 @@ impl ToolRevisionDefinition {
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
             return Err(ValidationError::DefinitionLimit);
         }
+        if crate::first_lossy_json_number_offset(&bytes).is_some() {
+            return Err(ValidationError::InvalidJson);
+        }
         Ok(bytes)
     }
 
@@ -360,6 +363,20 @@ impl ToolRevisionDefinition {
                 return Err(ValidationError::MissingUpstreamTool);
             }
             stored.upstream.validate_shape()?;
+            if stored
+                .upstream
+                .input_schema
+                .get("type")
+                .and_then(Value::as_str)
+                != Some("object")
+                || stored
+                    .upstream
+                    .output_schema
+                    .as_ref()
+                    .is_some_and(|s| s.get("type").and_then(Value::as_str) != Some("object"))
+            {
+                return Err(ValidationError::InvalidField("upstream schema"));
+            }
             let computed = stored.upstream.contract_digest()?;
             if stored.contract_digest != computed {
                 return Err(invalid);

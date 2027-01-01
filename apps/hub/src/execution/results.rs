@@ -7,12 +7,12 @@ use efferian_protocol::{
 };
 #[cfg(test)]
 use efferian_protocol::{StoredResult, parse_strict_json};
-use rusqlite::{Row, params};
+use rusqlite::params;
 use tokio::sync::Semaphore;
 
 use crate::storage::{
-    ReceiptOutcome, ReceiptWrite, StorageError, StorageHandle, WriteError, invalid_text_msg, json,
-    read_receipt_target, scalar,
+    ReceiptOutcome, ReceiptWrite, StorageError, StorageHandle, WriteError, read_receipt_target,
+    scalar,
 };
 use crate::vault::{ExecutionAad, Vault};
 
@@ -51,7 +51,7 @@ pub(super) struct OutputSpec {
 }
 
 impl OutputSpec {
-    pub(super) fn read(row: &Row<'_>, column: usize) -> rusqlite::Result<Self> {
+    pub(super) fn parse(kind: ToolKind, raw_definition: &str) -> Result<Self, ()> {
         #[derive(serde::Deserialize)]
         struct OutputProjection {
             spec: SpecProjection,
@@ -68,9 +68,7 @@ impl OutputSpec {
             max_output_bytes: Option<u32>,
         }
 
-        let kind: ToolKind = scalar(row, column)?;
-        let projected: OutputProjection = json(row, column + 1)?;
-        let invalid = || invalid_text_msg(column, "invalid managed output definition");
+        let projected: OutputProjection = serde_json::from_str(raw_definition).map_err(|_| ())?;
         let spec = projected.spec;
         let format = match (kind, spec.io) {
             (ToolKind::Command | ToolKind::Script, Some(IoMode::Json)) => Format::Json,
@@ -78,18 +76,18 @@ impl OutputSpec {
                 Format::Text
             }
             (ToolKind::Http, None) => Format::Http,
-            _ => return Err(invalid()),
+            _ => return Err(()),
         };
         let runtime_ms = spec
             .runtime_ms
             .filter(|&ms| (1..=efferian_protocol::MAX_RUNTIME_MS).contains(&ms))
-            .ok_or_else(invalid)?;
-        let max_output_bytes = spec.max_output_bytes.ok_or_else(invalid)?;
+            .ok_or(())?;
+        let max_output_bytes = spec.max_output_bytes.ok_or(())?;
         if kind != spec.kind
             || max_output_bytes > MAX_OUTPUT_BYTES
             || (format == Format::Json && max_output_bytes == 0)
         {
-            return Err(invalid());
+            return Err(());
         }
         Ok(Self {
             format,
@@ -121,7 +119,7 @@ pub(crate) async fn apply_node_result(
         return Err(NodeReceiptError::HistoryChanged);
     }
     let execution_id = payload.execution_id;
-    let output = storage
+    let raw_output = storage
         .read_snapshot(move |conn| -> Result<_, StorageError> {
             let Some(target) =
                 read_receipt_target(conn, node_id, frame_epoch, execution_id, request_key)?
@@ -133,21 +131,48 @@ pub(crate) async fn apply_node_result(
             if target.state.is_terminal() {
                 return Ok(Some(None));
             }
-            let output = conn
+            let (kind, raw_def): (ToolKind, Option<String>) = conn
                 .prepare_cached(
-                    "SELECT t.kind, r.definition_json FROM tool_revisions r
+                    "SELECT t.kind,
+                            CASE WHEN octet_length(r.definition_json) <= ?3
+                                 THEN r.definition_json END
+                     FROM tool_revisions r
                      JOIN tools t USING(tool_id)
                      WHERE r.tool_id = ?1 AND r.version = ?2",
                 )?
                 .query_row(
-                    params![target.tool_id.to_string(), target.tool_version],
-                    |row| OutputSpec::read(row, 0),
+                    params![
+                        target.tool_id.to_string(),
+                        target.tool_version,
+                        efferian_protocol::MAX_TOOL_DEFINITION_BYTES,
+                    ],
+                    |row| Ok((scalar(row, 0)?, row.get(1)?)),
                 )?;
-            Ok(Some(Some(output)))
+            let raw_def =
+                raw_def.ok_or(StorageError::InvalidDatabase("oversized tool definition"))?;
+            Ok(Some(Some((kind, raw_def))))
         })
         .await
         .map_err(|_| Unavailable)?
         .ok_or(NodeReceiptError::NotOwnedOrNotFound)?;
+    let output = match raw_output {
+        None => None,
+        Some((kind, raw)) if raw.len() >= OFFLOAD_BYTES => {
+            let permit = Arc::clone(cpu_offload)
+                .acquire_owned()
+                .await
+                .map_err(|_| Unavailable)?;
+            let parsed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                OutputSpec::parse(kind, &raw)
+            })
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|()| Unavailable)?;
+            Some(parsed)
+        }
+        Some((kind, raw)) => Some(OutputSpec::parse(kind, &raw).map_err(|()| Unavailable)?),
+    };
     let summary = payload.summary(None).map_err(|_| InvalidPayload)?;
     let terminal_state = payload.state;
     let aad = ExecutionAad {

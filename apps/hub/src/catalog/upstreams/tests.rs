@@ -644,6 +644,37 @@ async fn publication_proof_respects_current_policy_and_selected_contracts() -> T
         previous = Some(proof);
     }
     assert!(server.requests.is_empty());
+
+    // Lossy JSON numbers persisted in `discovered_tools_json` must fail closed
+    // with 500 on both GET /v1/upstreams/{slug} and DiscoverySnapshot::decode_verified.
+    let up_id: UpstreamId = serde_json::from_value(source["upstream_id"].clone())?;
+    let pol = hub.state.config.egress_policy();
+    for lossy in [
+        r#"[{"name":"jobs","input_schema":{"type":"object","properties":{"n":{"type":"number","minimum":1.0000000000000001e18}}}}]"#,
+        r#"[{"name":"jobs","input_schema":{"type":"object","properties":{"n":{"type":"number","minimum":9007199254740993.0}}}}]"#,
+    ] {
+        hub.write(move |conn| {
+            conn.execute(
+                "UPDATE upstreams SET discovered_tools_json = ?1 WHERE upstream_id = ?2",
+                rusqlite::params![lossy, up_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let (status, err) = hub.request_admin(Method::GET, ENDPOINT, None).await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+        let pol_clone = pol.clone();
+        let decode_res = hub
+            .state
+            .storage
+            .read_snapshot(move |conn| {
+                let snap = super::DiscoverySnapshot::read(conn, up_id)?
+                    .ok_or_else(crate::http::ApiError::internal)?;
+                snap.decode_verified(&pol_clone)
+            })
+            .await;
+        assert!(decode_res.is_err());
+    }
     hub.shutdown().await;
     Ok(())
 }

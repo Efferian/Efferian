@@ -48,6 +48,7 @@ struct Test {
     node: NodeId,
     account: Option<AccountPin>,
     binding_ref: Option<String>,
+    request_digest: String,
     arguments: PreparedArgumentsDigest,
 }
 
@@ -146,6 +147,20 @@ pub(crate) async fn admit(
             .as_object()
             .ok_or_else(ApiError::internal)
             .and_then(|map| PreparedArgumentsDigest::new(map).map_err(|_| invalid_arguments()))?;
+        let request_digest = prepared_arguments
+            .finish(&RequestDigestMetadata {
+                invoke_kind: InvokeKind::ToolTest,
+                profile_id: None,
+                edition_id: None,
+                public_name: &slug,
+                tool_id: request.tool_id,
+                tool_version: request.tool_version,
+                target: Target::Node {
+                    node_id: request.node_id,
+                },
+                binding_ref: binding_ref.as_deref(),
+            })
+            .map_err(|_| invalid_arguments())?;
         let test = Test {
             key,
             slug,
@@ -155,6 +170,7 @@ pub(crate) async fn admit(
             node: request.node_id,
             account: request.account,
             binding_ref,
+            request_digest,
             arguments: prepared_arguments,
         };
         Ok::<_, ApiError>((test, held, wait_ms))
@@ -232,6 +248,7 @@ pub(crate) async fn admit(
         + test.definition_digest.capacity()
         + prepared.schema_digest.capacity()
         + test.binding_ref.as_ref().map_or(0, String::capacity)
+        + test.request_digest.capacity()
         + credential.verifier().len();
     let ctx = CommitContext {
         clock: Arc::clone(&state.clock),
@@ -267,20 +284,7 @@ impl Test {
         let Some(recorded) = lookup_invocation_replay(conn, self.key)? else {
             return Ok(None);
         };
-        let digest = self
-            .arguments
-            .finish(&RequestDigestMetadata {
-                invoke_kind: InvokeKind::ToolTest,
-                profile_id: None,
-                edition_id: None,
-                public_name: &self.slug,
-                tool_id: self.tool_id,
-                tool_version: self.version,
-                target: Target::Node { node_id: self.node },
-                binding_ref: self.binding_ref.as_deref(),
-            })
-            .map_err(|_| WriteTxError::Domain(invalid_arguments()))?;
-        if recorded.request_digest != digest
+        if recorded.request_digest != self.request_digest
             || recorded.tool_id != self.tool_id
             || recorded.tool_version != self.version
             || recorded.definition_digest != self.definition_digest

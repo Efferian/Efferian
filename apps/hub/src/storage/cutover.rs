@@ -5,7 +5,7 @@ use efferian_protocol::{
 use rusqlite::{Connection, OptionalExtension};
 use std::num::NonZeroU64;
 
-use super::{WriteTx, id};
+use super::{WriteTx, id, opt_id};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PlanValidationError {
@@ -50,16 +50,34 @@ pub(crate) struct ProfileHead {
 impl ProfileHead {
     pub fn read(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Self>> {
         conn.prepare_cached(
-            "SELECT profile_id, last_edition_id, last_version, disabled_at_ms, deleted_at_ms IS NOT NULL
+            "SELECT profile_id, active_edition_id, last_edition_id, last_version,
+                    disabled_at_ms, deleted_at_ms IS NOT NULL
              FROM profiles WHERE slug = ?1",
-        )?.query_row([slug], |row| Ok(Self {
-            profile_id: id(row, 0)?,
-            last_edition_id: id(row, 1)?,
-            last_version: NonZeroU64::new(row.get(2)?)
-                .ok_or(rusqlite::Error::IntegralValueOutOfRange(2, 0))?,
-            disabled_at_ms: row.get(3)?,
-            deleted: row.get(4)?,
-        })).optional()
+        )?
+        .query_row([slug], |row| {
+            let active_edition_id: Option<EditionId> = opt_id(row, 1)?;
+            let last_edition_id: EditionId = id(row, 2)?;
+            let disabled_at_ms: Option<i64> = row.get(4)?;
+            let deleted: bool = row.get(5)?;
+            if (deleted && disabled_at_ms.is_none())
+                || active_edition_id != disabled_at_ms.is_none().then_some(last_edition_id)
+            {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    1,
+                    "active_edition_id".into(),
+                    rusqlite::types::Type::Text,
+                ));
+            }
+            Ok(Self {
+                profile_id: id(row, 0)?,
+                last_edition_id,
+                last_version: NonZeroU64::new(row.get(3)?)
+                    .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, 0))?,
+                disabled_at_ms,
+                deleted,
+            })
+        })
+        .optional()
     }
 
     pub fn active(self) -> Option<EditionId> {

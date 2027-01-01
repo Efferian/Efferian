@@ -416,6 +416,93 @@ async fn review_binds_selected_dependencies_and_after_diff_entries() -> TestResu
         Err(ClientError::ResponseMismatch("profile plan revisions"))
     ));
 
+    // Reconstructed previous edition must reject: 0-binding hidden deletions,
+    // position collisions with unchanged bindings, position gaps, unnormalized
+    // before.binding (Auto + inline_wait_ms: null), inconsistent secret_version
+    // across before bindings, and reordered impact.before.
+    let mut zero_before = response.clone();
+    zero_before["diff"]["bindings"] = json!([
+        {
+            "public_name": request.ordered_bindings[0].public_name,
+            "before": Value::Null,
+            "after": {"position": 1, "binding": request.ordered_bindings[0], "account": version(4)},
+        },
+        {
+            "public_name": request.ordered_bindings[1].public_name,
+            "before": Value::Null,
+            "after": {"position": 2, "binding": request.ordered_bindings[1], "account": version(4)},
+        },
+    ]);
+    zero_before["impact"][0]["before"] = json!([]);
+    zero_before["impact"][0]["changed"] = json!([]);
+    let serve = respond(&listener, "200 OK", PLAN, zero_before);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan binding diff"))
+    ));
+
+    let mut pos_gap = response.clone();
+    pos_gap["diff"]["bindings"][1]["before"]["position"] = json!(5);
+    let serve = respond(&listener, "200 OK", PLAN, pos_gap);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan binding diff"))
+    ));
+
+    let mut unnormalized_before = response.clone();
+    unnormalized_before["diff"]["bindings"][0]["before"]["binding"]
+        .as_object_mut()
+        .ok_or("expected binding object")?
+        .remove("inline_wait_ms");
+    let serve = respond(&listener, "200 OK", PLAN, unnormalized_before);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan binding diff"))
+    ));
+
+    let mut inconsistent_secret = response.clone();
+    inconsistent_secret["diff"]["bindings"][1]["before"]["account"]["secret_version"] = json!(5);
+    let serve = respond(&listener, "200 OK", PLAN, inconsistent_secret);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan binding diff"))
+    ));
+
+    let mut reordered_before = response.clone();
+    reordered_before["impact"][0]["before"] = json!(["two", "one"]);
+    let serve = respond(&listener, "200 OK", PLAN, reordered_before);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("impact bindings"))
+    ));
+
+    // Collision between change.before.position and an unchanged binding's position.
+    let mut pos_collision = response.clone();
+    pos_collision["diff"]["bindings"] = json!([
+        {
+            "public_name": "removed_tool",
+            "before": {
+                "position": 1,
+                "binding": {
+                    "public_name": "removed_tool",
+                    "tool_id": request.ordered_bindings[0].tool_id,
+                    "tool_version": request.ordered_bindings[0].tool_version,
+                    "definition_digest": request.ordered_bindings[0].definition_digest,
+                    "execution_mode": "auto",
+                    "inline_wait_ms": 15_000,
+                    "curated_featured": false,
+                },
+                "account": version(4),
+            },
+            "after": Value::Null,
+        }
+    ]);
+    let serve = respond(&listener, "200 OK", PLAN, pos_collision);
+    assert!(matches!(
+        exchange(serve, client.plan_profile("reports", &request)).await?,
+        Err(ClientError::ResponseMismatch("profile plan binding diff"))
+    ));
+
     // Created and disabled re-enable plans (previous_mode = None) MUST include
     // every binding from publication.ordered_bindings in diff.bindings.
     let mut created = response.clone();
@@ -511,6 +598,32 @@ async fn publishing_checks_the_transition_and_never_automatically_retries() -> T
     with_grant["impact"] = impact;
     let serve = respond(&listener, "201 Created", PUBLISH, with_grant.clone());
     exchange(serve, client.publish_profile(&body)).await??;
+
+    // General PublishResponse TargetImpact invariants tested on Outcome::Updated
+    // (never masked by Outcome::Unchanged rules): after subsequence, changed
+    // subsequence of after, changed subset of before, duplicate before, and
+    // Target::Upstream absent from publication.dependencies.selected_upstreams.
+    for (field, wrong) in [
+        ("/impact/0/after", json!(["two", "one"])),
+        ("/impact/0/changed", json!(["two", "one"])),
+        ("/impact/0/before", json!(["one"])),
+        ("/impact/0/before", json!(["one", "one"])),
+        (
+            "/impact/0/target",
+            json!({"kind": "upstream", "upstream_id": UpstreamId::new()}),
+        ),
+    ] {
+        let mut bad = with_grant.clone();
+        *bad.pointer_mut(field).ok_or("missing field")? = wrong;
+        let serve = respond(&listener, "201 Created", PUBLISH, bad);
+        assert!(
+            matches!(
+                exchange(serve, client.publish_profile(&body)).await?,
+                Err(ClientError::ResponseMismatch("impact bindings"))
+            ),
+            "{field}"
+        );
+    }
     let mut multiple = with_grant.clone();
     let grant = &with_grant["impact"][0]["grants"][0];
     let mut other = grant.clone();

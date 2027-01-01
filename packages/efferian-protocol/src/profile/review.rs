@@ -7,12 +7,12 @@ use serde::Serialize;
 
 use crate::{
     ArgBinding, DEFAULT_UPSTREAM_HARD_TIMEOUT_MS, IoMode, MAX_FIXED_TARGET_NODES, MAX_OUTPUT_BYTES,
-    MAX_RUNTIME_MS, RevisionDetails, RevisionReview, Target, ToolDefinition,
-    ToolRevisionDefinition, ToolSpec, Upstream, UpstreamAccountMode, ValidationError,
-    canonical_json_sha256, is_sha256_hex, sha256_hex,
+    MAX_RUNTIME_MS, MAX_TOOL_DEFINITION_BYTES, RevisionDetails, RevisionReview, Target,
+    ToolDefinition, ToolRevisionDefinition, ToolSpec, Upstream, UpstreamAccountMode,
+    ValidationError, canonical_json_sha256, is_sha256_hex, sha256_hex,
     validate::{
-        check_http_base_url, validate_absolute_path_syntax, validate_command_program,
-        validate_http_path_segment, validate_script_interpreter, validate_ssh_host,
+        check_http_base_url, resolve_http_url, validate_absolute_path_syntax,
+        validate_command_program, validate_script_interpreter, validate_ssh_host,
         validate_ssh_path, validate_ssh_port, validate_ssh_user, validate_upstream_tool_name,
     },
     validate_egress_url_syntax, validate_upstream_address,
@@ -183,7 +183,7 @@ impl RevisionReview {
                 Target::Upstream { upstream_id: id },
             ) => *upstream_id == id,
             (RevisionDetails::UpstreamRef { .. }, Target::Node { .. }) => false,
-            (_, Target::Node { node_id }) => self.node_ids.binary_search(&node_id).is_ok(),
+            (_, Target::Node { node_id }) => self.node_ids.contains(&node_id),
             (_, Target::Upstream { .. }) => false,
         }
     }
@@ -268,17 +268,19 @@ impl RevisionReview {
                         path_segments,
                         ..
                     } => {
-                        let parsed = validate_egress_url_syntax(base_url)?;
-                        check_http_base_url(parsed)?;
-                        for segment in path_segments {
-                            match segment {
-                                ArgBinding::Literal { value } => validate_http_path_segment(value)?,
-                                ArgBinding::Arg { name } if name.is_empty() => {
-                                    return Err(invalid);
-                                }
-                                ArgBinding::Arg { .. } => {}
-                            }
+                        if base_url.len() > MAX_TOOL_DEFINITION_BYTES {
+                            return Err(invalid);
                         }
+                        let parsed = validate_egress_url_syntax(base_url)?;
+                        let parsed = check_http_base_url(parsed)?;
+                        let parts: Vec<String> = path_segments
+                            .iter()
+                            .map(|segment| match segment {
+                                ArgBinding::Literal { value } => value.clone(),
+                                ArgBinding::Arg { .. } => "x".to_owned(),
+                            })
+                            .collect();
+                        resolve_http_url(&parsed, &parts, &BTreeMap::new())?;
                         Ok(())
                     }
                     RevisionDetails::Ssh {

@@ -380,14 +380,15 @@ struct InspectionParts {
 }
 
 enum RowsStep<R, F> {
-    Done(R),
+    Done(Held<R>),
     Stream(Held<Box<(InspectionParts, revisions::RowsChecked, F)>>),
 }
 
-enum StreamRead<T> {
-    AccessDrifted,
-    Drifted,
-    Chunk(T),
+enum FencedStep<T, F> {
+    Ready(InspectionStream<F>, T),
+    AccessDrifted(InspectionStream<F>),
+    Drifted(InspectionStream<F>),
+    Err(InspectionStream<F>, ApiError),
 }
 
 fn read_inspection(
@@ -547,66 +548,81 @@ fn finalize_inspection(
 type InspectionStream<F> = Held<Box<(InspectionParts, revisions::RowsChecked, F)>>;
 
 async fn drop_stream<F: Send + 'static>(state: &AppState, stream: InspectionStream<F>) {
-    let size_hint = stream.value.0.meta.budget.used();
+    let size_hint = stream
+        .value
+        .0
+        .meta
+        .budget
+        .used()
+        .saturating_add(stream.value.0.meta.archived_bytes)
+        .saturating_add(
+            stream
+                .value
+                .0
+                .publication
+                .ordered_bindings
+                .len()
+                .saturating_mul(192),
+        )
+        .saturating_add(stream.value.1.retained_bytes_hint());
     state.drop_cpu(stream, size_hint).await;
 }
 
-/// Run one fenced `read_snapshot` step while holding the inspection stream and
-/// bulkhead permit. On error or drift, `stream` is dropped off Tokio strictly
-/// before releasing the permit; `access_revision` drift returns `Ok(None)` for
-/// `plan_profile` retries and `409` immediately for `publish_profile`.
+/// Run one fenced `read_snapshot` step while keeping `stream` (and its permit)
+/// owned inside a single `Held`. On error or drift, `stream` returns from
+/// `ReadPool` and is dropped off Tokio strictly before releasing its permit;
+/// `access_revision` drift returns `Ok(None)` for `plan_profile` retries and
+/// `409` immediately for `publish_profile`.
 async fn read_fenced_step<T, F, Read>(
     state: &AppState,
     credential: &Credential,
-    stream: InspectionStream<F>,
+    mut stream: InspectionStream<F>,
     read: Read,
-) -> ApiResult<Option<(InspectionStream<F>, Held<T>)>>
+) -> ApiResult<Option<Held<(Box<(InspectionParts, revisions::RowsChecked, F)>, T)>>>
 where
     T: Send + 'static,
     F: Send + 'static,
-    Read: FnOnce(&Connection) -> ApiResult<Option<T>> + Send + 'static,
+    Read: FnOnce(&Connection, &mut revisions::RowsChecked) -> ApiResult<Option<T>> + Send + 'static,
 {
     let preview = stream.value.0.preview;
     let snap_rev = stream.value.0.meta.guard.access_revision();
     let proof = credential.clone();
     let clock = state.clock.clone();
-    let permit = Arc::clone(&stream.permit);
-    let result = state
+    let step = state
         .storage
-        .read_snapshot(move |conn| {
-            refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            if access_revision(conn)? != snap_rev {
-                return Ok::<_, ApiError>(Held::shared(StreamRead::AccessDrifted, permit));
+        .read_snapshot(move |conn| -> ApiResult<FencedStep<T, F>> {
+            if let Err(err) = refresh_admin(conn, &proof, clock.wall_now_ms()) {
+                return Ok(FencedStep::Err(stream, err.into()));
             }
-            let step = match read(conn)? {
-                Some(value) => StreamRead::Chunk(value),
-                None => StreamRead::Drifted,
+            let current_rev = match access_revision(conn) {
+                Ok(rev) => rev,
+                Err(err) => return Ok(FencedStep::Err(stream, err.into())),
             };
-            Ok(Held::shared(step, permit))
+            if current_rev != snap_rev {
+                return Ok(FencedStep::AccessDrifted(stream));
+            }
+            match read(conn, &mut stream.value.1) {
+                Ok(Some(value)) => Ok(FencedStep::Ready(stream, value)),
+                Ok(None) => Ok(FencedStep::Drifted(stream)),
+                Err(err) => Ok(FencedStep::Err(stream, err)),
+            }
         })
-        .await;
-    let held = match result {
-        Ok(held) => held,
-        Err(err) => {
-            drop_stream(state, stream).await;
-            return Err(err);
-        }
-    };
-    let Held {
-        value: step,
-        permit,
-    } = held;
+        .await?;
     match step {
-        StreamRead::Chunk(value) => Ok(Some((stream, Held::shared(value, permit)))),
-        StreamRead::AccessDrifted => {
-            drop(permit);
+        FencedStep::Ready(stream, value) => {
+            Ok(Some(Held::new((stream.value, value), stream.permit)))
+        }
+        FencedStep::AccessDrifted(stream) => {
             drop_stream(state, stream).await;
             if preview { Ok(None) } else { Err(conflict()) }
         }
-        StreamRead::Drifted => {
-            drop(permit);
+        FencedStep::Drifted(stream) => {
             drop_stream(state, stream).await;
             Ok(None)
+        }
+        FencedStep::Err(stream, err) => {
+            drop_stream(state, stream).await;
+            Err(err)
         }
     }
 }
@@ -618,21 +634,20 @@ async fn inspect_attempt<R, F>(
     intent: PreparedIntent,
     cached_previous: &mut Option<CachedPrevious>,
     project: F,
-) -> ApiResult<Option<R>>
+) -> ApiResult<Option<Held<R>>>
 where
     R: Send + 'static,
     F: FnOnce(FinishedInspection) -> ApiResult<R> + Send + 'static,
 {
     let max_runtime_ms = state.config.max_runtime_ms;
     let policy = state.config.egress_policy();
-    let mut permit = Arc::new(state.acquire_permit(&state.profile_reviews).await?);
+    let mut permit = state.acquire_permit(&state.profile_reviews).await?;
     let mut decoded_previous = false;
     let held_raw = loop {
         let (app, proof) = (state.clone(), credential.clone());
         let slug_owned = slug.to_owned();
         let intent_clone = intent.clone();
         let cached = cached_previous.clone();
-        let read_permit = permit;
         let held = state
             .storage
             .read_snapshot(move |conn| {
@@ -644,7 +659,7 @@ where
                     intent_clone,
                     cached.as_ref(),
                 )?;
-                Ok::<_, ApiError>(Held::shared(read, read_permit))
+                Ok::<_, ApiError>(Held::new(read, permit))
             })
             .await?;
         let Held {
@@ -653,9 +668,11 @@ where
         } = held;
         match read {
             InspectionRead::NeedsPrevious(raw_edition) => {
-                let held_edition = Held::shared(raw_edition, returned_permit);
+                let held_edition = Held::new(raw_edition, returned_permit);
+                let prev_cached = cached_previous.take();
                 let held_decoded = state
                     .run_cpu(move || {
+                        drop(prev_cached);
                         held_edition.try_map(|raw| {
                             let edition_id = raw.edition_id;
                             let bytes = raw.bytes;
@@ -675,7 +692,7 @@ where
                 decoded_previous = true;
                 permit = next_permit;
             }
-            InspectionRead::Ready(raw) => break Held::shared(raw, returned_permit),
+            InspectionRead::Ready(raw) => break Held::new(raw, returned_permit),
         }
     };
 
@@ -701,10 +718,9 @@ where
             if !rows.needs_streaming() {
                 let finished = finalize_inspection(parts, rows)?;
                 let output = project(finished)?;
-                drop(permit);
-                return Ok::<_, ApiError>(RowsStep::Done(output));
+                return Ok::<_, ApiError>(RowsStep::Done(Held::new(output, permit)));
             }
-            Ok(RowsStep::Stream(Held::shared(
+            Ok(RowsStep::Stream(Held::new(
                 Box::new((parts, rows, project)),
                 permit,
             )))
@@ -718,31 +734,18 @@ where
 
     // 1. Stream any deferred upstream registration metadata in <= 1 MiB chunks.
     while stream.value.1.has_deferred_destinations() {
-        let mut pending = stream.value.1.take_deferred_destinations();
-        let Some((mut next_stream, held)) =
-            read_fenced_step(state, credential, stream, move |conn| {
-                Ok(revisions::read_destination_chunk(conn, &mut pending)?
-                    .map(|chunk| (pending, chunk)))
-            })
-            .await?
+        let Some(held) = read_fenced_step(state, credential, stream, |conn, rows| {
+            rows.read_destination_chunk(conn)
+        })
+        .await?
         else {
             return Ok(None);
         };
-        let Held {
-            value: (pending, chunk),
-            permit,
-        } = held;
-        next_stream.value.1.restore_deferred_destinations(pending);
-        let chunk = Held::shared(chunk, permit);
         let policy_chunk = policy.clone();
         stream = state
             .run_cpu(move || {
-                let _chunk_permit = chunk.permit;
-                let raw_chunk = chunk.value;
-                next_stream.try_map(|mut boxed| {
-                    boxed
-                        .1
-                        .verify_destinations(raw_chunk, &policy_chunk, true)?;
+                held.try_map(|(mut boxed, raw_chunk)| {
+                    boxed.1.verify_destinations(raw_chunk, &policy_chunk)?;
                     Ok(boxed)
                 })
             })
@@ -751,27 +754,17 @@ where
 
     // 2. Stream any deferred revision definitions in <= 1 MiB chunks.
     while stream.value.1.has_deferred_rows() {
-        let mut pending = stream.value.1.take_deferred_rows();
-        let Some((mut next_stream, held)) =
-            read_fenced_step(state, credential, stream, move |conn| {
-                Ok(revisions::read_row_chunk(conn, &mut pending)?.map(|chunk| (pending, chunk)))
-            })
-            .await?
+        let Some(held) = read_fenced_step(state, credential, stream, |conn, rows| {
+            rows.read_row_chunk(conn)
+        })
+        .await?
         else {
             return Ok(None);
         };
-        let Held {
-            value: (pending, chunk),
-            permit,
-        } = held;
-        next_stream.value.1.restore_deferred_rows(pending);
-        let chunk = Held::shared(chunk, permit);
         let policy_chunk = policy.clone();
         stream = state
             .run_cpu(move || {
-                let _chunk_permit = chunk.permit;
-                let raw_chunk = chunk.value;
-                next_stream.try_map(|mut boxed| {
+                held.try_map(|(mut boxed, raw_chunk)| {
                     let (parts, rows, _) = &mut *boxed;
                     rows.verify_row_chunk(
                         raw_chunk,
@@ -785,20 +778,16 @@ where
             .await??;
     }
 
-    // 3. Stream each upstream's discovery catalog strictly one at a time so
-    //    peak raw snapshot RAM stays <= 1 MiB per request while every 500
-    //    corruption check still completes ahead of any 409/413.
-    let pending_upstreams = match stream.value.1.take_upstreams() {
-        Ok(upstreams) => upstreams,
-        Err(err) => {
-            drop_stream(state, stream).await;
-            return Err(err);
-        }
-    };
-    for pending in pending_upstreams {
-        let upstream_id = pending.upstream_id;
-        let expected_proof = pending.proof;
-        let Some((next_stream, snap)) = read_fenced_step(state, credential, stream, move |conn| {
+    // 3. Stream each upstream's discovery catalog strictly one at a time while
+    //    keeping `pending_upstreams` inside `stream` (`Held`), so peak raw
+    //    snapshot RAM stays <= 1 MiB and every 500 check precedes 409/413.
+    if let Err(err) = stream.value.1.prepare_upstreams() {
+        drop_stream(state, stream).await;
+        return Err(err);
+    }
+    while stream.value.1.has_pending_upstreams() {
+        let Some(held) = read_fenced_step(state, credential, stream, |conn, rows| {
+            let (upstream_id, expected_proof) = rows.peek_upstream()?;
             let snapshot =
                 DiscoverySnapshot::read(conn, upstream_id)?.ok_or_else(ApiError::internal)?;
             Ok((snapshot.proof() == expected_proof).then_some(snapshot))
@@ -808,21 +797,11 @@ where
             return Ok(None);
         };
         let policy_snap = policy.clone();
-        let methods = pending.methods;
         stream = state
             .run_cpu(move || {
-                let _snap_permit = snap.permit;
-                let snapshot = snap.value;
-                next_stream.try_map(|mut boxed| {
+                held.try_map(|(mut boxed, snapshot)| {
                     let verified = snapshot.decode_verified(&policy_snap)?;
-                    if !boxed.1.has_conflict() && !methods.is_empty() {
-                        let pairs = methods
-                            .iter()
-                            .map(|(name, digest)| (name.as_str(), digest.as_str()));
-                        boxed.1.record_upstream(verified.check_contracts(pairs)?);
-                    } else {
-                        drop(verified);
-                    }
+                    boxed.1.verify_next_upstream(verified)?;
                     Ok(boxed)
                 })
             })
@@ -832,30 +811,32 @@ where
     // 4. Verify live target nodes inside the same inspection attempt (before
     //    `finalize_inspection` / 413 checks and while holding the permit) so
     //    revoked/corrupt nodes always enforce 500 -> 409 -> 413.
-    let node_ids = stream.value.1.current_nodes();
-    if !node_ids.is_empty() {
-        let Some((mut next_stream, checked)) =
-            read_fenced_step(state, credential, stream, move |conn| {
-                match check_nodes(conn, &node_ids, None) {
-                    Ok(()) => Ok(Some(true)),
-                    Err(WriteTxError::Domain(_)) => Ok(Some(false)),
-                    Err(err) => Err(err.into()),
-                }
-            })
-            .await?
+    if stream.value.1.has_current_nodes() {
+        let Some(held) = read_fenced_step(state, credential, stream, |conn, rows| {
+            let node_ids = rows.take_current_nodes();
+            match check_nodes(conn, &node_ids, None) {
+                Ok(()) => Ok(Some(true)),
+                Err(WriteTxError::Domain(_)) => Ok(Some(false)),
+                Err(err) => Err(err.into()),
+            }
+        })
+        .await?
         else {
             return Ok(None);
         };
-        if !checked.value {
-            next_stream.value.1.record_conflict();
+        let Held {
+            value: (mut boxed, ok),
+            permit,
+        } = held;
+        if !ok {
+            boxed.1.record_conflict();
         }
-        drop(checked);
-        stream = next_stream;
+        stream = Held::new(boxed, permit);
     }
 
     let output = state
         .run_cpu(move || {
-            stream.finish(|boxed| {
+            stream.try_map(|boxed| {
                 let (parts, rows, project) = *boxed;
                 let finished = finalize_inspection(parts, rows)?;
                 project(finished)
@@ -924,8 +905,9 @@ pub(crate) async fn plan_profile(
     };
     let request = Arc::new(request);
     let mut cached_previous = None;
+    let mut result = Err(ApiError::overloaded());
     for _ in 0..=2 {
-        if let Some(bytes) = inspect_attempt(
+        match inspect_attempt(
             state,
             credential,
             &slug,
@@ -933,12 +915,27 @@ pub(crate) async fn plan_profile(
             &mut cached_previous,
             |finished| encode_report(&finished.plan),
         )
-        .await?
+        .await
         {
-            return Ok(bytes);
+            Ok(Some(held)) => {
+                result = Ok(held.value);
+                break;
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
         }
     }
-    Err(ApiError::overloaded())
+    let cached_bytes = cached_previous.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+    state
+        .drop_cpu(
+            (request, cached_previous),
+            body_bytes.saturating_add(cached_bytes),
+        )
+        .await;
+    result
 }
 
 struct Write {
@@ -1102,6 +1099,7 @@ pub(crate) async fn publish_profile(
     body_bytes: usize,
 ) -> ApiResult<(Outcome, Vec<u8>)> {
     if request.slug != slug {
+        state.drop_cpu(request, body_bytes).await;
         return Err(
             invalid_input("/slug").with_validation_error(ValidationError::InvalidField("slug"))
         );
@@ -1118,8 +1116,9 @@ pub(crate) async fn publish_profile(
     };
     let request = Arc::new(request);
     let mut cached_previous = None;
+    let mut result = Err(ApiError::overloaded());
     for _ in 0..=2 {
-        let Some((write, response)) = inspect_attempt(
+        let held = match inspect_attempt(
             state,
             credential,
             &slug,
@@ -1131,19 +1130,51 @@ pub(crate) async fn publish_profile(
                 Ok((write, response))
             },
         )
-        .await?
-        else {
-            continue;
+        .await
+        {
+            Ok(Some(held)) => held,
+            Ok(None) => continue,
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
         };
+        let Held {
+            value: (write, response),
+            permit,
+        } = held;
+        // Hold the `profile_reviews` permit alongside the up-to-8-MiB
+        // `PublishResponse` while waiting for `DbActor::execute_work`.
+        let held_response = Held::new(response, permit);
         let proof = credential.clone();
         let bytes = write.work_bytes(&proof);
-        if state
+        match state
             .storage
             .execute_work(bytes, move |tx| write.commit(tx, &proof))
-            .await?
+            .await
         {
-            return Ok(response);
+            Ok(true) => {
+                result = Ok(held_response.value);
+                break;
+            }
+            Ok(false) => {
+                let size = held_response.value.1.len();
+                state.drop_cpu(held_response, size).await;
+            }
+            Err(err) => {
+                let size = held_response.value.1.len();
+                state.drop_cpu(held_response, size).await;
+                result = Err(err.into());
+                break;
+            }
         }
     }
-    Err(ApiError::overloaded())
+    let cached_bytes = cached_previous.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+    state
+        .drop_cpu(
+            (request, cached_previous),
+            body_bytes.saturating_add(cached_bytes),
+        )
+        .await;
+    result
 }

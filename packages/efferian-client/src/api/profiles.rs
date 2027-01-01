@@ -4,8 +4,9 @@ use std::{
 };
 
 use efferian_protocol::{
-    EditionId, EditionSelector, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, Outcome, PrincipalKind,
-    ProfileExpected, PublicationBinding, RevisionDetails, RevisionReview, TargetImpact, ToolId,
+    AccountId, EditionId, EditionSelector, MAX_API_BODY_BYTES, MAX_PROFILE_BINDINGS, Outcome,
+    PrincipalKind, ProfileExpected, PublicationBinding, RevisionDetails, RevisionReview,
+    StaticAccountDependency, Target, TargetImpact, ToolId, UpstreamContractDependency, UpstreamId,
     ValidationError, json_fits_byte_limit, validate_public_tool_name,
 };
 use reqwest::{Method, StatusCode as Status};
@@ -47,8 +48,8 @@ impl HubClient {
             return Err(ClientError::ResponseMismatch("profile plan composition"));
         }
         let active_before = plan.diff.previous_mode.and(base_edition(publication));
-        let reviews = check_plan_review(&plan)?;
-        check_plan_impact(&plan, active_before, &reviews)?;
+        let checked = check_plan_review(&plan)?;
+        check_plan_impact(&plan, active_before, &checked)?;
         Ok(plan)
     }
 
@@ -103,6 +104,7 @@ impl HubClient {
             result.outcome,
             active_before,
             &publication.ordered_bindings,
+            &publication.dependencies.selected_upstreams,
         )?;
         Ok(result)
     }
@@ -188,11 +190,14 @@ fn base_edition(publication: &Publication) -> Option<EditionId> {
     }
 }
 
-/// Bind the reviewed plan's selected revisions, dependencies, and outcome to
-/// the exact publication the client would submit.
-fn check_plan_review(
-    plan: &ProfilePlan,
-) -> Result<BTreeMap<(ToolId, NonZeroU64), &RevisionReview>, ClientError> {
+struct PlanReview<'a> {
+    reviews: BTreeMap<(ToolId, NonZeroU64), &'a RevisionReview>,
+    previous_ordered: Vec<(&'a str, &'a RevisionReview)>,
+}
+
+/// Bind the reviewed plan's selected revisions, dependencies, reconstructed
+/// prior edition, and outcome to the exact publication the client would submit.
+fn check_plan_review(plan: &ProfilePlan) -> Result<PlanReview<'_>, ClientError> {
     let publication = &plan.publication;
     let diff = &plan.diff;
     let active = diff.previous_mode.is_some();
@@ -282,7 +287,8 @@ fn check_plan_review(
     }
 
     let mut seen_names = BTreeSet::new();
-    let mut before_positions = BTreeSet::new();
+    let mut before_by_pos: BTreeMap<u32, (&str, &RevisionReview, Option<StaticAccountDependency>)> =
+        BTreeMap::new();
     for change in &diff.bindings {
         if !seen_names.insert(&change.public_name)
             || change.before == change.after
@@ -298,31 +304,78 @@ fn check_plan_review(
         if let Some(before) = &change.before {
             let pos = before.position as usize;
             let key = (before.binding.tool_id, before.binding.tool_version);
-            let Some(review) = reviews.get(&key) else {
+            let Some(&review) = reviews.get(&key) else {
                 return Err(ClientError::ResponseMismatch("profile plan binding diff"));
             };
             used_revisions.insert(key);
             if !(1..=MAX_PROFILE_BINDINGS).contains(&pos)
-                || !before_positions.insert(before.position)
-                || before.binding.validate_shape().is_err()
+                || !before.binding.is_normalized()
                 || before.binding.public_name != change.public_name
                 || review.definition_digest != before.binding.definition_digest
                 || review.account_id != before.account.map(|a| a.account_id)
                 || before
                     .account
                     .is_some_and(|a| i64::try_from(a.secret_version.get()).is_err())
+                || before_by_pos
+                    .insert(
+                        before.position,
+                        (change.public_name.as_str(), review, before.account),
+                    )
+                    .is_some()
             {
                 return Err(ClientError::ResponseMismatch("profile plan binding diff"));
             }
         }
     }
-    if !active && seen_names.len() != selected.len() {
-        return Err(ClientError::ResponseMismatch("profile plan binding diff"));
-    }
+    let previous_ordered = if active {
+        for (index, binding) in publication.ordered_bindings.iter().enumerate() {
+            if !seen_names.contains(&binding.public_name) {
+                let Some(&review) = reviews.get(&(binding.tool_id, binding.tool_version)) else {
+                    return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+                };
+                let account = selected.get(&binding.public_name).and_then(|entry| entry.2);
+                let pos = index as u32 + 1;
+                if before_by_pos
+                    .insert(pos, (binding.public_name.as_str(), review, account))
+                    .is_some()
+                {
+                    return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+                }
+            }
+        }
+        let len = before_by_pos.len();
+        if !(1..=MAX_PROFILE_BINDINGS).contains(&len) {
+            return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+        }
+        let mut before_accounts: BTreeMap<AccountId, NonZeroU64> = BTreeMap::new();
+        let mut ordered = Vec::with_capacity(len);
+        for (expected_pos, (pos, (name, review, account))) in (1u32..).zip(before_by_pos) {
+            if pos != expected_pos {
+                return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+            }
+            if let Some(acc) = account
+                && before_accounts
+                    .insert(acc.account_id, acc.secret_version)
+                    .is_some_and(|prior| prior != acc.secret_version)
+            {
+                return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+            }
+            ordered.push((name, review));
+        }
+        ordered
+    } else {
+        if seen_names.len() != selected.len() || !before_by_pos.is_empty() {
+            return Err(ClientError::ResponseMismatch("profile plan binding diff"));
+        }
+        Vec::new()
+    };
     if used_revisions.len() != reviews.len() {
         return Err(ClientError::ResponseMismatch("profile plan revisions"));
     }
-    Ok(reviews)
+    Ok(PlanReview {
+        reviews,
+        previous_ordered,
+    })
 }
 
 fn check_grant_entries(
@@ -389,86 +442,100 @@ fn is_subsequence<'a>(
     true
 }
 
+fn for_each_target(review: &RevisionReview, mut visit: impl FnMut(Target)) {
+    match &review.details {
+        RevisionDetails::UpstreamRef { upstream_id, .. } => {
+            visit(Target::Upstream {
+                upstream_id: *upstream_id,
+            });
+        }
+        _ => {
+            for &node_id in &review.node_ids {
+                visit(Target::Node { node_id });
+            }
+        }
+    }
+}
+
 fn check_plan_impact(
     plan: &ProfilePlan,
     active_before: Option<EditionId>,
-    reviews: &BTreeMap<(ToolId, NonZeroU64), &RevisionReview>,
+    checked: &PlanReview<'_>,
 ) -> Result<(), ClientError> {
     check_grant_entries(&plan.impact, plan.outcome, active_before)?;
+    if plan.impact.is_empty() {
+        return Ok(());
+    }
     let active = plan.diff.previous_mode.is_some();
     let mode_changed = plan.diff.previous_mode != Some(plan.publication.discovery_mode);
-    let changes: BTreeMap<&str, _> = plan
+    let changes: BTreeSet<&str> = plan
         .diff
         .bindings
         .iter()
-        .map(|change| (change.public_name.as_str(), change))
+        .map(|change| change.public_name.as_str())
         .collect();
+    #[derive(Default)]
+    struct ExpectedImpact<'a> {
+        before: Vec<&'a str>,
+        after: Vec<&'a str>,
+        changed: Vec<&'a str>,
+    }
+
+    let mut expected: BTreeMap<Target, ExpectedImpact<'_>> = plan
+        .impact
+        .iter()
+        .map(|group| (group.target, ExpectedImpact::default()))
+        .collect();
+    let mut before_by_name: BTreeMap<&str, &RevisionReview> = BTreeMap::new();
+    if active {
+        for &(name, review) in &checked.previous_ordered {
+            before_by_name.insert(name, review);
+            for_each_target(review, |target| {
+                if let Some(slot) = expected.get_mut(&target) {
+                    slot.before.push(name);
+                }
+            });
+        }
+    }
+    for binding in &plan.publication.ordered_bindings {
+        let Some(&review) = checked
+            .reviews
+            .get(&(binding.tool_id, binding.tool_version))
+        else {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        };
+        let name = binding.public_name.as_str();
+        let prior_changed = (active && (mode_changed || changes.contains(name)))
+            .then(|| before_by_name.get(name).copied())
+            .flatten();
+        for_each_target(review, |target| {
+            if let Some(slot) = expected.get_mut(&target) {
+                slot.after.push(name);
+                if prior_changed.is_some_and(|prior| prior.covers(target)) {
+                    slot.changed.push(name);
+                }
+            }
+        });
+    }
     for group in &plan.impact {
-        let before_set = validate_unique_names(&group.before)?;
-        let expected_after: Vec<&str> = plan
-            .publication
-            .ordered_bindings
-            .iter()
-            .filter(|binding| {
-                reviews
-                    .get(&(binding.tool_id, binding.tool_version))
-                    .is_some_and(|review| review.covers(group.target))
-            })
-            .map(|binding| binding.public_name.as_str())
-            .collect();
+        let Some(exp) = expected.get(&group.target) else {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        };
         if group
-            .after
+            .before
             .iter()
             .map(String::as_str)
-            .ne(expected_after.iter().copied())
-        {
-            return Err(ClientError::ResponseMismatch("impact bindings"));
-        }
-        if !active {
-            if !group.before.is_empty() || !group.changed.is_empty() {
-                return Err(ClientError::ResponseMismatch("impact bindings"));
-            }
-            continue;
-        }
-        if plan.outcome == Outcome::Unchanged
-            && (group.before != group.after || !group.changed.is_empty())
-        {
-            return Err(ClientError::ResponseMismatch("impact bindings"));
-        }
-        let mut expected_before = BTreeSet::new();
-        for binding in &plan.publication.ordered_bindings {
-            if !changes.contains_key(binding.public_name.as_str())
-                && reviews
-                    .get(&(binding.tool_id, binding.tool_version))
-                    .is_some_and(|review| review.covers(group.target))
-            {
-                expected_before.insert(binding.public_name.as_str());
-            }
-        }
-        for change in &plan.diff.bindings {
-            if let Some(before) = &change.before
-                && reviews
-                    .get(&(before.binding.tool_id, before.binding.tool_version))
-                    .is_some_and(|review| review.covers(group.target))
-            {
-                expected_before.insert(change.public_name.as_str());
-            }
-        }
-        if before_set != expected_before {
-            return Err(ClientError::ResponseMismatch("impact bindings"));
-        }
-        let expected_changed: Vec<&str> = expected_after
-            .iter()
-            .copied()
-            .filter(|name| {
-                before_set.contains(name) && (mode_changed || changes.contains_key(name))
-            })
-            .collect();
-        if group
-            .changed
-            .iter()
-            .map(String::as_str)
-            .ne(expected_changed.iter().copied())
+            .ne(exp.before.iter().copied())
+            || group
+                .after
+                .iter()
+                .map(String::as_str)
+                .ne(exp.after.iter().copied())
+            || group
+                .changed
+                .iter()
+                .map(String::as_str)
+                .ne(exp.changed.iter().copied())
         {
             return Err(ClientError::ResponseMismatch("impact bindings"));
         }
@@ -481,14 +548,40 @@ fn check_publish_impact(
     outcome: Outcome,
     active_before: Option<EditionId>,
     ordered_bindings: &[PublicationBinding],
+    selected_upstreams: &[UpstreamContractDependency],
 ) -> Result<(), ClientError> {
     check_grant_entries(groups, outcome, active_before)?;
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let positions: BTreeMap<&str, usize> = ordered_bindings
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| (binding.public_name.as_str(), index))
+        .collect();
+    let upstreams: BTreeSet<UpstreamId> = selected_upstreams
+        .iter()
+        .map(|entry| entry.upstream_id)
+        .collect();
     for group in groups {
         let before_set = validate_unique_names(&group.before)?;
+        let mut prev_pos = None;
+        for name in &group.after {
+            let Some(&pos) = positions.get(name.as_str()) else {
+                return Err(ClientError::ResponseMismatch("impact bindings"));
+            };
+            if prev_pos.is_some_and(|prev| pos <= prev) {
+                return Err(ClientError::ResponseMismatch("impact bindings"));
+            }
+            prev_pos = Some(pos);
+        }
+        if let Target::Upstream { upstream_id } = group.target
+            && !group.after.is_empty()
+            && !upstreams.contains(&upstream_id)
+        {
+            return Err(ClientError::ResponseMismatch("impact bindings"));
+        }
         if !is_subsequence(
-            group.after.iter().map(String::as_str),
-            ordered_bindings.iter().map(|b| b.public_name.as_str()),
-        ) || !is_subsequence(
             group.changed.iter().map(String::as_str),
             group.after.iter().map(String::as_str),
         ) || !group

@@ -293,7 +293,7 @@ async fn delete_node(
         let credential = caller_credential.clone();
         let clock = Arc::clone(&state.clock);
         let bridge = Arc::clone(&state.bridge);
-        let (proof, credential) = state
+        let (proof, mut page, mut next_rowid) = state
             .storage
             .read_snapshot(move |conn| -> ApiResult<_> {
                 let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
@@ -304,10 +304,58 @@ async fn delete_node(
                     node_id,
                     history_id,
                 )?;
-                proof.check_revisions(conn)?;
-                Ok((proof, credential))
+                let (page, next) = references::Revocation::read_revision_page(conn, 0)?;
+                Ok((proof, page, next))
             })
             .await?;
+
+        let mut drifted = false;
+        loop {
+            if !page.is_empty() {
+                state
+                    .run_cpu(move || references::Revocation::check_revision_page(node_id, page))
+                    .await??;
+            }
+            let Some(after) = next_rowid else {
+                break;
+            };
+            let credential = caller_credential.clone();
+            let clock = Arc::clone(&state.clock);
+            let bridge = Arc::clone(&state.bridge);
+            let step = state
+                .storage
+                .read_snapshot(move |conn| -> ApiResult<_> {
+                    let ctx = refresh_api(conn, &credential, clock.wall_now_ms())?;
+                    let current = references::Revocation::check(
+                        conn,
+                        &ctx,
+                        bridge.as_ref(),
+                        node_id,
+                        history_id,
+                    )?;
+                    if current != proof {
+                        return Ok(None);
+                    }
+                    Ok(Some(references::Revocation::read_revision_page(
+                        conn, after,
+                    )?))
+                })
+                .await?;
+            match step {
+                Some((next_page, next)) => {
+                    page = next_page;
+                    next_rowid = next;
+                }
+                None => {
+                    drifted = true;
+                    break;
+                }
+            }
+        }
+        if drifted {
+            continue;
+        }
+        let credential = caller_credential.clone();
 
         // Stage cannot add a reference to a continuously revoked registration.
         // Re-enrollment changes the epoch even if both revocations share a timestamp.

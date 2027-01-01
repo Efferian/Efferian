@@ -27,14 +27,8 @@ use crate::{
 const STAGE_TTL_MS: i64 = 86_400_000;
 const MAX_SNAPSHOT_RECHECKS: usize = 2;
 
-/// Owns a decoded candidate value alongside its `CandidateCompilePermit` so
-/// Rust's top-to-bottom struct field drop order always scrubs raw bytes or
-/// frees large candidate ASTs strictly before releasing the permit — including
-/// on `.await` cancellation and dropped closures.
-struct HeldCandidate<T = ToolCandidate> {
-    value: T,
-    _permit: CandidateCompilePermit,
-}
+/// Owns a decoded candidate value alongside its `CandidateCompilePermit`.
+type HeldCandidate<T = ToolCandidate> = Held<T, CandidateCompilePermit>;
 
 async fn decode_candidate_json<T>(
     state: &AppState,
@@ -46,7 +40,7 @@ where
     // Wait for an active candidate-compile slot while holding the pre-body
     // pending permit alongside compact raw bytes (`<= 256 KiB`), waking
     // immediately on shutdown so queued callers do not burn HTTP drain time
-    // and cancellation scrubs `bytes` strictly before releasing `_pending`.
+    // and cancellation scrubs `bytes` strictly before releasing `permit`.
     let mut shutdown = state.shutdown_receiver();
     let compile_slot = tokio::select! {
         biased;
@@ -55,31 +49,15 @@ where
     };
     let body_bytes = raw.len();
     let (bytes, pending) = raw.into_parts();
-    let held_raw = HeldCandidate {
-        value: bytes,
-        _permit: CandidateCompilePermit::new(compile_slot, pending),
-    };
+    let held_raw = Held::new(bytes, CandidateCompilePermit::new(compile_slot, pending));
     if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
-        let value = decode_raw_api_json(held_raw.value)?;
-        Ok((
-            HeldCandidate {
-                value,
-                _permit: held_raw._permit,
-            },
-            body_bytes,
-        ))
+        let held = held_raw.try_map(decode_raw_api_json)?;
+        Ok((held, body_bytes))
     } else {
         // Capture `held_raw` as a single struct so client disconnects or
         // dropped closures always scrub raw bytes before releasing permits.
         let held = state
-            .run_cpu(move || {
-                let held_raw = held_raw;
-                let value = decode_raw_api_json(held_raw.value)?;
-                Ok::<_, ApiError>(HeldCandidate {
-                    value,
-                    _permit: held_raw._permit,
-                })
-            })
+            .run_cpu(move || held_raw.try_map(decode_raw_api_json))
             .await??;
         Ok((held, body_bytes))
     }
@@ -93,10 +71,7 @@ pub(crate) async fn plan_tool(
 ) -> ApiResult<ToolPlan> {
     let (held_req, _): (HeldCandidate<ToolPlanRequest>, usize) =
         decode_candidate_json(state, raw).await?;
-    let held = HeldCandidate {
-        value: held_req.value.candidate,
-        _permit: held_req._permit,
-    };
+    let held = Held::new(held_req.value.candidate, held_req.permit);
     let (tool, _, current) = prepare_tool(state, credential, slug, held, true).await?;
     let decision = tool.decide(current, None)?;
     Ok(ToolPlan {
@@ -120,7 +95,7 @@ pub(crate) async fn put_tool(
 ) -> ApiResult<ToolPutResponse> {
     let (held_req, body_bytes): (HeldCandidate<ToolPutRequest>, usize) =
         decode_candidate_json(state, raw).await?;
-    let HeldCandidate {
+    let Held {
         value:
             ToolPutRequest {
                 candidate,
@@ -128,12 +103,9 @@ pub(crate) async fn put_tool(
                 pins,
                 proposed_version,
             },
-        _permit,
+        permit,
     } = held_req;
-    let held = HeldCandidate {
-        value: candidate,
-        _permit,
-    };
+    let held = Held::new(candidate, permit);
     let check = match (&held.value, &pins) {
         (ToolCandidate::Managed { .. }, ToolPins::Managed { node_ids, .. }) => {
             check_node_ids(node_ids, "/pins/node_ids")
@@ -486,22 +458,16 @@ async fn prepare_tool(
     let clock = state.clock.clone();
     let proof = credential.clone();
     let policy = state.config.egress_policy();
-    let (held, current, slug) = state
+    let held = state
         .storage
         .read_snapshot(move |conn| {
-            let held = held;
-            refresh_admin(conn, &proof, clock.wall_now_ms())?;
-            let source = ToolSnapshot::read(conn, held.value)?;
-            // Defer existing-row corruption until after 400 input validation.
-            let current = load_current.then(|| load_current_revision(conn, &slug, None));
-            Ok::<_, ApiError>((
-                HeldCandidate {
-                    value: source,
-                    _permit: held._permit,
-                },
-                current,
-                slug,
-            ))
+            held.try_map(|candidate| {
+                refresh_admin(conn, &proof, clock.wall_now_ms())?;
+                let source = ToolSnapshot::read(conn, candidate)?;
+                // Defer existing-row corruption until after 400 input validation.
+                let current = load_current.then(|| load_current_revision(conn, &slug, None));
+                Ok((source, current, slug))
+            })
         })
         .await?;
 
@@ -511,9 +477,9 @@ async fn prepare_tool(
     let max_runtime_ms = state.config.max_runtime_ms;
     state
         .run_cpu(move || {
-            let held = held;
-            let _compile_permit = held._permit;
-            PreparedTool::finish(&vault, max_runtime_ms, &policy, slug, held.value, current)
+            held.finish(|(source, current, slug)| {
+                PreparedTool::finish(&vault, max_runtime_ms, &policy, slug, source, current)
+            })
         })
         .await?
 }
@@ -694,13 +660,10 @@ impl PreparedTool {
             .map_err(definition_issue)?;
         pinned_valid?;
 
-        // Check database/Vault corruption (500) before any live 409 conflict.
-        let current = current.transpose()?.flatten();
-        let resolved_targets = match targets.ok_or_else(ApiError::internal)? {
-            Ok(resolved) => Some(resolved),
-            Err(WriteTxError::Domain(_)) => None,
-            Err(err) => return Err(err.into()),
-        };
+        // Open the sealed account (500 on Vault/DB corruption) and run 400
+        // credential-budget and auth-header collision checks BEFORE `current`
+        // (500) and `resolved_targets` (409) so 400 input issues take priority.
+        let mut account_conflict = false;
         let payload = match (account.as_ref(), sealed_account) {
             (None, None) => None,
             (Some(pin), Some(Ok(sealed))) => Some(decrypt_account(
@@ -709,10 +672,46 @@ impl PreparedTool {
                 pin,
                 &sealed,
             )?),
-            (Some(_), Some(Err(WriteTxError::Domain(_)))) => return Err(conflict()),
+            (Some(_), Some(Err(WriteTxError::Domain(_)))) => {
+                account_conflict = true;
+                None
+            }
             (Some(_), Some(Err(err))) => return Err(err.into()),
             _ => return Err(ApiError::internal()),
         };
+        if !account_conflict {
+            let managed = account
+                .zip(payload.as_ref())
+                .map(|(pin, payload)| ManagedAccount {
+                    account_id: pin.account_id,
+                    upstream_id: None,
+                    payload,
+                });
+            definition
+                .validate_managed_example_after_source(checked, managed)
+                .map_err(|issue| match issue.error {
+                    ValidationError::ActionLimit => {
+                        ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
+                            .with_validation_error(issue.error)
+                            .with_extension(
+                                "path",
+                                format!("/candidate/definition{}", issue.path).into(),
+                            )
+                    }
+                    _ => definition_issue(issue),
+                })?;
+        }
+
+        // Check database corruption (500) before any live 409 conflict.
+        let current = current.transpose()?.flatten();
+        let resolved_targets = match targets.ok_or_else(ApiError::internal)? {
+            Ok(resolved) => Some(resolved),
+            Err(WriteTxError::Domain(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if account_conflict {
+            return Err(conflict());
+        }
         let Some((node_ids, selection)) = resolved_targets else {
             return Err(conflict());
         };
@@ -722,28 +721,6 @@ impl PreparedTool {
                 node_ids: node_ids.clone(),
             })
             .map_err(|_| ApiError::internal())?;
-        let managed = account
-            .zip(payload.as_ref())
-            .map(|(pin, payload)| ManagedAccount {
-                account_id: pin.account_id,
-                upstream_id: None,
-                payload,
-            });
-        // Apply selector, credential-budget and auth-header collision checks
-        // using the budget captured above.
-        definition
-            .validate_managed_example_after_source(checked, managed)
-            .map_err(|issue| match issue.error {
-                ValidationError::ActionLimit => {
-                    ApiError::new(StatusCode::BAD_REQUEST, error_codes::INVALID_ARGUMENTS)
-                        .with_validation_error(issue.error)
-                        .with_extension(
-                            "path",
-                            format!("/candidate/definition{}", issue.path).into(),
-                        )
-                }
-                _ => definition_issue(issue),
-            })?;
         let value = serde_json::to_value(&definition).map_err(|_| ApiError::internal())?;
         let bytes = canonical_json_bytes(&value).map_err(|_| ApiError::internal())?;
         if bytes.len() > MAX_TOOL_DEFINITION_BYTES {
@@ -1036,13 +1013,13 @@ mod tests {
                 }
             }
         }))?;
-        let held = HeldCandidate {
-            value: candidate,
-            _permit: CandidateCompilePermit::new(
+        let held = Held::new(
+            candidate,
+            CandidateCompilePermit::new(
                 hub.state.schemas.acquire_candidate_compile_slot().await?,
                 hub.state.schemas.try_reserve_candidate_pending()?,
             ),
-        };
+        );
         let (prepared, initial_proof, _) =
             prepare_tool(&hub.state, &credential, "ci_jobs".into(), held, false).await?;
 

@@ -185,13 +185,15 @@ enum Exchange {
 }
 
 pub(super) struct Scan {
-    _permit: OwnedSemaphorePermit,
     pub owner: watch::Sender<()>,
     pub cpu: Arc<Semaphore>,
     literals: HeaderMap,
     auth: Option<(HeaderName, SecretString)>,
     check: Box<dyn Fn() -> BoxFuture<'static, ApiResult<()>> + Send + Sync>,
     exchange: Mutex<Exchange>,
+    // Keep `_permit` last so Rust's top-to-bottom drop order scrubs `auth`
+    // and frees `literals`/`exchange` strictly before releasing the slot.
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Scan {

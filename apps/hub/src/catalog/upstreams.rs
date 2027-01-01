@@ -4,9 +4,11 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use efferian_protocol::{
     DiscoveredUpstreamTool, EgressPolicy, EgressUrlMode, MAX_API_BODY_BYTES, MAX_DISCOVERED_BYTES,
-    MAX_DISCOVERED_TOOLS, MAX_HTTP_URL_BYTES, Outcome, RegistrationMode, SsrfError, Upstream,
-    UpstreamContract, UpstreamDetail, UpstreamExpected, UpstreamId, UpstreamPutRequest,
-    UpstreamPutResponse, ValidationError, validate_egress_url, validate_egress_url_syntax,
+    MAX_DISCOVERED_TOOLS, MAX_HTTP_URL_BYTES, MAX_UPSTREAM_HEADERS, Outcome, RegistrationMode,
+    SsrfError, Upstream, UpstreamContract, UpstreamDetail, UpstreamExpected, UpstreamId,
+    UpstreamPutRequest, UpstreamPutResponse, ValidationError, first_lossy_json_number_offset,
+    validate_egress_url, validate_egress_url_syntax, validate_http_header_value,
+    validate_upstream_mcp_header_name,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -327,8 +329,31 @@ pub(super) enum RawMetadataRead {
     Deferred(DiscoveryProof),
 }
 
+/// Parse and verify canonical persisted `upstreams.headers_template_json` on
+/// `cpu_offload` (strict lowercase keys, valid MCP header names/values,
+/// bounded count, exact canonical JSON match).
+pub(super) fn parse_canonical_headers(raw: &str) -> ApiResult<BTreeMap<String, String>> {
+    let headers: BTreeMap<String, String> =
+        serde_json::from_str(raw).map_err(|_| ApiError::internal())?;
+    if headers.len() > MAX_UPSTREAM_HEADERS {
+        return Err(ApiError::internal());
+    }
+    for (name, value) in &headers {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(ApiError::internal());
+        }
+        validate_upstream_mcp_header_name(name).map_err(|_| ApiError::internal())?;
+        validate_http_header_value(value).map_err(|_| ApiError::internal())?;
+    }
+    if serde_json::to_string(&headers).map_err(|_| ApiError::internal())? != raw {
+        return Err(ApiError::internal());
+    }
+    Ok(headers)
+}
+
 impl RawRegistration {
     fn normalize_request(&self) -> ApiResult<UpstreamPutRequest> {
+        let headers = parse_canonical_headers(&self.raw_headers)?;
         let mut request = UpstreamPutRequest {
             expected: UpstreamExpected::Existing {
                 upstream_id: self.upstream_id,
@@ -337,14 +362,9 @@ impl RawRegistration {
             url: self.url.clone(),
             registration_mode: self.registration_mode,
             context_approved: self.proof.context_approved,
-            headers: serde_json::from_str(&self.raw_headers).map_err(|_| ApiError::internal())?,
+            headers,
         };
         request.normalize().map_err(|_| ApiError::internal())?;
-        if serde_json::to_string(&request.headers).map_err(|_| ApiError::internal())?
-            != self.raw_headers
-        {
-            return Err(ApiError::internal());
-        }
         Ok(request)
     }
 
@@ -502,10 +522,7 @@ pub(super) fn raw_metadata_bounded(
 
 /// A retained edition can still describe a destination after its withdrawal.
 /// Missing an FK-referenced row indicates database corruption.
-pub(super) fn raw_metadata(
-    conn: &Connection,
-    upstream_id: UpstreamId,
-) -> ApiResult<RawRegistration> {
+fn raw_metadata(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<RawRegistration> {
     match raw_metadata_bounded(conn, upstream_id, MAX_HTTP_URL_BYTES + MAX_API_BODY_BYTES)? {
         RawMetadataRead::Inline(reg, _) => Ok(reg),
         RawMetadataRead::Deferred(_) => Err(ApiError::internal()),
@@ -525,6 +542,9 @@ fn cache_bytes(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<(Option<
 }
 
 fn decode_cache(raw: &str) -> ApiResult<Vec<DiscoveredUpstreamTool>> {
+    if first_lossy_json_number_offset(raw.as_bytes()).is_some() {
+        return Err(ApiError::internal());
+    }
     let tools: Vec<DiscoveredUpstreamTool> =
         serde_json::from_str(raw).map_err(|_| ApiError::internal())?;
     if tools.len() > MAX_DISCOVERED_TOOLS {
@@ -649,15 +669,22 @@ impl DiscoverySnapshot {
     /// missing rows return `Ok(None)`, while oversized stored URLs or caches
     /// fail closed immediately with `500`.
     pub(super) fn read(conn: &Connection, upstream_id: UpstreamId) -> ApiResult<Option<Self>> {
-        let Some((available, url, proof)) = conn
+        let Some((available, url, proof, observed, raw)) = conn
             .prepare_cached(
                 "SELECT disabled_at_ms IS NULL,
                         CASE WHEN octet_length(url) <= ?2 THEN url END,
-                        config_version, context_approved, discovery_revision
+                        config_version, context_approved, discovery_revision,
+                        discovered_at_ms IS NOT NULL,
+                        CASE WHEN octet_length(discovered_tools_json) <= ?3
+                             THEN discovered_tools_json END
                  FROM upstreams WHERE upstream_id = ?1",
             )?
             .query_row(
-                params![upstream_id.to_string(), MAX_HTTP_URL_BYTES],
+                params![
+                    upstream_id.to_string(),
+                    MAX_HTTP_URL_BYTES,
+                    MAX_DISCOVERED_BYTES,
+                ],
                 |row| {
                     let proof = DiscoveryProof {
                         upstream_id,
@@ -669,6 +696,8 @@ impl DiscoverySnapshot {
                         row.get::<_, bool>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         proof,
+                        row.get::<_, bool>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
@@ -677,12 +706,12 @@ impl DiscoverySnapshot {
             return Ok(None);
         };
         let url = url.ok_or_else(ApiError::internal)?;
-        let (observed, raw) = cache_bytes(conn, upstream_id)?;
+        let raw = raw.ok_or_else(ApiError::internal)?;
         Ok(Some(Self {
             available,
             url,
             raw,
-            observed: observed.is_some(),
+            observed,
             proof,
         }))
     }

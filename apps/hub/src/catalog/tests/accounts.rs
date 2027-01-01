@@ -713,6 +713,109 @@ async fn corrupt_account_references_versions_kinds_and_upstream_headers_fail_clo
         matches!(corrupt_kind_res, Err(WriteTxError::Sqlite(_))),
         "{corrupt_kind_res:?}"
     );
+
+    // 5. Persisted upstream header collision during discover_upstream with
+    //    !live_ok (stale config_version) -> 500; non-text headers_template_json
+    //    in put_account with invalid secret -> 400 ahead of 500; non-canonical
+    //    uppercase headers_template_json -> 500.
+    let (status, hdr_up) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/upstreams/hdr-check",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "registration_mode": "streamable_http",
+                "url": "https://hdr-check.example/mcp?tok=secret-query-marker",
+                "context_approved": true,
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{hdr_up}");
+    let hdr_up_id: UpstreamId = serde_json::from_value(hdr_up["upstream"]["upstream_id"].clone())?;
+    let (status, hdr_acc) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/hdr-acc?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": hdr_up_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "hdr-secret-marker"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{hdr_acc}");
+    let hdr_acc_id: AccountId = serde_json::from_value(hdr_acc["account"]["account_id"].clone())?;
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET headers_template_json = '{\"authorization\":\"x\"}' WHERE upstream_id = ?1",
+            [hdr_up_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::POST,
+            "/v1/upstreams/hdr-check/discover",
+            Some(json!({
+                "upstream_id": hdr_up_id,
+                "config_version": 99,
+                "account": {
+                    "account_id": hdr_acc_id,
+                    "kind": "http_auth",
+                    "secret_version": 1,
+                },
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    assert!(!err.to_string().contains("hdr-secret-marker"));
+    assert!(!err.to_string().contains("secret-query-marker"));
+
+    // Non-canonical uppercase headers_template_json fails closed with 500 in put_account.
+    hub.write(move |conn| {
+        conn.execute(
+            "UPDATE upstreams SET headers_template_json = '{\"X-Upper\":\"v\"}' WHERE upstream_id = ?1",
+            [hdr_up_id.to_string()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/hdr-acc-2?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": hdr_up_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": "ok-token"}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+
+    // Non-text (BLOB) headers_template_json must still let 400 secret.validate()
+    // precede 500 DB corruption on put_account.
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    raw_conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw_conn.execute(
+        "UPDATE upstreams SET headers_template_json = X'7B7D' WHERE upstream_id = ?1",
+        [hdr_up_id.to_string()],
+    )?;
+    drop(raw_conn);
+    let (status, err) = hub
+        .request_admin(
+            Method::PUT,
+            "/v1/accounts/hdr-acc-3?visibility=shared",
+            Some(json!({
+                "expected": {"kind": "absent"},
+                "target": {"kind": "upstream", "upstream_id": hdr_up_id},
+                "secret": {"kind": "http_auth", "auth": {"kind": "bearer", "token": ""}},
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     hub.shutdown().await;
     Ok(())
 }

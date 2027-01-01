@@ -134,7 +134,10 @@ async fn inspect_deployment<T>(
                 return Err(CliError::message(format!("upstream {slug} is unavailable")));
             }
             if !upstreams.insert(detail.upstream.upstream_id) {
-                return Err(CliError::message("Hub returned a duplicate upstream_id"));
+                return Err(CliError::message(format!(
+                    "upstream {slug}: Hub returned a duplicate upstream_id {}",
+                    detail.upstream.upstream_id
+                )));
             }
             if !detail.upstream.context_approved {
                 crate::support::write_stderr_safe(&format!(

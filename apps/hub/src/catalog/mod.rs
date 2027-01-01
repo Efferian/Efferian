@@ -7,7 +7,7 @@ mod targets;
 mod tools;
 mod upstreams;
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::num::NonZeroU64;
 
 use efferian_protocol::{TokenId, error_codes};
 use tokio::sync::OwnedSemaphorePermit;
@@ -27,33 +27,26 @@ pub(crate) use upstreams::{discover_upstream, get_upstream, put_upstream};
 
 type Credential = VerifiedCredential<TokenId>;
 
-/// Owns a value alongside a shared bulkhead permit so `value` is always
-/// dropped strictly before the underlying semaphore permit is released —
-/// including on `?` errors, panics, drift retries, and `.await` cancellations.
-pub(super) struct Held<T> {
-    pub(super) value: T,
-    pub(super) permit: Arc<OwnedSemaphorePermit>,
+/// Owns a value alongside its bulkhead permit so `value` is always dropped
+/// strictly before `permit` is released — including on `?` errors, panics,
+/// drift retries, and `.await` cancellations.
+struct Held<T, P = OwnedSemaphorePermit> {
+    value: T,
+    permit: P,
 }
 
-impl<T> Held<T> {
-    pub(super) fn new(value: T, permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            value,
-            permit: Arc::new(permit),
-        }
-    }
-
-    pub(super) fn shared(value: T, permit: Arc<OwnedSemaphorePermit>) -> Self {
+impl<T, P> Held<T, P> {
+    fn new(value: T, permit: P) -> Self {
         Self { value, permit }
     }
 
-    pub(super) fn try_map<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<Held<U>> {
+    fn try_map<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<Held<U, P>> {
         let permit = self.permit;
         let value = f(self.value)?;
         Ok(Held { value, permit })
     }
 
-    pub(super) fn finish<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<U> {
+    fn finish<U>(self, f: impl FnOnce(T) -> ApiResult<U>) -> ApiResult<U> {
         let _permit = self.permit;
         f(self.value)
     }
