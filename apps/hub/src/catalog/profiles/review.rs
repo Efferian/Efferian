@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use efferian_protocol::{
-    BindingChange, BindingReview, EditionSelector, GrantImpact, NodeId, ProfileDiff,
-    ProfileEdition, Publication, PublicationBinding, PublicationDependencies, RevisionDetails,
-    RevisionReview, Target, TargetImpact, ToolRevisionDefinition, ToolSpec, Upstream,
-    canonical_json_sha256, json_byte_len, sha256_hex,
+    BindingChange, BindingReview, EditionSelector, GrantImpact, NodeId, Outcome, ProfileDiff,
+    ProfileEdition, Publication, PublicationBinding, PublicationDependencies, PublishResponse,
+    RevisionDetails, RevisionReview, Target, TargetImpact, ToolRevisionDefinition, ToolSpec,
+    Upstream, canonical_json_sha256, json_byte_len, sha256_hex,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -29,15 +29,68 @@ impl Budget {
         Ok(())
     }
 
-    fn push_name(&mut self, list: &mut Vec<String>, name: &str) -> ApiResult<()> {
-        // Validated public names are ASCII and never need JSON escapes.
-        self.0 += name.len() + 2;
+    fn add(&mut self, bytes: usize) -> ApiResult<()> {
+        self.0 += bytes;
         if self.0 > RESPONSE_BYTES {
             return Err(ApiError::too_large());
         }
+        Ok(())
+    }
+
+    fn push_name(&mut self, list: &mut Vec<String>, name: &str) -> ApiResult<()> {
+        self.add(name_bytes(name))?;
         list.push(name.to_owned());
         Ok(())
     }
+}
+
+// Validated public names are ASCII and never need JSON escapes.
+fn name_bytes(name: &str) -> usize {
+    name.len() + 2
+}
+
+/// A lost reply must be recoverable even if the new edition covers many
+/// more names than the old one. Only follow grants survive the transition.
+fn check_retry(head: ProfileHead, plan: &Publication, groups: &[TargetImpact]) -> ApiResult<()> {
+    let mut budget = Budget::default();
+    budget.charge(&PublishResponse {
+        hub_id: plan.hub_id,
+        history_id: plan.history_id,
+        slug: plan.slug.clone(),
+        profile_id: head.profile_id,
+        // All edition IDs have the same encoded length.
+        edition_id: head.last_edition_id,
+        version: super::next_version(head.last_version)?,
+        access_revision: plan.access_revision,
+        outcome: Outcome::Unchanged,
+        impact: Vec::new(),
+    })?;
+    let mut separator = 0;
+    for group in groups {
+        let grants: Vec<_> = group
+            .grants
+            .iter()
+            .filter(|g| g.stays_active)
+            .cloned()
+            .collect();
+        if grants.is_empty() {
+            continue;
+        }
+        // Count the exact envelope, then fill both empty arrays without
+        // allocating a second copy of all the names.
+        budget.charge(&TargetImpact {
+            target: group.target,
+            before: Vec::new(),
+            after: Vec::new(),
+            changed: Vec::new(),
+            grants,
+        })?;
+        let names = group.after.iter().map(|n| name_bytes(n)).sum::<usize>()
+            + group.after.len().saturating_sub(1);
+        budget.add(separator + 2 * names)?;
+        separator = 1;
+    }
+    Ok(())
 }
 
 fn digest(value: &impl Serialize) -> ApiResult<String> {
@@ -359,5 +412,12 @@ pub(super) fn project(
             }
         }
     }
-    Ok((diff, groups.into_values().collect()))
+    let impact: Vec<_> = groups.into_values().collect();
+    if !unchanged
+        && !impact.is_empty()
+        && let Some(head) = head
+    {
+        check_retry(head, plan, &impact)?;
+    }
+    Ok((diff, impact))
 }

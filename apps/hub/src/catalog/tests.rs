@@ -58,6 +58,23 @@ async fn fixture(config: Config) -> TestResult<(TestHub, NodeId)> {
     Ok((hub, node_id))
 }
 
+async fn fill_blue_group(hub: &TestHub) -> TestResult {
+    hub.write(|conn| {
+        let mut insert = conn.prepare(
+            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, tags_json,
+                                created_at_ms, updated_at_ms)
+             SELECT ?1, ?1, history_id, ?1, '[\"blue\"]', 1, 1 FROM hub_meta",
+        )?;
+        for _ in 1..64 {
+            insert.execute([NodeId::new().to_string()])?;
+        }
+        crate::storage::bump_access_revision(conn, 1000)?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 fn script(code: &str) -> Value {
     json!({
         "kind":"managed",

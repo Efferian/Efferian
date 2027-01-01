@@ -1,8 +1,6 @@
 use efferian_protocol::{TargetSelector, ToolDefinition, ToolId, canonical_json_sha256};
-use rusqlite::params;
 
 use super::*;
-use crate::storage::bump_access_revision;
 
 async fn stored(hub: &TestHub) -> TestResult<Vec<(u64, String, String, i64, i64)>> {
     Ok(hub
@@ -232,19 +230,7 @@ async fn tag_expansion_is_checked_after_the_last_registration_in_the_batch() -> 
 #[tokio::test]
 async fn tag_expansion_stops_at_sixty_five_and_explicit_ids_still_work() -> TestResult {
     let (hub, a) = fixture(Config::default()).await?;
-    hub.write(|conn| {
-        let mut insert = conn.prepare(
-            "INSERT INTO nodes (node_id, name, history_id, credential_hmac, tags_json,
-                                created_at_ms, updated_at_ms)
-             SELECT ?1, ?1, history_id, ?1, '[\"blue\"]', 1, 1 FROM hub_meta",
-        )?;
-        for _ in 1..64 {
-            insert.execute(params![NodeId::new().to_string()])?;
-        }
-        bump_access_revision(conn, 1000)?;
-        Ok(())
-    })
-    .await?;
+    fill_blue_group(&hub).await?;
     let mut candidate = script("first");
     let full = plan(&hub, &candidate).await?;
     assert_eq!(

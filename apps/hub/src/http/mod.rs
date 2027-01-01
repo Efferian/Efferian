@@ -188,7 +188,7 @@ impl AppState {
             .run_cpu(move || serde_json::to_vec(&body))
             .await?
             .map_err(|_| ApiError::internal())?;
-        Ok((status, [(CONTENT_TYPE, "application/json")], bytes).into_response())
+        Ok(catalog_json(status, bytes))
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -202,6 +202,10 @@ impl AppState {
     pub(crate) fn stop(&self) {
         self.shutdown.send_replace(true);
     }
+}
+
+fn catalog_json(status: StatusCode, bytes: Vec<u8>) -> Response {
+    (status, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 /// Recheck operational admission inside the write transaction.

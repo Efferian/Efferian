@@ -74,7 +74,9 @@ async fn failed_savepoint_after_the_event_leaves_only_the_successful_sibling() -
         first.await,
         Err(WriteError::Storage(StorageError::StoragePressure))
     ));
-    let saved = second.await?;
+    let (outcome, bytes) = second.await?;
+    let saved: PublishResponse = serde_json::from_slice(&bytes)?;
+    assert_eq!(outcome, saved.outcome);
     assert_eq!(saved.outcome, Outcome::Created);
     assert_ne!(saved.edition_id, lost.edition_id);
     assert_ne!(saved.profile_id, lost.profile_id);
@@ -126,7 +128,8 @@ async fn failed_commit_exposes_neither_the_edition_nor_a_disable_signal() -> Tes
     assert_eq!(counts(&hub).await?, before);
 
     let slug = plan.slug.clone();
-    let saved = publish_profile(&hub.state, &proof, plan.slug.clone(), plan).await?;
+    let (_, bytes) = publish_profile(&hub.state, &proof, plan.slug.clone(), plan).await?;
+    let saved: PublishResponse = serde_json::from_slice(&bytes)?;
     assert_eq!(saved.version.get(), 1);
     assert_ne!(saved.edition_id, lost.edition_id);
     assert_eq!(events.try_recv()?.auth.edition_id, Some(saved.edition_id));

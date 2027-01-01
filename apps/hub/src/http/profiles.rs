@@ -46,7 +46,7 @@ async fn plan_profile(
     ApiJson(request): ApiJson<ProfilePlanRequest>,
 ) -> ApiResult<Response> {
     let plan = catalog::plan_profile(&state, &credential, slug, request).await?;
-    state.catalog_response(StatusCode::OK, plan).await
+    Ok(super::catalog_json(StatusCode::OK, plan))
 }
 
 /// Publish a reviewed composition at its expected base. A validated retry of the
@@ -71,12 +71,12 @@ async fn publish_profile(
     _: ApiQuery<NoQuery>,
     ApiJson(request): ApiJson<Publication>,
 ) -> ApiResult<Response> {
-    let published = catalog::publish_profile(&state, &credential, slug, request).await?;
-    let status = match published.outcome {
+    let (outcome, bytes) = catalog::publish_profile(&state, &credential, slug, request).await?;
+    let status = match outcome {
         Outcome::Created | Outcome::Updated => StatusCode::CREATED,
         Outcome::Unchanged => StatusCode::OK,
     };
-    state.catalog_response(status, published).await
+    Ok(super::catalog_json(status, bytes))
 }
 
 #[derive(Deserialize)]

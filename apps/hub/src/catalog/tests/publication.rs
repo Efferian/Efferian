@@ -472,3 +472,60 @@ async fn oversized_stored_composition_fails_closed_before_a_read_or_replacement(
     hub.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn replacement_must_fit_the_response_to_an_equal_retry_too() -> TestResult {
+    let (hub, _) = fixture(Config::default()).await?;
+    fill_blue_group(&hub).await?;
+    let tool = staged(&hub, &script("v1")).await?;
+    let initial = composition(&tool, &["short"]);
+    let mut plan = review(&hub, &initial).await?;
+    let (status, current) = publish(&hub, &plan).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let nodes: Vec<NodeId> = serde_json::from_value(tool["pins"]["node_ids"].clone())?;
+    assert_eq!(nodes.len(), 64);
+    for node in nodes {
+        grant(&hub, &current, node, false).await?;
+    }
+    plan = review(&hub, &initial).await?;
+    let before = counts(&hub).await?;
+    let names: Vec<_> = (0..500).map(|i| format!("x{i:0127}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    // The change fits. An immediate retry lists the new names on both sides
+    // of each target. Their JSON plus grants and separators exceeds 8 MiB.
+    let large = composition(&tool, &names);
+    plan["publication"]["ordered_bindings"] = large["ordered_bindings"].clone();
+    let planned = hub.request_admin(Method::POST, REVIEW, Some(large)).await?;
+    let written = publish(&hub, &plan).await?;
+    if written.0 == StatusCode::CREATED {
+        let retry = publish(&hub, &plan).await?;
+        return Err(format!(
+            "oversized retry admitted: plan {}, publish {}, retry {}",
+            planned.0, written.0, retry.0
+        )
+        .into());
+    }
+    for (status, problem) in [planned, written] {
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(problem["code"], error_codes::BODY_TOO_LARGE);
+    }
+    assert_eq!(counts(&hub).await?, before);
+
+    let fits = review(&hub, &composition(&tool, &names[..496])).await?;
+    let (first, second) = tokio::try_join!(publish(&hub, &fits), publish(&hub, &fits))?;
+    let (accepted, replay) = match (first, second) {
+        ((StatusCode::CREATED, stored), (StatusCode::OK, retry))
+        | ((StatusCode::OK, retry), (StatusCode::CREATED, stored)) => (stored, retry),
+        ((a, _), (b, _)) => {
+            return Err(format!("expected one publication and one retry, got {a} and {b}").into());
+        }
+    };
+    assert_eq!(replay["edition_id"], accepted["edition_id"]);
+    assert_eq!(
+        replay["impact"][0]["before"].as_array().map(Vec::len),
+        Some(496)
+    );
+    assert_eq!(replay["impact"][0]["before"], replay["impact"][0]["after"]);
+    hub.shutdown().await;
+    Ok(())
+}

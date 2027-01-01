@@ -13,7 +13,7 @@ use efferian_protocol::{
     ActorId, DisableProfileRequest, DisableProfileResponse, DiscoveryMode, EditionBase, EditionId,
     Event, MAX_API_BODY_BYTES, Outcome, ProfileEdition, ProfileId, ProfilePlan, ProfilePlanRequest,
     ProfileState, ProfileTarget, Publication, PublishResponse, canonical_json_bytes, error_codes,
-    json_fits_byte_limit,
+    json_byte_len, json_fits_byte_limit,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -341,9 +341,6 @@ fn inspect(
         diff,
         impact,
     };
-    if preview && !json_fits_byte_limit(&plan, RESPONSE_BYTES) {
-        return Err(ApiError::too_large());
-    }
     Ok(Inspection {
         plan,
         guard,
@@ -353,17 +350,27 @@ fn inspect(
     })
 }
 
+// Encode on the blocking reader. Neither an aborted write nor another
+// snapshot attempt should drop a large impact tree on an async worker.
+fn encode_report(report: &impl Serialize) -> ApiResult<Vec<u8>> {
+    let len = json_byte_len(report, RESPONSE_BYTES).ok_or_else(ApiError::too_large)?;
+    let mut bytes = Vec::with_capacity(len);
+    serde_json::to_writer(&mut bytes, report).map_err(|_| ApiError::internal())?;
+    Ok(bytes)
+}
+
 pub(crate) async fn plan_profile(
     state: &AppState,
     credential: &Credential,
     slug: String,
     request: ProfilePlanRequest,
-) -> ApiResult<ProfilePlan> {
+) -> ApiResult<Vec<u8>> {
     let (app, proof) = (state.clone(), credential.clone());
     state
         .storage
         .read_snapshot(move |conn| {
-            inspect(conn, &app, &proof, &slug, Intent::Plan(request)).map(|view| view.plan)
+            let view = inspect(conn, &app, &proof, &slug, Intent::Plan(request))?;
+            encode_report(&view.plan)
         })
         .await
 }
@@ -416,9 +423,6 @@ impl Inspection {
             outcome,
             impact,
         };
-        if !json_fits_byte_limit(&response, RESPONSE_BYTES) {
-            return Err(ApiError::too_large());
-        }
         let insert = match outcome {
             Outcome::Unchanged => None,
             Outcome::Created | Outcome::Updated => Some(NewEdition {
@@ -526,7 +530,7 @@ pub(crate) async fn publish_profile(
     credential: &Credential,
     slug: String,
     request: Publication,
-) -> ApiResult<PublishResponse> {
+) -> ApiResult<(Outcome, Vec<u8>)> {
     let request = Arc::new(request);
     for _ in 0..=2 {
         let (app, proof) = (state.clone(), credential.clone());
@@ -535,7 +539,10 @@ pub(crate) async fn publish_profile(
         let (write, response) = state
             .storage
             .read_snapshot(move |conn| {
-                inspect(conn, &app, &proof, &slug, Intent::Publish(&original))?.prepare()
+                let (write, result) =
+                    inspect(conn, &app, &proof, &slug, Intent::Publish(&original))?.prepare()?;
+                let response = (result.outcome, encode_report(&result)?);
+                Ok::<_, ApiError>((write, response))
             })
             .await?;
         let proof = credential.clone();
