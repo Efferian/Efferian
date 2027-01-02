@@ -41,18 +41,26 @@ pub(crate) fn normalize_zero_numbers(value: &mut Value) {
 
 /// Read one complete JSON value with at most 64 nested containers.
 pub fn parse_strict_json(bytes: &[u8]) -> Result<Value, ValidationError> {
-    parse::<true>(bytes)
+    parse::<true, true>(bytes)
+}
+
+/// Read one complete strict JSON value while preserving float `0.0` (so typed
+/// deserializers reject `0.0` / `-0.0` in integer DTO fields).
+pub(crate) fn parse_strict_json_preserving_float_zero(
+    bytes: &[u8],
+) -> Result<Value, ValidationError> {
+    parse::<true, false>(bytes)
 }
 
 /// Validate a complete stream without retaining a second copy of its payload.
 /// Only the keys of currently open objects are needed to detect duplicates.
 pub fn validate_strict_json(bytes: &[u8]) -> Result<(), ValidationError> {
-    parse::<false>(bytes).map(drop)
+    parse::<false, true>(bytes).map(drop)
 }
 
-fn parse<const KEEP: bool>(bytes: &[u8]) -> Result<Value, ValidationError> {
+fn parse<const KEEP: bool, const ZERO_INT: bool>(bytes: &[u8]) -> Result<Value, ValidationError> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let value = Json::<KEEP>(MAX_JSON_DEPTH)
+    let value = Json::<KEEP, ZERO_INT>(MAX_JSON_DEPTH)
         .deserialize(&mut decoder)
         .map_err(|_| ValidationError::InvalidJson)?;
     decoder.end().map_err(|_| ValidationError::InvalidJson)?;

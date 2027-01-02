@@ -48,6 +48,7 @@ impl Fixture {
             node,
             Session {
                 epoch: 1,
+                enqueued: 0,
                 socket,
                 ready: Some(ReadyNode {
                     epoch: 1,
@@ -58,7 +59,7 @@ impl Fixture {
         Ok((tool, receiver))
     }
 
-    fn post(
+    pub(super) fn post(
         &self,
         tool: &TestTool,
         key: RequestKey,
@@ -73,7 +74,7 @@ impl Fixture {
         })
     }
 
-    async fn recorded(&self, key: RequestKey) -> TestResult<Option<Job>> {
+    pub(super) async fn recorded(&self, key: RequestKey) -> TestResult<Option<Job>> {
         let id = self
             .hub
             .state
@@ -470,6 +471,7 @@ async fn dispatch_rejects_account_bound_to_an_upstream_with_revision_conflict() 
         node,
         Session {
             epoch: 1,
+            enqueued: 0,
             socket,
             ready: Some(ReadyNode {
                 epoch: 1,

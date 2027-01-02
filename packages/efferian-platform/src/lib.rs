@@ -10,6 +10,7 @@ compile_error!("efferian-platform supports Linux and macOS");
 mod clock;
 mod error;
 mod fs;
+mod local;
 mod lock;
 #[cfg(feature = "process")]
 mod process;
@@ -17,7 +18,11 @@ pub mod stderr;
 
 pub use clock::{MonoInstant, MonotonicClock};
 pub use error::PlatformError;
-pub use fs::{EphemeralDir, EphemeralSecretFile, PrivateFs};
+pub use fs::{CreatedDir, EphemeralDir, EphemeralSecretFile, PrivateFs};
+pub use local::{
+    LocalDir, ServiceLockState, StateLock, open_private_file_0600, prepare_service_child,
+    read_private_file_0600, reset_sigchld_default, verify_private_file_0600,
+};
 pub use lock::FileLock;
 #[cfg(feature = "process")]
 pub use process::{ProcessHandle, TerminateOutcome};

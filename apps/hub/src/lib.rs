@@ -7,6 +7,7 @@ mod event_bus;
 mod execution;
 mod http;
 mod http_transport;
+mod local;
 mod node_bridge;
 mod nodes;
 mod operations;

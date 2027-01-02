@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{self, Sleep};
@@ -28,6 +29,7 @@ const BODY_READ_IDLE: Duration = Duration::from_secs(15);
 const BODY_READ_TOTAL: Duration = Duration::from_secs(90);
 const WRITE_IDLE: Duration = Duration::from_secs(30);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PRIVATE_CONNECTIONS: usize = 64;
 
 type IdleTimer = Option<Pin<Box<Sleep>>>;
 type BodyError = Box<dyn std::error::Error + Send + Sync>;
@@ -36,6 +38,7 @@ type BodyError = Box<dyn std::error::Error + Send + Sync>;
 pub async fn serve(
     mut listener: TcpListener,
     router: Router,
+    mut private: Option<(UnixListener, Router)>,
     max_tcp_connections: usize,
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
@@ -45,51 +48,63 @@ pub async fn serve(
             "invalid maximum TCP connection count",
         ));
     }
-    let permits = Arc::new(Semaphore::new(max_tcp_connections));
-    let (drain, _) = watch::channel(());
-    let mut tasks = JoinSet::new();
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .max_buf_size(MAX_HEADER_BUFFER);
+    let mut connections = Connections {
+        http,
+        permits: Arc::new(Semaphore::new(max_tcp_connections)),
+        private_permits: Arc::new(Semaphore::new(MAX_PRIVATE_CONNECTIONS)),
+        drain: watch::channel(()).0,
+        tasks: JoinSet::new(),
+    };
     tokio::pin!(shutdown);
 
+    enum Accepted<'a> {
+        Private(UnixStream, &'a Router),
+        Tcp(TcpStream),
+    }
+
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             biased;
             () = &mut shutdown => break,
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+            Some(result) = connections.tasks.join_next(), if !connections.tasks.is_empty() => {
                 if result.is_err() {
                     tracing::warn!("HTTP connection task stopped unexpectedly");
                 }
+                continue;
             }
-            (stream, _) = axum::serve::Listener::accept(&mut listener) => {
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    continue;
-                };
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(TrackedWriteIdle::new(stream, permit));
-                let service = TowerToHyperService::new(ReadIdleService(router.clone()));
-                let connection = http.serve_connection(io, service).with_upgrades();
-                let mut stopping = drain.subscribe();
-                tasks.spawn(async move {
-                    tokio::pin!(connection);
-                    let result = tokio::select! {
-                        biased;
-                        _ = stopping.changed() => {
-                            connection.as_mut().graceful_shutdown();
-                            connection.await
-                        }
-                        result = &mut connection => result,
-                    };
-                    if let Err(error) = result {
-                        tracing::debug!(timeout = error.is_timeout(), "HTTP connection ended with an error");
+            accepted = async {
+                // Keep shutdown and task reaping prioritized above, but avoid
+                // starving TCP behind a continuously ready private Unix socket
+                // (or vice versa).
+                tokio::select! {
+                    (stream, routes) = accept_private(&mut private) => {
+                        Accepted::Private(stream, routes)
                     }
-                });
+                    (stream, _) = axum::serve::Listener::accept(&mut listener) => {
+                        Accepted::Tcp(stream)
+                    }
+                }
+            } => accepted,
+        };
+        match accepted {
+            Accepted::Private(stream, routes) => {
+                connections.attach(stream, routes, true);
+            }
+            Accepted::Tcp(stream) => {
+                let _ = stream.set_nodelay(true);
+                connections.attach(stream, &router, false);
             }
         }
     }
     drop(listener);
+    drop(private);
+    let Connections {
+        drain, mut tasks, ..
+    } = connections;
     let _ = drain.send(());
 
     // An upgraded connection owns its socket and permit after the HTTP task returns.
@@ -105,6 +120,67 @@ pub async fn serve(
     Ok(())
 }
 
+async fn accept_private(private: &mut Option<(UnixListener, Router)>) -> (UnixStream, &Router) {
+    let Some((listener, routes)) = private else {
+        return std::future::pending().await;
+    };
+    let (stream, _) = axum::serve::Listener::accept(listener).await;
+    (stream, routes)
+}
+
+struct Connections {
+    http: http1::Builder,
+    permits: Arc<Semaphore>,
+    private_permits: Arc<Semaphore>,
+    drain: watch::Sender<()>,
+    tasks: JoinSet<()>,
+}
+
+impl Connections {
+    fn attach(
+        &mut self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        router: &Router,
+        private: bool,
+    ) {
+        let permits = if private {
+            &self.private_permits
+        } else {
+            &self.permits
+        };
+        let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+            return;
+        };
+        let mut io = TrackedWriteIdle::new(stream, permit);
+        // Only control replies use the shorter I/O budget. Public
+        // routes and upgraded sockets share one policy on both listeners.
+        io.control = private.then(|| Arc::new(AtomicBool::new(false)));
+        let service = TowerToHyperService::new(ReadIdleService(router.clone(), io.control.clone()));
+        let connection = self
+            .http
+            .serve_connection(TokioIo::new(io), service)
+            .with_upgrades();
+        let mut stopping = self.drain.subscribe();
+        self.tasks.spawn(async move {
+            tokio::pin!(connection);
+            let result = tokio::select! {
+                biased;
+                _ = stopping.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+                result = &mut connection => result,
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    timeout = error.is_timeout(),
+                    "HTTP connection ended with an error"
+                );
+            }
+        });
+    }
+}
+
 fn idle_expired(timer: &mut IdleTimer, duration: Duration, cx: &mut Context<'_>) -> bool {
     timer
         .get_or_insert_with(|| Box::pin(time::sleep(duration)))
@@ -116,6 +192,7 @@ fn idle_expired(timer: &mut IdleTimer, duration: Duration, cx: &mut Context<'_>)
 struct TrackedWriteIdle<S> {
     stream: S,
     write_idle: IdleTimer,
+    control: Option<Arc<AtomicBool>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -124,6 +201,7 @@ impl<S> TrackedWriteIdle<S> {
         Self {
             stream,
             write_idle: None,
+            control: None,
             _permit: permit,
         }
     }
@@ -134,9 +212,18 @@ impl<S> TrackedWriteIdle<S> {
         has_data: bool,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<usize>> {
+        let timeout = if self
+            .control
+            .as_ref()
+            .is_some_and(|control| control.load(Ordering::Relaxed))
+        {
+            crate::local::CONTROL_IO
+        } else {
+            WRITE_IDLE
+        };
         match write {
             Poll::Ready(Ok(written)) if written > 0 => self.write_idle = None,
-            Poll::Pending if has_data && idle_expired(&mut self.write_idle, WRITE_IDLE, cx) => {
+            Poll::Pending if has_data && idle_expired(&mut self.write_idle, timeout, cx) => {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "HTTP connection stalled while writing",
@@ -264,7 +351,7 @@ impl HttpBody for ReadIdleBody {
 }
 
 #[derive(Clone)]
-struct ReadIdleService(Router);
+struct ReadIdleService(Router, Option<Arc<AtomicBool>>);
 
 impl Service<Request<Incoming>> for ReadIdleService {
     type Response = Response;
@@ -276,6 +363,12 @@ impl Service<Request<Incoming>> for ReadIdleService {
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
+        if let Some(control) = &self.1 {
+            control.store(
+                request.uri().path().starts_with("/_local/"),
+                Ordering::Relaxed,
+            );
+        }
         self.0.call(request.map(|incoming| {
             Body::new(ReadIdleBody {
                 incoming,

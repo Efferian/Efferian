@@ -1,11 +1,13 @@
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions, Permissions},
-    io,
+    io::{self, Read as _},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use efferian_platform::{FileLock, PrivateFs};
+use efferian_protocol::local::{Installation, LocalId};
 use rusqlite::{Connection, OpenFlags, config::DbConfig, params};
 
 use super::{Identity, now_ms};
@@ -32,9 +34,24 @@ impl LockedState {
         if !create {
             fs::symlink_metadata(path)?;
         }
+        require_standalone(path)?;
         let path = PrivateFs::ensure_private_dir(path)?;
+        require_standalone(&path)?;
         let lock = FileLock::acquire_exclusive(&path.join("node.lock"))?;
+        require_standalone(&path)?;
         Ok(Self { path, _lock: lock })
+    }
+
+    pub(crate) fn acquire_managed(path: PathBuf) -> Result<Self, Error> {
+        let lock = FileLock::acquire_existing_within(
+            &path.join("node.lock"),
+            std::time::Duration::from_millis(250),
+        )?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    pub(crate) fn lock_inode(&self) -> Result<(u64, u64), Error> {
+        Ok(self._lock.inode()?)
     }
 
     pub fn path(&self) -> &Path {
@@ -66,6 +83,72 @@ impl LockedState {
         }
         Ok(())
     }
+
+    pub(crate) fn ensure_no_staging(&self) -> Result<(), Error> {
+        if exists(&self.path.join(STAGING))? {
+            return Err(Error::Invalid("Node staging directory already exists"));
+        }
+        Ok(())
+    }
+}
+
+fn require_standalone(path: &Path) -> Result<(), Error> {
+    if exists(&path.join("managed"))? || is_managed_node_dir(path)? {
+        return Err(Error::Invalid("use efferian local for a managed Node"));
+    }
+    Ok(())
+}
+
+pub(super) fn same_directory(first: &Path, second: &Path) -> bool {
+    match (fs::metadata(first), fs::metadata(second)) {
+        (Ok(a), Ok(b)) => a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+pub(super) fn is_managed_node_dir(path: &Path) -> Result<bool, Error> {
+    if !path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("node"))
+    {
+        return Ok(false);
+    }
+    let root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let hub_marker = root.join("hub").join("managed");
+    if let Ok(file) = PrivateFs::open_regular_file_nonblocking(&hub_marker) {
+        let mut bytes = Vec::new();
+        if file.take(129).read_to_end(&mut bytes).is_ok()
+            && std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.parse::<LocalId>().ok())
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    let record = root.join("local.json");
+    if let Ok(file) = PrivateFs::open_regular_file_nonblocking(&record) {
+        const MAX_RECORD_BYTES: u64 = 64 * 1024;
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() as u64 <= MAX_RECORD_BYTES
+            && (Installation::decode(&bytes, root).is_ok()
+                || serde_json::from_slice::<Installation>(&bytes).is_ok_and(|decoded| {
+                    same_directory(&decoded.root, root)
+                        && Installation::decode(&bytes, &decoded.root).is_ok()
+                }))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn exists(path: &Path) -> Result<bool, Error> {
@@ -324,8 +407,10 @@ fn check_pragma(conn: &Connection, key: &'static str, expected: i64) -> Result<(
 }
 
 pub(crate) fn checkpoint(conn: &Connection) -> Result<(), Error> {
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if busy != 0 {
+    let report: (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    if report != (0, 0, 0) {
         return Err(Error::Invalid("could not truncate Node SQLite WAL"));
     }
     Ok(())

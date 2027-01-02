@@ -19,6 +19,10 @@ use super::readers::ReadPool;
 use super::retention::RevisionPass;
 use super::{OpenMode, StorageConfig, StorageError, WriteError};
 
+mod admission;
+use admission::{Admission, Barrier};
+pub(crate) use admission::{AdmissionGeneration, InsertPermit};
+
 const PRIORITY_CAPACITY: usize = 128;
 const WORK_CAPACITY: usize = 256;
 const MAX_QUEUED_WORK_BYTES: usize = 128 * 1024 * 1024;
@@ -45,6 +49,7 @@ pub struct StorageHandle {
     history_id: HistoryId,
     hub_mode: HubMode,
     max_page_count: u32,
+    lock_inode: (u64, u64),
     pub(super) active_waiters: Arc<AtomicUsize>,
     pub(super) gc_errors: Arc<AtomicU64>,
     pub(super) catalog_wake: watch::Receiver<i64>,
@@ -81,22 +86,42 @@ impl StorageRuntime {
         let _ = rx.wait_for(|&stopped| stopped).await;
     }
 
-    pub async fn shutdown(mut self) -> ShutdownReport {
+    pub async fn shutdown(self) -> ShutdownReport {
+        self.shutdown_with(|_| Ok(())).await
+    }
+
+    /// Record the outcome after SQLite closes, while the sidecar still excludes
+    /// any successor. Joining and recording survive cancellation of this future.
+    pub(crate) async fn shutdown_with(
+        mut self,
+        before_unlock: impl FnOnce(&ShutdownReport) -> Result<(), StorageError> + Send + 'static,
+    ) -> ShutdownReport {
         self.begin_shutdown();
         let (Some(done), Some(thread)) = (self.done.take(), self.thread.take()) else {
             return ShutdownReport::Failed(StorageError::ActorStopped);
         };
-        match done.await {
-            Ok((report, lock)) => {
-                let _ = thread.join();
-                drop(lock);
-                report
+        tokio::spawn(async move {
+            match done.await {
+                Ok((report, lock)) => {
+                    let _ = thread.join();
+                    tokio::task::spawn_blocking(move || {
+                        let _lock = lock;
+                        match before_unlock(&report) {
+                            Ok(()) => report,
+                            Err(error) => ShutdownReport::Failed(error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|error| ShutdownReport::Failed(error.into()))
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    ShutdownReport::Failed(StorageError::ActorStopped)
+                }
             }
-            Err(_) => {
-                let _ = thread.join();
-                ShutdownReport::Failed(StorageError::ActorStopped)
-            }
-        }
+        })
+        .await
+        .unwrap_or_else(|error| ShutdownReport::Failed(error.into()))
     }
 
     fn begin_shutdown(&self) {
@@ -114,6 +139,9 @@ impl Drop for StorageRuntime {
 }
 
 impl StorageHandle {
+    pub(crate) fn lock_inode(&self) -> (u64, u64) {
+        self.lock_inode
+    }
     pub fn hub_id(&self) -> &HubId {
         &self.hub_id
     }
@@ -169,13 +197,7 @@ impl StorageHandle {
         execution_id: ExecutionId,
     ) -> Result<Option<watch::Receiver<ExecutionSnapshot>>, StorageError> {
         let (send, recv) = oneshot::channel();
-        self.mailbox.enqueue(|state| {
-            if state.subscriptions.len() >= self.mailbox.subscription_capacity {
-                return Err(StorageError::Overloaded);
-            }
-            state.subscriptions.push_back((execution_id, send));
-            Ok(())
-        })?;
+        self.mailbox.subscribe(execution_id, send)?;
         recv.await.map_err(|_| self.mailbox.closed_error())
     }
 
@@ -233,10 +255,7 @@ impl StorageHandle {
         E: Send + 'static,
         F: FnOnce(&mut WriteTx<'_>) -> Result<T, WriteTxError<E>> + Send + 'static,
     {
-        if bytes > MAX_WORK_BYTES {
-            return Err(StorageError::PayloadTooLarge.into());
-        }
-        self.execute(Some(bytes), op).await
+        self.execute(CommandKind::Work(bytes), op).await
     }
 
     pub(crate) async fn execute_priority<T, E, F>(
@@ -249,7 +268,7 @@ impl StorageHandle {
         E: Send + 'static,
         F: FnOnce(&mut WriteTx<'_>) -> Result<T, WriteTxError<E>> + Send + 'static,
     {
-        self.execute(None, op).await
+        self.execute(CommandKind::Priority, op).await
     }
 
     pub(crate) async fn work_barrier(&self) -> Result<(), WriteError<std::convert::Infallible>> {
@@ -270,7 +289,7 @@ impl StorageHandle {
         }
     }
 
-    async fn execute<T, E, F>(&self, bytes: Option<usize>, op: F) -> Result<T, WriteError<E>>
+    async fn execute<T, E, F>(&self, kind: CommandKind, op: F) -> Result<T, WriteError<E>>
     where
         T: Send + 'static,
         E: Send + 'static,
@@ -282,23 +301,7 @@ impl StorageHandle {
             reply,
             result: None,
         });
-        self.mailbox.enqueue(|state| {
-            if let Some(bytes) = bytes {
-                if state.work.len() == WORK_CAPACITY
-                    || state.queued_work_bytes.saturating_add(bytes) > MAX_QUEUED_WORK_BYTES
-                {
-                    return Err(StorageError::Overloaded);
-                }
-                state.queued_work_bytes = state.queued_work_bytes.saturating_add(bytes);
-                state.work.push_back(Work { bytes, command });
-            } else {
-                if state.priority.len() == PRIORITY_CAPACITY {
-                    return Err(StorageError::Overloaded);
-                }
-                state.priority.push_back(command);
-            }
-            Ok(())
-        })?;
+        self.mailbox.enqueue(kind, command)?;
         response.await.map_err(|_| self.mailbox.closed_error())?
     }
 }
@@ -311,11 +314,13 @@ impl OpenedDb {
         }
 
         let readers = ReadPool::open(database_path(&self.lock))?;
+        let (failures, _) = watch::channel(0u64);
         let mailbox = Arc::new(Mailbox {
             subscription_capacity: MIN_SUBSCRIPTION_CAPACITY
                 .max(self.config.max_concurrent_waiters),
             state: Mutex::default(),
             wake: Condvar::new(),
+            failures,
         });
         let (events, _) = broadcast::channel(EVENTS_CAPACITY);
         let (revocations, _) = broadcast::channel(REVOCATIONS_CAPACITY);
@@ -324,11 +329,13 @@ impl OpenedDb {
         let active_waiters = Arc::new(AtomicUsize::new(waiters.len()));
         let gc_errors = Arc::new(AtomicU64::new(0));
         let maintenance = Maintenance::new(&self, active_waiters.clone(), gc_errors.clone())?;
+        let lock_inode = self.lock.lock_inode()?;
         let handle = StorageHandle {
             hub_id: self.hub_id,
             history_id: self.history_id,
             hub_mode: self.hub_mode,
             max_page_count: self.config.max_page_count,
+            lock_inode,
             active_waiters: Arc::clone(&active_waiters),
             gc_errors,
             catalog_wake: maintenance.catalog_wake.subscribe(),
@@ -430,7 +437,7 @@ impl DbActor {
             let wrote_wal = if turn.commands.is_empty() {
                 false
             } else {
-                self.execute_batch(db, turn.commands, turn.bytes)?
+                self.execute_batch(db, mailbox, turn.commands, turn.bytes)?
             };
             if !mailbox.is_shutting_down() {
                 let now = db.clock.monotonic_now()?;
@@ -445,6 +452,7 @@ impl DbActor {
     fn execute_batch(
         &mut self,
         db: &OpenedDb,
+        mailbox: &Mailbox,
         mut commands: Vec<Box<dyn Command>>,
         bytes: usize,
     ) -> Result<bool, StorageError> {
@@ -459,6 +467,7 @@ impl DbActor {
         };
         let (outcome, mut wrote_wal, fatal_commit) =
             run_transaction(db, &mut commands, &mut effects, &self.waiters, &mut probe);
+        let barriers = std::mem::take(&mut effects.barriers);
         let mut appended = effects.events.len();
         let wrote_result_blob = effects.wrote_result_blob;
         let reclaimed = effects.reclaimed;
@@ -491,6 +500,11 @@ impl DbActor {
                 .execute_batch("ROLLBACK")
                 .map_err(StorageError::from),
         };
+        // A normal reply proves the transaction outcome only. Record a failure
+        // before any such reply can trigger a competing verification.
+        if !committed || result.is_err() || !db.conn.is_autocommit() {
+            mailbox.record_failure();
+        }
         for command in commands {
             command.reply(outcome);
         }
@@ -513,6 +527,11 @@ impl DbActor {
         }
         if probe.catalog_pressure {
             self.maintenance.request_reclamation();
+        }
+        if committed {
+            for barrier in barriers {
+                barrier.confirm(mailbox);
+            }
         }
         Ok(wrote_wal)
     }
@@ -704,6 +723,7 @@ struct Effects {
     finished: Vec<(ExecutionId, ExecutionSnapshot)>,
     hooks: Vec<Box<dyn FnOnce() + Send>>,
     dispatches: Vec<Dispatch>,
+    barriers: Vec<Barrier>,
     wrote_result_blob: bool,
     reclaimed: bool,
 }
@@ -717,6 +737,7 @@ impl Effects {
         self.finished.extend(other.finished);
         self.hooks.extend(other.hooks);
         self.dispatches.extend(other.dispatches);
+        self.barriers.extend(other.barriers);
         self.wrote_result_blob |= other.wrote_result_blob;
         self.reclaimed |= other.reclaimed;
     }
@@ -1045,14 +1066,25 @@ struct Work {
     command: Box<dyn Command>,
 }
 
+/// Only priority has its own queue. Invocations and enrollment exchanges
+/// share the ordinary work FIFO with receipts and barriers.
+enum CommandKind {
+    Priority,
+    Work(usize),
+    Invocation(usize, AdmissionGeneration),
+    Exchange(usize),
+}
+
 struct Mailbox {
     subscription_capacity: usize,
     state: Mutex<MailboxState>,
     wake: Condvar,
+    failures: watch::Sender<u64>,
 }
 
 #[derive(Default)]
 struct MailboxState {
+    admission: Admission,
     priority: VecDeque<Box<dyn Command>>,
     work: VecDeque<Work>,
     queued_work_bytes: usize,
@@ -1074,6 +1106,18 @@ impl Mailbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn record_failure(&self) {
+        let count = {
+            let mut state = self.state();
+            state.admission.record_failure()
+        };
+        let _ = self.failures.send_replace(count);
+    }
+
+    pub(super) fn subscribe_failures(&self) -> watch::Receiver<u64> {
+        self.failures.subscribe()
+    }
+
     fn is_shutting_down(&self) -> bool {
         self.state().shutting_down
     }
@@ -1086,18 +1130,52 @@ impl Mailbox {
         }
     }
 
-    fn enqueue(
-        &self,
-        push: impl FnOnce(&mut MailboxState) -> Result<(), StorageError>,
-    ) -> Result<(), StorageError> {
+    fn subscribe(&self, id: ExecutionId, reply: SubscribeReply) -> Result<(), StorageError> {
         let mut state = self.state();
-        if state.shutting_down {
-            return Err(StorageError::ShuttingDown);
+        state.ensure_running()?;
+        if state.subscriptions.len() >= self.subscription_capacity {
+            return Err(StorageError::Overloaded);
         }
-        if state.stopped {
-            return Err(StorageError::ActorStopped);
+        state.subscriptions.push_back((id, reply));
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The lock covers both the gate and the enqueue. Rejected closures and
+    /// their captured frames are dropped only after the lock is released.
+    fn enqueue(&self, kind: CommandKind, command: Box<dyn Command>) -> Result<(), StorageError> {
+        let mut state = self.state();
+        state.ensure_running()?;
+        match kind {
+            CommandKind::Priority => {
+                if state.priority.len() == PRIORITY_CAPACITY {
+                    return Err(StorageError::Overloaded);
+                }
+                state.priority.push_back(command);
+            }
+            CommandKind::Invocation(_, generation)
+                if state.admission.generation() != Some(generation) =>
+            {
+                return Err(StorageError::AdmissionClosed);
+            }
+            CommandKind::Exchange(_) if state.admission.generation().is_none() => {
+                return Err(StorageError::Overloaded);
+            }
+            CommandKind::Work(bytes)
+            | CommandKind::Invocation(bytes, _)
+            | CommandKind::Exchange(bytes) => {
+                if bytes > MAX_WORK_BYTES {
+                    return Err(StorageError::PayloadTooLarge);
+                }
+                if state.work.len() == WORK_CAPACITY
+                    || state.queued_work_bytes.saturating_add(bytes) > MAX_QUEUED_WORK_BYTES
+                {
+                    return Err(StorageError::Overloaded);
+                }
+                state.queued_work_bytes += bytes;
+                state.work.push_back(Work { bytes, command });
+            }
         }
-        push(&mut state)?;
         self.wake.notify_one();
         Ok(())
     }

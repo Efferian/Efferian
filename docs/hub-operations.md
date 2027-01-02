@@ -1,8 +1,42 @@
 # Running an Efferian Hub
 
+## Manage a local installation
+
+Use the [local walkthrough](../README.md#start-a-local-installation) for a Hub and optional Node owned by the current Linux user. Use [standalone services](#initialize-and-serve) in separate directories for custom settings or manual administration. Keep the matching binaries together. A local installation has no supervisor or automatic boot service. The CLI starts independent processes, and a later `local up` can start a missing process with the same data.
+
+The CLI stores the installation in `local/` under its [configuration directory](client-cli.md#manage-local-services). Protect that directory, its parents and any mount aliases. Use mode `0700` for directories and `0600` for managed files and sockets. Keep `owner.token`, both service directories and `local.json` together at their original path. Never edit the record, remove locks or run a standalone service on managed state. The installation relies on a trusted OS user, filesystem and binaries. Code running under this user can read the credentials.
+
+The Hub serves the same API on loopback TCP and `hub.sock`. The managed Node and `--local` clients use the private socket for API traffic and the bridge. Only the Unix sockets support local control. The managed Hub allows up to 128 TCP connections and 64 Unix connections independently. Both listeners share the API request limits.
+
+Keep the absolute paths through `local/hub.sock` and `local/node.sock` short enough for the OS. On Linux each path can use at most 107 bytes. Startup refuses an occupied socket name and can replace a stale socket after verifying ownership. When a port is busy the CLI leaves its listener alone. If initialization already created the installation, free the configured port and repeat `local up`. Otherwise choose a free port at initialization.
+
+### Stop and resume
+
+`efferian local down` temporarily closes admission of new executions while the Hub checks accepted work, pending dispatches and bridge sessions. New tests receive `503 admission_closed`. Authorized replays can still retrieve their original execution. A temporary registration or ticket exchange refusal returns `503 overloaded` with `retryable=true`, or WebSocket close code `1013` after Upgrade. A refused exchange leaves its ticket unspent.
+
+The managed Node must be connected at the same session epoch and have no work, undelivered results or unacknowledged receipts. Any additional Node connected to the Hub also blocks `local down` with `node_unavailable`. The CLI never stops another Node. A busy or unverifiable installation refuses the stop. Check `admission` in the report. Before a decision, the Hub can reopen admission on refusal or after a 30-second check expires. Let pending work and acknowledgments finish before retrying. Do not resubmit a test to check its outcome.
+
+After the decision, admission stays closed. The Node closes first, then the Hub. Each service records its own completion before releasing its lock. A Hub without a managed Node can stop after its own checks. A successful `down` preserves data, credentials and history. Repeating it on an absent or stopped installation is safe. A `checkpoint_incomplete` warning on a stopped Hub means a reader prevented a full WAL checkpoint. Preserve the SQLite sidecars.
+
+If a command times out or the terminal closes, run `efferian local status -o json`. Startup and shutdown allow up to 45 seconds per service step. A lost reply alone proves neither failure nor success.
+
+| Observation | Action |
+| --- | --- |
+| `starting` or `stopping` | Allow the current operation to finish and check again. |
+| `busy`, `dispatch_pending` or `receipts_pending` | Wait for work, dispatch or acknowledgment, then retry. |
+| `node_unavailable` on `local down` while `state` is `ready` | Check connected sessions with `efferian --local node list --all` (using the same `--config-dir` if set), disconnect extra Nodes, then retry `local down`. |
+| `interrupted` | Follow `next`. When offered, repeat `local down` to recheck or finish. Use `local up` to resume service. |
+| `verification_failed` after the Node stopped, with `next` set to `local up` | The Hub can no longer verify the original stop decision. Resolve the storage problem, run `local up`, then start a fresh shutdown. |
+| `reopening` phase or a missing completion record after a service exited | Complete `local up` before another shutdown. Admission stays closed until the expected services are ready. |
+| `owner_unavailable` | Check the original owner credential. Adding the managed Node requires an unrestricted administrator even when a service principal can enroll other Nodes. The CLI does not mint a replacement credential. Status, restart and shutdown of existing services use local control. |
+| `enrollment_uncertain` | An exchange may have succeeded. Check the original Node files and the Hub registration. Use `local up` with the complete original files to prove ownership. Never guess by name or repeat the exchange. |
+| `conflict` or `incomplete_init` | Verify paths, permissions, service ownership and installation identity. Preserve partial files for inspection. Use a fresh configuration directory for an independent installation. |
+
+Signals and service crashes can interrupt accepted work. They cannot certify a clean `local down`. Inspect the execution record before taking further action. Restarting local services preserves the existing history. The [snapshot restore procedure](#back-up-and-restore) creates a separate recovery history.
+
 ## Initialize and serve
 
-Run `make build` from the repository root and add `target/debug` to your `PATH`. Use a private working directory outside the checkout. The [quick start](../README.md#start-a-local-installation) sets one up.
+Run `make build` from the repository root and add `target/debug` to your `PATH`. Use a private working directory outside the checkout. The [standalone walkthrough](../README.md#run-a-standalone-hub) sets one up.
 
 ```sh
 umask 077

@@ -21,7 +21,8 @@ use crate::{
     http::{ApiError, ApiResult, AppState, Held, TestRawJson, decode_raw_api_json, refresh_admin},
     node_bridge::{ExecuteFrame, NodeDispatcher, ReadyNode},
     storage::{
-        Invocation, InvokeOutcome, InvokeWriteError, NewExecutionWrite, StorageClock, WriteTx,
+        AdmissionGeneration, InsertPermit, Invocation, InvokeOutcome, InvokeWriteError,
+        NewExecutionWrite, StorageClock, StorageError, StorageHandle, WriteError, WriteTx,
         WriteTxError, id, lookup_invocation_replay, opt_id, scalar,
     },
     vault::auth::VerifiedCredential,
@@ -53,6 +54,7 @@ struct Test {
 }
 
 struct Prepared {
+    generation: AdmissionGeneration,
     execution_id: ExecutionId,
     epoch: u64,
     runtime_ms: u64,
@@ -67,6 +69,7 @@ enum Snapshot {
 }
 
 struct Preflight {
+    generation: AdmissionGeneration,
     revision: Revision,
     sealed_account: ApiResult<Option<Vec<u8>>>,
     node_epoch: ApiResult<u64>,
@@ -144,7 +147,7 @@ pub(crate) async fn admit(
                 binding_ref: binding_ref.as_deref(),
             })
             .map_err(|_| invalid_arguments())?;
-        let test = Test {
+        let test = Arc::new(Test {
             key,
             slug,
             tool_id: request.tool_id,
@@ -155,7 +158,7 @@ pub(crate) async fn admit(
             binding_ref,
             request_digest,
             arguments: prepared_arguments,
-        };
+        });
         Ok::<_, ApiError>((test, held, wait_ms))
     };
     let (test, held, wait_ms) = if body_bytes < crate::http::JSON_OFFLOAD_BYTES {
@@ -167,6 +170,7 @@ pub(crate) async fn admit(
     let arg_bytes = test.arguments.canonical_bytes();
 
     let clock = Arc::clone(&state.clock);
+    let storage = state.storage.clone();
     let proof = credential.clone();
     let (test, snapshot) = match state
         .storage
@@ -178,7 +182,7 @@ pub(crate) async fn admit(
             }
             let snapshot = match test.replay(conn)? {
                 Some(original) => Snapshot::Replay(original),
-                None => Snapshot::Prepare(test.read_preflight(conn, now)),
+                None => Snapshot::Prepare(test.read_preflight(conn, now, &storage)),
             };
             Ok::<_, ApiError>((test, snapshot))
         })
@@ -211,22 +215,10 @@ pub(crate) async fn admit(
 
     let prepared = match decision {
         Ok(prepared) => prepared,
-        Err(error) => {
-            // A concurrent acceptance can itself make this preflight fail,
-            // for example if its Node goes offline just after the first read.
-            let proof = credential.clone();
-            let clock = state.clock.clone();
-            return state
-                .storage
-                .read_snapshot(move |conn| {
-                    test.authorize(conn, &proof, clock.wall_now_ms())?;
-                    test.replay(conn)?.ok_or(error)
-                })
-                .await
-                .map(|outcome| (outcome, wait_ms));
-        }
+        Err(error) => return test.recheck_replay(state, credential, wait_ms, error).await,
     };
-    let bytes = prepared.frame.len()
+    let bytes = size_of::<Test>()
+        + prepared.frame.len()
         + test.slug.capacity()
         + test.definition_digest.capacity()
         + prepared.schema_digest.capacity()
@@ -241,15 +233,46 @@ pub(crate) async fn admit(
         max_node_concurrent_executions: state.config.max_node_concurrent_executions,
     };
     let proof = credential.clone();
-    let commit = move |tx: &mut WriteTx<'_>| test.commit(tx, &ctx, proof, prepared);
-    let outcome = state
+    let submission = Arc::clone(&test);
+    let generation = prepared.generation;
+    let commit = move |tx: &mut WriteTx<'_>, permit: &mut InsertPermit| {
+        submission.commit(tx, permit, &ctx, proof, prepared)
+    };
+    match state
         .storage
-        .execute_work(size_of_val(&commit) + bytes, commit)
-        .await?;
-    Ok((outcome, wait_ms))
+        .execute_invocation(generation, bytes, commit)
+        .await
+    {
+        Err(WriteError::Storage(StorageError::AdmissionClosed)) => {
+            test.recheck_replay(state, credential, wait_ms, ApiError::admission_closed())
+                .await
+        }
+        result => Ok((result?, wait_ms)),
+    }
 }
 
 impl Test {
+    /// A concurrent acceptance may have won the key before a failed preflight
+    /// or before freeze excluded this request from the writer queue.
+    async fn recheck_replay(
+        self: Arc<Self>,
+        state: &AppState,
+        credential: &Credential,
+        wait_ms: u32,
+        error: ApiError,
+    ) -> ApiResult<(InvokeOutcome, u32)> {
+        let proof = credential.clone();
+        let clock = state.clock.clone();
+        state
+            .storage
+            .read_snapshot(move |conn| {
+                self.authorize(conn, &proof, clock.wall_now_ms())?;
+                self.replay(conn)?.ok_or(error)
+            })
+            .await
+            .map(|outcome| (outcome, wait_ms))
+    }
+
     fn authorize(
         &self,
         conn: &Connection,
@@ -342,8 +365,18 @@ impl Test {
             .map_err(WriteTxError::Domain)
     }
 
-    fn read_preflight(&self, conn: &Connection, now: i64) -> ApiResult<Preflight> {
+    fn read_preflight(
+        &self,
+        conn: &Connection,
+        now: i64,
+        storage: &StorageHandle,
+    ) -> ApiResult<Preflight> {
         self.check_freshness(now)?;
+        // Pin admission after authorization and replay, before loading the
+        // revision or awaiting any validation work outside the read snapshot.
+        let generation = storage
+            .admission_generation()
+            .ok_or_else(ApiError::admission_closed)?;
         let revision = self.revision(conn, true)?;
         let sealed_account = self
             .account
@@ -355,6 +388,7 @@ impl Test {
             .transpose();
         let node_epoch = self.node_epoch(conn).map_err(ApiError::from);
         Ok(Preflight {
+            generation,
             revision,
             sealed_account,
             node_epoch,
@@ -369,6 +403,7 @@ impl Test {
         arg_bytes: usize,
     ) -> ApiResult<Prepared> {
         let Preflight {
+            generation,
             revision,
             sealed_account,
             node_epoch,
@@ -522,6 +557,7 @@ impl Test {
                 invalid_arguments().with_validation_error(ValidationError::ActionLimit)
             })?;
             Ok(Prepared {
+                generation,
                 execution_id,
                 epoch,
                 runtime_ms: definition.spec.runtime_ms(),
@@ -605,12 +641,15 @@ impl Test {
     }
 
     fn commit(
-        self,
+        &self,
         tx: &mut WriteTx<'_>,
+        permit: &mut InsertPermit,
         ctx: &CommitContext,
         credential: Credential,
         prepared: Prepared,
     ) -> Result<InvokeOutcome, WriteTxError<ApiError>> {
+        // Recheck the live mode and caller in the writer, independently of
+        // the reversible gate that admitted this command to the work queue.
         self.authorize(tx.conn(), &credential, tx.now_ms())?;
         if let Some(mut original) = self.replay(tx.conn())? {
             if !original.snapshot.state.is_terminal() {
@@ -659,6 +698,7 @@ impl Test {
             efferian_protocol::execution_deadline_ms(tx.now_ms(), prepared.runtime_ms);
         let outcome = tx
             .insert_execution(
+                permit,
                 self.key.caller_principal_id,
                 NewExecutionWrite {
                     execution_id: prepared.execution_id,

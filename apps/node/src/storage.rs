@@ -63,11 +63,15 @@ impl Store {
                         while let Some(operation) = commands.blocking_recv() {
                             operation(&mut conn);
                         }
-                        lifecycle::checkpoint(&conn)
+                        let checkpoint = lifecycle::checkpoint(&conn);
+                        let closed = conn.close().map_err(|(_, error)| Error::Sqlite(error));
+                        checkpoint.and(closed)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        drop(conn);
+                        Err(error)
+                    }
                 };
-                drop(conn);
                 let _ = done_tx.send(result);
             })?;
         let store = Self {
@@ -382,6 +386,16 @@ pub(crate) fn acknowledge(
     tx.commit()?;
     maintain_after_commit(conn);
     Ok(())
+}
+
+// A local stop must also account for reservations and expired rows that
+// the bounded replay snapshot deliberately omits.
+pub(crate) fn has_unacknowledged(conn: &mut Connection) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_receipts WHERE acked_by_hub=0)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn recovered_count(conn: &Connection, now: i64) -> Result<u32, Error> {

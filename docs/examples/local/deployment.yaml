@@ -1,0 +1,4 @@
+operations: [./count.yaml]
+bindings:
+  work: /srv/efferian-work
+  python: /usr/bin/python3

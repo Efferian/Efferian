@@ -1,5 +1,6 @@
 mod admission;
 mod handshake;
+mod local;
 mod receipts;
 
 use std::{
@@ -37,6 +38,10 @@ struct Temp(PathBuf);
 
 impl Temp {
     fn settings(&self) -> TestResult<Settings> {
+        Ok(Settings::load(self.serve_args()?)?)
+    }
+
+    fn serve_args(&self) -> TestResult<Serve> {
         let cli = Cli::try_parse_from([
             std::ffi::OsStr::new("efferian-node"),
             std::ffi::OsStr::new("serve"),
@@ -48,7 +53,7 @@ impl Temp {
         let CliCommand::Serve(args) = cli.command else {
             return Err("expected serve args".into());
         };
-        Ok(Settings::load(args)?)
+        Ok(args)
     }
 
     fn new() -> Self {
@@ -108,6 +113,7 @@ impl Fixture {
             identity.clone(),
             format!("eff_{}.{}", identity.node_id, "a".repeat(64)).as_bytes(),
             false,
+            None,
             None,
         )?;
         let executor = Executor::new(settings, state.path())?;

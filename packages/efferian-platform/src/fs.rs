@@ -4,11 +4,11 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{PlatformError, current_euid};
 
-const PRIVATE_DIR_MODE: u32 = 0o700;
+pub(crate) const PRIVATE_DIR_MODE: u32 = 0o700;
 pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
 pub(crate) const FILE_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
@@ -159,7 +159,7 @@ pub(crate) fn open_file_error(
     PlatformError::io(operation, path, error)
 }
 
-fn open_directory(path: &Path) -> Result<File, PlatformError> {
+pub(crate) fn open_directory(path: &Path) -> Result<File, PlatformError> {
     open_directory_with(path, 0)
 }
 
@@ -202,10 +202,9 @@ fn check_inode(path: &Path, first: &Metadata, second: &Metadata) -> Result<(), P
     if same_inode(first, second) {
         return Ok(());
     }
-    Err(invalid_path(
-        path,
-        "path identity changed during validation",
-    ))
+    Err(PlatformError::PathChanged {
+        path: path.to_path_buf(),
+    })
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, PlatformError> {
@@ -319,14 +318,39 @@ fn restore_unreadable_directory(path: &Path) -> Result<(), PlatformError> {
         .map_err(|error| PlatformError::io("restore_directory_mode", path, error))
 }
 
-#[cfg(target_os = "macos")]
-fn restore_unreadable_directory(path: &Path) -> Result<(), PlatformError> {
-    use std::ffi::CString;
-    // Creation and startup cleanup have exclusive ownership of this entry.
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| PlatformError::io("inspect_directory_mode", path, error))?;
-    check_type(path, &metadata, true)?;
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_owned_socket_mode(path: &Path, mode: u32) -> Result<(), PlatformError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    let socket = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| open_file_error(path, "pin_staging_socket", error))?;
+    let metadata = fd_metadata(path, &socket)?;
+    if metadata.file_type().is_symlink() {
+        return Err(PlatformError::SymlinkNotAllowed {
+            path: path.to_owned(),
+        });
+    }
+    if !metadata.file_type().is_socket() {
+        return Err(PlatformError::UnexpectedFileType {
+            path: path.to_owned(),
+            expected: "Unix socket",
+        });
+    }
     check_owner(path, &metadata, current_euid())?;
+    check_single_link(path, &metadata)?;
+    let fd_path = format!("/proc/self/fd/{}", socket.as_raw_fd());
+    fs::set_permissions(fd_path, Permissions::from_mode(mode))
+        .map_err(|error| PlatformError::io("restore_socket_mode", path, error))
+}
+
+#[cfg(target_os = "macos")]
+fn fchmodat_nofollow(path: &Path, mode: u32, operation: &'static str) -> Result<(), PlatformError> {
+    use std::ffi::CString;
+
     let name = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| invalid_path(path, "path contains NUL"))?;
     // SAFETY: name is a live NUL-terminated pathname. fchmodat reads the name
@@ -335,18 +359,50 @@ fn restore_unreadable_directory(path: &Path) -> Result<(), PlatformError> {
         libc::fchmodat(
             libc::AT_FDCWD,
             name.as_ptr(),
-            PRIVATE_DIR_MODE as libc::mode_t,
+            mode as libc::mode_t,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     } != 0
     {
         return Err(PlatformError::io(
-            "restore_directory_mode",
+            operation,
             path,
             io::Error::last_os_error(),
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restore_unreadable_directory(path: &Path) -> Result<(), PlatformError> {
+    // Creation and startup cleanup have exclusive ownership of this entry.
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| PlatformError::io("inspect_directory_mode", path, error))?;
+    check_type(path, &metadata, true)?;
+    check_owner(path, &metadata, current_euid())?;
+    fchmodat_nofollow(path, PRIVATE_DIR_MODE, "restore_directory_mode")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn restore_owned_socket_mode(path: &Path, mode: u32) -> Result<(), PlatformError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| PlatformError::io("inspect_socket_mode", path, error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(PlatformError::SymlinkNotAllowed {
+            path: path.to_owned(),
+        });
+    }
+    if !metadata.file_type().is_socket() {
+        return Err(PlatformError::UnexpectedFileType {
+            path: path.to_owned(),
+            expected: "Unix socket",
+        });
+    }
+    check_owner(path, &metadata, current_euid())?;
+    check_single_link(path, &metadata)?;
+    fchmodat_nofollow(path, mode, "restore_socket_mode")
 }
 
 fn verified_dir(path: &Path) -> Result<(PathBuf, File), PlatformError> {
@@ -397,26 +453,73 @@ fn check_private_metadata(path: &Path, metadata: &Metadata) -> Result<(), Platfo
     )
 }
 
-fn open_private(path: &Path) -> Result<(File, Metadata), PlatformError> {
+pub(crate) fn open_private(path: &Path) -> Result<(File, Metadata), PlatformError> {
     let path = checked_path(path, false)?;
     let (file, metadata) = open_linked_file(path, || open_regular_file(path))?;
     check_private_metadata(path, &metadata)?;
     Ok((file, metadata))
 }
 
-fn open_linked_file(
+pub(crate) fn read_opened_private_file(
     path: &Path,
-    mut open: impl FnMut() -> Result<(File, Metadata), PlatformError>,
-) -> Result<(File, Metadata), PlatformError> {
-    let mut opened = open()?;
-    // Atomic publication may unlink the previous file between open and fstat.
-    for _ in 0..16 {
-        if opened.1.nlink() != 0 {
+    file: File,
+    metadata: &Metadata,
+    max_bytes: u64,
+) -> Result<Vec<u8>, PlatformError> {
+    let too_large = || PlatformError::FileTooLarge {
+        path: path.to_path_buf(),
+        max_bytes,
+    };
+    if metadata.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(
+        metadata
+            .len()
+            .saturating_add(1)
+            .min(max_bytes.saturating_add(1))
+            .min(64 * 1024) as usize,
+    );
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| PlatformError::io("read_private_file", path, error))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn retry_unlinked<T>(
+    mut fetch: impl FnMut() -> Result<T, PlatformError>,
+    nlink: impl Fn(&T) -> u64,
+) -> Result<T, PlatformError> {
+    const BACKOFF_MS: [u64; 8] = [0, 1, 2, 4, 8, 16, 32, 32];
+    let mut value = fetch()?;
+    // Atomic publication (`rename`) can transiently expose `st_nlink == 0` on
+    // the superseded inode before the replacement directory entry is visible.
+    // Retry strictly while `nlink == 0`; `nlink > 1` is a real hard link and
+    // must fail immediately without waiting. Drop the superseded value before
+    // waiting and retrying so an open FD is released before the next open().
+    for delay_ms in BACKOFF_MS {
+        if nlink(&value) != 0 {
             break;
         }
-        std::thread::yield_now();
-        opened = open()?;
+        drop(value);
+        if delay_ms == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        value = fetch()?;
     }
+    Ok(value)
+}
+
+fn open_linked_file(
+    path: &Path,
+    open: impl FnMut() -> Result<(File, Metadata), PlatformError>,
+) -> Result<(File, Metadata), PlatformError> {
+    let opened = retry_unlinked(open, |(_, metadata)| metadata.nlink())?;
     check_single_link(path, &opened.1)?;
     Ok(opened)
 }
@@ -502,6 +605,15 @@ fn open_sync_parent(parent: &Path) -> Result<File, PlatformError> {
         .map_err(|error| PlatformError::io("open_parent_directory", parent, error))
 }
 
+/// A private directory newly created by [`PrivateFs::ensure_private_dir_status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedDir {
+    pub path: PathBuf,
+    pub inode: (u64, u64),
+}
+
+type StagedLevel = (usize, PathBuf, (u64, u64));
+
 /// Operations for private state and operator-managed paths.
 pub struct PrivateFs;
 
@@ -524,39 +636,41 @@ impl PrivateFs {
         Ok(file)
     }
 
+    /// Check an existing private directory without creating any components.
+    pub fn verify_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
+        verified_dir(path).map(|(canonical, _)| canonical)
+    }
     /// Create a private directory and return its canonical path, syncing each
     /// newly created entry's parent directory.
     pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, PlatformError> {
-        let path = checked_path(path, true)?;
-        let mut missing = Vec::new();
-        for ancestor in path.ancestors() {
-            if ancestor.as_os_str().is_empty() || entry_metadata(ancestor)?.is_some() {
-                break;
-            }
-            missing.push(ancestor);
+        Self::ensure_private_dir_status(path).map(|(canonical, _)| canonical)
+    }
+
+    /// Create a private directory and return `(canonical_path, created_dirs)`,
+    /// where `created_dirs` lists each newly created directory and its
+    /// `(dev, ino)` from shallowest ancestor to leaf.
+    pub fn ensure_private_dir_status(
+        path: &Path,
+    ) -> Result<(PathBuf, Vec<CreatedDir>), PlatformError> {
+        ensure_private_dir_status_with(path, || Ok(()))
+    }
+
+    /// Return true when `path` is a regular file (not a symlink) executable by
+    /// the current effective credentials (euid, egid, supplementary groups,
+    /// ACLs, and mount `noexec`).
+    pub fn is_executable_file(path: &Path) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() || (metadata.mode() & 0o111 == 0) {
+            return false;
         }
-        for directory in missing.into_iter().rev() {
-            let parent = parent_dir(directory);
-            let parent_handle = open_sync_parent(parent)?;
-            match mkdir_private(directory) {
-                Ok(()) => {
-                    restore_owned_directory_mode(directory)?;
-                    parent_handle.sync_all().map_err(|error| {
-                        PlatformError::io("sync_parent_directory", parent, error)
-                    })?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(PlatformError::io(
-                        "create_private_directory",
-                        directory,
-                        error,
-                    ));
-                }
-            }
-        }
-        let (canonical, _) = verified_dir(path)?;
-        Ok(canonical)
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `name` is a live NUL-terminated pathname; `faccessat` only
+        // reads it during the call and does not retain the pointer.
+        unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
     }
 
     /// Exclusively create a new private directory (mode 0700), failing with
@@ -566,9 +680,20 @@ impl PrivateFs {
         let path = checked_path(path, true)?;
         let parent = parent_dir(path);
         let parent_handle = open_sync_parent(parent)?;
-        mkdir_private(path)
-            .map_err(|error| PlatformError::io("create_private_directory", path, error))?;
-        restore_owned_directory_mode(path)?;
+        if entry_metadata(path)?.is_some() {
+            return Err(PlatformError::io(
+                "create_private_directory",
+                path,
+                io::ErrorKind::AlreadyExists.into(),
+            ));
+        }
+        if publish_private_dir(path)?.is_none() {
+            return Err(PlatformError::io(
+                "create_private_directory",
+                path,
+                io::ErrorKind::AlreadyExists.into(),
+            ));
+        }
         parent_handle
             .sync_all()
             .map_err(|error| PlatformError::io("sync_parent_directory", parent, error))?;
@@ -633,21 +758,15 @@ impl PrivateFs {
     /// Read at most `max_bytes` from an owned, single-link file with mode 0400 or 0600.
     pub fn read_private_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PlatformError> {
         let (file, metadata) = open_private(path)?;
-        let too_large = || PlatformError::FileTooLarge {
-            path: path.to_path_buf(),
-            max_bytes,
-        };
-        if metadata.len() > max_bytes {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::with_capacity(metadata.len().min(64 * 1024) as usize);
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|error| PlatformError::io("read_private_file", path, error))?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(too_large());
-        }
-        Ok(bytes)
+        read_opened_private_file(path, file, &metadata, max_bytes)
+    }
+
+    /// Verify a private 0700 directory by fd (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
+    /// and flush its directory entries to disk.
+    pub fn sync_private_dir(path: &Path) -> Result<(), PlatformError> {
+        let (_canonical, dir) = verified_dir(path)?;
+        dir.sync_all()
+            .map_err(|error| PlatformError::io("sync_published_parent", path, error))
     }
 
     /// Publish a complete 0600 replacement in an existing private directory.
@@ -748,22 +867,47 @@ impl PrivateFs {
         } else {
             ancestor_ids(&target.primary)?
         };
+        const FORBIDDEN_ROOT_RETRIES: u8 = 32;
         for forbidden in forbidden_roots {
             let raw = checked_absolute_path(forbidden, true)?;
-            let forbidden = resolve_forbidden_root(raw)?;
-            let lexical_overlap = std::iter::once(path).chain(target.iter()).any(|candidate| {
-                std::iter::once(raw)
-                    .chain(forbidden.paths.iter())
-                    .any(|root| {
-                        candidate.starts_with(root) || (expect_dir && root.starts_with(candidate))
-                    })
-            });
-            if lexical_overlap
-                || forbidden.overlaps_by_identity(&target_ancestors, &original, expect_dir)?
-            {
-                return Err(PlatformError::ForbiddenRoot {
-                    path: target.primary,
-                });
+            let mut attempt = 0u8;
+            loop {
+                let check = (|| -> Result<bool, PlatformError> {
+                    let forbidden = resolve_forbidden_root(raw)?;
+                    let lexical_overlap =
+                        std::iter::once(path).chain(target.iter()).any(|candidate| {
+                            std::iter::once(raw)
+                                .chain(forbidden.paths.iter())
+                                .any(|root| {
+                                    candidate.starts_with(root)
+                                        || (expect_dir && root.starts_with(candidate))
+                                })
+                        });
+                    Ok(lexical_overlap
+                        || forbidden.overlaps_by_identity(
+                            &target_ancestors,
+                            &original,
+                            expect_dir,
+                        )?)
+                })();
+                match check {
+                    Ok(true) => {
+                        return Err(PlatformError::ForbiddenRoot {
+                            path: target.primary,
+                        });
+                    }
+                    Ok(false) => break,
+                    Err(PlatformError::PathChanged { .. }) if attempt < FORBIDDEN_ROOT_RETRIES => {
+                        attempt += 1;
+                    }
+                    Err(PlatformError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::NotFound
+                            && attempt < FORBIDDEN_ROOT_RETRIES =>
+                    {
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
 
@@ -899,6 +1043,19 @@ impl EphemeralDir {
         &self.path
     }
 
+    /// Atomically publish this directory under a new name in the same private
+    /// parent. An existing entry, even an empty directory, always wins.
+    pub fn publish(mut self, name: &str) -> Result<(), PlatformError> {
+        check_name(name)?;
+        let (parent, directory) = verified_dir(parent_dir(&self.path))?;
+        let target = parent.join(name);
+        rename_noreplace(&self.path, &target)?;
+        self.active = false;
+        directory
+            .sync_all()
+            .map_err(|error| PlatformError::io("sync_published_parent", &parent, error))
+    }
+
     /// Remove the directory tree and report a removal error if cleanup fails.
     pub fn remove(mut self) -> Result<(), PlatformError> {
         self.remove_tree()?;
@@ -917,6 +1074,228 @@ impl Drop for EphemeralDir {
             let _ = self.remove_tree();
         }
     }
+}
+
+fn rename_noreplace(source: &Path, target: &Path) -> Result<(), PlatformError> {
+    use std::ffi::CString;
+
+    let to_cstr = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes()).map_err(|_| invalid_path(p, "path contains NUL"))
+    };
+    let old = to_cstr(source)?;
+    let new = to_cstr(target)?;
+    // SAFETY: both pathnames are live C strings for the duration of the
+    // call. Neither syscall retains the pointers.
+    let rc = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                old.as_ptr(),
+                libc::AT_FDCWD,
+                new.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL)
+        }
+    };
+    if rc != 0 {
+        return Err(PlatformError::io(
+            "publish_directory",
+            target,
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir_status_with(
+    path: &Path,
+    mut after_publish: impl FnMut() -> Result<(), PlatformError>,
+) -> Result<(PathBuf, Vec<CreatedDir>), PlatformError> {
+    let path = checked_path(path, true)?;
+    let mut created: Vec<StagedLevel> = Vec::new();
+    let outcome = (|| -> Result<PathBuf, PlatformError> {
+        for _ in 0..16 {
+            let mut missing = Vec::new();
+            for (depth_from_leaf, ancestor) in path.ancestors().enumerate() {
+                if ancestor.as_os_str().is_empty() || entry_metadata(ancestor)?.is_some() {
+                    break;
+                }
+                if !matches!(
+                    ancestor.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    return Err(invalid_path(
+                        path,
+                        "non-existent path prefix cannot contain '.' or '..'",
+                    ));
+                }
+                missing.push((depth_from_leaf, ancestor));
+            }
+            if missing.is_empty() {
+                break;
+            }
+            missing.reverse();
+            let top = missing[0].1;
+            let parent = parent_dir(top);
+            let parent_handle = open_sync_parent(parent)?;
+            let canonical_parent = fs::canonicalize(parent)
+                .map_err(|error| PlatformError::io("canonicalize_parent", parent, error))?;
+            if let Some(published) = publish_private_subtree(&missing, &canonical_parent)? {
+                created.extend(published);
+                after_publish()?;
+                parent_handle
+                    .sync_all()
+                    .map_err(|error| PlatformError::io("sync_parent_directory", parent, error))?;
+                break;
+            }
+        }
+        let (canonical, _) = verified_dir(path)?;
+        Ok(canonical)
+    })();
+    match outcome {
+        Ok(canonical) => {
+            let mut created_entries = Vec::with_capacity(created.len());
+            for (depth, canonical_dir, expected_id) in created {
+                if let Some(ancestor) = canonical.ancestors().nth(depth)
+                    && ancestor == canonical_dir.as_path()
+                    && entry_metadata(ancestor)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.is_dir() && (m.dev(), m.ino()) == expected_id)
+                {
+                    created_entries.push(CreatedDir {
+                        path: ancestor.to_path_buf(),
+                        inode: expected_id,
+                    });
+                }
+            }
+            Ok((canonical, created_entries))
+        }
+        Err(error) => {
+            for (_, canonical_dir, expected_id) in created.into_iter().rev() {
+                // Never delete a directory that another caller already locked,
+                // relocated behind a renamed ancestor + symlink, or replaced.
+                if let Ok(lock) = crate::FileLock::acquire_private_dir_within(
+                    &canonical_dir,
+                    std::time::Duration::ZERO,
+                ) && lock.path() == canonical_dir.as_path()
+                    && lock.inode().ok() == Some(expected_id)
+                {
+                    let _ = fs::remove_dir(&canonical_dir);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Stage a non-empty chain of private 0700 directories (`[top, ..., leaf]`)
+/// inside a hidden sibling of `top` and publish the entire subtree atomically
+/// with one `rename_noreplace` so concurrent callers never observe an
+/// intermediate `0000` mode or half-built parent chain.
+fn publish_private_subtree(
+    levels: &[(usize, &Path)],
+    canonical_parent: &Path,
+) -> Result<Option<Vec<StagedLevel>>, PlatformError> {
+    let &(_, top) = levels
+        .first()
+        .ok_or_else(|| invalid_path(Path::new(""), "expected at least one missing directory"))?;
+    let top_name = top
+        .file_name()
+        .ok_or_else(|| invalid_path(top, "missing directory component name"))?;
+    let parent = parent_dir(top);
+    let mut staged = None;
+    for _ in 0..16 {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|error| PlatformError::EntropyUnavailable {
+            detail: error.to_string(),
+        })?;
+        let mut name = String::from(".efferian-dir-");
+        let _ = write!(name, "{:032x}", u128::from_ne_bytes(random));
+        let candidate = parent.join(name);
+        match mkdir_private(&candidate) {
+            Ok(()) => {
+                staged = Some(EphemeralDir {
+                    path: candidate,
+                    active: true,
+                });
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(PlatformError::io("create_private_directory", top, error));
+            }
+        }
+    }
+    let mut staged = staged.ok_or_else(|| {
+        PlatformError::io(
+            "create_private_directory",
+            top,
+            io::ErrorKind::AlreadyExists.into(),
+        )
+    })?;
+    restore_owned_directory_mode(&staged.path)?;
+    let top_meta = fs::symlink_metadata(&staged.path)
+        .map_err(|error| PlatformError::io("inspect_staged_directory", &staged.path, error))?;
+    let mut ids = Vec::with_capacity(levels.len());
+    let mut cur_canonical = canonical_parent.join(top_name);
+    ids.push((
+        levels[0].0,
+        cur_canonical.clone(),
+        (top_meta.dev(), top_meta.ino()),
+    ));
+
+    let mut cur_staged = staged.path.clone();
+    let mut staged_parents = Vec::with_capacity(levels.len().saturating_sub(1));
+    for &(depth, directory) in &levels[1..] {
+        let child_name = directory
+            .file_name()
+            .ok_or_else(|| invalid_path(directory, "missing directory component name"))?;
+        let child_staged = cur_staged.join(child_name);
+        mkdir_private(&child_staged)
+            .map_err(|error| PlatformError::io("create_private_directory", directory, error))?;
+        restore_owned_directory_mode(&child_staged)?;
+        let meta = fs::symlink_metadata(&child_staged)
+            .map_err(|error| PlatformError::io("inspect_staged_directory", &child_staged, error))?;
+        staged_parents.push(cur_staged);
+        cur_canonical = cur_canonical.join(child_name);
+        ids.push((depth, cur_canonical.clone(), (meta.dev(), meta.ino())));
+        cur_staged = child_staged;
+    }
+    // Sync each newly created staging parent bottom-up using O(1) open FDs.
+    for dir_path in staged_parents.into_iter().rev() {
+        open_sync_parent(&dir_path)?
+            .sync_all()
+            .map_err(|error| PlatformError::io("sync_parent_directory", &dir_path, error))?;
+    }
+    match rename_noreplace(&staged.path, top) {
+        Ok(()) => {
+            staged.active = false;
+            Ok(Some(ids))
+        }
+        Err(PlatformError::Io { source, .. })
+            if matches!(
+                source.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn publish_private_dir(directory: &Path) -> Result<Option<(u64, u64)>, PlatformError> {
+    let parent = parent_dir(directory);
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|error| PlatformError::io("canonicalize_parent", parent, error))?;
+    publish_private_subtree(&[(0, directory)], &canonical_parent)
+        .map(|published| published.and_then(|v| v.first().map(|(_, _, id)| *id)))
 }
 
 fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
@@ -1135,6 +1514,126 @@ mod tests {
         ));
         assert_eq!(fs::read(&target)?, b"published");
         assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_private_dir_status_rollback_respects_directory_locks_and_inodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new()?;
+        let base = dir.path();
+
+        // 1) Locked leaf must survive a post-publish failure with its exact inode.
+        let locked_parent = base.join("locked-parent");
+        let locked_leaf = locked_parent.join("leaf");
+        let mut held = None;
+        let mut expected_leaf_id = None;
+        let res = ensure_private_dir_status_with(&locked_leaf, || {
+            let lock = crate::FileLock::acquire_private_dir_within(
+                &locked_leaf,
+                std::time::Duration::ZERO,
+            )?;
+            expected_leaf_id = Some(lock.inode()?);
+            held = Some(lock);
+            Err(PlatformError::io(
+                "sync_parent_directory",
+                base,
+                io::Error::from_raw_os_error(libc::EIO),
+            ))
+        });
+        assert!(res.is_err());
+        let after_meta = fs::symlink_metadata(&locked_leaf)?;
+        assert_eq!(
+            Some((after_meta.dev(), after_meta.ino())),
+            expected_leaf_id,
+            "locked directory must not be removed during Err rollback"
+        );
+        drop(held);
+
+        // 2) Unlocked newly-created subtree rolls back cleanly on post-publish failure.
+        let clean_parent = base.join("clean-parent");
+        let clean_leaf = clean_parent.join("leaf");
+        let res = ensure_private_dir_status_with(&clean_leaf, || {
+            Err(PlatformError::io(
+                "sync_parent_directory",
+                base,
+                io::Error::from_raw_os_error(libc::EIO),
+            ))
+        });
+        assert!(res.is_err());
+        assert!(!clean_leaf.exists());
+        assert!(!clean_parent.exists());
+
+        // 3) Replaced leaf inode is never removed during Err rollback.
+        //    Keep the original leaf inode allocated via rename so the
+        //    filesystem cannot reuse it for the replacement directory.
+        let replaced_parent = base.join("replaced-parent");
+        let replaced_leaf = replaced_parent.join("leaf");
+        let retained_leaf = replaced_parent.join("leaf.old");
+        let mut foreign_id = None;
+        let res = ensure_private_dir_status_with(&replaced_leaf, || {
+            fs::rename(&replaced_leaf, &retained_leaf)
+                .map_err(|e| PlatformError::io("rename_test_dir", &replaced_leaf, e))?;
+            fs::create_dir(&replaced_leaf)
+                .map_err(|e| PlatformError::io("create_test_dir", &replaced_leaf, e))?;
+            fs::set_permissions(&replaced_leaf, fs::Permissions::from_mode(0o700))
+                .map_err(|e| PlatformError::io("chmod_test_dir", &replaced_leaf, e))?;
+            let meta = fs::symlink_metadata(&replaced_leaf)
+                .map_err(|e| PlatformError::io("stat_test_dir", &replaced_leaf, e))?;
+            foreign_id = Some((meta.dev(), meta.ino()));
+            Err(PlatformError::io(
+                "sync_parent_directory",
+                base,
+                io::Error::from_raw_os_error(libc::EIO),
+            ))
+        });
+        assert!(res.is_err());
+        let after_meta = fs::symlink_metadata(&replaced_leaf)?;
+        assert_eq!(Some((after_meta.dev(), after_meta.ino())), foreign_id);
+        fs::remove_dir(&retained_leaf)?;
+
+        // 4) Ancestor symlink replacement before verified_dir does not report
+        //    the foreign directory as newly created.
+        let victim = PrivateFs::create_exclusive_private_dir(&base.join("victim"))?;
+        let _victim_leaf = PrivateFs::create_exclusive_private_dir(&victim.join("leaf"))?;
+        let race_parent = base.join("race-parent");
+        let race_leaf = race_parent.join("leaf");
+        let (canon, created) = ensure_private_dir_status_with(&race_leaf, || {
+            fs::remove_dir(&race_leaf)
+                .map_err(|e| PlatformError::io("remove_race_leaf", &race_leaf, e))?;
+            fs::remove_dir(&race_parent)
+                .map_err(|e| PlatformError::io("remove_race_parent", &race_parent, e))?;
+            std::os::unix::fs::symlink(&victim, &race_parent)
+                .map_err(|e| PlatformError::io("symlink_race_parent", &race_parent, e))?;
+            Ok(())
+        })?;
+        assert_eq!(canon, victim.join("leaf"));
+        assert!(
+            created.is_empty(),
+            "foreign symlink target must never be reported in created_dirs: {created:?}"
+        );
+
+        // 5) Relocating a newly-published ancestor behind a symlink before Err
+        //    rollback must never delete the relocated directory via the old path.
+        let moved_parent = base.join("moved-parent");
+        let moved_leaf = moved_parent.join("leaf");
+        let moved_target = base.join("moved-target");
+        let res = ensure_private_dir_status_with(&moved_leaf, || {
+            fs::rename(&moved_parent, &moved_target)
+                .map_err(|e| PlatformError::io("rename_moved_parent", &moved_parent, e))?;
+            std::os::unix::fs::symlink(&moved_target, &moved_parent)
+                .map_err(|e| PlatformError::io("symlink_moved_parent", &moved_parent, e))?;
+            Err(PlatformError::io(
+                "sync_parent_directory",
+                base,
+                io::Error::from_raw_os_error(libc::EIO),
+            ))
+        });
+        assert!(res.is_err());
+        assert!(
+            moved_target.join("leaf").is_dir(),
+            "relocated directory behind ancestor symlink must survive Err rollback"
+        );
         Ok(())
     }
 }

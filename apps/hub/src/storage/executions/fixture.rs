@@ -38,7 +38,10 @@ impl super::super::StorageHandle {
             .len()
             .saturating_add(request.binding_ref.as_ref().map_or(0, String::len));
         let hub_id = *self.hub_id();
-        self.execute_work(work_bytes, move |tx| {
+        let generation = self
+            .admission_generation()
+            .ok_or(StorageError::AdmissionClosed)?;
+        self.execute_invocation(generation, work_bytes, move |tx, permit| {
             let profile;
             let invocation = match request.resource {
                 InvokeResource::Profile {
@@ -73,6 +76,7 @@ impl super::super::StorageHandle {
                 },
             };
             tx.insert_execution(
+                permit,
                 request.key.caller_principal_id,
                 NewExecutionWrite {
                     execution_id: ExecutionId::new(),

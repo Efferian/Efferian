@@ -24,7 +24,9 @@ pub use lifecycle::{
 pub use maintenance::{StoragePressure, StorageStatus};
 
 pub(crate) use access::{access_revision, bump_access_revision};
-pub(crate) use actor::{MAX_WORK_BYTES, PriorityKind, WriteTx, WriteTxError};
+pub(crate) use actor::{
+    AdmissionGeneration, InsertPermit, MAX_WORK_BYTES, PriorityKind, WriteTx, WriteTxError,
+};
 pub(crate) use catalog::CatalogWrite;
 pub(crate) use events::{id, invalid_text_msg, json, opt_id, optional_scalar, scalar, scalar_text};
 pub(crate) use lifecycle::{
@@ -192,6 +194,10 @@ pub enum StorageError {
     InvalidConfig(&'static str),
     #[error("storage queue is full")]
     Overloaded,
+    #[error("execution admission closed during preparation")]
+    AdmissionClosed,
+    #[error("writer quiescence could not be verified")]
+    QuiescenceUnknown,
     #[error("storage is shutting down")]
     ShuttingDown,
     #[error("storage actor has stopped")]

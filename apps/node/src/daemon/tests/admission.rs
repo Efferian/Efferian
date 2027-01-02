@@ -2549,6 +2549,7 @@ async fn local_close_timeout_still_drains_queued_receipt_ack() -> TestResult {
         format!("eff_{}.{}", identity.node_id, "a".repeat(64)).as_bytes(),
         false,
         None,
+        None,
     )?;
     let executor = Executor::new(settings, state.path())?;
 

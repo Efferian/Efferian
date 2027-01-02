@@ -1,3 +1,6 @@
+#[path = "hub_contract/local.rs"]
+mod local;
+
 use std::{
     collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output,
     time::Duration,
@@ -13,8 +16,8 @@ use efferian_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
     process::Command,
     time::timeout,
 };
@@ -24,6 +27,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, Debug)]
 enum Request {
     Info,
+    Inspect(efferian_protocol::local::Identity),
     New,
     Rotate,
     Upgrade,
@@ -116,14 +120,20 @@ impl Peer {
         })
     }
 
-    async fn check_request(&self, stream: &mut TcpStream, step: Request) -> TestResult {
+    async fn check_request(
+        &self,
+        stream: &mut (impl AsyncRead + Unpin),
+        step: Request,
+    ) -> TestResult {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await?;
+        let prefix = self.identity.hub_url.path().trim_end_matches('/');
         let path = match step {
-            Info => "GET /prefix/v1/info",
-            New | Rotate => "POST /prefix/v1/enrollment/exchange",
-            Upgrade => "GET /prefix/v1/bridge/connect",
+            Inspect(_) => "POST /_local/inspect".to_owned(),
+            Info => format!("GET {prefix}/v1/info"),
+            New | Rotate => format!("POST {prefix}/v1/enrollment/exchange"),
+            Upgrade => format!("GET {prefix}/v1/bridge/connect"),
         };
         assert_eq!(line, format!("{path} HTTP/1.1\r\n"));
         let mut headers = BTreeMap::new();
@@ -140,9 +150,22 @@ impl Peer {
                     .is_none()
             );
         }
-        if matches!(step, Info) {
+        assert_eq!(headers["host"], self.listener.local_addr()?.to_string());
+        if matches!(step, Info | Inspect(_)) {
             assert!(!headers.contains_key("authorization"));
             assert!(!headers.keys().any(|key| key.starts_with("x-efferian-")));
+            if let Inspect(identity) = step {
+                use efferian_protocol::local::{Control, ControlRequest};
+                let mut bytes = vec![0; headers["content-length"].parse()?];
+                reader.read_exact(&mut bytes).await?;
+                assert_eq!(
+                    ControlRequest::decode(&bytes)?,
+                    ControlRequest {
+                        identity,
+                        command: Control::Inspect
+                    }
+                );
+            }
             return Ok(());
         }
         assert_eq!(headers["x-efferian-contract"], "2");

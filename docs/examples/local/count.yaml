@@ -1,0 +1,12 @@
+name: count
+description: Count items in the supplied list
+input: ./input.json
+example: ./example.json
+selector: {kind: tag, tag: local}
+script:
+  file: ./count.py
+  interpreter: python
+  cwd: work
+  io: json
+runtime_ms: 30000
+max_output_bytes: 4096

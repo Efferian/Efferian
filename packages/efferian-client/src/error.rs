@@ -11,6 +11,9 @@ pub enum ClientError {
         "the Hub URL must be an absolute HTTP or HTTPS URL without credentials, query or fragment"
     )]
     InvalidHubUrl,
+    #[cfg(unix)]
+    #[error("use an absolute Unix socket path and an HTTP loopback IP origin without a CA bundle")]
+    InvalidUnixSocket,
     #[error("HTTP requires an explicit opt-in for a non-loopback Hub")]
     InsecureHttp,
     #[error("invalid bearer credential")]

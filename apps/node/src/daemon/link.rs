@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::{
 use crate::{
     Error,
     executor::{Completed, Stop},
-    hub::{Hub, Socket},
+    hub::{Hub, ManagedHub, Socket},
     storage::Identity,
 };
 
@@ -94,7 +94,7 @@ impl<'a> Connector<'a> {
         self.backoff = INITIAL_BACKOFF;
     }
 
-    async fn attempt(&mut self) -> Result<Socket, Error> {
+    async fn attempt(&mut self) -> Result<(Socket, Option<ManagedHub>), Error> {
         if !self.backoff.is_zero() {
             let max = self.backoff.as_millis() as u64;
             let mut random = [0; 8];
@@ -117,7 +117,7 @@ impl<'a> Connector<'a> {
     ) -> Result<Option<(Link, u64)>, Error> {
         let mut stop = control.subscribe();
         loop {
-            let socket = tokio::select! {
+            let (socket, managed_hub) = tokio::select! {
                 biased;
                 _ = super::control_end(&mut stop) => return stopped(control),
                 result = self.attempt() => match result {
@@ -131,6 +131,7 @@ impl<'a> Connector<'a> {
             };
             let mut link = Link::start(
                 socket,
+                managed_hub,
                 self.capacity,
                 Arc::clone(&self.receipt_slot),
                 self.hub.identity().clone(),
@@ -169,16 +170,37 @@ fn stopped(control: &watch::Sender<Stop>) -> Result<Option<(Link, u64)>, Error> 
 
 pub(super) struct Received {
     pub frame: BridgeEnvelope,
-    _bytes: OwnedSemaphorePermit,
+    pub _bytes: OwnedSemaphorePermit,
 }
 
 pub(super) struct Link {
+    pub managed_hub: Option<ManagedHub>,
     outbound: mpsc::Sender<Outgoing>,
     pub receipt_slot: Arc<Semaphore>,
     pub inbound: mpsc::Receiver<Received>,
+    #[cfg(test)]
+    pub inbound_enqueued: Arc<std::sync::atomic::AtomicUsize>,
     end: watch::Receiver<Option<End>>,
     close: watch::Sender<Option<CloseRequest>>,
     task: JoinHandle<()>,
+}
+
+pub(super) struct LinkOpenGuard {
+    end: watch::Receiver<Option<End>>,
+    close: watch::Sender<Option<CloseRequest>>,
+    outbound: mpsc::Sender<Outgoing>,
+}
+
+impl LinkOpenGuard {
+    pub fn while_open<T>(&self, decide: impl FnOnce() -> T) -> Option<T> {
+        let end = self.end.borrow();
+        let close = self.close.borrow();
+        if end.is_some() || close.is_some() || self.outbound.is_closed() {
+            None
+        } else {
+            Some(decide())
+        }
+    }
 }
 
 struct Outgoing {
@@ -191,6 +213,7 @@ struct Outgoing {
 impl Link {
     fn start(
         socket: Socket,
+        managed_hub: Option<ManagedHub>,
         capacity: usize,
         receipt_slot: Arc<Semaphore>,
         identity: Identity,
@@ -198,19 +221,34 @@ impl Link {
     ) -> Self {
         let (outbound, outgoing) = mpsc::channel(capacity);
         let (incoming, inbound) = mpsc::channel(capacity);
+        #[cfg(test)]
+        let inbound_enqueued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let reader_enqueued = Arc::clone(&inbound_enqueued);
         let (ended, end) = watch::channel(None);
         let (close, closing) = watch::channel(None);
         let close_from_reader = close.clone();
         let task = tokio::spawn(async move {
             let (sink, stream) = socket.split();
             let (flush, control) = mpsc::channel(1);
-            let reader = read(stream, &incoming, flush, &identity, &ended);
+            let reader = read(
+                stream,
+                &incoming,
+                flush,
+                &identity,
+                &ended,
+                #[cfg(test)]
+                &reader_enqueued,
+            );
             let writer = write(sink, outgoing, control, closing);
             tokio::pin!(reader, writer);
             let (end, close_request) = tokio::select! {
                 biased;
                 end = &mut reader => end,
                 () = &mut writer => {
+                    // This side can no longer vouch for a live session, even
+                    // during the final read for a simultaneous fatal close.
+                    close_from_reader.send_replace(Some(CloseRequest::Initiate(CloseCode::Away)));
                     // A simultaneous write failure must not mask a terminal peer response.
                     let end = tokio::time::timeout(CLOSE_TIMEOUT, reader).await
                         .map_or(End::Reconnect, |(reason, _)| reason);
@@ -229,9 +267,12 @@ impl Link {
             }
         });
         Self {
+            managed_hub,
             outbound,
             receipt_slot,
             inbound,
+            #[cfg(test)]
+            inbound_enqueued,
             end,
             close,
             task,
@@ -272,6 +313,27 @@ impl Link {
 
     pub fn is_closed(&self) -> bool {
         self.outcome().is_some() || self.task.is_finished()
+    }
+
+    // Both ends announce closure on these watches. Keep their read guards
+    // only for the synchronous decision, never over a network or Store wait.
+    pub fn while_open<T>(&self, decide: impl FnOnce() -> T) -> Option<T> {
+        let end = self.end.borrow();
+        let close = self.close.borrow();
+        if end.is_some() || close.is_some() || self.task.is_finished() || self.outbound.is_closed()
+        {
+            None
+        } else {
+            Some(decide())
+        }
+    }
+
+    pub fn open_guard(&self) -> LinkOpenGuard {
+        LinkOpenGuard {
+            end: self.end.clone(),
+            close: self.close.clone(),
+            outbound: self.outbound.clone(),
+        }
     }
 
     pub async fn ended(end: &mut watch::Receiver<Option<End>>) {
@@ -339,6 +401,7 @@ async fn read(
     flush: mpsc::Sender<()>,
     identity: &Identity,
     ended: &watch::Sender<Option<End>>,
+    #[cfg(test)] inbound_enqueued: &std::sync::atomic::AtomicUsize,
 ) -> Disconnect {
     let budget = Arc::new(Semaphore::new(32 * 1024));
     let mut epoch = None;
@@ -426,6 +489,8 @@ async fn read(
                 })
                 .is_ok()
         {
+            #[cfg(test)]
+            inbound_enqueued.fetch_add(1, std::sync::atomic::Ordering::Release);
             continue;
         }
         // Stop admission at the first overflow. A fatal response may already

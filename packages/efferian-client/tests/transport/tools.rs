@@ -1079,3 +1079,69 @@ async fn managed_review_recomputes_the_pinned_definition_and_rejects_retargeting
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn local_freeze_reports_distinct_public_failures_without_retries() -> TestResult {
+    use efferian_client::EnrollmentToken;
+    use efferian_protocol::{ExchangeEnrollment, error_codes as code};
+
+    let pins = Pins::new();
+    let (listener, client) = setup(pins).await?;
+    let reject = async |path: &str, code: &str, retryable: bool| {
+        preflight(&listener, &pins.info()).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let request = read_request(&mut stream).await?;
+        assert!(request.starts_with(path));
+        pins.assert_pinned(&request)?;
+        let problem = ProblemDetails::new(503, code, "Unavailable", retryable, TraceId::new());
+        reply(
+            &mut stream,
+            "503 Service Unavailable",
+            "Content-Type: application/problem+json\r\n",
+            &serde_json::to_vec(&problem)?,
+        )
+        .await?;
+        Ok(())
+    };
+    let test = exchange(
+        reject("POST /v1/tools/stock/test ", code::ADMISSION_CLOSED, false),
+        client.test_tool("stock", &sample_test(pins)),
+    )
+    .await?
+    .err()
+    .ok_or("test admitted")?;
+    let ticket = EnrollmentToken::new("ticket")?;
+    let enrollment = exchange(
+        reject("POST /v1/enrollment/exchange ", code::OVERLOADED, true),
+        client.exchange_enrollment(&ticket, &ExchangeEnrollment::New),
+    )
+    .await?
+    .err()
+    .ok_or("enrollment admitted")?;
+    let bridge = exchange(
+        reject("GET /v1/bridge/connect ", code::OVERLOADED, true),
+        client.bridge_connect(&NodeToken::new("node-token")?),
+    )
+    .await?
+    .err()
+    .ok_or("upgrade admitted")?;
+    for (error, code, retryable) in [
+        (test, code::ADMISSION_CLOSED, false),
+        (enrollment, code::OVERLOADED, true),
+        (bridge, code::OVERLOADED, true),
+    ] {
+        assert_eq!(
+            error.status(),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(error.diagnostic_code(), Some(code));
+        assert_eq!(
+            error.problem().ok_or("missing problem")?.retryable,
+            retryable
+        );
+    }
+    assert!(
+        matches!(listener.into_std()?.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    Ok(())
+}

@@ -161,9 +161,20 @@ impl TokenCommand {
             Self::Create(args) => {
                 let result = client.mint_token(&args.request()?).await?;
                 write_token(result.token.expose_secret()).map_err(|error| {
+                    let revoke = if runtime.local {
+                        format!(
+                            "Revoke it with 'efferian --local token revoke {}' using the same --config-dir",
+                            result.token_id
+                        )
+                    } else {
+                        format!(
+                            "Revoke it with 'efferian token revoke {}' using the same --config-dir and --context (or an unrestricted authorized operator token for the same installation if the current token is narrowed)",
+                            result.token_id
+                        )
+                    };
                     CliError::message(format!(
-                        "Token {} was issued, but writing the credential failed. Revoke it with 'efferian token revoke {}' using the same --config-dir and --context (or an unrestricted authorized operator token for the same installation if the current token is narrowed). {error}",
-                        result.token_id, result.token_id
+                        "Token {} was issued, but writing the credential failed. {revoke}. {error}",
+                        result.token_id
                     ))
                 })?;
                 crate::support::write_stderr_safe(&format!("Token ID {}\n", result.token_id));

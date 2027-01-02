@@ -652,7 +652,7 @@
         ],
         "responses": {
           "101": {
-            "description": "Bridge WebSocket upgrade",
+            "description": "Bridge WebSocket upgrade. A temporary registration refusal after the upgrade closes the socket with code 1013.",
             "headers": {
               "Connection": {
                 "schema": {
@@ -779,7 +779,7 @@
             }
           },
           "503": {
-            "description": "The bridge cannot admit the handshake. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "description": "While local shutdown pauses registration, the Hub returns overloaded with retryable=true. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -983,7 +983,7 @@
             }
           },
           "503": {
-            "description": "admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "description": "While local shutdown pauses exchanges, the Hub returns overloaded with retryable=true before consuming the ticket. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6655,7 +6655,7 @@
             }
           },
           "503": {
-            "description": "node_offline, storage_pressure or admission_closed. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
+            "description": "node_offline, storage_pressure or admission_closed. During local shutdown, admission_closed rejects new tests without dispatch. Authorized replays remain available. admission_closed in recovery is not retryable. The Hub may also be overloaded.",
             "content": {
               "application/problem+json": {
                 "schema": {

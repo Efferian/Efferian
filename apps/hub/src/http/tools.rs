@@ -182,7 +182,7 @@ async fn put_tool(
         (status = 404, description = "Tool or revision not found", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "revision_conflict or request_id_conflict", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 429, description = "node_busy when Node execution capacity is exhausted", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "node_offline, storage_pressure or admission_closed", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "node_offline, storage_pressure or admission_closed. During local shutdown, admission_closed rejects new tests without dispatch. Authorized replays remain available", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("api_bearer" = []))
 )]

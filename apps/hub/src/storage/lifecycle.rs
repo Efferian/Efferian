@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use efferian_platform::{FileLock, PlatformError, PrivateFs};
-use efferian_protocol::{HistoryId, HubId, HubMode};
+use efferian_protocol::{HistoryId, HubId, HubMode, local::HubPins};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -37,18 +37,54 @@ const RO: OpenFlags = NOFOLLOW.union(OpenFlags::SQLITE_OPEN_READ_ONLY);
 pub struct LockedStateDir {
     path: PathBuf,
     _lock: FileLock,
+    pins: Option<HubPins>,
 }
 
 impl LockedStateDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn lock_inode(&self) -> Result<(u64, u64), StorageError> {
+        Ok(self._lock.inode()?)
+    }
+
+    /// The coordinator created this sidecar before authorizing a launch.
+    /// Never replace a missing lock while claiming a managed installation.
+    pub(crate) fn managed(path: PathBuf, pins: Option<HubPins>) -> Result<Self, StorageError> {
+        let lock = FileLock::acquire_existing_within(
+            &path.join("hub.lock"),
+            std::time::Duration::from_millis(250),
+        )?;
+        Ok(Self {
+            path,
+            _lock: lock,
+            pins,
+        })
+    }
+
+    /// Verify a fully published bootstrap without starting a writer.
+    pub(crate) fn bootstrap_reader(
+        &self,
+        expected: &ExpectedHubIdentity,
+        pins: HubPins,
+        config: &StorageConfig,
+    ) -> Result<Connection, StorageError> {
+        let files = inspect_files(&self.path)?;
+        let conn = open_reader(&self.path.join(DATABASE))?;
+        validate_identity(&conn, expected, config, files.wal, Some(pins))?;
+        Ok(conn)
+    }
 }
 
 pub fn acquire_state_lock(state_dir: &Path) -> Result<LockedStateDir, StorageError> {
     let path = PrivateFs::ensure_private_dir(state_dir)?;
     let lock = FileLock::acquire_exclusive(&path.join("hub.lock"))?;
-    Ok(LockedStateDir { path, _lock: lock })
+    Ok(LockedStateDir {
+        path,
+        _lock: lock,
+        pins: None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,9 +310,9 @@ pub fn open_existing(
         return Err(StorageError::ReadOnlyDatabase);
     }
     if files.rollback {
-        preflight_rollback_journal(path, &expected, config, &files)?;
+        preflight_rollback_journal(path, &expected, config, &files, lock.pins)?;
     }
-    let identity = validate_identity(&conn, &expected, config, files.wal)?;
+    let identity = validate_identity(&conn, &expected, config, files.wal, lock.pins)?;
     conn.pragma_update(None, "query_only", false)?;
     configure_writer(&conn, config)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
@@ -386,12 +422,13 @@ fn preflight_rollback_journal(
     expected: &ExpectedHubIdentity,
     config: &StorageConfig,
     files: &DatabaseFiles,
+    pins: Option<HubPins>,
 ) -> Result<(), StorageError> {
     // A cold journal in rollback mode can be validated in place. In WAL
     // format even a read-only probe can create missing WAL and SHM files.
     if !files.wal_format {
         let reader = Connection::open_with_flags(path.join(DATABASE), RO)?;
-        match validate_identity(&reader, expected, config, false) {
+        match validate_identity(&reader, expected, config, false, pins) {
             Ok(_) => return Ok(()),
             Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
                 if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => {}
@@ -409,7 +446,7 @@ fn preflight_rollback_journal(
         fs::set_permissions(&dest, Permissions::from_mode(0o600))?;
     }
     let copy = Connection::open_with_flags(scratch.path().join(DATABASE), RW)?;
-    validate_identity(&copy, expected, config, files.wal)?;
+    validate_identity(&copy, expected, config, files.wal, pins)?;
     Ok(())
 }
 
@@ -445,6 +482,7 @@ fn validate_identity(
     expected: &ExpectedHubIdentity,
     config: &StorageConfig,
     wal_existed: bool,
+    pins: Option<HubPins>,
 ) -> Result<DatabaseIdentity, StorageError> {
     if wal_existed {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -454,6 +492,13 @@ fn validate_identity(
     let identity = read_identity(conn, config.max_page_count)?;
     identity.check_key(expected)?;
     identity.require_installation()?;
+    if let Some(pins) = pins
+        && (identity.mode != HubMode::Live
+            || identity.hub_id != pins.hub_id
+            || identity.history_id != pins.history_id)
+    {
+        return Err(StorageError::IdentityMismatch);
+    }
     Ok(identity)
 }
 

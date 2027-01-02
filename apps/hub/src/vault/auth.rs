@@ -634,6 +634,11 @@ impl<Id: FromStr> ParsedBearer<Id> {
         let (id, secret) = parse_bearer(headers).ok_or(CredentialError::Unauthenticated)?;
         Ok(Self { id, secret })
     }
+
+    pub(crate) fn from_token(token: &str) -> Result<Self, CredentialError> {
+        let (id, secret) = parse_token(token).ok_or(CredentialError::Unauthenticated)?;
+        Ok(Self { id, secret })
+    }
 }
 
 fn parse_bearer<Id: FromStr>(headers: &HeaderMap) -> Option<(Id, SecretBytes)> {
@@ -646,6 +651,10 @@ fn parse_bearer<Id: FromStr>(headers: &HeaderMap) -> Option<(Id, SecretBytes)> {
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
     }
+    parse_token(token)
+}
+
+fn parse_token<Id: FromStr>(token: &str) -> Option<(Id, SecretBytes)> {
     let (id, encoded_secret) = token.strip_prefix("eff_")?.split_once('.')?;
     let id = id.parse().ok()?;
     let mut secret = Zeroizing::new([0; 32]);

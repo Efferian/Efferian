@@ -17,17 +17,22 @@ use crate::{
 };
 
 impl Document<Prepared> {
-    pub fn verify(path: &Path, context: &Context) -> Result<Verified> {
-        Self::verify_and_visit(path, context, |_, _| {})
+    pub fn verify(
+        path: &Path,
+        context: &Context,
+        local_config_dir: Option<&Path>,
+    ) -> Result<Verified> {
+        Self::verify_and_visit(path, context, local_config_dir, |_, _| {})
     }
 
     pub fn select_test(
         path: &Path,
         context: &Context,
         slug: &str,
+        local_config_dir: Option<&Path>,
     ) -> Result<(Prepared, ManagedSource)> {
         let mut selected = None;
-        let mut verified = Self::verify_and_visit(path, context, |index, op| {
+        let mut verified = Self::verify_and_visit(path, context, local_config_dir, |index, op| {
             if op.slug == slug {
                 selected = Some((index, op.body));
             }
@@ -48,15 +53,29 @@ impl Document<Prepared> {
     fn verify_and_visit(
         path: &Path,
         context: &Context,
+        local_config_dir: Option<&Path>,
         mut visit: impl FnMut(usize, Operation),
     ) -> Result<Verified> {
-        let (document, deployment) = Self::load_header(path, context, None)?;
+        let (document, deployment) = match local_config_dir {
+            Some(config_dir) => {
+                super::preparation::local::check_local_path(path, config_dir)?;
+                let (document, deployment) =
+                    Self::load_header_with(path, context, None, |input, limit| {
+                        super::preparation::local::read_local_input(input, config_dir, limit)
+                            .map(|(bytes, _)| bytes)
+                    })?;
+                let deployment =
+                    super::preparation::local::check_local_path(&deployment, config_dir)?;
+                (document, deployment)
+            }
+            None => Self::load_header(path, context, None)?,
+        };
         let fingerprint = document.fingerprint.clone();
         let verified = document.checked()?;
         let mut links = Links::default();
         let mut matches = true;
         let mut count = 0;
-        let current = source::verify_operations(&deployment, |operation| {
+        let on_operation = |operation: Operation| -> Result<()> {
             let index = count;
             count += 1;
             matches &= verified
@@ -67,7 +86,17 @@ impl Document<Prepared> {
                 visit(index, operation);
             }
             Ok(())
-        })?;
+        };
+        let current = match local_config_dir {
+            Some(config_dir) => source::verify_operations_with(
+                &deployment,
+                &|input, limit| {
+                    super::preparation::local::read_local_input(input, config_dir, limit)
+                },
+                on_operation,
+            )?,
+            None => source::verify_operations(&deployment, on_operation)?,
+        };
         if current != fingerprint {
             return Err(CliError::message(
                 "deployment changed. Run plan and stage again",

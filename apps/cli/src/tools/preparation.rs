@@ -1,7 +1,9 @@
+pub(in crate::tools) mod local;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::Args;
@@ -19,7 +21,7 @@ use super::{
 };
 use crate::{
     CliError, Result, Runtime,
-    source::{self, FrozenOperation, Operation, OperationBody},
+    source::{self, FrozenOperation, Operation, OperationBody, Snapshot},
 };
 
 #[derive(Args)]
@@ -42,19 +44,21 @@ pub(crate) struct StageArgs {
 
 impl PlanArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let snapshot = source::load_snapshot(&self.file)?;
-        let out = Destination::reserve(&self.out)?;
-        runtime.client.verify_identity().await?;
-        let entries =
-            inspect_deployment(runtime, snapshot.operations, false, |_, entry, _| Ok(entry))
-                .await?;
-        let plan = Document::new(
-            &runtime.context,
-            &self.file,
-            snapshot.fingerprint,
-            entries,
-            &out,
-        )?;
+        let (file, snapshot, out) = match runtime.local_config_dir.as_deref() {
+            Some(config_dir) => {
+                let file = local::check_local_path(&self.file, config_dir)?;
+                let _ = local::check_local_path(&self.out, config_dir)?;
+                let snapshot = local::load_local_snapshot(&file, config_dir)?;
+                let out = local::reserve_local_out(&self.out, config_dir)?;
+                (file, snapshot, out)
+            }
+            None => {
+                let snapshot = source::load_snapshot(&self.file)?;
+                let out = Destination::reserve(&self.out)?;
+                (self.file, snapshot, out)
+            }
+        };
+        let plan = plan(runtime, &file, &out, snapshot).await?;
         plan.check_size()?;
         // A failed review output (such as EPIPE) must not leave a plan file on disk.
         runtime.output.print(&plan)?;
@@ -63,44 +67,35 @@ impl PlanArgs {
 }
 
 fn is_revision_conflict(error: &CliError) -> bool {
-    matches!(
-        error,
-        CliError::Client(client_error)
-            if client_error.status().is_some_and(|status| status.as_u16() == 409)
-                && client_error.diagnostic_code()
-                    == Some(efferian_protocol::error_codes::REVISION_CONFLICT)
-    )
+    error.client_error().is_some_and(|client_error| {
+        client_error
+            .status()
+            .is_some_and(|status| status.as_u16() == 409)
+            && client_error.diagnostic_code()
+                == Some(efferian_protocol::error_codes::REVISION_CONFLICT)
+    })
 }
 
 fn is_retryable_stage_error(error: &CliError) -> bool {
-    matches!(
-        error,
-        CliError::Client(client_error)
-            if client_error.is_transport()
-                || client_error.problem().is_some_and(|problem| problem.retryable)
-                || (client_error.problem().is_none()
-                    && client_error.status().is_some_and(|status| {
-                        status.is_server_error() || matches!(status.as_u16(), 408 | 429)
-                    }))
-    )
-}
-
-fn format_cli_detail(error: &CliError) -> String {
-    match error {
-        CliError::Client(client_error) => crate::support::format_client_error(client_error),
-        other => other.to_string(),
-    }
+    error.client_error().is_some_and(|client_error| {
+        client_error.is_transport()
+            || client_error
+                .problem()
+                .is_some_and(|problem| problem.retryable)
+            || (client_error.problem().is_none()
+                && client_error.status().is_some_and(|status| {
+                    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+                }))
+    })
 }
 
 fn format_inspect_error(slug: &str, error: CliError, suggest_replan_on_conflict: bool) -> CliError {
-    let detail = format_cli_detail(&error);
-    if suggest_replan_on_conflict && is_revision_conflict(&error) {
-        CliError::message(format!(
-            "{slug}: Run plan again and review the changes. {detail}"
-        ))
+    let prefix = if suggest_replan_on_conflict && is_revision_conflict(&error) {
+        format!("{slug}: Run plan again and review the changes. ")
     } else {
-        CliError::message(format!("{slug}: {detail}"))
-    }
+        format!("{slug}: ")
+    };
+    CliError::scoped(prefix, error)
 }
 
 // Read each selected upstream once, even when its operations are interleaved.
@@ -125,11 +120,9 @@ async fn inspect_deployment<T>(
     let mut upstreams = BTreeSet::new();
     for (upstream, members) in groups {
         let catalog = if let Some(slug) = upstream {
-            let detail = runtime
-                .client
-                .get_upstream(&slug)
-                .await
-                .map_err(|error| CliError::message(format!("upstream {slug}: {error}")))?;
+            let detail = runtime.client.get_upstream(&slug).await.map_err(|error| {
+                CliError::scoped_redacted(format!("upstream {slug}: "), error.into())
+            })?;
             if !detail.upstream.available {
                 return Err(CliError::message(format!("upstream {slug} is unavailable")));
             }
@@ -177,6 +170,17 @@ async fn inspect_deployment<T>(
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
+async fn plan(
+    runtime: &Runtime,
+    file: &Path,
+    out: &Destination,
+    snapshot: Snapshot,
+) -> Result<Document<Planned>> {
+    runtime.client.verify_identity().await?;
+    let entries =
+        inspect_deployment(runtime, snapshot.operations, false, |_, entry, _| Ok(entry)).await?;
+    Document::new(&runtime.context, file, snapshot.fingerprint, entries, out)
+}
 async fn inspect(
     runtime: &Runtime,
     accounts: &mut SharedAccounts,
@@ -366,118 +370,50 @@ impl Write {
 
 impl StageArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (plan, deployment) =
-            Document::<Planned>::load_header(&self.plan, &runtime.context, Some(&self.input.file))?;
-        let snapshot = source::load_snapshot(&deployment)?;
-        if plan.fingerprint != snapshot.fingerprint {
-            return Err(CliError::message(
-                "deployment changed. Run plan and stage again",
-            ));
-        }
-        if plan.entries.len() != snapshot.operations.len() {
-            return Err(CliError::message("plan does not match the deployment"));
-        }
-        let out = Destination::reserve(&self.input.out)?;
-        runtime.client.verify_identity().await?;
-        let mut known_existing_ids = BTreeMap::new();
-        // IDs have fixed widths. Use the longest principal prefix and the
-        // reviewed version to check the full wire costs before any write.
-        let caller_principal_id = PrincipalId::new_user();
-        let request_id = RequestId::new();
-        let writes = inspect_deployment(
-            runtime,
-            snapshot.operations,
-            true,
-            |index, observed, candidate| {
-                let reviewed = &plan.entries[index];
-                if !reviewed.allows(&observed) {
-                    return Err(CliError::message(format!(
-                        "{}: the deployment or its dependencies changed. Review a new plan",
-                        observed.slug
-                    )));
-                }
-                if let ToolExpected::Existing { tool_id, .. } = observed.expected {
-                    known_existing_ids.insert(tool_id, observed.slug.clone());
-                }
-                let request = ToolPutRequest {
-                    candidate,
-                    expected: reviewed.expected,
-                    pins: reviewed.pins.clone(),
-                    proposed_version: reviewed.proposed_version,
-                };
-                check_body(&observed.slug, "stage", &request)?;
-                let request_json = serde_json::to_vec(&request)?;
-                if let ToolCandidate::Managed { example, .. } = request.candidate {
-                    let ToolPins::Managed { node_ids, account } = &observed.pins else {
-                        return Err(CliError::message("invalid managed pins"));
-                    };
-                    let test = ToolTestRequest {
-                        hub_id: runtime.context.hub_id,
-                        history_id: runtime.context.history_id,
-                        caller_principal_id,
-                        request_id,
-                        tool_id: ToolId::new(),
-                        tool_version: reviewed.proposed_version,
-                        definition_digest: observed.definition_digest.clone(),
-                        node_id: *node_ids
-                            .first()
-                            .ok_or_else(|| CliError::message("missing node"))?,
-                        account: *account,
-                        arguments: example,
-                        wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
-                    };
-                    check_body(&observed.slug, "test", &test)?;
-                }
-                Ok(Write {
-                    observed,
-                    request_json,
-                })
-            },
-        )
-        .await?;
-        drop(plan);
-        let preview_entries = writes
-            .iter()
-            .map(|write| {
-                Write::reference(
-                    &write.observed,
-                    ToolId::new(),
-                    write.observed.proposed_version,
-                )
-            })
-            .collect();
-
-        let mut prepared = Document::new(
-            &runtime.context,
-            &self.input.file,
-            snapshot.fingerprint,
-            preview_entries,
-            &out,
-        )?;
-        prepared.check_size()?;
-        prepared.entries.clear();
-        let mut seen_tool_ids = BTreeSet::new();
-        for (index, write) in writes.into_iter().enumerate() {
-            let slug = write.observed.slug.clone();
-            match write.submit(runtime).await {
-                Ok(entry) => {
-                    let collides_other = known_existing_ids
-                        .get(&entry.tool_id)
-                        .is_some_and(|other_slug| other_slug != &entry.slug);
-                    if !seen_tool_ids.insert(entry.tool_id) || collides_other {
-                        report_saved(&prepared.entries);
-                        return Err(CliError::message(format!(
-                            "stage failed at position {} ({}): Hub returned duplicate tool_id {}",
-                            index + 1,
-                            entry.slug,
-                            entry.tool_id
-                        )));
-                    }
-                    prepared.entries.push(entry);
-                }
-                Err(error) => {
-                    report_saved(&prepared.entries);
-                    let detail = format_cli_detail(&error);
+        let (plan, deployment) = match runtime.local_config_dir.as_deref() {
+            Some(config_dir) => {
+                local::check_local_path(&self.plan, config_dir)?;
+                local::check_local_path(&self.input.file, config_dir)?;
+                local::check_local_path(&self.input.out, config_dir)?;
+                Document::<Planned>::load_header_with(
+                    &self.plan,
+                    &runtime.context,
+                    Some(&self.input.file),
+                    |path, limit| {
+                        local::read_local_input(path, config_dir, limit).map(|(bytes, _)| bytes)
+                    },
+                )?
+            }
+            None => Document::<Planned>::load_header(
+                &self.plan,
+                &runtime.context,
+                Some(&self.input.file),
+            )?,
+        };
+        let (deployment, snapshot, out) = match runtime.local_config_dir.as_deref() {
+            Some(config_dir) => {
+                let deployment = local::check_local_path(&deployment, config_dir)?;
+                let snapshot = local::load_local_snapshot(&deployment, config_dir)?;
+                plan.verify_snapshot(&snapshot)?;
+                let out = local::reserve_local_out(&self.input.out, config_dir)?;
+                (deployment, snapshot, out)
+            }
+            None => {
+                let snapshot = source::load_snapshot(&deployment)?;
+                plan.verify_snapshot(&snapshot)?;
+                let out = Destination::reserve(&self.input.out)?;
+                (deployment, snapshot, out)
+            }
+        };
+        let staged = stage(runtime, &deployment, out, plan, snapshot).await?;
+        if let Some(failure) = staged.failure {
+            report_saved(&staged.document.entries);
+            return Err(CliError::message(match failure {
+                Failure::Write {
+                    position,
+                    slug,
+                    error,
+                } => {
                     let guidance = if is_revision_conflict(&error) {
                         " Run plan again and review the changes."
                     } else if is_retryable_stage_error(&error) {
@@ -485,28 +421,181 @@ impl StageArgs {
                     } else {
                         ""
                     };
-                    return Err(CliError::message(format!(
-                        "stage failed at position {} ({slug}).{guidance} {detail}",
-                        index + 1,
-                    )));
+                    format!(
+                        "stage failed at position {position} ({slug}).{guidance} {}",
+                        error.diagnostic()
+                    )
                 }
-            }
+                Failure::DuplicateToolId {
+                    position,
+                    slug,
+                    tool_id,
+                } => format!(
+                    "stage failed at position {position} ({slug}): Hub returned duplicate tool_id {tool_id}"
+                ),
+                Failure::Publish(error) => format!(
+                    "could not publish prepared file. Retry with the original plan and a new --out path. {error}"
+                ),
+            }));
         }
-
-        if let Err(error) = prepared.seal().and_then(|()| out.publish(&prepared)) {
-            report_saved(&prepared.entries);
-            return Err(CliError::message(format!(
-                "could not publish prepared file. Retry with the original plan and a new --out path. {error}"
-            )));
-        }
-        let digest = prepared.prepared_digest().unwrap_or("unknown");
-        runtime.output.print(&prepared).map_err(|error| {
+        let digest = staged.document.prepared_digest().unwrap_or("unknown");
+        runtime.output.print(&staged.document).map_err(|error| {
             CliError::message(format!(
                 "staged revisions were saved to {:?} ({digest}), but output failed: {error}",
                 self.input.out
             ))
         })
     }
+}
+
+// Errors before the first PUT have no effects. Once submissions begin, retain
+// exactly the acknowledged prefix so each caller can report safe references.
+struct Staged {
+    document: Document<Prepared>,
+    failure: Option<Failure>,
+}
+
+enum Failure {
+    Write {
+        position: usize,
+        slug: String,
+        error: CliError,
+    },
+    DuplicateToolId {
+        position: usize,
+        slug: String,
+        tool_id: ToolId,
+    },
+    Publish(CliError),
+}
+
+async fn stage(
+    runtime: &Runtime,
+    file: &Path,
+    out: Destination,
+    plan: Document<Planned>,
+    snapshot: Snapshot,
+) -> Result<Staged> {
+    runtime.client.verify_identity().await?;
+    let mut known_existing_ids = BTreeMap::new();
+    // IDs have fixed widths. Use the longest principal prefix and the
+    // reviewed version to check the full wire costs before any write.
+    let caller_principal_id = PrincipalId::new_user();
+    let request_id = RequestId::new();
+    let writes = inspect_deployment(
+        runtime,
+        snapshot.operations,
+        true,
+        |index, observed, candidate| {
+            let reviewed = &plan.entries[index];
+            if !reviewed.allows(&observed) {
+                return Err(CliError::message(format!(
+                    "{}: the deployment or its dependencies changed. Review a new plan",
+                    observed.slug
+                )));
+            }
+            if let ToolExpected::Existing { tool_id, .. } = observed.expected {
+                known_existing_ids.insert(tool_id, observed.slug.clone());
+            }
+            let request = ToolPutRequest {
+                candidate,
+                expected: reviewed.expected,
+                pins: reviewed.pins.clone(),
+                proposed_version: reviewed.proposed_version,
+            };
+            check_body(&observed.slug, "stage", &request)?;
+            let request_json = serde_json::to_vec(&request)?;
+            if let ToolCandidate::Managed { example, .. } = request.candidate {
+                let ToolPins::Managed { node_ids, account } = &observed.pins else {
+                    return Err(CliError::message("invalid managed pins"));
+                };
+                let test = ToolTestRequest {
+                    hub_id: runtime.context.hub_id,
+                    history_id: runtime.context.history_id,
+                    caller_principal_id,
+                    request_id,
+                    tool_id: ToolId::new(),
+                    tool_version: reviewed.proposed_version,
+                    definition_digest: observed.definition_digest.clone(),
+                    node_id: *node_ids
+                        .first()
+                        .ok_or_else(|| CliError::message("missing node"))?,
+                    account: *account,
+                    arguments: example,
+                    wait_ms: Some(DEFAULT_INLINE_WAIT_MS),
+                };
+                check_body(&observed.slug, "test", &test)?;
+            }
+            Ok(Write {
+                observed,
+                request_json,
+            })
+        },
+    )
+    .await?;
+    drop(plan);
+    let preview_entries = writes
+        .iter()
+        .map(|write| {
+            Write::reference(
+                &write.observed,
+                ToolId::new(),
+                write.observed.proposed_version,
+            )
+        })
+        .collect();
+
+    let mut prepared = Document::new(
+        &runtime.context,
+        file,
+        snapshot.fingerprint,
+        preview_entries,
+        &out,
+    )?;
+    prepared.check_size()?;
+    prepared.entries.clear();
+    out.check_available()?;
+    let mut seen_tool_ids = BTreeSet::new();
+    for (index, write) in writes.into_iter().enumerate() {
+        let slug = write.observed.slug.clone();
+        match write.submit(runtime).await {
+            Ok(entry) => {
+                let collides_other = known_existing_ids
+                    .get(&entry.tool_id)
+                    .is_some_and(|other_slug| other_slug != &entry.slug);
+                if !seen_tool_ids.insert(entry.tool_id) || collides_other {
+                    return Ok(Staged {
+                        document: prepared,
+                        failure: Some(Failure::DuplicateToolId {
+                            position: index + 1,
+                            slug: entry.slug,
+                            tool_id: entry.tool_id,
+                        }),
+                    });
+                }
+                prepared.entries.push(entry);
+            }
+            Err(error) => {
+                return Ok(Staged {
+                    document: prepared,
+                    failure: Some(Failure::Write {
+                        position: index + 1,
+                        slug,
+                        error,
+                    }),
+                });
+            }
+        }
+    }
+    let failure = prepared
+        .seal()
+        .and_then(|()| out.publish(&prepared))
+        .err()
+        .map(Failure::Publish);
+    Ok(Staged {
+        document: prepared,
+        failure,
+    })
 }
 
 fn report_saved(entries: &[Prepared]) {

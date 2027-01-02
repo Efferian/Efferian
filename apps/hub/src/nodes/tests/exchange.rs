@@ -10,6 +10,55 @@ fn assert_conflict((status, problem): (StatusCode, Value), code: &str) {
 }
 
 #[tokio::test]
+async fn local_freeze_drains_an_enqueued_rotation_and_preserves_later_tickets() -> TestResult {
+    use efferian_protocol::local::LocalId;
+
+    let f = Fixture::new(Config::default()).await?;
+    let ticket = f.mint(&f.hub.admin_token, "runner").await?;
+    let (_, first) = f.exchange(&ticket).await?;
+    let node = response_node(&first)?;
+    let token = json_string(&first, "node_token")?;
+    f.hub.bridge.sessions().insert(node, 0);
+    let (rotate, _) = f.rotate(node, 10_000).await?;
+    let (later, _) = f.rotate(node, 10_000).await?;
+    let add = f.mint(&f.hub.admin_token, "extra").await?;
+    let storage = &f.hub.state.storage;
+    let (release, blocker) = pause_writer(storage).await?;
+    let mut request = Box::pin(f.exchange_rotation(&rotate, node));
+    tokio::select! {
+        _ = &mut request => return Err("rotation missed the queue".into()),
+        ready = wait_for_queue(storage, 1) => ready?,
+    }
+    drop(request);
+    let attempt = LocalId::new();
+    storage.freeze_admission(attempt)?;
+    let mut barrier = Box::pin(storage.verify_quiescent(attempt));
+    assert!(futures_util::poll!(barrier.as_mut()).is_pending());
+    let responses = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(f.exchange_rotation(&later, node), f.exchange(&add))
+    })
+    .await?;
+    for (status, error) in [responses.0?, responses.1?] {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["code"], error_codes::OVERLOADED);
+        assert_eq!(error["retryable"], true);
+    }
+    assert_eq!(storage.queued_work_count(), 2);
+    assert!(f.hub.bridge.closes().is_empty());
+    release.send(()).map_err(|()| "writer stopped")?;
+    blocker.await?;
+    assert!(barrier.await?);
+    assert_eq!(f.hub.bridge.closes().len(), 1);
+    assert_eq!(f.hub.bridge.closes()[0].committed_epoch, Some(1));
+    assert!(!f.token_active(&token).await?);
+    storage.resume_admission(attempt)?;
+    assert_eq!(f.exchange_rotation(&later, node).await?.0, StatusCode::OK);
+    assert_eq!(f.exchange(&add).await?.0, StatusCode::OK);
+    f.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordinary_writes_leave_the_sqlite_reserve_for_revocation() -> TestResult {
     let f = Fixture::new(toml::from_str("max_page_count = 132")?).await?;
     let hub = &f.hub;

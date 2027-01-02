@@ -76,9 +76,9 @@ impl Restart {
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         };
-        let settings = self.temp.settings()?;
+        let args = self.temp.serve_args()?;
         let (outcome, peer) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(serve(settings), response)
+            tokio::join!(serve(args, None), response)
         })
         .await?;
         peer?;
@@ -178,7 +178,7 @@ async fn first_confirmed_session_gates_writer_and_recovery_runs_once() -> TestRe
     let fixture = Restart::prepare().await?;
     let observer = rusqlite::Connection::open(fixture.temp.0.join("state/node.sqlite3"))?;
     observer.execute_batch("BEGIN IMMEDIATE")?;
-    let node = tokio::spawn(serve(fixture.temp.settings()?));
+    let node = tokio::spawn(serve(fixture.temp.serve_args()?, None));
     let check = async {
         let mut first = enter(&fixture.peer, &fixture.identity).await?;
         // Hold the writer across the first handshake. A spawned worker is not
@@ -267,9 +267,9 @@ async fn malformed_recovered_receipt_stops_after_one_connection() -> TestResult 
         )?,
         1
     );
-    let settings = fixture.temp.settings()?;
+    let args = fixture.temp.serve_args()?;
     let (result, socket) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(serve(settings), enter(&fixture.peer, &fixture.identity))
+        tokio::join!(serve(args, None), enter(&fixture.peer, &fixture.identity))
     })
     .await?;
     drop(socket?);

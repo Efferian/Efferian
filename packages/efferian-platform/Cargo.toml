@@ -13,6 +13,7 @@ process = ["dep:tokio"]
 [dependencies]
 getrandom = { workspace = true }
 libc = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["process", "time", "signal"] }
 

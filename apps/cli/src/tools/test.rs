@@ -26,8 +26,12 @@ pub(crate) struct TestArgs {
 
 impl TestArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let (entry, operation) =
-            Document::<Prepared>::select_test(&self.file, &runtime.context, &self.tool)?;
+        let (entry, operation) = Document::<Prepared>::select_test(
+            &self.file,
+            &runtime.context,
+            &self.tool,
+            runtime.local_config_dir.as_deref(),
+        )?;
         let ToolPins::Managed { node_ids, account } = entry.pins else {
             return Err(CliError::message("test requires a managed operation"));
         };
@@ -93,19 +97,24 @@ impl TestArgs {
                 request.request_id
             )));
         }
+        let (local, selection) = if runtime.local {
+            (" --local", "--config-dir")
+        } else {
+            ("", "--config-dir and --context")
+        };
         runtime.output.print(&detail).map_err(|error| {
             let state = serde_json::to_value(detail.state)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("{:?}", detail.state));
             CliError::message(format!(
-                "could not print execution {id} (request {}, state {state}). Read it with 'efferian execution get {id} --sensitive'. Do not retry automatically. {error}",
+                "could not print execution {id} (request {}, state {state}). Read it with 'efferian{local} execution get {id} --sensitive' using the same {selection}. Do not retry automatically. {error}",
                 request.request_id
             ))
         })?;
         if !detail.state.is_terminal() {
             return Err(CliError::message(format!(
-                "test still active. Read it with 'efferian execution get {id} --sensitive'"
+                "test still active. Read it with 'efferian{local} execution get {id} --sensitive' using the same {selection}"
             )));
         }
         if detail.state == ExecutionState::Unknown {

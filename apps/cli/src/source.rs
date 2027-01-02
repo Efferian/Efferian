@@ -149,9 +149,20 @@ pub(crate) struct Snapshot {
     pub operations: Vec<FrozenOperation>,
 }
 
+pub(crate) type ReadInput<'a> = dyn Fn(&Path, u64) -> Result<(ZeroizingBytes, (u64, u64))> + 'a;
+
 pub(crate) fn load_snapshot(path: &Path) -> Result<Snapshot> {
+    load_snapshot_with(path, &read_regular_file_with_id, |_| Ok(()))
+}
+
+pub(crate) fn load_snapshot_with(
+    path: &Path,
+    reader: &ReadInput<'_>,
+    mut check_operation: impl FnMut(&Operation) -> Result<()>,
+) -> Result<Snapshot> {
     let mut operations = Vec::new();
-    let fingerprint = visit_operations(path, |operation| {
+    let fingerprint = visit_operations_with(path, reader, |operation| {
+        check_operation(&operation)?;
         operations.push(FrozenOperation {
             upstream: operation.body.upstream().map(str::to_owned),
             bytes: serde_json::to_vec(&operation)?,
@@ -168,7 +179,15 @@ pub(crate) fn visit_operations(
     path: &Path,
     on_operation: impl FnMut(Operation) -> Result<()>,
 ) -> Result<String> {
-    visit_operations_inner(path, true, on_operation)
+    visit_operations_inner(path, &read_regular_file_with_id, true, on_operation)
+}
+
+pub(crate) fn visit_operations_with(
+    path: &Path,
+    reader: &ReadInput<'_>,
+    on_operation: impl FnMut(Operation) -> Result<()>,
+) -> Result<String> {
+    visit_operations_inner(path, reader, true, on_operation)
 }
 
 /// Re-read and fingerprint a deployment for a previously prepared artifact
@@ -179,11 +198,20 @@ pub(crate) fn verify_operations(
     path: &Path,
     on_operation: impl FnMut(Operation) -> Result<()>,
 ) -> Result<String> {
-    visit_operations_inner(path, false, on_operation)
+    visit_operations_inner(path, &read_regular_file_with_id, false, on_operation)
+}
+
+pub(crate) fn verify_operations_with(
+    path: &Path,
+    reader: &ReadInput<'_>,
+    on_operation: impl FnMut(Operation) -> Result<()>,
+) -> Result<String> {
+    visit_operations_inner(path, reader, false, on_operation)
 }
 
 fn visit_operations_inner(
     path: &Path,
+    reader: &ReadInput<'_>,
     compile_schemas: bool,
     mut on_operation: impl FnMut(Operation) -> Result<()>,
 ) -> Result<String> {
@@ -191,6 +219,7 @@ fn visit_operations_inner(
         remaining: MAX_DEPLOYMENT_BYTES as u64,
         seen_paths: BTreeMap::new(),
         seen_inodes: BTreeMap::new(),
+        reader,
     };
     let mut summary_budget = MAX_DEPLOYMENT_BYTES;
     let document = yaml::document(&inputs.read(path, "")?, "")?;
@@ -308,7 +337,20 @@ pub(crate) fn resolve_relative(base: &Path, relative: &Path, pointer: &str) -> R
     if !is_file_path_syntax(relative) || !relative.is_relative() {
         return Err(invalid(pointer, "expected a relative file path"));
     }
-    let mut current = base.to_path_buf();
+    // A prepared file can be deep in a different directory tree from the
+    // deployment. Resolve leading parent steps before appending the suffix
+    // so two valid absolute names don't combine into an overlong OS path.
+    let mut relative = relative;
+    let mut current = if relative.starts_with("..") {
+        let mut dir = fs::canonicalize(base).map_err(|error| invalid(pointer, error))?;
+        while let Ok(rest) = relative.strip_prefix("..") {
+            dir.pop();
+            relative = rest;
+        }
+        dir
+    } else {
+        base.to_path_buf()
+    };
     for component in relative.components() {
         match component {
             Component::CurDir => {}
@@ -338,17 +380,18 @@ fn directory(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-struct Inputs {
+struct Inputs<'a> {
     remaining: u64,
     seen_paths: BTreeMap<PathBuf, String>,
     seen_inodes: BTreeMap<(u64, u64), String>,
+    reader: &'a ReadInput<'a>,
 }
 
-impl Inputs {
+impl Inputs<'_> {
     // Charge every reference, even if a different operation already read the file,
     // and reject torn reads if a shared source file or hard-linked inode changes mid-snapshot.
     fn read(&mut self, file: &Path, pointer: &str) -> Result<ZeroizingBytes> {
-        let (bytes, file_id) = read_regular_file_with_id(file, self.remaining.min(MAX_FILE_BYTES))
+        let (bytes, file_id) = (self.reader)(file, self.remaining.min(MAX_FILE_BYTES))
             .map_err(|error| invalid(pointer, error))?;
         self.remaining -= bytes.len() as u64;
         let changed = || CliError::message("deployment changed while reading source files");

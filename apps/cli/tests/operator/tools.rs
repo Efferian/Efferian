@@ -879,6 +879,7 @@ fn explicit_test_sends_one_exact_example_and_distinguishes_null_from_absence() -
         }
         if state == "accepted" {
             assert!(stderr(&output).contains(&format!("execution get {id} --sensitive")));
+            assert!(stderr(&output).contains("using the same --config-dir and --context"));
         }
     }
 
