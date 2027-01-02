@@ -31,6 +31,9 @@ mod history;
 mod profiles;
 #[path = "transport/tools.rs"]
 mod tools;
+#[cfg(unix)]
+#[path = "transport/unix.rs"]
+mod unix;
 #[path = "transport/upstreams.rs"]
 mod upstreams;
 
@@ -590,6 +593,8 @@ async fn loopback_proxy_child() -> TestResult {
             .build()?;
         assert_eq!(client.health().await?.status, "ok");
     }
+    #[cfg(unix)]
+    unix::check_proxy_bypass().await?;
     Ok(())
 }
 

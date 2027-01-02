@@ -22,6 +22,7 @@ use super::executions::{InvalidReceipt, InvokeWriteError};
 use super::*;
 pub(super) use crate::test_support::pause_writer;
 
+mod local;
 mod revocation;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -507,7 +507,7 @@ impl OperationFile {
         deployment: &Deployment,
         target_selector: TargetSelector,
         directory: &Path,
-        inputs: &mut Inputs,
+        inputs: &mut Inputs<'_>,
     ) -> Result<ToolSpec> {
         let runtime_ms = self.runtime_ms;
         let max_output_bytes = self.max_output_bytes;

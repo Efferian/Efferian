@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, BufWriter, Write},
     num::NonZeroU64,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     CliError, Context, Result,
-    source::{MAX_DEPLOYMENT_BYTES, MAX_DEPLOYMENT_OPERATIONS, SourceSummary},
+    source::{MAX_DEPLOYMENT_BYTES, MAX_DEPLOYMENT_OPERATIONS, Snapshot, SourceSummary},
     support::{present, read_regular_file},
 };
 
@@ -198,7 +198,19 @@ impl<T: Entry> Document<T> {
     where
         T: DeserializeOwned,
     {
-        let document: Self = read_document(path, "invalid plan or prepared file")?;
+        Self::load_header_with(path, context, requested, read_regular_file)
+    }
+
+    pub fn load_header_with(
+        path: &Path,
+        context: &Context,
+        requested: Option<&Path>,
+        read: impl FnOnce(&Path, u64) -> Result<efferian_protocol::ZeroizingBytes>,
+    ) -> Result<(Self, PathBuf)>
+    where
+        T: DeserializeOwned,
+    {
+        let document: Self = read_document_with(path, "invalid plan or prepared file", read)?;
         if document.kind != T::KIND
             || document.prepared_digest.is_some() != T::SEALED
             || document.contract_version != API_CONTRACT_VERSION
@@ -220,6 +232,18 @@ impl<T: Entry> Document<T> {
             ));
         }
         Ok((document, deployment))
+    }
+
+    pub fn verify_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        if self.fingerprint != snapshot.fingerprint {
+            return Err(CliError::message(
+                "deployment changed. Run plan and stage again",
+            ));
+        }
+        if self.entries.len() != snapshot.operations.len() {
+            return Err(CliError::message("plan does not match the deployment"));
+        }
+        Ok(())
     }
 
     pub fn check_size(&self) -> Result<()>
@@ -265,7 +289,15 @@ impl Document<Prepared> {
 }
 
 pub(super) fn read_document<T: DeserializeOwned>(path: &Path, invalid: &'static str) -> Result<T> {
-    let bytes = read_regular_file(path, MAX_DEPLOYMENT_BYTES as u64)?;
+    read_document_with(path, invalid, read_regular_file)
+}
+
+pub(super) fn read_document_with<T: DeserializeOwned>(
+    path: &Path,
+    invalid: &'static str,
+    read: impl FnOnce(&Path, u64) -> Result<efferian_protocol::ZeroizingBytes>,
+) -> Result<T> {
+    let bytes = read(path, MAX_DEPLOYMENT_BYTES as u64)?;
     let mut decoder = serde_json::Deserializer::from_slice(&bytes);
     deserialize_object(&mut decoder)
         .and_then(|value| decoder.end().map(|()| value))
@@ -305,19 +337,34 @@ pub(super) struct Destination {
 }
 
 impl Destination {
+    fn check_absent(target: &Path) -> Result<()> {
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(CliError::message(
+                "output path already exists. Choose a new --out path",
+            )),
+        }
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    fn dir_id(&self) -> Result<(u64, u64)> {
+        let dir = self
+            .dir_file
+            .as_ref()
+            .ok_or_else(|| CliError::message("output directory handle already closed"))?;
+        let metadata = dir.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     // Surface common output failures before any mutation. The final link still
     // refuses replacement if another writer claims the name in the meantime.
     pub fn reserve(path: &Path) -> Result<Self> {
         let target = absolute_name(path)?;
-        match fs::symlink_metadata(&target) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => {
-                return Err(CliError::message(
-                    "output path already exists. Choose a new --out path",
-                ));
-            }
-        }
+        Self::check_absent(&target)?;
         let dir = parent(&target).to_path_buf();
         let dir_file = File::open(&dir)?;
         let temp = dir.join(format!(".efferian-{}.tmp", Uuid::now_v7()));
@@ -352,7 +399,38 @@ impl Destination {
         Ok(relative)
     }
 
-    pub fn publish(mut self, document: &impl Serialize) -> Result<()> {
+    pub fn check_available(&self) -> Result<()> {
+        Self::check_absent(&self.target)?;
+        let opened = self.file.metadata()?;
+        let dir_meta = fs::metadata(&self.dir)?;
+        if fs::canonicalize(&self.dir)? != self.dir
+            || (dir_meta.dev(), dir_meta.ino()) != self.dir_id()?
+            || opened.nlink() != 1
+            || opened.len() != 0
+            || opened.mode() & 0o7777 != 0o600
+            || !self.owns_temp(&opened)
+        {
+            return Err(CliError::message("the reserved output file changed"));
+        }
+        Ok(())
+    }
+
+    fn owns_temp(&self, opened: &fs::Metadata) -> bool {
+        fs::symlink_metadata(&self.temp)
+            .is_ok_and(|entry| entry.dev() == opened.dev() && entry.ino() == opened.ino())
+    }
+
+    pub fn publish(self, document: &impl Serialize) -> Result<()> {
+        self.finish_publish(document, |_| Ok(()), |path| fs::remove_file(path))
+    }
+
+    fn finish_publish(
+        mut self,
+        document: &impl Serialize,
+        after_link: impl FnOnce(&Path) -> io::Result<()>,
+        unlink_temp: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<()> {
+        self.check_available()?;
         check_size(document)?;
         {
             let mut writer = BufWriter::new(&mut self.file);
@@ -360,7 +438,34 @@ impl Destination {
             writer.flush()?;
         }
         self.file.sync_all()?;
+        // Re-verify the reserved temp entry still names our opened inode right
+        // before hard-linking, verify the published target matches that exact
+        // inode and 0600 mode, and require removing the temp name to succeed so
+        // the published artifact never remains with nlink > 1.
+        let opened = self.file.metadata()?;
+        if opened.nlink() != 1 || opened.mode() & 0o7777 != 0o600 || !self.owns_temp(&opened) {
+            return Err(CliError::message("the reserved output file changed"));
+        }
         fs::hard_link(&self.temp, &self.target)?;
+        after_link(&self.temp)?;
+        let published = fs::symlink_metadata(&self.target)?;
+        if published.dev() != opened.dev()
+            || published.ino() != opened.ino()
+            || published.mode() & 0o7777 != 0o600
+            || self.file.metadata()?.nlink() != 2
+            || !self.owns_temp(&opened)
+        {
+            return Err(CliError::message("the reserved output file changed"));
+        }
+        unlink_temp(&self.temp)?;
+        let final_target = fs::symlink_metadata(&self.target)?;
+        if final_target.dev() != opened.dev()
+            || final_target.ino() != opened.ino()
+            || final_target.mode() & 0o7777 != 0o600
+            || self.file.metadata()?.nlink() != 1
+        {
+            return Err(CliError::message("the reserved output file changed"));
+        }
         let dir = self.dir_file.take();
         drop(self);
         if let Some(dir) = dir {
@@ -372,6 +477,176 @@ impl Destination {
 
 impl Drop for Destination {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp);
+        if self.file.metadata().is_ok_and(|file| self.owns_temp(&file)) {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use efferian_protocol::{NodeId, local::HubPins};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn sample_doc(dir: &Path, out: &Destination) -> TestResult<Document<Prepared>> {
+        let deploy = dir.join("deploy.yaml");
+        fs::write(&deploy, "version: 2\n")?;
+        let context = Context::local(
+            "http://127.0.0.1:8080".into(),
+            HubPins {
+                hub_id: HubId::new(),
+                history_id: HistoryId::new(),
+            },
+        );
+        let summary: SourceSummary = serde_json::from_value(serde_json::json!({
+            "kind": "managed",
+            "action": {
+                "kind": "script",
+                "interpreter": "/bin/sh",
+                "io": "text",
+                "cwd": "/srv/worker",
+                "code_sha256": "2".repeat(64)
+            },
+            "runtime_ms": 1000,
+            "max_output_bytes": 4096,
+            "stdout_bytes": 3072,
+            "stderr_bytes": 1024
+        }))?;
+        Ok(Document::new(
+            &context,
+            &deploy,
+            "0".repeat(64),
+            vec![Prepared {
+                slug: "demo".into(),
+                account: None,
+                example_digest: Some("1".repeat(64)),
+                summary,
+                definition_digest: "5".repeat(64),
+                review_digest: "6".repeat(64),
+                pins: ToolPins::Managed {
+                    node_ids: vec![NodeId::new()],
+                    account: None,
+                },
+                tool_id: ToolId::new(),
+                tool_version: NonZeroU64::MIN,
+            }],
+            out,
+        )?)
+    }
+
+    #[test]
+    fn publish_fails_when_temp_unlink_fails_and_succeeds_with_single_link() -> TestResult {
+        let dir = TempDir(std::env::temp_dir().join(format!("efferian-art-{}", Uuid::now_v7())));
+        fs::create_dir(&dir.0)?;
+
+        let failing_out = dir.0.join("failed.json");
+        let dest = Destination::reserve(&failing_out)?;
+        let doc = sample_doc(&dir.0, &dest)?;
+        let result = dest.finish_publish(
+            &doc,
+            |_| Ok(()),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
+        assert!(result.is_err());
+
+        // Extra hard link surviving a successful temp unlink must fail nlink == 1.
+        let extra_out = dir.0.join("extra.json");
+        let extra_alias = dir.0.join("extra-alias.json");
+        let dest = Destination::reserve(&extra_out)?;
+        let doc = sample_doc(&dir.0, &dest)?;
+        let result = dest.finish_publish(
+            &doc,
+            |_| Ok(()),
+            |temp| {
+                fs::hard_link(&extra_out, &extra_alias)?;
+                fs::remove_file(temp)
+            },
+        );
+        assert!(result.is_err());
+        let _ = fs::remove_file(&extra_alias);
+
+        // Tampering target permissions after unlink must fail final target re-check.
+        let chmod_out = dir.0.join("chmod.json");
+        let dest = Destination::reserve(&chmod_out)?;
+        let doc = sample_doc(&dir.0, &dest)?;
+        let result = dest.finish_publish(
+            &doc,
+            |_| Ok(()),
+            |temp| {
+                fs::remove_file(temp)?;
+                fs::set_permissions(&chmod_out, Permissions::from_mode(0o644))
+            },
+        );
+        assert!(result.is_err());
+
+        // Replacing the reserved temp file AFTER `hard_link` (keeping nlink == 2
+        // on our inode via the renamed entry) must fail `owns_temp` before
+        // `unlink_temp` runs and leave the foreign replacement untouched.
+        let post_link_out = dir.0.join("post-link-replaced.json");
+        let dest = Destination::reserve(&post_link_out)?;
+        let temp_path = dest.temp.clone();
+        let moved_temp = dir.0.join("moved-after-link");
+        let doc = sample_doc(&dir.0, &dest)?;
+        let mut unlink_called = false;
+        let result = dest.finish_publish(
+            &doc,
+            |temp| {
+                fs::rename(temp, &moved_temp)?;
+                fs::write(temp, b"foreign-post-link")
+            },
+            |temp| {
+                unlink_called = true;
+                fs::remove_file(temp)
+            },
+        );
+        assert!(result.is_err());
+        assert!(!unlink_called);
+        assert_eq!(fs::read(&temp_path)?, b"foreign-post-link");
+        let _ = fs::remove_file(&moved_temp);
+
+        // Replacing the reserved temp file before publish must leave the replacement untouched.
+        let replaced_out = dir.0.join("replaced.json");
+        let dest = Destination::reserve(&replaced_out)?;
+        let temp_path = dest.temp.clone();
+        let moved_temp = dir.0.join("moved-temp");
+        fs::rename(&temp_path, &moved_temp)?;
+        fs::write(&temp_path, b"foreign")?;
+        let doc = sample_doc(&dir.0, &dest)?;
+        assert!(dest.publish(&doc).is_err());
+        assert_eq!(fs::read(&temp_path)?, b"foreign");
+        let _ = fs::remove_file(&moved_temp);
+
+        let ok_out = dir.0.join("ok.json");
+        let dest = Destination::reserve(&ok_out)?;
+        let temp_path = dest.temp.clone();
+        let doc = sample_doc(&dir.0, &dest)?;
+        dest.publish(&doc)?;
+        assert!(!temp_path.exists());
+        let meta = fs::symlink_metadata(&ok_out)?;
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn check_available_rejects_replaced_output_directory() -> TestResult {
+        let base = TempDir(std::env::temp_dir().join(format!("efferian-dir-{}", Uuid::now_v7())));
+        let out_dir = base.0.join("out");
+        let moved = base.0.join("moved");
+        fs::create_dir_all(&out_dir)?;
+        let dest = Destination::reserve(&out_dir.join("plan.json"))?;
+        fs::rename(&out_dir, &moved)?;
+        fs::create_dir(&out_dir)?;
+        assert!(dest.check_available().is_err());
+        Ok(())
     }
 }

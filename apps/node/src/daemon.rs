@@ -1,3 +1,4 @@
+mod control;
 mod link;
 mod pending;
 
@@ -21,13 +22,15 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::{
     Error,
-    config::Settings,
+    config::{Serve, Settings},
     executor::{Completed, ExecutionIdentity, Executor, Stop, deadline},
     hub::Hub,
-    now_ms, read_token,
+    local::{CONFLICT, Launch, Owner},
+    now_ms, read_token, read_token_0600,
     storage::{self, LockedState, Lookup, Store},
 };
 
+use control::Server;
 use link::{Connector, Link};
 use pending::{Backing, PendingAckMap};
 
@@ -35,7 +38,7 @@ const RECEIPT_WINDOW: usize = 3;
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
-pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
+pub(crate) async fn serve(args: Serve, launch: Option<Launch>) -> Result<(), Error> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (control, _) = watch::channel(Stop::Running);
@@ -53,10 +56,28 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
             true
         });
     }));
-    let state = LockedState::acquire(&settings.state_dir, false)?;
-    let identity = storage::inspect(&state, settings.max_page_count)?;
+    let (state, settings, owner) = match launch {
+        Some(launch) => {
+            let (owner, state) = Owner::acquire(launch)?;
+            (state, args.managed(&owner)?, Some(owner))
+        }
+        None => {
+            let settings = Settings::load(args)?;
+            let state = LockedState::acquire(&settings.state_dir, false)?;
+            (state, settings, None)
+        }
+    };
+    let (identity, (credential_id, token)) = match &owner {
+        Some(owner) => (
+            owner.inspect(&state, settings.max_page_count)?,
+            read_token_0600::<NodeId>(&state.token())?,
+        ),
+        None => (
+            storage::inspect(&state, settings.max_page_count)?,
+            read_token::<NodeId>(Some(&state.token()))?,
+        ),
+    };
     storage::verify_writer_path(&state)?;
-    let (credential_id, token) = read_token::<NodeId>(Some(&state.token()))?;
     if credential_id != identity.node_id {
         return Err(Error::Invalid(
             "credential does not match the enrolled Node ID",
@@ -67,26 +88,53 @@ pub(crate) async fn serve(settings: Settings) -> Result<(), Error> {
         &token,
         settings.allow_insecure_http,
         settings.ca_cert.as_deref(),
+        owner.clone(),
     )?;
     drop(token);
     let concurrency = settings.max_concurrent as usize;
     let max_pages = settings.max_page_count;
+    let mut server = owner
+        .as_ref()
+        .map(|local| Server::bind(local.clone(), credential_id))
+        .transpose()?;
+    let mut local = server.as_mut();
     let executor = Executor::new(settings, state.path())?;
     let mut connections = Connector::new(&hub, concurrency);
-    let Some(initial) = connections.next(&control).await? else {
+    let initial = {
+        let next = connections.next(&control);
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut next => break result?,
+                command = Server::next(&mut local) => Server::offline(&mut local, command).await,
+            }
+        }
+    };
+    let Some(initial) = initial else {
         return Ok(());
     };
+    if let Some(owner) = owner {
+        let launch = initial.0.managed_hub.ok_or(CONFLICT)?.launch_id;
+        tokio::task::spawn_blocking(move || owner.confirm_login(launch, credential_id))
+            .await
+            .map_err(|_| CONFLICT)??;
+    }
     // Finish recovery once under node.lock, even if the first connection
     // disappears while SQLite is busy. Reconnects reuse this same writer.
     let conn = storage::open_validated_writer(&state, max_pages)?;
     let store = Store::start(conn).await?;
-    let outcome = Runtime::new(&store, executor, concurrency)
-        .run(connections, initial, control)
-        .await;
+    let mut runtime = Runtime::new(&store, executor, concurrency);
+    runtime.local = local;
+    let outcome = runtime.run(connections, initial, control).await;
     let checkpoint = store.close().await;
+    outcome.and(checkpoint)?;
+    if let Some(server) = server {
+        server.finish()?;
+    }
     drop(state);
     drop(signals);
-    outcome.and(checkpoint)
+    Ok(())
 }
 
 struct SignalTask(JoinHandle<()>);
@@ -99,6 +147,7 @@ impl Drop for SignalTask {
 
 struct Runtime<'a> {
     store: &'a Store,
+    local: Option<&'a mut Server>,
     executor: Executor,
     concurrency: usize,
     pending_limit: usize,
@@ -124,6 +173,7 @@ impl<'a> Runtime<'a> {
         gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             store,
+            local: None,
             executor,
             concurrency,
             pending_limit: (concurrency * 4).clamp(256, 2048),
@@ -152,6 +202,10 @@ impl<'a> Runtime<'a> {
                 _ = control_end(&mut stop) => Ok(()),
                 result = self.session(&mut link, &control, epoch, &mut window) => result,
             };
+            if self.local.as_deref().is_some_and(Server::stopping) {
+                link.close(CloseCode::Away).await;
+                return self.shutdown(None).await;
+            }
             if let Err(error) = result {
                 if matches!(error, Error::Fatal(_) | Error::Revoked) {
                     return self
@@ -274,7 +328,8 @@ impl<'a> Runtime<'a> {
                     biased;
                     result = &mut op => return result,
                     () = self.collect(None) => {},
-                }
+                },
+                command = Server::next(&mut self.local) => Server::offline(&mut self.local, command).await,
             }
         }
     }
@@ -319,27 +374,68 @@ impl<'a> Runtime<'a> {
         window.snapshot = Some(self.roster(link, epoch).await?);
         window.started = true;
         let mut end = link.end_signal();
+        enum Event {
+            Inbound(Option<link::Received>),
+            Job(Result<Completed, tokio::task::JoinError>),
+            Gc,
+            Local(control::Command),
+        }
         while link.outcome().is_none() {
             let blocked = self.pump(link, epoch, window).await?;
             let until = window.next_deadline();
-            tokio::select! {
+            let event = tokio::select! {
                 biased;
                 _ = Link::ended(&mut end) => break,
-                _ = link.receipt_slot.acquire(), if blocked => {},
+                _ = link.receipt_slot.acquire(), if blocked => continue,
                 _ = ack_timeout(until) => {
                     if let Some((id, _)) = until {
                         diagnostic!("Node ReceiptAck timed out for execution {id}");
                     }
                     break;
                 }
-                received = link.inbound.recv() => {
-                    let Some(received) = received else { break };
-                    self.handle(link, epoch, window, received.frame.message, control).await?;
+                event = async {
+                    // Keep urgent liveness checks prioritized above, but avoid
+                    // starving local control, completions, or GC behind a
+                    // continuously ready inbound bridge stream.
+                    tokio::select! {
+                        received = link.inbound.recv() => Event::Inbound(received),
+                        Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                            Event::Job(result)
+                        }
+                        _ = self.gc.tick(), if window.snapshot.is_none() => Event::Gc,
+                        command = Server::next(&mut self.local) => Event::Local(command),
+                    }
+                } => event,
+            };
+            match event {
+                Event::Inbound(Some(received)) => {
+                    // Retain `received` (and its byte-budget permit) until
+                    // `handle().await` finishes processing the frame.
+                    let outcome = self
+                        .handle(link, epoch, window, received.frame.message, control)
+                        .await;
+                    drop(received._bytes);
+                    outcome?;
                 }
-                Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                Event::Inbound(None) => break,
+                Event::Job(result) => {
                     self.completed(result, window.snapshot.as_mut()).await;
                 }
-                _ = self.gc.tick(), if window.snapshot.is_none() => self.collect(Some(window)).await,
+                Event::Gc => {
+                    self.collect(Some(window)).await;
+                }
+                Event::Local(command) => {
+                    #[cfg(test)]
+                    if !link.inbound.is_empty() {
+                        window.local_while_inbound_ready += 1;
+                    }
+                    if self
+                        .local_command(command, link, epoch, window, control)
+                        .await
+                    {
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -365,7 +461,12 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             BridgeMessage::ExecuteReq(request) if window.snapshot.is_none() => {
-                self.execute(link, epoch, request, control, window).await
+                self.execute(link, epoch, request, control, window).await?;
+                window.handled = window
+                    .handled
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("execution count overflow"))?;
+                Ok(())
             }
             _ => Err(Error::Invalid("unexpected bridge message")),
         }
@@ -1048,10 +1149,13 @@ struct Flight {
 #[derive(Default)]
 struct Window {
     started: bool,
+    handled: u64,
     snapshot: Option<Snapshot>,
     in_flight: HashMap<ExecutionId, Flight>,
     // The Hub returned wire credit. Durable results remain replayable until SQLite commits.
     acknowledged: HashMap<ExecutionId, Option<ExecuteResPayload>>,
+    #[cfg(test)]
+    local_while_inbound_ready: usize,
 }
 
 impl Window {

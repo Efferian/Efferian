@@ -173,7 +173,7 @@ async fn serve_subprocess() -> TestResult {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     });
 
-    let running = serve_running(app, &runtime, interrupt, terminate).await;
+    let running = serve_running(app, &runtime, interrupt, terminate, None).await;
     let report = runtime.shutdown().await;
     reader.await??;
     writer.await??;

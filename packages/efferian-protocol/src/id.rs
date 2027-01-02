@@ -144,6 +144,7 @@ macro_rules! branded_id {
     };
 }
 
+branded_id!(LocalId, "loc");
 branded_id!(HubId, "hub");
 branded_id!(HistoryId, "hist");
 branded_id!(EditionId, "ed");

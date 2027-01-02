@@ -14,6 +14,7 @@ async fn only_the_current_open_session_can_queue_an_ack() -> TestResult {
         node,
         Session {
             epoch: 2,
+            enqueued: 0,
             socket: io.clone(),
             ready: None,
         },

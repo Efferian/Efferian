@@ -7,7 +7,10 @@ mod upstreams;
 mod verification;
 
 pub(crate) use accounts::AccountCommand;
-pub(crate) use preparation::{PlanArgs, StageArgs};
+pub(crate) use preparation::{
+    PlanArgs, StageArgs,
+    local::{LocalPreparation, LocalStage},
+};
 pub(crate) use profiles::{ProfileCommand, PublishArgs};
 pub(crate) use test::{ExecutionCommand, TestArgs};
 pub(crate) use upstreams::UpstreamCommand;

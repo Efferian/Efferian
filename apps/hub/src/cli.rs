@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
-use efferian_protocol::HubMode;
+use efferian_protocol::{HubMode, LocalId};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use crate::config::{self, Authority, Config, CsvList, Origin, Overrides};
 use crate::http::{self, AppState};
 use crate::http_transport;
+use crate::local::{Controller, Launch};
 use crate::node_bridge::LiveNodeBridge;
 use crate::operations;
 use crate::storage::{
@@ -32,6 +33,8 @@ struct Cli {
 enum Command {
     /// Initialize a new Hub and issue the first administrator token.
     Init {
+        #[command(flatten)]
+        local: LocalSettings,
         #[arg(long, value_name = "DIR")]
         state_dir: Option<PathBuf>,
         #[arg(long, default_value = "admin")]
@@ -42,6 +45,8 @@ enum Command {
     },
     /// Serve the Hub over HTTP/1.
     Serve {
+        #[command(flatten)]
+        local: LocalSettings,
         #[command(flatten)]
         settings: Settings,
         #[arg(long, value_name = "ADDR")]
@@ -79,6 +84,27 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
     },
+}
+
+#[derive(Args)]
+struct LocalSettings {
+    #[arg(long, hide = true, requires_all = ["launch_id", "state_dir"])]
+    local_root: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "local_root")]
+    launch_id: Option<LocalId>,
+}
+
+impl LocalSettings {
+    fn launch(
+        self,
+        state_dir: Option<&std::path::Path>,
+    ) -> Result<Option<Launch>, operations::OperationError> {
+        match (self.local_root, self.launch_id, state_dir) {
+            (None, None, _) => Ok(None),
+            (Some(root), Some(id), Some(state)) => Launch::new(&root, id, state).map(Some),
+            _ => Err(operations::OperationError::ManagedState),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -172,10 +198,26 @@ pub fn run_cli() -> ExitCode {
 fn run(command: Command) -> CommandResult {
     match command {
         Command::Init {
+            local,
             state_dir,
             admin_name,
             admin_token_out,
         } => {
+            if let Some(launch) = local.launch(state_dir.as_deref())? {
+                return tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()?
+                    .block_on(async {
+                        let _hangup = signal(SignalKind::hangup())?;
+                        operations::init_managed(
+                            launch,
+                            &admin_name,
+                            &admin_token_out,
+                            &Config::default().storage_config(),
+                        )?;
+                        Ok(())
+                    });
+            }
             let config = Config::load(
                 None,
                 Overrides {
@@ -191,22 +233,37 @@ fn run(command: Command) -> CommandResult {
             )?;
         }
         Command::Serve {
+            local,
             settings,
             listen,
             allowed_hosts,
             allowed_origins,
         } => {
             crate::diagnostics::install();
-            let config = Config::load(
-                settings.config.as_deref(),
-                Overrides {
-                    state_dir: settings.state_dir,
-                    listen,
-                    allowed_hosts: allowed_hosts.map(|list| list.0),
-                    allowed_origins: allowed_origins.map(|list| list.0),
-                    max_active_tokens_per_principal: settings.max_active_tokens_per_principal,
-                },
-            )?;
+            let launch = local.launch(settings.state_dir.as_deref())?.map(Arc::new);
+            let config = if let Some(local) = &launch {
+                let listen = listen.ok_or(operations::OperationError::ManagedState)?;
+                if settings.config.is_some()
+                    || settings.max_active_tokens_per_principal.is_some()
+                    || allowed_hosts.is_some()
+                    || allowed_origins.is_some()
+                    || local.initial.endpoint != format!("http://{listen}")
+                {
+                    return Err(operations::OperationError::ManagedState.into());
+                }
+                Config::local(local.dir.root().join("hub"), listen)
+            } else {
+                Config::load(
+                    settings.config.as_deref(),
+                    Overrides {
+                        state_dir: settings.state_dir,
+                        listen,
+                        allowed_hosts: allowed_hosts.map(|list| list.0),
+                        allowed_origins: allowed_origins.map(|list| list.0),
+                        max_active_tokens_per_principal: settings.max_active_tokens_per_principal,
+                    },
+                )?
+            };
             config.validate_listen()?;
             let runtime = efferian_platform::stderr::exit_on_panic_during(|| {
                 tokio::runtime::Builder::new_multi_thread()
@@ -214,7 +271,7 @@ fn run(command: Command) -> CommandResult {
                     .enable_all()
                     .build()
             })?;
-            runtime.block_on(serve(config))?;
+            run_bounded_runtime(runtime, serve(config, launch))?;
         }
         Command::Admin {
             command:
@@ -262,15 +319,33 @@ fn run(command: Command) -> CommandResult {
     Ok(())
 }
 
-async fn serve(config: Config) -> CommandResult {
+fn run_bounded_runtime<T>(
+    runtime: tokio::runtime::Runtime,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let result = runtime.block_on(work);
+    // Bound runtime teardown once SQLite and sidecar locks are released so a
+    // stalled read-only blocking task cannot keep the process alive.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn serve(config: Config, launch: Option<Arc<Launch>>) -> CommandResult {
+    let _hangup = launch
+        .as_ref()
+        .map(|_| signal(SignalKind::hangup()))
+        .transpose()?;
     let interrupt = signal(SignalKind::interrupt())?;
     let terminate = signal(SignalKind::terminate())?;
     let state_dir = config.state_dir()?.to_path_buf();
     let storage_config = config.storage_config();
     let clock: Arc<dyn StorageClock> = Arc::new(SystemStorageClock::new()?);
     let startup_clock = Arc::clone(&clock);
-    let (opened, vault) =
-        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)?;
+    let (opened, vault) = if let Some(local) = &launch {
+        operations::open_managed(local, &storage_config, startup_clock)?
+    } else {
+        operations::open_existing(&state_dir, OpenMode::Serve, &storage_config, startup_clock)?
+    };
     if opened.hub_mode() == HubMode::Recovery && !config.listen.ip().is_loopback() {
         return Err("recovery requires a loopback listen address".into());
     }
@@ -280,9 +355,26 @@ async fn serve(config: Config) -> CommandResult {
         Arc::clone(&vault),
         config.max_node_concurrent_executions,
     ));
-    let app = AppState::new(storage, vault, clock, Arc::new(config), bridge);
-    let server_result = serve_running(app, &runtime, interrupt, terminate).await;
-    match runtime.shutdown().await {
+    let app = AppState::new(storage, vault, clock, Arc::new(config), bridge.clone());
+    let local = launch
+        .map(|launch| Controller::new(launch, app.clone(), bridge))
+        .transpose()?;
+    let server_result = serve_running(app, &runtime, interrupt, terminate, local.as_ref()).await;
+    let report = if let Some(control) = local {
+        control.settle().await;
+        let success = server_result.is_ok();
+        runtime
+            .shutdown_with(move |report| {
+                if success {
+                    control.before_unlock(report)?;
+                }
+                Ok(())
+            })
+            .await
+    } else {
+        runtime.shutdown().await
+    };
+    match report {
         ShutdownReport::Complete => {}
         ShutdownReport::WalCheckpointIncomplete {
             busy,
@@ -306,22 +398,32 @@ async fn serve_running(
     runtime: &StorageRuntime,
     mut interrupt: tokio::signal::unix::Signal,
     mut terminate: tokio::signal::unix::Signal,
+    local: Option<&Arc<Controller>>,
 ) -> CommandResult {
     let listener = TcpListener::bind(app.config.listen).await?;
     let bound = listener.local_addr()?;
     let router = http::router(app.clone(), bound.port())?;
+    let private = local.map(|control| control.bind(&router)).transpose()?;
     let (stop_http, http_stop) = oneshot::channel();
-    let server = http_transport::serve(listener, router, app.config.max_tcp_connections, async {
-        let _ = http_stop.await;
-    });
+    let server = http_transport::serve(
+        listener,
+        router,
+        private,
+        app.config.max_tcp_connections,
+        async {
+            let _ = http_stop.await;
+        },
+    );
     tokio::pin!(server);
     crate::diagnostics::emit_raw(&format!("Hub listening on {bound}"));
 
+    let mut shutdown = app.shutdown_receiver();
     let (writer_healthy, already_stopped) = tokio::select! {
         biased;
         _ = runtime.wait_stopped() => (false, None),
         _ = interrupt.recv() => (true, None),
         _ = terminate.recv() => (true, None),
+        _ = shutdown.wait_for(|&stop| stop) => (true, None),
         result = &mut server => (true, Some(result)),
         () = sweep_deadlines(&app), if app.storage.hub_mode() == HubMode::Live => (false, None),
         () = app.storage.run_catalog_gc(), if app.storage.hub_mode() == HubMode::Live => (false, None),
@@ -521,6 +623,39 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_runtime_shutdown_returns_despite_stalled_blocking_task()
+    -> crate::test_support::TestResult {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let entered = run_bounded_runtime(runtime, async move {
+                drop(tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+                tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            });
+            let _ = done_tx.send(entered);
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(3));
+        let _ = release_tx.send(());
+        let _ = worker.join();
+        assert!(returned?);
         Ok(())
     }
 }

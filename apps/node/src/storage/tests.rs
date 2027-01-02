@@ -85,6 +85,171 @@ fn roundtrip(receipt: &ExecuteResPayload) -> TestResult {
     Ok(())
 }
 
+#[test]
+fn standalone_acquire_allows_unrelated_sibling_local_json_and_blocks_managed_root() -> TestResult {
+    use efferian_protocol::local::{Installation, LocalId, Phase};
+
+    const RELATIVE_ENV: &str = "EFFERIAN_TEST_RELATIVE_NODE_ROOT";
+    if std::env::var_os(RELATIVE_ENV).is_some() {
+        let rel = std::path::Path::new("NODE");
+        let existed = rel.exists();
+        assert!(matches!(
+            LockedState::acquire(rel, true),
+            Err(Error::Invalid(msg)) if msg.contains("managed")
+        ));
+        if !existed {
+            assert!(!rel.exists());
+        }
+        return Ok(());
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = TempDir(std::env::temp_dir().join(format!("efferian-standalone-{}", NodeId::new())));
+    let root = base.0.join("local");
+    let node_dir = root.join("node");
+    fs::create_dir_all(&root)?;
+
+    // An unrelated sibling `local.json` without a `managed` marker must not
+    // block a standalone Node directory named `.../local/node`.
+    fs::write(root.join("local.json"), b"")?;
+    let lock = LockedState::acquire(&node_dir, true)?;
+    drop(lock);
+
+    // A valid managed `Installation` record bound to the canonical parent root
+    // must block standalone acquire even if `node/managed` was removed.
+    let canonical_root = fs::canonicalize(&root)?;
+    let record = Installation {
+        version: efferian_protocol::API_CONTRACT_VERSION,
+        installation_id: LocalId::new(),
+        root: canonical_root,
+        endpoint: "http://127.0.0.1:8080".into(),
+        hub: None,
+        hub_launch_id: LocalId::new(),
+        node: None,
+        phase: Phase::Initializing,
+        last_failure: None,
+    };
+    fs::write(root.join("local.json"), record.encode()?)?;
+    assert!(matches!(
+        LockedState::acquire(&node_dir, true),
+        Err(Error::Invalid(msg)) if msg.contains("managed")
+    ));
+    let upper_node_dir = root.join("NODE");
+    let upper_existed_before = upper_node_dir.exists();
+    assert!(matches!(
+        LockedState::acquire(&upper_node_dir, true),
+        Err(Error::Invalid(msg)) if msg.contains("managed")
+    ));
+    if !upper_existed_before {
+        assert!(!upper_node_dir.exists());
+    }
+    // Single-component relative path `NODE` from inside `root` (where
+    // `Path::new("NODE").parent()` is `Some("")`) must also reject without
+    // creating `NODE` even when only `local.json` exists (no `hub/managed`).
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(&root)
+        .env(RELATIVE_ENV, "1")
+        .args([
+            "--exact",
+            "storage::tests::standalone_acquire_allows_unrelated_sibling_local_json_and_blocks_managed_root",
+        ])
+        .output()?;
+    assert!(
+        child.status.success(),
+        "relative NODE subprocess failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "unexpected child output: {}",
+        String::from_utf8_lossy(&child.stdout),
+    );
+    if !upper_existed_before {
+        assert!(!upper_node_dir.exists());
+    }
+    let root_alias = base.0.join("LOCAL");
+    if !super::lifecycle::same_directory(&root, &root_alias) {
+        std::os::unix::fs::symlink(&root, &root_alias)?;
+    }
+    assert!(super::lifecycle::is_managed_node_dir(
+        &root_alias.join("NODE")
+    )?);
+
+    // A damaged/unreadable `local.json` paired with a valid `hub/managed`
+    // LocalId marker must also block standalone acquire, including alternate
+    // ASCII case on casefold filesystems.
+    fs::write(root.join("local.json"), b"corrupt")?;
+    fs::create_dir_all(root.join("hub"))?;
+    fs::write(
+        root.join("hub").join("managed"),
+        LocalId::new().to_string().as_bytes(),
+    )?;
+    assert!(matches!(
+        LockedState::acquire(&node_dir, true),
+        Err(Error::Invalid(msg)) if msg.contains("managed")
+    ));
+    assert!(matches!(
+        LockedState::acquire(&upper_node_dir, true),
+        Err(Error::Invalid(msg)) if msg.contains("managed")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_stop_checks_the_whole_ack_queue_in_store_order() -> TestResult {
+    let db = Database::new()?;
+    let store = Store::start(db.open()?).await?;
+    assert!(!store.call(has_unacknowledged).await?);
+    for running in [true, false] {
+        let receipt = db.rejection();
+        let write = receipt.clone();
+        let queued = store.reserve().await?.send(move |conn| {
+            if running {
+                insert_running(
+                    conn,
+                    write.execution_id,
+                    write.request_key,
+                    now_ms(),
+                    RUNTIME_MS,
+                )?;
+            } else {
+                reject(conn, &write)?;
+            }
+            conn.execute(
+                "UPDATE execution_receipts SET expires_at_ms=0 WHERE acked_by_hub=0",
+                [],
+            )?;
+            assert_eq!(recovered_count(conn, now_ms())?, 0);
+            Ok(())
+        });
+        assert!(store.call(has_unacknowledged).await?);
+        queued.await??;
+        // The probe must not collect even an expired pending receipt.
+        let ack = store
+            .reserve()
+            .await?
+            .send(move |conn| acknowledge(conn, &[receipt]));
+        assert!(!store.call(has_unacknowledged).await?);
+        ack.await??;
+    }
+    store
+        .call(|conn| {
+            conn.execute_batch("DROP TABLE execution_receipts")?;
+            Ok(())
+        })
+        .await?;
+    assert!(store.call(has_unacknowledged).await.is_err());
+    store.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn receipt_identity_and_recovery() -> TestResult {
     let db = Database::new()?;

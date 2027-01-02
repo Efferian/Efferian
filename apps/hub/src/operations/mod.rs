@@ -1,8 +1,10 @@
 //! Local installation, break-glass token issuance, backup and recovery.
 
+mod managed;
 mod output;
 mod restore;
 
+pub(crate) use managed::{init_managed, open_managed};
 pub(crate) use restore::{Restore, restore};
 
 use std::fs;
@@ -14,7 +16,7 @@ use std::time::Duration;
 use efferian_authz::{AuthContext, TokenScope, authorize_admin};
 use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
-    GrantId, HubId, PrincipalId, PrincipalKind, TokenId, validate_resource_name,
+    GrantId, HubId, PrincipalId, PrincipalKind, TokenId, local::HubPins, validate_resource_name,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
@@ -29,7 +31,7 @@ use crate::vault::{IssuedCredential, Vault, VaultError, VaultKeys};
 use output::{FileOutput, TokenOutputPlan, absent, publish_private_file, require_no_sidecars};
 
 const MASTER_KEY: &str = "hub.master.key";
-const RESERVED: [&str; 8] = [
+const RESERVED: [&str; 10] = [
     DATABASE,
     SIDECARS[0],
     SIDECARS[1],
@@ -38,10 +40,18 @@ const RESERVED: [&str; 8] = [
     "hub.lock",
     STAGING_DIR,
     RESTORE_STAGING_DIR,
+    managed::MARKER,
+    managed::BINDING,
 ];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OperationError {
+    #[error(transparent)]
+    InvalidState(#[from] efferian_protocol::local::InvalidState),
+    #[error("local installation is incomplete or does not match the authorized launch")]
+    ManagedState,
+    #[error("this directory is managed by efferian local")]
+    ManagedDirectory,
     #[error("invalid principal name")]
     InvalidPrincipalName,
     #[error("invalid token label")]
@@ -161,8 +171,26 @@ pub fn init(
 ) -> Result<(), OperationError> {
     validate_resource_name(admin_name).map_err(|_| OperationError::InvalidPrincipalName)?;
     storage_config.validate()?;
+    let mut lock = managed::lock_standalone(state_dir)?;
+    let (output, credential, _pins) =
+        bootstrap(&mut lock, admin_name, out, storage_config, |_| Ok(()))?;
+    // Release the exclusive state lock before writing the bootstrap credential
+    // to stdout so a stalled stdout pipe cannot keep `hub.lock` held after
+    // durable publication.
+    drop(lock);
+    output
+        .write(&credential.secret)
+        .map_err(|error| OperationError::InitOutput(Box::new(error)))
+}
+
+fn bootstrap(
+    lock: &mut storage::LockedStateDir,
+    admin_name: &str,
+    out: &Path,
+    storage_config: &StorageConfig,
+    bind: impl FnOnce(HubPins) -> Result<(), OperationError>,
+) -> Result<(output::TokenOutput, IssuedCredential, HubPins), OperationError> {
     let clock = SystemStorageClock::new()?;
-    let mut lock = storage::acquire_state_lock(state_dir)?;
     preflight_init(lock.path())?;
     let output = TokenOutputPlan::preflight(lock.path(), out)?.reserve()?;
 
@@ -170,9 +198,14 @@ pub fn init(
     getrandom::fill(master_key.as_mut()).map_err(|_| OperationError::KeyRandomness)?;
     let keys = VaultKeys::derive(master_key.clone())?;
     let path = lock.path().to_owned();
+    let identity = keys.new_hub_identity(HubId::new());
+    let pins = HubPins {
+        hub_id: identity.hub_id,
+        history_id: identity.history_id,
+    };
     let credential = storage::create_staged(
-        &mut lock,
-        keys.new_hub_identity(HubId::new()),
+        lock,
+        identity,
         storage_config,
         &clock,
         |tx| {
@@ -183,16 +216,12 @@ pub fn init(
             )?;
             seed_admin(tx, &keys, admin_name, "bootstrap", now_ms)
         },
-        || publish_private_file(&path, MASTER_KEY, master_key.as_ref()),
+        || {
+            bind(pins)?;
+            publish_private_file(&path, MASTER_KEY, master_key.as_ref())
+        },
     )?;
-    // Release the exclusive state lock before writing the bootstrap credential
-    // to stdout so a stalled stdout pipe cannot keep `hub.lock` held after
-    // durable publication.
-    drop(lock);
-
-    output
-        .write(&credential.secret)
-        .map_err(|error| OperationError::InitOutput(Box::new(error)))
+    Ok((output, credential, pins))
 }
 
 fn seed_admin(
@@ -248,7 +277,16 @@ pub fn open_existing(
             });
         }
     }
-    let lock = storage::acquire_state_lock(state_dir)?;
+    let lock = managed::lock_standalone(state_dir)?;
+    open_locked(lock, mode, config, clock)
+}
+
+fn open_locked(
+    lock: storage::LockedStateDir,
+    mode: OpenMode,
+    config: &StorageConfig,
+    clock: Arc<dyn StorageClock>,
+) -> Result<(OpenedDb, Arc<Vault>), OperationError> {
     let master_key = read_master_key(&lock.path().join(MASTER_KEY))?;
     let keys = VaultKeys::derive(master_key)?;
     let opened = storage::open_existing(lock, mode, keys.expected_hub_identity(), config, clock)?;

@@ -4,6 +4,7 @@
 )]
 
 mod dispatch;
+mod local;
 mod receipts;
 
 use std::{convert::Infallible, future::pending};
@@ -77,7 +78,13 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let router = hub_http::router(hub.state.clone(), address.port())?;
-        let server = tokio::spawn(http_transport::serve(listener, router, 512, pending()));
+        let server = tokio::spawn(http_transport::serve(
+            listener,
+            router,
+            None,
+            512,
+            pending(),
+        ));
         Ok((live, format!("ws://{address}/v1/bridge/connect"), server))
     }
 
@@ -658,6 +665,7 @@ async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready(
         node,
         Session {
             epoch: 1,
+            enqueued: 0,
             socket: io.clone(),
             ready: Some(ReadyNode {
                 epoch: 1,
@@ -666,8 +674,13 @@ async fn execute_reserves_capacity_for_cancels_and_full_cancel_tears_down_ready(
         },
     );
     let frame = || efferian_protocol::ZeroizingBytes::zeroed(4096);
-    io.enqueue_execute(frame()).unwrap();
-    assert_eq!(io.enqueue_execute(frame()), Err(NodeSendError::Full));
+    {
+        let mut registry = fixture.live.shared.registry();
+        let session = registry.nodes.get_mut(&node).unwrap();
+        session.enqueue_execute(frame()).unwrap();
+        assert_eq!(session.enqueue_execute(frame()), Err(NodeSendError::Full));
+        assert_eq!(session.enqueued, 1);
+    }
     assert_eq!(io.data_budget.available_permits(), 4);
     let cancel = CancelReqPayload {
         execution_id: ExecutionId::new(),

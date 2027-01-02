@@ -32,6 +32,7 @@ pub mod cursor;
 pub mod digest;
 pub mod domain;
 pub mod id;
+pub mod local;
 pub mod problem;
 
 pub use cursor::*;

@@ -68,7 +68,19 @@ impl UpstreamCommand {
                         ));
                     }
                 };
-                let mut input = yaml::document(&read_regular_file(&file, MAX_FILE_BYTES)?, "")?;
+                let raw = match runtime.local_config_dir.as_deref() {
+                    Some(config_dir) => {
+                        let file = super::preparation::local::check_local_path(&file, config_dir)?;
+                        super::preparation::local::read_local_input(
+                            &file,
+                            config_dir,
+                            MAX_FILE_BYTES,
+                        )?
+                        .0
+                    }
+                    None => read_regular_file(&file, MAX_FILE_BYTES)?,
+                };
+                let mut input = yaml::document(&raw, "")?;
                 // Only explicit command-line arguments can authorize an update.
                 if input.get("expected").is_some() {
                     return Err(CliError::message(

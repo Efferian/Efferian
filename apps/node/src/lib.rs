@@ -11,6 +11,7 @@ mod daemon;
 mod diagnostics;
 mod executor;
 mod hub;
+mod local;
 pub mod storage;
 
 use std::{
@@ -21,7 +22,7 @@ use std::{
 };
 
 use clap::{Parser, error::ErrorKind};
-use efferian_platform::PrivateFs;
+use efferian_platform::{PrivateFs, open_private_file_0600};
 use zeroize::Zeroizing;
 
 pub use config::Cli;
@@ -95,22 +96,51 @@ pub fn run_cli() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            diagnostics::emit_raw_flushed(
-                &format!("efferian-node: {error}"),
-                Duration::from_millis(100),
-            );
-            ExitCode::FAILURE
+    run_bounded_runtime(runtime, async move {
+        match run(cli).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                diagnostics::emit_raw_flushed(
+                    &format!("efferian-node: {error}"),
+                    Duration::from_millis(100),
+                );
+                ExitCode::FAILURE
+            }
         }
-    }
+    })
+}
+
+fn run_bounded_runtime<T>(
+    runtime: tokio::runtime::Runtime,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let result = runtime.block_on(work);
+    // Bound runtime teardown once storage and sidecar locks are released so a
+    // stalled read-only blocking task cannot keep the process alive.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 pub async fn run(cli: Cli) -> Result<(), Error> {
+    let launch = match (cli.local_root, cli.launch_id) {
+        (None, None) => None,
+        (Some(root), Some(id)) => Some((root, id)),
+        _ => return Err(local::CONFLICT),
+    };
+    let _hangup = if launch.is_some() {
+        if std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"EFFERIAN_NODE_"))
+        {
+            return Err(Error::Invalid("managed Node must use a clean environment"));
+        }
+        Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::hangup(),
+        )?)
+    } else {
+        None
+    };
     match cli.command {
-        config::Command::Enroll(args) => hub::enroll(args).await,
-        config::Command::Serve(args) => daemon::serve(config::Settings::load(args)?).await,
+        config::Command::Enroll(args) => hub::enroll(args, launch).await,
+        config::Command::Serve(args) => daemon::serve(args, launch).await,
     }
 }
 
@@ -118,15 +148,32 @@ fn read_token<Id: std::str::FromStr>(
     path: Option<&Path>,
 ) -> Result<(Id, Zeroizing<Vec<u8>>), Error> {
     const LIMIT: u64 = 1024;
-    let mut bytes = match path {
-        Some(path) => Zeroizing::new(PrivateFs::read_private_file(path, LIMIT)?),
-        None => {
-            let mut value = Zeroizing::new(Vec::new());
-            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut value)?;
-            value
+    let mut bytes = Zeroizing::new(Vec::with_capacity((LIMIT + 2) as usize));
+    match path {
+        Some(path) => {
+            let file = PrivateFs::open_private_file(path)?;
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         }
-    };
-    if bytes.len() as u64 > LIMIT {
+        None => {
+            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+        }
+    }
+    finish_token(bytes, LIMIT)
+}
+
+fn read_token_0600<Id: std::str::FromStr>(path: &Path) -> Result<(Id, Zeroizing<Vec<u8>>), Error> {
+    const LIMIT: u64 = 1024;
+    let file = open_private_file_0600(path)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity((LIMIT + 2) as usize));
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    finish_token(bytes, LIMIT)
+}
+
+fn finish_token<Id: std::str::FromStr>(
+    mut bytes: Zeroizing<Vec<u8>>,
+    limit: u64,
+) -> Result<(Id, Zeroizing<Vec<u8>>), Error> {
+    if bytes.len() as u64 > limit {
         return Err(Error::Invalid("token exceeds the byte limit"));
     }
     if bytes.last() == Some(&b'\n') {
@@ -158,4 +205,42 @@ fn now_ms() -> i64 {
         .ok()
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_runtime_shutdown_returns_despite_stalled_blocking_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let entered = run_bounded_runtime(runtime, async move {
+                drop(tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+                tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            });
+            let _ = done_tx.send(entered);
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(3));
+        let _ = release_tx.send(());
+        let _ = worker.join();
+        assert!(returned?);
+        Ok(())
+    }
 }

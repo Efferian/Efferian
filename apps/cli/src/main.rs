@@ -6,6 +6,7 @@ use efferian_platform::PlatformError;
 
 mod config;
 mod events;
+mod local;
 mod operator;
 mod source;
 mod support;
@@ -19,7 +20,18 @@ type Result<T> = std::result::Result<T, CliError>;
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error("{0}")]
+    Usage(&'static str),
+    #[error("local operation failed")]
+    Reported,
+    #[error("{0}")]
     Message(String),
+    #[error("{prefix}{}", if *include_detail { .source.diagnostic() } else { .source.to_string() })]
+    Scoped {
+        prefix: String,
+        #[source]
+        source: Box<CliError>,
+        include_detail: bool,
+    },
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
@@ -34,14 +46,58 @@ impl CliError {
     fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
     }
+
+    fn scoped(prefix: impl Into<String>, source: Self) -> Self {
+        Self::Scoped {
+            prefix: prefix.into(),
+            source: Box::new(source),
+            include_detail: true,
+        }
+    }
+
+    fn scoped_redacted(prefix: impl Into<String>, source: Self) -> Self {
+        Self::Scoped {
+            prefix: prefix.into(),
+            source: Box::new(source),
+            include_detail: false,
+        }
+    }
+
+    fn diagnostic(&self) -> String {
+        match self {
+            Self::Client(client) => support::format_client_error(client),
+            Self::Scoped {
+                prefix,
+                source,
+                include_detail: true,
+            } => format!("{prefix}{}", source.diagnostic()),
+            Self::Scoped {
+                prefix,
+                source,
+                include_detail: false,
+            } => format!("{prefix}{source}"),
+            _ => self.to_string(),
+        }
+    }
+
+    fn client_error(&self) -> Option<&ClientError> {
+        match self {
+            Self::Client(client) => Some(client),
+            Self::Scoped { source, .. } => source.client_error(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Parser)]
 #[command(name = "efferian", version, about = "Operate an Efferian Hub")]
 struct Cli {
-    /// Select a named context for this command.
+    /// Select a named context for this command (not used with `local`).
     #[arg(long, global = true)]
     context: Option<String>,
+    /// Use the private local Hub instead of a named context (network commands only; not used with `local`, `auth`, `context`, or `check`).
+    #[arg(long, global = true, conflicts_with = "context")]
+    local: bool,
     /// Override the configuration directory.
     #[arg(long, global = true, value_name = "PATH")]
     config_dir: Option<PathBuf>,
@@ -54,6 +110,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage a private loopback Hub and optional Node (does not use `--context` or `--local`).
+    #[command(subcommand)]
+    Local(local::Command),
     /// Authenticate and save a Hub context.
     #[command(subcommand)]
     Auth(config::AuthCommand),
@@ -104,37 +163,68 @@ struct Runtime {
     client: HubClient,
     context: Context,
     output: Output,
+    local: bool,
+    local_config_dir: Option<PathBuf>,
 }
 
 impl Cli {
+    fn validate_usage(&self) -> Result<()> {
+        if self.local
+            && (self.context.is_some()
+                || matches!(
+                    self.command,
+                    Command::Local(_)
+                        | Command::Auth(_)
+                        | Command::Context(_)
+                        | Command::Check { .. }
+                ))
+        {
+            return Err(CliError::Usage(
+                "--local requires a network command without --context",
+            ));
+        }
+        if matches!(self.command, Command::Local(_)) && self.context.is_some() {
+            return Err(CliError::Usage("local management does not use --context"));
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
+        self.validate_usage()?;
         let selected = self.context.as_deref();
         let store = || ContextStore::locate(self.config_dir.clone());
-        let connect = || -> Result<Runtime> {
+        let output = self.output;
+        let connect = async || -> Result<Runtime> {
+            if self.local {
+                return local::connect(store()?.directory(), output).await;
+            }
             let (context, client) = store()?.connect(selected)?;
             Ok(Runtime {
                 client,
                 context,
-                output: self.output,
+                output,
+                local: false,
+                local_config_dir: None,
             })
         };
         match self.command {
-            Command::Check { file } => source::check(&file, self.output),
-            Command::Auth(command) => store()?.auth(command, selected, self.output).await,
-            Command::Context(command) => store()?.context(command, selected, self.output).await,
-            Command::Status => operator::status(&connect()?).await,
-            Command::Node(command) => command.run(&connect()?).await,
-            Command::Principal(command) => command.run(&connect()?).await,
-            Command::Token(command) => command.run(&connect()?).await,
-            Command::Account(command) => command.run(&connect()?).await,
-            Command::Plan(args) => args.run(&connect()?).await,
-            Command::Stage(args) => args.run(&connect()?).await,
-            Command::Test(args) => args.run(&connect()?).await,
-            Command::Profile(command) => command.run(&connect()?).await,
-            Command::Publish(args) => args.run(&connect()?).await,
-            Command::Upstream(command) => command.run(&connect()?).await,
-            Command::Execution(command) => command.run(&connect()?).await,
-            Command::Events(args) => args.run(&connect()?.client).await,
+            Command::Local(command) => command.run(store(), output).await,
+            Command::Check { file } => source::check(&file, output),
+            Command::Auth(command) => store()?.auth(command, selected, output).await,
+            Command::Context(command) => store()?.context(command, selected, output).await,
+            Command::Status => operator::status(&connect().await?).await,
+            Command::Node(command) => command.run(&connect().await?).await,
+            Command::Principal(command) => command.run(&connect().await?).await,
+            Command::Token(command) => command.run(&connect().await?).await,
+            Command::Account(command) => command.run(&connect().await?).await,
+            Command::Plan(args) => args.run(&connect().await?).await,
+            Command::Stage(args) => args.run(&connect().await?).await,
+            Command::Test(args) => args.run(&connect().await?).await,
+            Command::Profile(command) => command.run(&connect().await?).await,
+            Command::Publish(args) => args.run(&connect().await?).await,
+            Command::Upstream(command) => command.run(&connect().await?).await,
+            Command::Execution(command) => command.run(&connect().await?).await,
+            Command::Events(args) => args.run(&connect().await?.client).await,
         }
     }
 }
@@ -160,6 +250,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(CliError::Usage(reason)) = cli.validate_usage() {
+        support::write_stderr_safe(&format!("error: {reason}\n"));
+        return ExitCode::from(2);
+    }
     if let Command::Check { file } = cli.command {
         return match source::check(&file, cli.output) {
             Ok(()) => ExitCode::SUCCESS,
@@ -194,6 +288,11 @@ fn main() -> ExitCode {
 
     match runtime.block_on(cli.run()) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Reported) => ExitCode::FAILURE,
+        Err(CliError::Usage(reason)) => {
+            support::write_stderr_safe(&format!("error: {reason}\n"));
+            ExitCode::from(2)
+        }
         Err(error) => {
             support::write_stderr_safe(&format!("error: {error}\n"));
             ExitCode::FAILURE

@@ -178,6 +178,7 @@ impl From<StorageError> for ApiError {
             StorageError::StoragePressure => {
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, code::STORAGE_PRESSURE).retryable()
             }
+            StorageError::AdmissionClosed => Self::admission_closed(),
             _ => Self::internal(),
         }
     }

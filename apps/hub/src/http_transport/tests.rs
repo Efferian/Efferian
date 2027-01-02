@@ -140,7 +140,7 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(serve(listener, router, max_tcp_connections, async {
+        let task = tokio::spawn(serve(listener, router, None, max_tcp_connections, async {
             let _ = stopped.await;
         }));
         Ok(Self {
@@ -181,7 +181,7 @@ async fn wait_for_io<F: Future>(future: F) -> io::Result<F::Output> {
     }
 }
 
-async fn head(stream: &mut TcpStream) -> TestResult<String> {
+async fn head(stream: &mut (impl AsyncRead + Unpin)) -> TestResult<String> {
     let bytes = wait_for_io(async {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -193,7 +193,7 @@ async fn head(stream: &mut TcpStream) -> TestResult<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-async fn assert_closed(stream: &mut TcpStream) -> TestResult {
+async fn assert_closed(stream: &mut (impl AsyncRead + Unpin)) -> TestResult {
     let mut byte = [0];
     let result = wait_for_io(stream.read(&mut byte)).await?;
     assert!(
@@ -404,4 +404,160 @@ async fn upgraded_socket_owns_the_last_tcp_permit_until_closed() -> TestResult {
     wait_for_io(available.write_all(REQUEST)).await??;
     assert!(head(&mut available).await?.starts_with("HTTP/1.1 204"));
     server.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_control_writes_have_the_shorter_stall_timeout() -> TestResult {
+    let (stream, _peer) = tokio::io::duplex(1);
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
+    let mut io = TrackedWriteIdle::new(stream, permit);
+    io.control = Some(Arc::new(AtomicBool::new(true)));
+    let start = time::Instant::now();
+    let error = io
+        .write_all(b"ab")
+        .await
+        .err()
+        .ok_or("write did not stall")?;
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_saturation_does_not_starve_private_socket_and_private_cap_holds() -> TestResult {
+    let tmp = crate::test_support::TestDir::new("listener")?;
+    let path = tmp.join("hub.sock");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let socket = UnixListener::bind(&path)?;
+    let routes = Router::new().route("/", get(|| async { StatusCode::NO_CONTENT }));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        routes.clone(),
+        Some((socket, routes)),
+        1,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    // Exhaust all TCP permits (1/1) with an idle keep-alive connection.
+    let mut tcp_holder = TcpStream::connect(address).await?;
+    tcp_holder.write_all(REQUEST).await?;
+    assert!(head(&mut tcp_holder).await?.starts_with("HTTP/1.1 204"));
+    let mut excess_tcp = TcpStream::connect(address).await?;
+    assert_closed(&mut excess_tcp).await?;
+
+    // Private 0600 UDS must remain responsive while TCP is saturated, yet
+    // enforce its own bounded permit pool (MAX_PRIVATE_CONNECTIONS).
+    let mut private_holders = Vec::with_capacity(MAX_PRIVATE_CONNECTIONS);
+    for _ in 0..MAX_PRIVATE_CONNECTIONS {
+        let mut private = UnixStream::connect(&path).await?;
+        private.write_all(REQUEST).await?;
+        assert!(head(&mut private).await?.starts_with("HTTP/1.1 204"));
+        private_holders.push(private);
+    }
+    let mut excess_private = UnixStream::connect(&path).await?;
+    assert_closed(&mut excess_private).await?;
+
+    drop(stop);
+    wait_for_io(server).await???;
+    assert_closed(&mut tcp_holder).await?;
+    if let Some(mut one) = private_holders.pop() {
+        assert_closed(&mut one).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_socket_flood_does_not_starve_tcp_listener() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = crate::test_support::TestDir::new("unix-flood")?;
+    let path = tmp.join("hub.sock");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let socket = UnixListener::bind(&path)?;
+    let routes = Router::new().route("/", get(|| async { StatusCode::NO_CONTENT }));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        routes.clone(),
+        Some((socket, routes)),
+        4,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    // Exhaust all private Unix permits so every subsequent Unix connection is
+    // accepted and immediately dropped.
+    let mut private_holders = Vec::with_capacity(MAX_PRIVATE_CONNECTIONS);
+    for _ in 0..MAX_PRIVATE_CONNECTIONS {
+        let mut private = UnixStream::connect(&path).await?;
+        private.write_all(REQUEST).await?;
+        assert!(head(&mut private).await?.starts_with("HTTP/1.1 204"));
+        private_holders.push(private);
+    }
+
+    // Hammer the private Unix socket continuously from 8 concurrent tasks
+    // without waiting for EOF so the kernel accept backlog stays saturated
+    // across the entire TCP request loop.
+    let (flood_stop, flood_rx) = watch::channel(true);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut flooders = JoinSet::new();
+    for _ in 0..8 {
+        let flood_path = path.clone();
+        let rx = flood_rx.clone();
+        let attempts = Arc::clone(&attempts);
+        flooders.spawn(async move {
+            while *rx.borrow() {
+                match UnixStream::connect(&flood_path).await {
+                    Ok(stream) => {
+                        drop(stream);
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok::<_, io::Error>(())
+        });
+    }
+    wait_for_io(async {
+        while attempts.load(Ordering::Relaxed) < 64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+
+    let before_tcp = attempts.load(Ordering::Relaxed);
+    for _ in 0..8 {
+        let mut tcp = wait_for_io(TcpStream::connect(address)).await??;
+        wait_for_io(tcp.write_all(REQUEST)).await??;
+        assert!(head(&mut tcp).await?.starts_with("HTTP/1.1 204"));
+    }
+    let after_tcp = attempts.load(Ordering::Relaxed);
+    assert!(
+        after_tcp > before_tcp,
+        "expected active Unix flood during TCP requests ({before_tcp} -> {after_tcp})"
+    );
+
+    flood_stop.send_replace(false);
+    while let Some(res) = wait_for_io(flooders.join_next()).await? {
+        res??;
+    }
+    drop(stop);
+    wait_for_io(server).await???;
+    drop(private_holders);
+    Ok(())
 }

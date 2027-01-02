@@ -360,7 +360,8 @@ fn require_available_name(
     security(("enrollment_bearer" = [])),
     responses(
         (status = 200, description = "Node credential issued", body = EnrollmentExchanged),
-        (status = 409, description = "Enrollment purpose or node ID differs (enrollment_target_mismatch), node name is active or node quota exceeded", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "Enrollment purpose or node ID differs (enrollment_target_mismatch), node name is active or node quota exceeded", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "While local shutdown pauses exchanges, the Hub returns overloaded with retryable=true before consuming the ticket.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn exchange(
@@ -382,7 +383,7 @@ pub(super) async fn exchange(
     } = state.vault.issue_node(node_id)?;
     state
         .storage
-        .execute_work(bytes, move |tx| -> NodeWriteResult<()> {
+        .execute_exchange(bytes, move |tx| -> NodeWriteResult<()> {
             require_live(tx)?;
             let now = tx.now_ms();
             let record = recheck_enrollment(tx.conn(), &caller.credential, now)?;

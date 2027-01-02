@@ -132,7 +132,13 @@ pub(super) struct Bridge {
     roster_limit: usize,
     pub(super) ready: AtomicBool,
     frames: Mutex<Vec<ExecuteFrame>>,
-    pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    pause: Mutex<Option<Pause>>,
+}
+
+struct Pause {
+    notify: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+    offline: bool,
 }
 
 impl Bridge {
@@ -141,10 +147,17 @@ impl Bridge {
     }
 
     /// Delay exactly one readiness observation on the blocking reader.
-    pub(super) fn pause_offline(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn pause_readiness(
+        &self,
+        offline: bool,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (notify, paused) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some((notify, resume));
+        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pause {
+            notify,
+            resume,
+            offline,
+        });
         (paused, release)
     }
 }
@@ -168,10 +181,12 @@ impl NodeDispatcher for Bridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some((notify, resume)) = pause {
-            let _ = notify.send(());
-            let _ = resume.blocking_recv();
-            return None;
+        if let Some(pause) = pause {
+            let _ = pause.notify.send(());
+            let _ = pause.resume.blocking_recv();
+            if pause.offline {
+                return None;
+            }
         }
         (node == self.node_id && self.ready.load(Ordering::SeqCst)).then_some(ReadyNode {
             epoch: 1,

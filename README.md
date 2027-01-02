@@ -56,7 +56,46 @@ Only Node enables the Platform `process` feature. Its `ProcessHandle` owns the g
 
 ## Start a local installation
 
-Build all three binaries, then use a private working directory. In one terminal run these commands from the checkout.
+After `make build`, start a private Hub from the checkout. Use a short configuration path and a free loopback port. This example uses a temporary directory. Save its name to manage the same installation in another shell.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+umask 077
+demo=$(mktemp -d /tmp/efferian.XXXXXXXX)
+export EFFERIAN_CONFIG_DIR="$demo/config"
+printf '%s\n' "$EFFERIAN_CONFIG_DIR"
+efferian local up --init --port 8080
+efferian local status
+efferian --local status -o json
+efferian local down
+efferian local up
+```
+
+`--init` creates the installation and its first administrator credential once. The services continue after the CLI exits. `local status` checks the processes. `--local status` uses that administrator's API access over a private Unix socket. Your saved contexts stay untouched. A later `local up` keeps the same port, data and identities.
+
+To add a Node and prepare the [counting example](docs/examples/local/count.yaml), continue in the same shell. The example uses `/usr/bin/python3`. **Run only trusted code.** The Node runs as your OS user and can read your files. The working directory restriction provides no sandbox.
+
+```sh
+mkdir "$demo/work"
+cp -R docs/examples/local "$demo/source"
+sed -i "s|/srv/efferian-work|$demo/work|" "$demo/source/deployment.yaml"
+efferian local up --work-root "$demo/work" -f "$demo/source/deployment.yaml" \
+  --out "$demo/prepared.json"
+```
+
+Preparation stores a revision without executing it. To run the example once and see a count of `2`, explicitly select the Node. Then stop both services.
+
+```sh
+node=$(efferian local status -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)["node_id"])')
+efferian --local test -f "$demo/prepared.json" --tool count --node "$node" -o json
+efferian local down
+```
+
+If work or receipts are pending, let them finish and retry `local down`. It keeps the installation on disk. See [local commands](docs/client-cli.md#manage-local-services) for target selection and [shutdown and recovery](docs/hub-operations.md#manage-a-local-installation) for interrupted operations.
+
+## Run a standalone Hub
+
+For manual service management and custom configuration, use a separate directory. In one terminal run these commands from the checkout.
 
 ```sh
 export PATH="$PWD/target/debug:$PATH"
@@ -83,11 +122,11 @@ Keep the state directory, token and CLI credentials private and out of version c
 
 Use the same build for every component. Start with empty Hub and Node state, fresh registrations and a new CLI configuration. The REST prefix is `/v1`. The API contract, bridge, databases and CLI config use version 2. Intermediate builds can share that number despite incompatible formats. There is no migration or mixed-build operation. Before changing state, clients verify the contract and the expected `hub_id` and `history_id` against `GET /v1/info`. Restarting the same build preserves both IDs.
 
-## Connect a Node
+## Connect a standalone Node
 
 Issue a one-time ticket using `efferian node enroll`. Run the printed command on the execution host, supplying the ticket on stdin and verifying both IDs. Start `efferian-node serve` with that state directory and check for `ready` using `efferian node get`. The Node persists identity and receipt metadata. Credentials live in a separate private file and execution output stays in bounded memory. See [Node enrollment and settings](docs/hub-operations.md#enroll-and-run-a-node).
 
-The offline integration tests exercise the real Hub and Node with a loopback TLS proxy. They also run the portable examples on two Nodes and exercise process pipes, receipt delivery and OpenSSH with a test bridge peer. The test image supplies Python and OpenSSH. Run `make test app=node` for the Node's Rust checks alone.
+The offline integration tests exercise the real Hub and Node with a loopback TLS proxy. They also run the local lifecycle, test the portable examples on two Nodes and exercise process pipes, receipt delivery and OpenSSH with a test bridge peer. The test image supplies Python and OpenSSH. Run `make test app=node` for the Node's Rust checks alone.
 
 ## Hub storage and recovery
 

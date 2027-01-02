@@ -125,6 +125,10 @@ impl PendingAckMap {
         self.order.iter().copied()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     // Exclude cached disk terminals: the recovery scan is their only
     // source during synchronization, even when they are also in RAM.
     pub fn replay_ids(&self) -> VecDeque<ExecutionId> {

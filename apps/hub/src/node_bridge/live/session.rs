@@ -26,9 +26,9 @@ use tokio::{
 };
 
 use super::{
-    CLOSE_AWAY, CLOSE_OVERLOAD, HANDSHAKE_TIMEOUT, HandshakeGuard, HandshakeSlot, Outgoing,
-    ReadyNode, ReceiptInFlight, Session, SessionGuard, SessionIo, Shared, SocketGuard, SocketTask,
-    signal_close,
+    CLOSE_AWAY, CLOSE_OVERLOAD, DATA_SLOTS_PER_EXECUTION, HANDSHAKE_TIMEOUT, HandshakeGuard,
+    HandshakeSlot, Outgoing, ReadyNode, ReceiptInFlight, Session, SessionGuard, SessionIo, Shared,
+    SocketGuard, SocketTask, signal_close,
 };
 use crate::{
     execution::results::{NodeReceiptError, apply_node_result},
@@ -94,14 +94,19 @@ async fn run_socket(
     // A reconnect may inherit a full roster from a Hub with a larger cap.
     // Reserve room for its cancellation replay before advertising Ready.
     let replay_slots = 2 * MAX_NODE_CONCURRENT_EXECUTIONS as usize;
-    let (outgoing, outbox) = mpsc::channel(shared.hub_cap * 4 + replay_slots + 64);
+    let data_slots = shared.hub_cap * DATA_SLOTS_PER_EXECUTION;
+    let (outgoing, outbox) = mpsc::channel(data_slots + replay_slots + 64);
     let io = SessionIo {
         outgoing,
         close,
         data_budget: Arc::new(Semaphore::new(0)),
         data_slots: Arc::new(Semaphore::new(0)),
     };
-    let slot = Arc::new(HandshakeSlot::default());
+    let slot = Arc::new(HandshakeSlot {
+        _permit: permit,
+        aborted: Default::default(),
+        registered_epoch: Default::default(),
+    });
     let mut handshake = HandshakeGuard {
         shared: Arc::clone(&shared),
         node_id,
@@ -122,11 +127,12 @@ async fn run_socket(
         Err(code) => {
             let disconnected_epoch = handshake.abort();
             drop(outbox);
-            drop(permit);
             close_socket(&mut socket, code).await;
+            drop(socket);
             if let Some(epoch) = disconnected_epoch {
-                disconnect(&shared, node_id, epoch).await;
+                disconnect(&shared, node_id, epoch, None).await;
             }
+            drop(handshake);
             return;
         }
     };
@@ -143,7 +149,7 @@ async fn run_socket(
             roster.unwrap_or(Err(CLOSE_OVERLOAD))
         }
     };
-    drop(permit);
+    drop(handshake);
     match roster {
         Ok(roster) => {
             let effective_cap = shared
@@ -151,7 +157,8 @@ async fn run_socket(
                 .min(roster.max_concurrent_executions as usize);
             io.data_budget
                 .add_permits((effective_cap * 256).clamp(4096, 32768));
-            io.data_slots.add_permits(effective_cap * 4);
+            io.data_slots
+                .add_permits(effective_cap * DATA_SLOTS_PER_EXECUTION);
             let session = ActiveSession {
                 shared: &shared,
                 node_id,
@@ -164,6 +171,7 @@ async fn run_socket(
         Err(code) => {
             drop(outbox);
             close_socket(&mut socket, code).await;
+            drop(socket);
         }
     }
 
@@ -174,7 +182,7 @@ async fn run_socket(
     };
     drop(guard);
     if disconnected {
-        disconnect(&shared, node_id, epoch).await;
+        disconnect(&shared, node_id, epoch, Some(&shared.disconnect_slots)).await;
     }
 }
 
@@ -204,15 +212,8 @@ async fn register(
 ) -> Result<u64, u16> {
     let node_id = credential.id();
     let state = Arc::clone(shared);
-    let writer_slot = Arc::clone(&slot);
     let rt = tokio::runtime::Handle::current();
     let result = shared.storage.execute_work(0, move |tx| {
-        {
-            let registry = state.registry();
-            if registry.shutting_down || writer_slot.aborted.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-        }
         if tx.hub_mode != HubMode::Live {
             return Err(WriteTxError::Domain(CredentialError::HistoryChanged));
         }
@@ -220,6 +221,12 @@ async fn register(
             CredentialError::Storage(error) => error.into(),
             error => WriteTxError::Domain(error),
         })?;
+        {
+            let registry = state.registry();
+            if !registry.allows_registration(node_id) || slot.aborted.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+        }
         let epoch: i64 = tx.conn().query_row(
             "SELECT n.session_epoch FROM nodes n JOIN hub_meta h ON h.id=1
              WHERE n.node_id=?1 AND n.history_id=?2 AND h.history_id=?2
@@ -242,32 +249,50 @@ async fn register(
         }
         let epoch = epoch.checked_add(1).filter(|&epoch| epoch > 0)
             .ok_or(WriteTxError::InvalidDatabase("node session epoch overflow"))?;
+        let epoch = epoch as u64;
+        // Keep the handshake permit with the savepoint through rollback.
+        let writer_slot = Arc::clone(&slot);
+        tx.on_commit(move || {
+            let mut registry = state.registry();
+            registry.close_through(node_id, epoch - 1, BRIDGE_CLOSE_SUPERSEDED);
+            if !registry.shutting_down && !registry.nodes.contains_key(&node_id) {
+                if registry.allows_registration(node_id)
+                    && !writer_slot.aborted.load(Ordering::Relaxed)
+                {
+                    registry.nodes.insert(
+                        node_id,
+                        Session {
+                            epoch,
+                            enqueued: 0,
+                            socket: io,
+                            ready: None,
+                        },
+                    );
+                    writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
+                } else {
+                    let shared = Arc::clone(&state);
+                    rt.spawn(async move {
+                        disconnect(&shared, node_id, epoch, None).await;
+                        drop(writer_slot);
+                    });
+                }
+            }
+        });
         tx.conn().execute(
             "UPDATE nodes SET session_epoch=?1,last_connected_at_ms=?2,updated_at_ms=?2 WHERE node_id=?3",
             params![epoch, tx.now_ms(), node_id.to_string()],
         )?;
         tx.append_event(ActorId::Node(node_id), Event::NodeConnected(node_id))?;
-        let epoch = epoch as u64;
-        tx.on_commit(move || {
-            let mut registry = state.registry();
-            registry.close_through(node_id, epoch - 1, BRIDGE_CLOSE_SUPERSEDED);
-            if !registry.shutting_down && !registry.nodes.contains_key(&node_id) {
-                if !writer_slot.aborted.load(Ordering::Relaxed) {
-                    registry.nodes.insert(node_id, Session { epoch, socket: io, ready: None });
-                    writer_slot.registered_epoch.store(epoch, Ordering::Relaxed);
-                } else {
-                    let shared = Arc::clone(&state);
-                    rt.spawn(async move {
-                        disconnect(&shared, node_id, epoch).await;
-                    });
-                }
-            }
-        });
-        Ok::<_, WriteTxError<CredentialError>>(Some(epoch))
+        // The writer owns the result until the entire batch has settled, even
+        // when this future is cancelled with a registration already in flight.
+        Ok::<_, WriteTxError<CredentialError>>(Some((epoch, slot)))
     }).await;
 
     match result {
-        Ok(Some(epoch)) if slot.registered_epoch.load(Ordering::Relaxed) == epoch => Ok(epoch),
+        Ok(Some((epoch, slot))) if slot.registered_epoch.load(Ordering::Relaxed) == epoch => {
+            Ok(epoch)
+        }
+        Ok(None) if !shared.stopping() => Err(CLOSE_OVERLOAD),
         Ok(_) => Err(CLOSE_AWAY),
         Err(WriteError::Domain(CredentialError::HistoryChanged)) => {
             Err(BRIDGE_CLOSE_HISTORY_CHANGED)
@@ -278,32 +303,73 @@ async fn register(
     }
 }
 
-async fn disconnect(shared: &Arc<Shared>, node_id: NodeId, epoch: u64) {
-    let state = Arc::clone(shared);
-    let result = shared
-        .storage
-        .execute_work(0, move |tx| {
-            if state.stopping() {
-                return Ok(());
+async fn disconnect(
+    shared: &Arc<Shared>,
+    node_id: NodeId,
+    epoch: u64,
+    retry_budget: Option<&Semaphore>,
+) {
+    let mut retry_permit = None;
+    loop {
+        if shared.stopping()
+            || shared
+                .registry()
+                .nodes
+                .get(&node_id)
+                .is_some_and(|session| session.epoch > epoch)
+        {
+            return;
+        }
+        let state = Arc::clone(shared);
+        let result = shared
+            .storage
+            .execute_work(0, move |tx| {
+                if state.stopping() {
+                    return Ok(());
+                }
+                let changed = tx.conn().execute(
+                    "UPDATE nodes SET last_disconnected_at_ms=?1,updated_at_ms=?1
+                 WHERE node_id=?2 AND session_epoch=?3 AND history_id=?4 AND revoked_at_ms IS NULL",
+                    params![
+                        tx.now_ms(),
+                        node_id.to_string(),
+                        epoch,
+                        tx.history_id.to_string()
+                    ],
+                )?;
+                if changed == 1 {
+                    tx.append_event(ActorId::Node(node_id), Event::NodeDisconnected(node_id))?;
+                }
+                Ok::<_, WriteTxError<Infallible>>(())
+            })
+            .await;
+        match result {
+            Ok(()) => return,
+            Err(WriteError::Storage(crate::storage::StorageError::Overloaded))
+                if !shared.stopping() =>
+            {
+                if retry_permit.is_none()
+                    && let Some(budget) = retry_budget
+                {
+                    match budget.try_acquire() {
+                        Ok(permit) => retry_permit = Some(permit),
+                        Err(_) => {
+                            tracing::warn!(
+                                %node_id,
+                                epoch,
+                                "Dropping overloaded Node disconnect retry because disconnect budget is full"
+                            );
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let changed = tx.conn().execute(
-                "UPDATE nodes SET last_disconnected_at_ms=?1,updated_at_ms=?1
-             WHERE node_id=?2 AND session_epoch=?3 AND history_id=?4 AND revoked_at_ms IS NULL",
-                params![
-                    tx.now_ms(),
-                    node_id.to_string(),
-                    epoch,
-                    tx.history_id.to_string()
-                ],
-            )?;
-            if changed == 1 {
-                tx.append_event(ActorId::Node(node_id), Event::NodeDisconnected(node_id))?;
+            Err(error) => {
+                tracing::warn!(%node_id, %error, "Could not record Node disconnection");
+                return;
             }
-            Ok::<_, WriteTxError<Infallible>>(())
-        })
-        .await;
-    if let Err(error) = result {
-        tracing::warn!(%node_id, %error, "Could not record Node disconnection");
+        }
     }
 }
 
@@ -614,6 +680,10 @@ impl ActiveSession<'_> {
                 tx.on_commit(move || {
                     let mut registry = shared.registry();
                     if registry.shutting_down {
+                        return;
+                    }
+                    if !registry.allows_registration(node_id) {
+                        registry.close_through(node_id, epoch, CLOSE_OVERLOAD);
                         return;
                     }
                     let Some(session) = registry

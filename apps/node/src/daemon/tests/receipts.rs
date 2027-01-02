@@ -1,6 +1,69 @@
 use super::*;
 
 #[tokio::test]
+async fn local_stop_checks_memory_even_without_any_rows_on_disk() -> TestResult {
+    use efferian_protocol::local::Reason;
+    let fixture = Fixture::start().await?;
+    let mut runtime = Runtime::new(&fixture.store, fixture.executor, 4);
+    let mut window = Window::default();
+    let execution = ExecutionIdentity {
+        id: ExecutionId::new(),
+        key: fixture_key(fixture.identity.history_id),
+    };
+    let completed = move || Completed::failure(execution, error_codes::NODE_BUSY, false);
+    runtime.reserving = Some(execution);
+    assert_eq!(runtime.idle(&window), Err(Reason::Busy));
+    runtime.reserving = None;
+    let task = runtime.jobs.spawn(async move { completed() });
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runtime.idle(&window), Err(Reason::Busy));
+    runtime
+        .jobs
+        .join_next()
+        .await
+        .ok_or("lost completed job")??;
+    for backing in [
+        Backing::Volatile,
+        Backing::Terminal,
+        Backing::Settled,
+        Backing::Running,
+    ] {
+        assert!(runtime.pending.insert(completed(), backing, 0));
+        assert_eq!(runtime.idle(&window), Err(Reason::ReceiptsPending));
+        runtime.pending.remove(execution.id);
+    }
+    window.snapshot = Some(Snapshot {
+        memory: Default::default(),
+        now: now_ms(),
+        recovered_cursor: i64::MIN,
+        recovered: 0,
+        skip_ids: Default::default(),
+    });
+    assert_eq!(runtime.idle(&window), Err(Reason::ReceiptsPending));
+    window.snapshot = None;
+    window.in_flight.insert(
+        execution.id,
+        Flight {
+            frames: 1,
+            durable: true,
+            metadata: completed().metadata,
+            sent_at: MonotonicClock::now()?,
+        },
+    );
+    assert_eq!(runtime.idle(&window), Err(Reason::ReceiptsPending));
+    window.in_flight.clear();
+    window.acknowledged.insert(execution.id, None);
+    assert_eq!(runtime.idle(&window), Err(Reason::ReceiptsPending));
+    window.acknowledged.clear();
+    assert_eq!(runtime.idle(&window), Ok(()));
+    drop(runtime);
+    fixture.store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn timeout_after_a_full_day_and_cleanup_can_still_replay_and_commit() -> TestResult {
     let Fixture {
         temp,

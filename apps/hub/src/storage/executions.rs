@@ -213,6 +213,7 @@ impl WriteTx<'_> {
     /// The same pinned metadata drives both the final digest and every stored ID.
     pub(crate) fn insert_execution(
         &mut self,
+        permit: &mut super::InsertPermit,
         caller: PrincipalId,
         request: NewExecutionWrite<'_>,
     ) -> AdmissionResult<InvokeOutcome> {
@@ -298,6 +299,11 @@ impl WriteTx<'_> {
             None => (None, None),
         };
         let execution_id = request.execution_id;
+        if !permit.consume() {
+            return Err(WriteTxError::Domain(InvokeWriteError::Submission(
+                SubmissionValidationError::AdmissionClosed,
+            )));
+        }
         self.conn().prepare_cached(
             "INSERT INTO executions(execution_id, invoke_kind, origin_history_id, request_id, request_digest,
                  caller_principal_id, owner_at_accept, caller_token_id, profile_id, edition_id, tool_id,

@@ -166,7 +166,7 @@ impl Pagination {
 }
 
 pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
-    read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
+    read_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC, false)
         .map(|(bytes, _)| bytes)
 }
 
@@ -182,6 +182,19 @@ pub(crate) fn read_regular_file_with_id(
         path,
         max_bytes,
         libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        false,
+    )
+}
+
+pub(crate) fn read_single_link_regular_file_with_id(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
+    read_file_with_flags(
+        path,
+        max_bytes,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        true,
     )
 }
 
@@ -189,6 +202,7 @@ fn read_file_with_flags(
     path: &Path,
     max_bytes: u64,
     flags: libc::c_int,
+    require_single_link: bool,
 ) -> Result<(ZeroizingBytes, (u64, u64))> {
     let file = OpenOptions::new()
         .read(true)
@@ -206,6 +220,9 @@ fn read_file_with_flags(
         return Err(CliError::message(format!(
             "expected a regular file at {path:?}"
         )));
+    }
+    if require_single_link && metadata.nlink() != 1 {
+        return Err(CliError::message("expected a single-link source file"));
     }
     if metadata.len() > max_bytes {
         return Err(CliError::message(format!(
@@ -260,8 +277,12 @@ pub(crate) fn open_private_following_replace(
 }
 
 /// Read an owned, single-link private regular file (mode 0400 or 0600)
-/// directly into a zeroizing buffer without unzeroized intermediate Vec growth.
-pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+/// directly into a zeroizing buffer without unzeroized intermediate Vec growth,
+/// returning its `(dev, ino)` identity from the opened file descriptor.
+pub(crate) fn read_private_bounded_with_id(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(ZeroizingBytes, (u64, u64))> {
     let file = open_private_following_replace(path)?;
     let metadata = file.metadata()?;
     if metadata.len() > max_bytes {
@@ -269,8 +290,15 @@ pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<Zeroiz
             "{path:?} exceeds the {max_bytes}-byte limit"
         )));
     }
+    let id = (metadata.dev(), metadata.ino());
     let initial = usize::try_from(metadata.len()).unwrap_or(0);
-    read_bounded(file, max_bytes, initial)
+    Ok((read_bounded(file, max_bytes, initial)?, id))
+}
+
+/// Read an owned, single-link private regular file (mode 0400 or 0600)
+/// directly into a zeroizing buffer without unzeroized intermediate Vec growth.
+pub(crate) fn read_private_bounded(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {
+    read_private_bounded_with_id(path, max_bytes).map(|(bytes, _)| bytes)
 }
 
 fn read_input(path: &Path, max_bytes: u64) -> Result<ZeroizingBytes> {

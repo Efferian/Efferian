@@ -37,15 +37,17 @@ options=(--pull never --init --network none
     --mount "type=bind,\"source=$root/target\",target=/workspace/target,readonly")
 case "$suite" in
     ssh_e2e)
-        [[ -f target/debug/efferian-node && -x target/debug/efferian-node ]] || fail "missing Node"
         [[ -f target/debug/efferian && -x target/debug/efferian ]] || fail "missing CLI"
+        [[ -f target/debug/efferian-node && -x target/debug/efferian-node ]] || fail "missing Node"
         echo 'Node SSH tests (default features). Rerun with make test_ssh_e2e'
-        options+=(--mount "type=bind,\"source=$root/tests/portable.py\",target=/workspace/tests/portable.py,readonly"
-            --mount "type=bind,\"source=$root/tests/profiles.py\",target=/workspace/tests/profiles.py,readonly"
-            --mount "type=bind,\"source=$root/docs/examples/portable\",target=/workspace/docs/examples/portable,readonly"
-            -e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian
+        options+=(-e EFFERIAN_CLI_BIN=/workspace/target/debug/efferian
             -e EFFERIAN_HUB_BIN=/workspace/target/debug/efferian-hub
-            -e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node)
+            -e EFFERIAN_NODE_BIN=/workspace/target/debug/efferian-node
+            --mount "type=bind,\"source=$root/tests/portable.py\",target=/workspace/tests/portable.py,readonly"
+            --mount "type=bind,\"source=$root/tests/profiles.py\",target=/workspace/tests/profiles.py,readonly"
+            --mount "type=bind,\"source=$root/tests/local_services.py\",target=/workspace/tests/local_services.py,readonly"
+            --mount "type=bind,\"source=$root/docs/examples/portable\",target=/workspace/docs/examples/portable,readonly"
+            --mount "type=bind,\"source=$root/docs/examples/local\",target=/workspace/docs/examples/local,readonly")
         ;;
     hub_cli)
         echo 'Hub recovery (default features). Rerun with make test-recovery'

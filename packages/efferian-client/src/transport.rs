@@ -233,6 +233,8 @@ pub struct HubClientBuilder {
     hub_id: Option<HubId>,
     history_id: Option<HistoryId>,
     ca_cert_pem: Option<Vec<u8>>,
+    #[cfg(unix)]
+    unix_socket: Option<std::path::PathBuf>,
     allow_insecure_http: bool,
     connect_timeout: Duration,
     json_timeout: Duration,
@@ -250,6 +252,16 @@ impl HubClientBuilder {
     /// Pin the history used for mutations, tool preparation, tests and bridge connections.
     pub fn history_id(mut self, history_id: HistoryId) -> Self {
         self.history_id = Some(history_id);
+        self
+    }
+
+    /// Send every request, including identity checks and upgrades, over this
+    /// Unix socket. The caller must trust the socket and its parent directory.
+    /// Use a loopback HTTP IP address without a path prefix or CA bundle.
+    /// The URL supplies the Host header. There is no fallback to TCP.
+    #[cfg(unix)]
+    pub fn unix_socket(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.unix_socket = Some(path.into());
         self
     }
 
@@ -305,6 +317,10 @@ impl HubClientBuilder {
             parse_hub_base_url(&self.base_url, true).map_err(|_| ClientError::InvalidHubUrl)?;
         let plaintext = base_url.scheme() == "http";
         let loopback = hub_url_is_loopback(&base_url);
+        #[cfg(unix)]
+        if self.unix_socket.is_some() && (!plaintext || !loopback || self.ca_cert_pem.is_some()) {
+            return Err(ClientError::InvalidUnixSocket);
+        }
         if plaintext && !loopback && !self.allow_insecure_http {
             return Err(ClientError::InsecureHttp);
         }
@@ -319,6 +335,30 @@ impl HubClientBuilder {
             .no_zstd()
             .http1_only()
             .use_preconfigured_tls(tls_config(self.ca_cert_pem.as_deref())?);
+        #[cfg(unix)]
+        if let Some(path) = self.unix_socket {
+            if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(ClientError::InvalidUnixSocket);
+            }
+            // Validate the input before URL normalization can hide a path
+            // prefix or expand a non-literal address such as 127.1.
+            let (_, authority) = self
+                .base_url
+                .trim_end_matches('/')
+                .split_once("://")
+                .ok_or(ClientError::InvalidUnixSocket)?;
+            let address = authority
+                .parse::<std::net::SocketAddr>()
+                .or_else(|_| format!("{authority}:80").parse())
+                .map_err(|_| ClientError::InvalidUnixSocket)?;
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::HOST,
+                HeaderValue::from_str(&address.to_string())
+                    .map_err(|_| ClientError::InvalidUnixSocket)?,
+            );
+            transport = transport.unix_socket(path).default_headers(headers);
+        }
         if plaintext && loopback {
             transport = transport.no_proxy();
         }
@@ -356,6 +396,8 @@ impl HubClient {
             hub_id: None,
             history_id: None,
             ca_cert_pem: None,
+            #[cfg(unix)]
+            unix_socket: None,
             allow_insecure_http: false,
             connect_timeout: Duration::from_secs(10),
             json_timeout: Duration::from_secs(40),

@@ -7,8 +7,8 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 use efferian_platform::{PlatformError, PrivateFs};
 use efferian_protocol::{
-    EgressPolicy, HistoryId, HubId, MAX_NODE_CONCURRENT_EXECUTIONS, MAX_RUNTIME_MS, PlatformOs,
-    RosterSyncPayload,
+    EgressPolicy, HistoryId, HubId, LocalId, MAX_NODE_CONCURRENT_EXECUTIONS, MAX_RUNTIME_MS,
+    PlatformOs, RosterSyncPayload,
 };
 use serde::Deserialize;
 
@@ -20,6 +20,10 @@ use crate::{
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Cli {
+    #[arg(long, global = true, hide = true, requires = "launch_id")]
+    pub(crate) local_root: Option<PathBuf>,
+    #[arg(long, global = true, hide = true, requires = "local_root")]
+    pub(crate) launch_id: Option<LocalId>,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -78,6 +82,31 @@ pub(crate) struct Serve {
     ephemeral_dir: Option<PathBuf>,
 }
 
+impl Serve {
+    pub fn managed(self, owner: &crate::local::Owner) -> Result<Settings, Error> {
+        let state = owner.dir.root().join("node");
+        if self
+            .state_dir
+            .as_ref()
+            .is_none_or(|path| path.as_os_str() != state.as_os_str())
+            || self.config.is_some()
+            || self.ca_cert.is_some()
+            || self.allow_insecure_http
+            || !self.allowed_cwd_root.is_empty()
+            || !self.allowed_ssh_root.is_empty()
+            || !self.forbidden_root.is_empty()
+            || self.ephemeral_dir.is_some()
+        {
+            return Err(Error::Invalid("invalid managed Node options"));
+        }
+        Settings::managed(
+            state,
+            owner.work_root.clone(),
+            owner.config_dir()?.to_owned(),
+        )
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsFile {
@@ -132,6 +161,38 @@ fn read_config_file(path: &Path) -> Result<String, Error> {
 }
 
 impl Settings {
+    fn managed(state_dir: PathBuf, work_root: PathBuf, config_dir: PathBuf) -> Result<Self, Error> {
+        let ephemeral_dir = state_dir.join("ephemeral");
+        let allowed_cwd_roots = canonical_roots(vec![work_root])?;
+        let forbidden_roots = canonical_roots(vec![config_dir])?;
+        let max_concurrent = 4;
+        let max_runtime_ms = 300_000;
+        let max_page_count = DEFAULT_MAX_PAGE_COUNT;
+        let (egress, roster) = finalize_runtime(
+            &allowed_cwd_roots,
+            max_concurrent,
+            max_runtime_ms,
+            max_page_count,
+            &[],
+            false,
+        )?;
+        Ok(Self {
+            state_dir,
+            ephemeral_dir,
+            ca_cert: None,
+            allow_insecure_http: false,
+            allowed_cwd_roots,
+            allowed_ssh_roots: Vec::new(),
+            forbidden_roots,
+            max_concurrent,
+            max_runtime_ms,
+            max_page_count,
+            allow_identity_file: false,
+            egress,
+            roster,
+        })
+    }
+
     pub fn load(args: Serve) -> Result<Self, Error> {
         let config = args.config.or_else(|| path_env("EFFERIAN_NODE_CONFIG"));
         let file: SettingsFile = match config {
@@ -187,20 +248,12 @@ impl Settings {
             file.max_page_count,
             DEFAULT_MAX_PAGE_COUNT,
         )?;
-        if !(1..=MAX_NODE_CONCURRENT_EXECUTIONS).contains(&max_concurrent)
-            || !(1..=MAX_RUNTIME_MS).contains(&max_runtime_ms)
-            || !(64..=MAX_PAGE_COUNT).contains(&max_page_count)
-        {
-            return Err(Error::Invalid(
-                "invalid Node capacity, runtime, or page limit",
-            ));
-        }
         let allow_identity_file = setting(
             "EFFERIAN_NODE_ALLOW_IDENTITY_FILE",
             file.allow_identity_file,
             false,
         )?;
-        let cidrs = match env::var("EFFERIAN_NODE_ALLOWED_EGRESS_CIDRS") {
+        let cidrs: Vec<String> = match env::var("EFFERIAN_NODE_ALLOWED_EGRESS_CIDRS") {
             Ok(value) => value.split(',').map(str::to_owned).collect(),
             Err(env::VarError::NotPresent) => file.allowed_egress_cidrs.unwrap_or_default(),
             Err(_) => return Err(Error::Invalid("invalid Node egress CIDRs")),
@@ -210,33 +263,14 @@ impl Settings {
             file.allow_insecure_http_egress,
             false,
         )?;
-        let egress = EgressPolicy::from_cidrs(
-            &cidrs.iter().map(String::as_str).collect::<Vec<_>>(),
+        let (egress, roster) = finalize_runtime(
+            &allowed_cwd_roots,
+            max_concurrent,
+            max_runtime_ms,
+            max_page_count,
+            &cidrs,
             insecure_egress,
-        )
-        .map_err(|_| Error::Invalid("invalid Node egress policy"))?;
-        let roster = RosterSyncPayload {
-            platform_os: if cfg!(target_os = "macos") {
-                PlatformOs::Macos
-            } else {
-                PlatformOs::Linux
-            },
-            platform_arch: env::consts::ARCH.to_owned(),
-            allowed_cwd_roots: allowed_cwd_roots
-                .iter()
-                .map(|path| {
-                    path.to_str()
-                        .map(str::to_owned)
-                        .ok_or(Error::Invalid("cwd roots must use UTF-8"))
-                })
-                .collect::<Result<_, _>>()?,
-            max_concurrent_executions: max_concurrent,
-            active_execution_ids: Vec::new(),
-            pending_receipt_count: 0,
-        };
-        roster
-            .validate_wire()
-            .map_err(|_| Error::Invalid("cwd roots exceed roster limits"))?;
+        )?;
         Ok(Self {
             state_dir,
             ephemeral_dir,
@@ -253,6 +287,52 @@ impl Settings {
             roster,
         })
     }
+}
+
+fn finalize_runtime(
+    allowed_cwd_roots: &[PathBuf],
+    max_concurrent: u32,
+    max_runtime_ms: u64,
+    max_page_count: u32,
+    cidrs: &[String],
+    insecure_egress: bool,
+) -> Result<(EgressPolicy, RosterSyncPayload), Error> {
+    if !(1..=MAX_NODE_CONCURRENT_EXECUTIONS).contains(&max_concurrent)
+        || !(1..=MAX_RUNTIME_MS).contains(&max_runtime_ms)
+        || !(64..=MAX_PAGE_COUNT).contains(&max_page_count)
+    {
+        return Err(Error::Invalid(
+            "invalid Node capacity, runtime, or page limit",
+        ));
+    }
+    let egress = EgressPolicy::from_cidrs(
+        &cidrs.iter().map(String::as_str).collect::<Vec<_>>(),
+        insecure_egress,
+    )
+    .map_err(|_| Error::Invalid("invalid Node egress policy"))?;
+    let roster = RosterSyncPayload {
+        platform_os: if cfg!(target_os = "macos") {
+            PlatformOs::Macos
+        } else {
+            PlatformOs::Linux
+        },
+        platform_arch: env::consts::ARCH.to_owned(),
+        allowed_cwd_roots: allowed_cwd_roots
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or(Error::Invalid("cwd roots must use UTF-8"))
+            })
+            .collect::<Result<_, _>>()?,
+        max_concurrent_executions: max_concurrent,
+        active_execution_ids: Vec::new(),
+        pending_receipt_count: 0,
+    };
+    roster
+        .validate_wire()
+        .map_err(|_| Error::Invalid("cwd roots exceed roster limits"))?;
+    Ok((egress, roster))
 }
 
 pub(crate) fn allow_plaintext(cli: bool, file: Option<bool>) -> Result<bool, Error> {
@@ -291,6 +371,10 @@ fn roots(cli: Vec<PathBuf>, key: &str, file: Option<Vec<PathBuf>>) -> Result<Vec
     } else {
         file.unwrap_or_default()
     };
+    canonical_roots(roots)
+}
+
+fn canonical_roots(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>, Error> {
     let mut canonical = Vec::new();
     for root in roots {
         let path = fs::canonicalize(required_path(Some(root))?)?;

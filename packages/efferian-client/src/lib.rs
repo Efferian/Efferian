@@ -7,6 +7,9 @@
 //! the public [HubClient::info] response before its first such API request and
 //! before each enrollment exchange and bridge connection.
 //!
+//! On Unix, `HubClientBuilder::unix_socket` keeps the loopback HTTP authority
+//! and sends all requests and WebSocket upgrades over a trusted socket.
+//!
 //! [HubClient::plan_tool] and [HubClient::put_tool] prepare a revision without
 //! executing it. [HubClient::test_tool] may cause external effects and never
 //! retries a lost POST. Use [HubClient::get_execution] to read an accepted test.

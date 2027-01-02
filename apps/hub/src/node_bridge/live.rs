@@ -13,7 +13,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
 use efferian_protocol::{
     BridgeEnvelope, BridgeMessage, CancelReqPayload, ExecutionId, HubMode, MAX_BRIDGE_FRAME_BYTES,
-    NodeId, ReceiptAckPayload, ZeroizingBytes, encode_bridge_frame,
+    NodeId, ReceiptAckPayload, ZeroizingBytes, encode_bridge_frame, local::Reason,
 };
 use futures_util::future::{AbortHandle, BoxFuture};
 use http::StatusCode;
@@ -35,6 +35,8 @@ use crate::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_SLOTS: usize = 128;
+const DATA_SLOTS_PER_EXECUTION: usize = 4;
 const CLOSE_AWAY: u16 = 1001;
 const CLOSE_OVERLOAD: u16 = 1013;
 const BUCKET_CAPACITY: usize = 4096;
@@ -54,6 +56,7 @@ struct Shared {
     vault: Arc<Vault>,
     hub_cap: usize,
     handshakes: Arc<Semaphore>,
+    disconnect_slots: Arc<Semaphore>,
     cpu_offload: Arc<Semaphore>,
     registry: Mutex<Registry>,
     receipt_count: AtomicUsize,
@@ -63,14 +66,24 @@ struct Shared {
 #[derive(Default)]
 struct Registry {
     shutting_down: bool,
+    gate: LocalGate,
     nodes: HashMap<NodeId, Session>,
     reconnect: HashMap<NodeId, Instant>,
     sockets: HashMap<u64, SocketTask>,
     next_socket: u64,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum LocalGate {
+    #[default]
+    Open,
+    Frozen,
+    Reopening(NodeId),
+}
+
 struct Session {
     epoch: u64,
+    enqueued: u64,
     socket: SessionIo,
     ready: Option<ReadyNode>,
 }
@@ -123,8 +136,9 @@ impl Drop for ReceiptInFlight {
     }
 }
 
-#[derive(Default)]
 struct HandshakeSlot {
+    // Shared with the queued registration even if the socket goes away.
+    _permit: OwnedSemaphorePermit,
     aborted: AtomicBool,
     registered_epoch: AtomicU64,
 }
@@ -140,8 +154,10 @@ impl HandshakeGuard {
     /// Atomically abort an in-flight or just-committed registration under the
     /// registry lock. Returns `Some(epoch)` when a committed live session was
     /// removed and the caller must run `disconnect()`, ensuring every
-    /// committed `node.connected` pairs with `node.disconnected`.
-    fn abort(mut self) -> Option<u64> {
+    /// committed `node.connected` pairs with `node.disconnected`. Borrows
+    /// `&mut self` so the caller keeps the `HandshakeSlot` permit until
+    /// `disconnect()` finishes.
+    fn abort(&mut self) -> Option<u64> {
         if !self.armed {
             return None;
         }
@@ -183,6 +199,11 @@ impl Drop for SessionGuard {
 }
 
 impl Registry {
+    fn allows_registration(&self, id: NodeId) -> bool {
+        !self.shutting_down
+            && (self.gate == LocalGate::Open || self.gate == LocalGate::Reopening(id))
+    }
+
     // Called after the whole writer batch has committed and run its hooks.
     // Receipts may arrive during synchronization or an orderly drain.
     fn acknowledge(
@@ -217,8 +238,9 @@ impl Registry {
             .nodes
             .get(&id)
             .is_some_and(|session| session.epoch == epoch)
+            && let Some(session) = self.nodes.remove(&id)
         {
-            self.nodes.remove(&id);
+            signal_close(&session.socket.close, CLOSE_AWAY);
             return true;
         }
         false
@@ -300,12 +322,110 @@ impl LiveNodeBridge {
                 storage,
                 vault,
                 hub_cap,
-                handshakes: Arc::new(Semaphore::new(128)),
+                handshakes: Arc::new(Semaphore::new(HANDSHAKE_SLOTS)),
+                disconnect_slots: Arc::new(Semaphore::new(HANDSHAKE_SLOTS)),
                 cpu_offload: Arc::new(Semaphore::new(MAX_BRIDGE_CPU_OFFLOAD)),
                 registry: Mutex::new(Registry::default()),
                 receipt_count: AtomicUsize::new(0),
                 activity: Notify::new(),
             }),
+        }
+    }
+
+    // Serialize the snapshot with registration, dispatch, and receipt admission.
+    // The local controller owns the attempt and serializes changes to this gate.
+    pub(crate) fn freeze(&self, expected: Option<(NodeId, u64)>) -> Result<Option<u64>, Reason> {
+        let mut registry = self.shared.registry();
+        let enqueued = self.verify(&registry, expected, true)?;
+        registry.gate = LocalGate::Frozen;
+        Ok(enqueued)
+    }
+
+    pub(crate) fn verify_reopen(&self, expected: Option<(NodeId, u64)>) -> Result<(), Reason> {
+        let mut registry = self.shared.registry();
+        self.verify(&registry, expected, false)?;
+        registry.gate = LocalGate::Frozen;
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        registry: &Registry,
+        expected: Option<(NodeId, u64)>,
+        require_quiescent: bool,
+    ) -> Result<Option<u64>, Reason> {
+        if registry.shutting_down || self.shared.registry.is_poisoned() {
+            return Err(Reason::VerificationFailed);
+        }
+        let count = usize::from(expected.is_some());
+        // A superseded socket may still own queued data while closing.
+        if registry.nodes.len() != count
+            || registry.sockets.len() != count
+            || self.shared.handshakes.available_permits() != HANDSHAKE_SLOTS
+        {
+            return Err(Reason::NodeUnavailable);
+        }
+        if require_quiescent && self.shared.receipt_count.load(Ordering::Relaxed) != 0 {
+            return Err(Reason::ReceiptsPending);
+        }
+        let Some((id, epoch)) = expected else {
+            return Ok(None);
+        };
+        let session = registry
+            .ready(id)
+            .filter(|entry| entry.epoch == epoch)
+            .ok_or(Reason::NodeUnavailable)?;
+        let ready = session.ready.ok_or(Reason::NodeUnavailable)?;
+        if require_quiescent {
+            if session.socket.data_slots.available_permits()
+                != ready.max_concurrent_executions * DATA_SLOTS_PER_EXECUTION
+            {
+                return Err(Reason::DispatchPending);
+            }
+            if session.enqueued == u64::MAX {
+                return Err(Reason::VerificationFailed);
+            }
+        }
+        Ok(Some(session.enqueued))
+    }
+
+    pub(crate) fn unchanged(&self, expected: Option<(NodeId, u64)>) -> bool {
+        let registry = self.shared.registry();
+        registry.gate == LocalGate::Frozen && self.verify(&registry, expected, true).is_ok()
+    }
+
+    pub(crate) fn unchanged_reopen(&self, expected: Option<(NodeId, u64)>) -> bool {
+        let registry = self.shared.registry();
+        registry.gate == LocalGate::Frozen && self.verify(&registry, expected, false).is_ok()
+    }
+
+    /// An empty registry is evidence for finish only while it remains frozen.
+    pub(crate) fn idle(&self) -> bool {
+        self.unchanged(None)
+    }
+
+    pub(crate) fn reopening(&self, node: Option<NodeId>) {
+        self.shared.registry().gate = node.map_or(LocalGate::Frozen, LocalGate::Reopening);
+    }
+
+    pub(crate) fn resume(&self) {
+        self.shared.registry().gate = LocalGate::Open;
+    }
+
+    pub(crate) async fn session_lost(&self, node_id: NodeId, epoch: u64) {
+        let (mut stop, outgoing) = {
+            let registry = self.shared.registry();
+            let Some(session) = registry.ready(node_id).filter(|entry| entry.epoch == epoch) else {
+                return;
+            };
+            (
+                session.socket.close.subscribe(),
+                session.socket.outgoing.clone(),
+            )
+        };
+        tokio::select! {
+            _ = stop.wait_for(Option::is_some) => {}
+            _ = outgoing.closed() => {}
         }
     }
 
@@ -315,10 +435,14 @@ impl LiveNodeBridge {
         upgrade: WebSocketUpgrade,
     ) -> ApiResult<Response> {
         let node_id = credential.id();
-        if self.shared.stopping() {
-            return Err(ApiError::overloaded());
-        }
-        let permit = if let Ok(permit) = Arc::clone(&self.shared.handshakes).try_acquire_owned() {
+        let immediate = {
+            let registry = self.shared.registry();
+            if !registry.allows_registration(node_id) {
+                return Err(ApiError::overloaded());
+            }
+            Arc::clone(&self.shared.handshakes).try_acquire_owned()
+        };
+        let permit = if let Ok(permit) = immediate {
             permit
         } else {
             let permit = tokio::time::timeout(
@@ -337,7 +461,7 @@ impl LiveNodeBridge {
         };
         {
             let mut registry = self.shared.registry();
-            if registry.shutting_down {
+            if !registry.allows_registration(node_id) {
                 return Err(ApiError::overloaded());
             }
             if !registry.reconnect(node_id, Instant::now()) {
@@ -367,6 +491,13 @@ impl SessionIo {
         message: BridgeMessage,
         receipt: Option<ReceiptInFlight>,
     ) -> Result<(), NodeSendError> {
+        // ExecuteReq must pass through the session counter and data budget.
+        if !matches!(
+            message,
+            BridgeMessage::CancelReq(_) | BridgeMessage::ReceiptAck(_)
+        ) {
+            return Err(NodeSendError::Closed);
+        }
         let frame = encode_bridge_frame(&BridgeEnvelope { epoch, message })
             .map_err(|_| NodeSendError::Full)?;
         self.try_send(Outgoing {
@@ -377,27 +508,32 @@ impl SessionIo {
         })
     }
 
-    fn enqueue_execute(&self, frame: ZeroizingBytes) -> Result<(), NodeSendError> {
-        let slot = Arc::clone(&self.data_slots)
-            .try_acquire_owned()
-            .map_err(|_| NodeSendError::Full)?;
-        let units = frame.capacity().div_ceil(BYTE_UNIT) as u32;
-        let bytes = Arc::clone(&self.data_budget)
-            .try_acquire_many_owned(units)
-            .map_err(|_| NodeSendError::Full)?;
-        self.try_send(Outgoing {
-            frame,
-            _bytes: Some(bytes),
-            _slot: Some(slot),
-            _receipt: None,
-        })
-    }
-
     fn try_send(&self, frame: Outgoing) -> Result<(), NodeSendError> {
         self.outgoing.try_send(frame).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => NodeSendError::Full,
             mpsc::error::TrySendError::Closed(_) => NodeSendError::Closed,
         })
+    }
+}
+
+impl Session {
+    fn enqueue_execute(&mut self, frame: ZeroizingBytes) -> Result<(), NodeSendError> {
+        let next = self.enqueued.checked_add(1).ok_or(NodeSendError::Full)?;
+        let slot = Arc::clone(&self.socket.data_slots)
+            .try_acquire_owned()
+            .map_err(|_| NodeSendError::Full)?;
+        let units = frame.capacity().div_ceil(BYTE_UNIT) as u32;
+        let bytes = Arc::clone(&self.socket.data_budget)
+            .try_acquire_many_owned(units)
+            .map_err(|_| NodeSendError::Full)?;
+        self.socket.try_send(Outgoing {
+            frame,
+            _bytes: Some(bytes),
+            _slot: Some(slot),
+            _receipt: None,
+        })?;
+        self.enqueued = next;
+        Ok(())
     }
 }
 
@@ -443,15 +579,21 @@ impl NodeDispatcher for LiveNodeBridge {
         {
             return Err(NodeSendError::Closed);
         }
-        let registry = self.shared.registry();
+        let mut registry = self.shared.registry();
         if registry.shutting_down {
             return Err(NodeSendError::ShuttingDown);
         }
+        if registry.gate != LocalGate::Open {
+            return Err(NodeSendError::Closed);
+        }
         let session = registry
-            .ready(frame.node_id)
-            .filter(|entry| entry.epoch == frame.epoch)
+            .nodes
+            .get_mut(&frame.node_id)
+            .filter(|entry| {
+                entry.epoch == frame.epoch && entry.ready.is_some() && entry.socket.is_open()
+            })
             .ok_or(NodeSendError::Closed)?;
-        session.socket.enqueue_execute(frame.bytes)
+        session.enqueue_execute(frame.bytes)
     }
 
     fn try_send_cancel(

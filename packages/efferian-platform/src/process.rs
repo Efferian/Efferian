@@ -477,21 +477,7 @@ mod tests {
     fn blocked_sigchld_is_reported_before_spawn() -> Result<(), Box<dyn std::error::Error>> {
         // A dedicated test thread owns its signal mask until it exits.
         std::thread::spawn(|| -> io::Result<()> {
-            let mut mask = MaybeUninit::<libc::sigset_t>::uninit();
-            // SAFETY: sigemptyset initializes the mask used by the next two calls.
-            // pthread_sigmask changes only this test thread and retains no pointer.
-            unsafe {
-                if libc::sigemptyset(mask.as_mut_ptr()) != 0
-                    || libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                let error =
-                    libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut());
-                if error != 0 {
-                    return Err(io::Error::from_raw_os_error(error));
-                }
-            }
+            crate::local::block_sigchld_for_test()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;

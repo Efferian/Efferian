@@ -11,7 +11,9 @@ use efferian_protocol::{
     API_CONTRACT_VERSION, EnrollmentId, ExchangeEnrollment, HEADER_CONTRACT_VERSION,
     HEADER_HISTORY_ID, HEADER_HUB_ID, HistoryId, HubId, MAX_BRIDGE_FRAME_BYTES, NodeId,
     PROBLEM_JSON_MEDIA_TYPE, ProblemDetails, SecretString, ZeroizingBytes, canonicalize_ip,
-    deserialize_object, error_codes, parse_hub_base_url,
+    deserialize_object, error_codes,
+    local::{Control, ControlReply, ControlRequest, Phase, Registration, Service},
+    parse_hub_base_url,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -33,6 +35,7 @@ use url::Url;
 use crate::{
     Error,
     config::{Enroll, allow_plaintext},
+    local::{CONFLICT, Launch, Owner},
     parse_token_id, read_token,
     storage::{self, DEFAULT_MAX_PAGE_COUNT, Identity, LockedState, MAX_PAGE_COUNT},
 };
@@ -40,12 +43,15 @@ use crate::{
 const RESPONSE_LIMIT: usize = 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub(crate) use crate::local::ManagedHub;
+
 pub(crate) type Socket = WebSocketStream<reqwest::Upgraded>;
 
 pub(crate) struct Hub {
     client: reqwest::Client,
     identity: Identity,
     bearer: HeaderValue,
+    local: Option<Owner>,
 }
 
 #[derive(Deserialize)]
@@ -102,38 +108,106 @@ fn previous_identity(
     Ok(Some(identity))
 }
 
-pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
-    let allow_http = allow_plaintext(args.allow_insecure_http, None)?;
+pub(crate) async fn enroll(args: Enroll, launch: Option<Launch>) -> Result<(), Error> {
+    let allow_http = if launch.is_some() {
+        false
+    } else {
+        allow_plaintext(args.allow_insecure_http, None)?
+    };
     let url = parse_hub_base_url(&args.hub, allow_http)
         .map_err(|_| Error::Invalid("invalid or insecure Hub URL"))?;
-    let state = LockedState::acquire(&args.state_dir, !args.replace)?;
-    let previous = previous_identity(&state, &args, &url)?;
+    let (state, local) = if let Some(launch) = launch {
+        let (owner, state) = Owner::acquire(launch)?;
+        let record = owner.snapshot()?;
+        if args.state_dir.as_os_str() != state.path().as_os_str()
+            || args.hub != owner.endpoint
+            || args.hub_id != owner.pins.hub_id
+            || args.history_id != owner.pins.history_id
+            || !args.token_stdin
+            || args.replace
+            || args.allow_insecure_http
+            || args.ca_cert.is_some()
+            || record.phase != Phase::Open
+            || record.node.ok_or(CONFLICT)?.registration != Registration::Enrolling
+        {
+            return Err(CONFLICT);
+        }
+        (state, Some(owner))
+    } else {
+        (LockedState::acquire(&args.state_dir, !args.replace)?, None)
+    };
+    let previous = if local.is_some() {
+        state.ensure_no_staging()?;
+        state.ensure_unpublished()?;
+        None
+    } else {
+        previous_identity(&state, &args, &url)?
+    };
     let (_, enrollment) = read_token::<EnrollmentId>(args.token_file.as_deref())?;
-    let client = client(&url, allow_http, args.ca_cert.as_deref())?;
+    let client = client(&url, allow_http, args.ca_cert.as_deref(), local.as_ref())?;
     let intent = match &previous {
         Some(identity) => ExchangeEnrollment::Rotate {
             expected_node_id: identity.node_id,
         },
         None => ExchangeEnrollment::New,
     };
-    let request = checked_request(
+    let (request, managed) = checked_request(
         &client,
+        local.as_ref(),
         &url,
         args.hub_id,
         args.history_id,
-        Method::POST,
-        "enrollment/exchange",
+        Operation::Exchange,
     )
     .await?;
+    let request = request
+        .header(header::AUTHORIZATION, bearer(&enrollment)?)
+        .json(&intent);
+    if let Some((owner, hub)) = managed {
+        owner.register(
+            hub.launch_id,
+            Some(hub),
+            Registration::Enrolling,
+            Registration::Exchanging,
+        )?;
+    }
     let response = async {
-        let response = request
-            .header(header::AUTHORIZATION, bearer(&enrollment)?)
-            .json(&intent)
-            .send()
-            .await
-            .map_err(|_| Error::HubConnection)?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                // If establishing the Unix/TCP connection itself failed, no
+                // HTTP request bytes were sent so the ticket cannot have been
+                // spent; roll back Exchanging -> Enrolling while holding
+                // `node.lock` so `state.node == None` never coexists with a
+                // live `node.lock` (the coordinator clears Enrolling -> None
+                // atomically under `local.lock` + `node.lock`).
+                if error.is_connect()
+                    && let Some((owner, hub)) = managed
+                {
+                    owner.register(
+                        hub.launch_id,
+                        None,
+                        Registration::Exchanging,
+                        Registration::Enrolling,
+                    )?;
+                }
+                return Err(Error::HubConnection);
+            }
+        };
         if response.status() != StatusCode::OK {
-            return Err(Error::HubStatus(response.status().as_u16()));
+            let status = response.status();
+            if let Some((owner, hub)) = managed
+                && let Some(problem) = problem(response).await
+                && exchange_refused(&problem)
+            {
+                owner.register(
+                    hub.launch_id,
+                    None,
+                    Registration::Exchanging,
+                    Registration::Enrolling,
+                )?;
+            }
+            return Err(Error::HubStatus(status.as_u16()));
         }
         decode_object::<Exchanged>(&read_response(response).await?)
             .map_err(|_| Error::Invalid("invalid enrollment response"))
@@ -204,6 +278,16 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
             }
             return Err(error.into());
         }
+        if let Some((owner, hub)) = managed {
+            owner.register(
+                hub.launch_id,
+                None,
+                Registration::Exchanging,
+                Registration::Enrolled {
+                    node_id: exchanged.node_id,
+                },
+            )?;
+        }
         Ok(())
     };
     if let Err(error) = publish() {
@@ -216,6 +300,9 @@ pub(crate) async fn enroll(args: Enroll) -> Result<(), Error> {
     // Release the exclusive state lock before writing to stdout so a stalled
     // stdout pipe cannot keep `node.lock` held after durable publication.
     drop(state);
+    if managed.is_some() {
+        return Ok(());
+    }
     if let Err(error) = writeln!(
         io::stdout().lock(),
         "node_id={}\nhub_id={}\nhistory_id={}",
@@ -239,14 +326,16 @@ impl Hub {
         token: &[u8],
         allow_http: bool,
         ca: Option<&Path>,
+        local: Option<Owner>,
     ) -> Result<Self, Error> {
         parse_hub_base_url(identity.hub_url.as_str(), allow_http)
             .map_err(|_| Error::Invalid("stored Hub URL requires TLS or --allow-insecure-http"))?;
-        let client = client(&identity.hub_url, allow_http, ca)?;
+        let client = client(&identity.hub_url, allow_http, ca, local.as_ref())?;
         Ok(Self {
             client,
             identity,
             bearer: bearer(token)?,
+            local,
         })
     }
 
@@ -254,17 +343,29 @@ impl Hub {
         &self.identity
     }
 
-    pub async fn connect(&self) -> Result<Socket, Error> {
-        let request = checked_request(
+    pub async fn connect(&self) -> Result<(Socket, Option<ManagedHub>), Error> {
+        let (request, managed) = checked_request(
             &self.client,
+            self.local.as_ref(),
             &self.identity.hub_url,
             self.identity.hub_id,
             self.identity.history_id,
-            Method::GET,
-            "bridge/connect",
+            Operation::Connect(self.identity.node_id),
         )
         .await?;
-        timed(self.upgrade(request)).await
+        let socket = match timed(self.upgrade(request)).await {
+            Ok(socket) => socket,
+            Err(error @ (Error::HubConnection | Error::HubStatus(_))) => {
+                verify_managed_hub(managed, Some(self.identity.node_id)).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        // ensure_hub writes the new hub_launch_id before starting the replacement
+        // Hub, so re-checking launch_id, hub.lock inode, and hub.sock inode after
+        // upgrade proves the socket landed on that exact locked Hub instance.
+        verify_managed_hub(managed, Some(self.identity.node_id)).await?;
+        Ok((socket, managed.map(|(_, hub)| hub)))
     }
 
     async fn upgrade(&self, request: reqwest::RequestBuilder) -> Result<Socket, Error> {
@@ -302,17 +403,126 @@ impl Hub {
     }
 }
 
-// Older endpoints can ignore pin headers. Check the contract without credentials,
-// then require the original pins on the request that can change Hub state.
-async fn checked_request(
+enum Operation {
+    Exchange,
+    Connect(NodeId),
+}
+
+async fn check_hub(
+    owner: &Owner,
+    node: Option<NodeId>,
+    expected: Option<ManagedHub>,
+) -> Result<(efferian_protocol::local::Installation, ManagedHub), Error> {
+    let owner = owner.clone();
+    tokio::task::spawn_blocking(move || owner.check_hub(node, expected))
+        .await
+        .map_err(|_| CONFLICT)?
+}
+
+async fn verify_managed_hub(
+    managed: Option<(&Owner, ManagedHub)>,
+    node: Option<NodeId>,
+) -> Result<(), Error> {
+    if let Some((owner, hub)) = managed {
+        let (_, post_hub) = check_hub(owner, node, Some(hub)).await?;
+        if post_hub != hub {
+            return Err(CONFLICT);
+        }
+    }
+    Ok(())
+}
+
+enum InspectOutcome {
+    Ok(ControlReply),
+    Conflict,
+    Retry,
+}
+
+// Verify the local installation, then inspect the Hub over its private socket
+// and pin its contract and launch identity on the authenticated request.
+async fn checked_request<'a>(
     client: &reqwest::Client,
+    local: Option<&'a Owner>,
     base: &Url,
     hub_id: HubId,
     history_id: HistoryId,
-    method: Method,
-    path: &str,
-) -> Result<reqwest::RequestBuilder, Error> {
-    let info = timed(async {
+    operation: Operation,
+) -> Result<(reqwest::RequestBuilder, Option<(&'a Owner, ManagedHub)>), Error> {
+    let (method, path, node) = match operation {
+        Operation::Exchange => (Method::POST, "enrollment/exchange", None),
+        Operation::Connect(id) => (Method::GET, "bridge/connect", Some(id)),
+    };
+    let managed = if let Some(owner) = local {
+        let (state, managed_hub) = check_hub(owner, node, None).await?;
+        let identity = state.identity(Service::Hub).map_err(|_| CONFLICT)?;
+        let inspect = ControlRequest {
+            identity,
+            command: Control::Inspect,
+        };
+        let inspect_path = Control::Inspect.path().ok_or(CONFLICT)?;
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let response = client
+                .post(format!("{}{}", owner.endpoint, inspect_path))
+                .json(&inspect)
+                .send()
+                .await
+                .map_err(|_| Error::HubConnection)?;
+            match response.status() {
+                StatusCode::OK => ControlReply::decode(&read_response(response).await?)
+                    .map(InspectOutcome::Ok)
+                    .map_err(|_| CONFLICT),
+                StatusCode::CONFLICT => Ok(InspectOutcome::Conflict),
+                _ => Ok(InspectOutcome::Retry),
+            }
+        })
+        .await
+        .map_err(|_| Error::HubConnection);
+        let response = match inspected {
+            Ok(Ok(InspectOutcome::Ok(reply))) => reply,
+            Ok(Ok(InspectOutcome::Conflict)) => {
+                // Re-verify the pinned Hub lock/launch first: a benign Hub
+                // restart (hub_launch_id rotation) or clean exit returns
+                // HubConnection, whereas a persistent 409 from the same live
+                // Hub identity (e.g. occupied .h.sock or tampered hub.sock) is
+                // a terminal CONFLICT.
+                let (after, _) = check_hub(owner, node, Some(managed_hub)).await?;
+                if after.identity(Service::Hub).ok() == Some(identity) {
+                    return Err(CONFLICT);
+                }
+                return Err(Error::HubConnection);
+            }
+            Ok(Ok(InspectOutcome::Retry))
+            | Ok(Err(Error::HubConnection))
+            | Err(Error::HubConnection) => {
+                check_hub(owner, node, Some(managed_hub)).await?;
+                return Err(Error::HubConnection);
+            }
+            Ok(Err(error)) | Err(error) => return Err(error),
+        };
+        if response.identity != identity || response.endpoint != owner.endpoint {
+            return Err(CONFLICT);
+        }
+        // During a benign Hub restart, the replacement Hub acquires hub.lock
+        // under the new hub_launch_id before bind_socket() atomically replaces
+        // the prior stale hub.sock. Once POST /_local/inspect succeeds for this
+        // launch_id, bind_socket() is complete and hub.sock must keep one inode
+        // for the rest of the launch; if only socket_inode rotated across that
+        // pre-inspect window, retry via HubConnection instead of revoking Node.
+        let (_, post_inspect_hub) = check_hub(owner, node, Some(managed_hub)).await?;
+        if post_inspect_hub != managed_hub {
+            return Err(Error::HubConnection);
+        }
+        owner.confirm_hub_socket(post_inspect_hub)?;
+        // Never start an exchange on an unready Hub. A reconnect still
+        // needs the bridge's permanent refusal in recovery mode.
+        if response.error.is_some() || (!response.ready && node.is_none()) {
+            return Err(Error::HubConnection);
+        }
+        Some((owner, post_inspect_hub))
+    } else {
+        None
+    };
+    let info = match timed(async {
         let response = client
             .get(endpoint(base, "info")?)
             .send()
@@ -324,7 +534,15 @@ async fn checked_request(
         decode_object::<HubInfo>(&read_response(response).await?)
             .map_err(|_| Error::Fatal("invalid Hub information"))
     })
-    .await?;
+    .await
+    {
+        Ok(info) => info,
+        Err(error @ (Error::HubConnection | Error::HubStatus(_))) => {
+            verify_managed_hub(managed, node).await?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     if info.contract_version != API_CONTRACT_VERSION || info.version.is_empty() {
         return Err(Error::Fatal("incompatible Hub contract"));
     }
@@ -336,11 +554,13 @@ async fn checked_request(
     if info.history_id != history_id {
         return Err(Error::Fatal("Hub history has changed"));
     }
-    Ok(client
+    verify_managed_hub(managed, node).await?;
+    let request = client
         .request(method, endpoint(base, path)?)
         .header(HEADER_CONTRACT_VERSION, API_CONTRACT_VERSION)
         .header(HEADER_HUB_ID, hub_id.to_string())
-        .header(HEADER_HISTORY_ID, history_id.to_string()))
+        .header(HEADER_HISTORY_ID, history_id.to_string());
+    Ok((request, managed))
 }
 
 fn decode_object<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> serde_json::Result<T> {
@@ -371,19 +591,7 @@ async fn rejection(response: reqwest::Response) -> Error {
         }
         _ => {}
     }
-    let problem_json = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROBLEM_JSON_MEDIA_TYPE));
-    if problem_json
-        && let Ok(body) = read_response(response).await
-        && efferian_protocol::validate_strict_json(&body).is_ok()
-        && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
-        && problem.status == status.as_u16()
-        && problem.problem_type.strip_prefix("urn:efferian:problem:") == Some(problem.code.as_str())
-    {
+    if let Some(problem) = problem(response).await {
         if status == StatusCode::FORBIDDEN && problem.code == error_codes::MANAGED_BY_DISABLED {
             return Error::Revoked;
         }
@@ -397,6 +605,43 @@ async fn rejection(response: reqwest::Response) -> Error {
         }
     }
     transient
+}
+
+async fn problem(response: reqwest::Response) -> Option<ProblemDetails> {
+    let status = response.status();
+    let problem_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROBLEM_JSON_MEDIA_TYPE));
+    if problem_json
+        && let Ok(body) = read_response(response).await
+        && efferian_protocol::validate_strict_json(&body).is_ok()
+        && let Ok(problem) = serde_json::from_slice::<ProblemDetails>(&body)
+        && problem.status == status.as_u16()
+        && problem.problem_type.strip_prefix("urn:efferian:problem:") == Some(problem.code.as_str())
+    {
+        return Some(problem);
+    }
+    None
+}
+
+// An overloaded writer may also have exited after committing. Only a
+// definitive rejection can abandon the intent and permit a new exchange.
+fn exchange_refused(problem: &ProblemDetails) -> bool {
+    use error_codes as code;
+    matches!(
+        (problem.status, problem.code.as_str()),
+        (400, code::INVALID_INPUT)
+            | (401, code::UNAUTHENTICATED)
+            | (403, code::FORBIDDEN | code::MANAGED_BY_DISABLED)
+            | (
+                409,
+                code::ENROLLMENT_TARGET_MISMATCH | code::NODE_NAME_IN_USE | code::QUOTA_EXCEEDED
+            )
+            | (503, code::STORAGE_PRESSURE | code::ADMISSION_CLOSED)
+    )
 }
 
 fn header_has(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
@@ -449,7 +694,12 @@ fn bearer(token: &[u8]) -> Result<HeaderValue, Error> {
     Ok(value)
 }
 
-fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Client, Error> {
+fn client(
+    url: &Url,
+    allow_http: bool,
+    ca: Option<&Path>,
+    local: Option<&Owner>,
+) -> Result<reqwest::Client, Error> {
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca {
         const LIMIT: u64 = 1024 * 1024;
@@ -493,17 +743,35 @@ fn client(url: &Url, allow_http: bool, ca: Option<&Path>) -> Result<reqwest::Cli
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let loopback_only =
         !allow_http && url.scheme() == "http" && url.host_str() == Some("localhost");
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .http1_only()
         .use_preconfigured_tls(tls)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10))
-        .dns_resolver(Arc::new(HubDns {
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(owner) = local {
+        let host = owner.endpoint.strip_prefix("http://").ok_or(CONFLICT)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str(host).map_err(|_| CONFLICT)?,
+        );
+        builder = builder
+            .unix_socket(owner.dir.root().join("hub.sock"))
+            // Disable HTTP/1.1 keep-alive pooling on the managed Unix socket so
+            // every Inspect, /v1/info, enrollment exchange, and bridge upgrade
+            // dials the current hub.sock inode directly (never reusing an old FD
+            // across retries or masking a closed listener during enroll drain).
+            .pool_max_idle_per_host(0)
+            .default_headers(headers);
+    } else {
+        builder = builder.dns_resolver(Arc::new(HubDns {
             loopback_only,
             slots: Arc::clone(hub_dns_lookup_slots()),
-        }))
+        }));
+    }
+    builder
         .build()
         .map_err(|_| Error::Invalid("could not configure the Hub connection"))
 }

@@ -69,7 +69,7 @@ impl AccountCommand {
                         ));
                     }
                 };
-                let secret = read_secret(&secret_from)?;
+                let secret = read_secret(&secret_from, runtime.local_config_dir.as_deref())?;
                 let target = match upstream_id {
                     Some(upstream_id) if secret.kind() == AccountKind::HttpAuth => {
                         AccountTarget::Upstream { upstream_id }
@@ -104,7 +104,7 @@ impl AccountCommand {
     }
 }
 
-fn read_secret(source: &str) -> Result<AccountSecretPayload> {
+fn read_secret(source: &str, local_config_dir: Option<&Path>) -> Result<AccountSecretPayload> {
     let bytes = match source.split_once(':') {
         Some(("env", name)) if !name.is_empty() && !name.contains('=') => {
             let raw = ZeroizingBytes::from(
@@ -122,7 +122,16 @@ fn read_secret(source: &str) -> Result<AccountSecretPayload> {
             raw
         }
         Some(("file", path)) if !path.is_empty() => {
-            read_private_bounded(Path::new(path), MAX_API_BODY_BYTES as u64)?
+            let path = Path::new(path);
+            if let Some(config_dir) = local_config_dir {
+                super::preparation::local::read_local_private_input(
+                    path,
+                    config_dir,
+                    MAX_API_BODY_BYTES as u64,
+                )?
+            } else {
+                read_private_bounded(path, MAX_API_BODY_BYTES as u64)?
+            }
         }
         _ => {
             return Err(CliError::message(
@@ -164,7 +173,9 @@ impl SharedAccounts {
                 .client
                 .get_shared_account(slug)
                 .await
-                .map_err(|error| CliError::message(format!("shared account {slug}: {error}")))?;
+                .map_err(|error| {
+                    CliError::scoped_redacted(format!("shared account {slug}: "), error.into())
+                })?;
             if !account.available {
                 return Err(CliError::message(format!(
                     "shared account {slug} is unavailable"

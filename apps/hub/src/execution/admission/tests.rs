@@ -1,5 +1,6 @@
 use std::{convert::Infallible, sync::atomic::Ordering};
 
+use efferian_protocol::local::LocalId;
 use efferian_protocol::{
     BridgeMessage, BridgeReceiver, HistoryId, HubId, PrincipalId, ProcessInput, RequestId,
     ResolvedAction, decode_bridge_frame,
@@ -59,6 +60,148 @@ impl Fixture {
             })
             .await?)
     }
+}
+
+#[tokio::test]
+async fn local_freeze_drains_an_enqueued_test_after_its_http_client_exits() -> TestResult {
+    let f = Fixture::start(4, 4).await?;
+    let storage = &f.hub.state.storage;
+    let (release, blocker) = pause_writer(storage).await?;
+    let entered = f.send(&f.request)?;
+    wait_for_queue(storage, 1).await?;
+    entered.abort();
+    assert!(entered.await.is_err_and(|e| e.is_cancelled()));
+
+    let attempt = LocalId::new();
+    storage.freeze_admission(attempt)?;
+    let mut barrier = Box::pin(storage.verify_quiescent(attempt));
+    assert!(futures_util::poll!(barrier.as_mut()).is_pending());
+    assert_eq!(storage.queued_work_count(), 2);
+    let new = ToolTestRequest {
+        request_id: RequestId::new(),
+        ..f.request.clone()
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.assert_error(
+            &new,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::ADMISSION_CLOSED,
+        ),
+    )
+    .await??;
+    assert_eq!(storage.queued_work_count(), 2);
+    assert_eq!(f.count().await?, 0);
+    assert!(f.bridge.frames().is_empty());
+
+    release.send(()).map_err(|()| "writer stopped")?;
+    blocker.await?;
+    assert!(!barrier.await?);
+    let (status, record) = f.post(&f.request).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{record}");
+    assert_eq!(record["state"], "accepted");
+    let changed = ToolTestRequest {
+        node_id: NodeId::new(),
+        ..f.request.clone()
+    };
+    f.assert_error(&changed, StatusCode::CONFLICT, code::REQUEST_ID_CONFLICT)
+        .await?;
+    let unauthorized = ToolTestRequest {
+        caller_principal_id: PrincipalId::new_user(),
+        ..f.request.clone()
+    };
+    f.assert_error(&unauthorized, StatusCode::FORBIDDEN, code::FORBIDDEN)
+        .await?;
+    f.assert_error(
+        &new,
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::ADMISSION_CLOSED,
+    )
+    .await?;
+    assert_eq!(f.count().await?, 1);
+    assert_eq!(f.bridge.frames().len(), 1);
+
+    storage.resume_admission(attempt)?;
+    assert_eq!(f.post(&new).await?.0, StatusCode::ACCEPTED);
+    assert_eq!(f.count().await?, 2);
+    assert_eq!(f.bridge.frames().len(), 2);
+    f.hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_stale_generation_cannot_enqueue_but_observes_a_concurrent_replay_or_conflict()
+-> TestResult {
+    for (winner, changed) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::start(4, 4).await?;
+        let storage = &f.hub.state.storage;
+        let (paused, release) = f.bridge.pause_readiness(false);
+        let stale = f.send(&f.request)?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), paused).await??;
+        let mut winning_record = Value::Null;
+        if winner {
+            let mut other = f.request.clone();
+            if changed {
+                other.arguments.insert("sku".into(), json!("A2"));
+            }
+            let (status, record) = f.post(&other).await?;
+            assert_eq!(status, StatusCode::ACCEPTED, "{record}");
+            winning_record = record;
+        }
+        let attempt = LocalId::new();
+        storage.freeze_admission(attempt)?;
+        assert_eq!(storage.verify_quiescent(attempt).await?, !winner);
+        storage.resume_admission(attempt)?;
+        release.send(()).map_err(|()| "reader stopped")?;
+        let (status, body) = stale.await??;
+        if !winner {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["code"], code::ADMISSION_CLOSED);
+        } else if changed {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], code::REQUEST_ID_CONFLICT);
+        } else {
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body, winning_record);
+        }
+        assert_eq!(f.count().await?, usize::from(winner));
+        assert_eq!(f.bridge.frames().len(), usize::from(winner));
+        f.hub.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_replay_after_freeze_still_needs_current_authority() -> TestResult {
+    let f = Fixture::start(4, 4).await?;
+    let storage = &f.hub.state.storage;
+    let (paused, release) = f.bridge.pause_readiness(false);
+    let stale = f.send(&f.request)?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), paused).await??;
+    assert_eq!(f.post(&f.request).await?.0, StatusCode::ACCEPTED);
+    let attempt = LocalId::new();
+    storage.freeze_admission(attempt)?;
+    let (_, tokens) = f.hub.request_admin(Method::GET, "/v1/tokens", None).await?;
+    let admin_token = tokens["items"][0]["token_id"]
+        .as_str()
+        .ok_or("missing admin token id")?;
+    let (status, _) = f
+        .hub
+        .request_admin(
+            Method::POST,
+            &format!("/v1/tokens/{admin_token}/revoke"),
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    release.send(()).map_err(|()| "reader stopped")?;
+    let (status, error) = stale.await??;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+    assert_eq!(f.count().await?, 1);
+    assert_eq!(f.bridge.frames().len(), 1);
+    storage.resume_admission(attempt)?;
+    f.hub.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -324,7 +467,7 @@ async fn invalid_input_or_changed_identity_cannot_create_or_replay_a_test() -> T
 #[tokio::test]
 async fn stale_offline_preflight_recovers_an_intervening_acceptance() -> TestResult {
     let f = Fixture::start(1, 1).await?;
-    let (paused, release) = f.bridge.pause_offline();
+    let (paused, release) = f.bridge.pause_readiness(true);
     let stale = f.send(&f.request)?;
     tokio::time::timeout(std::time::Duration::from_secs(3), paused).await??;
     let (status, record) = f.post(&f.request).await?;
@@ -601,7 +744,7 @@ async fn admission_validates_digest_isolates_history_slots_and_reports_shutdown(
 
     // 3. Shutdown during preflight/writer reports non-retryable admission_closed
     // instead of retryable node_offline.
-    let (paused, release) = f.bridge.pause_offline();
+    let (paused, release) = f.bridge.pause_readiness(true);
     let mut shutting = f.request.clone();
     shutting.request_id = RequestId::new();
     let request_fut = f.post(&shutting);

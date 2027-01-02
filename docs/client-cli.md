@@ -1,8 +1,33 @@
 # Efferian CLI and Rust SDK
 
+## Manage local services
+
+The [local walkthrough](../README.md#start-a-local-installation) starts a loopback Hub, adds one Node, prepares a script and runs it separately. Install the three binaries from one build side by side. Keep them unchanged for the life of the installation. Use a short, private configuration directory. For example, from a shell with the binaries on `PATH` and port 8090 available, run the following commands.
+
+```sh
+umask 077
+demo=$(mktemp -d /tmp/efferian.XXXXXXXX)
+mkdir "$demo/work"
+efferian --config-dir "$demo/config" local up --init --port 8090
+efferian --config-dir "$demo/config" local up --node --work-root "$demo/work"
+efferian --config-dir "$demo/config" local status -o json
+efferian --config-dir "$demo/config" --local node list
+efferian --config-dir "$demo/config" local down
+```
+
+Each configuration directory selects one installation under `local/`. The [directory selection rules](#connect-to-a-hub) apply even if there is no saved context. Local management never selects or changes a named context. Use `--local` explicitly on network commands to use the local owner token. It conflicts with `--context`, `auth`, `context`, `check` and `local` commands. A context named `local` is an ordinary saved context.
+
+- Use `local up --init` once. The Hub binds to `127.0.0.1` on port 8080 by default. Choose a different port with `--port` at initialization. Repeating `--init` fails. Use `local up` to start missing services or to verify a running installation.
+- Add a Node with `--node` or `-f`, including at initialization. The first addition requires `--work-root` with an existing absolute directory outside the configuration tree. Neither directory may contain the other. The Node keeps this root across restarts. It runs **trusted code as your user**, with access to your files and credentials. It gets no extra SSH roots or outbound network allowances.
+- Use `local up -f deployment.yaml --out prepared.json` to check, plan and stage. Before the first enrollment, use `selector: {kind: tag, tag: local}` in every operation and omit `node_ids`. After enrollment you can pin just the local ID or use it as the sole fixed target. An unpinned tag that also selects another Node fails, even when that Node is offline.
+- Choose an unused output path. Keep single-link regular source files (no symlinks) and outputs outside the configuration directory (`--config-dir`). Preparation checks every target again before writing revisions. It neither runs the example nor publishes a profile, creates accounts or grants access. A partial failure can leave earlier revisions in the catalog. Inspect `stage.entries` when present. A new `up -f` makes a new plan. Unchanged inputs and pins reuse revisions.
+- Run `efferian --local test -f prepared.json --tool NAME --node ID` only when ready for a real execution. Use the `node_id` from `local status -o json`. Keep the original deployment and sources in place. A second test requests another execution.
+
+With `-o json`, each management command prints one report, including on operational failure. Check the exit code even if the services are `ready`. Preparation can fail independently. Status succeeds for `absent`, `ready` and `stopped`. For `starting`, `degraded`, `stopping`, `interrupted` or `conflict`, inspect `phase`, `admission`, `reason`, `last_failure` and `next`. Operational failures exit 1 and usage errors exit 2. See [shutdown and recovery](hub-operations.md#manage-a-local-installation) before acting on an interruption.
+
 ## Connect to a Hub
 
-Start a [local installation](../README.md#start-a-local-installation). In a second terminal use the same private working directory and put the built binaries on `PATH`. The examples below use `jq` for JSON extraction.
+Start a [standalone Hub](../README.md#run-a-standalone-hub). In a second terminal use the same private working directory and put the built binaries on `PATH`. The examples below use `jq` for JSON extraction.
 
 ```sh
 umask 077
@@ -32,7 +57,7 @@ efferian token create "$member" --label smoke --ttl 15m > ./member.token
 efferian token list --principal "$member" -o json
 ```
 
-`token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID` using the same `--config-dir` and `--context` (or an unrestricted authorized operator token for the same installation if the current token is narrowed and receives `403 token_narrowed`). For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
+`token create` writes one credential and a newline to stdout. The token ID goes to stderr. Keep the output private. If writing the credential fails, use the reported ID to revoke the token with `efferian token revoke TOKEN_ID` using the same `--config-dir` and `--context` — or `efferian --local token revoke TOKEN_ID` with the same `--config-dir` for a managed local installation (or an unrestricted authorized operator token for the same installation if the current token is narrowed and receives `403 token_narrowed`). For a full JSON request use `principal put NAME -f FILE` or `token create -f FILE`. Use `-` for stdin. An omitted `limits` field adds no target filter. An empty array excludes all targets. Nonempty lists are currently rejected.
 
 To suspend the member above, run `efferian principal disable "$member"`. Use `principal enable ID` to allow access again. Only disabled managed agents can be removed with `principal rm ID`. The Hub returns `409 resource_in_use` if the principal is ineligible or existing references prevent removal.
 
@@ -65,7 +90,7 @@ Start with `efferian check -f deployment.yaml`. This offline command checks oper
 | `profile get SLUG [--edition-id ID]` | Read the active state or an exact retained edition. |
 | `profile disable SLUG --profile-id ID --edition-id ID --access-revision N` | Disable the reviewed active edition. |
 
-Use `-o json` for machine-readable output. Keep the sources beside their deployment as the CLI rereads them during stage, test, profile planning and publication. See [Profile editions](profile-editions.md) for a complete example and retry rules. Protect the plan, prepared and release files, which contain local paths and identifiers. Choose new output names. A failed stage may have saved earlier entries. Retry the original plan with unchanged inputs and a fresh output name.
+Use `-o json` for machine-readable output. Keep the sources beside their deployment as the CLI rereads them during stage, test, profile planning and publication. See [Profile editions](profile-editions.md) for a complete example and retry rules. Protect the plan, prepared and release files, which contain local paths and identifiers. Choose new output names. With `--local`, `plan`, `stage`, `test`, `profile plan`, `publish`, `upstream add` and `account put --secret-from file:...` enforce the same path boundaries as `local up -f`: source, registration, profile, plan, prepared and release files must be single-link regular files without symlinks, and all inputs and `--out` must stay outside `--config-dir`. A failed stage may have saved earlier entries. Retry the original plan with unchanged inputs and a fresh output name.
 
 A test waits once for up to 15 seconds. It prints the execution ID if known and exits nonzero for pending, failed or unknown work and missing required results. Reading an execution exits successfully when the read succeeds. Always inspect its state and output availability. Do not retry a test automatically. A new CLI test requests another execution.
 
@@ -128,6 +153,8 @@ pub async fn register(
 ```
 
 Clones share a connection pool, TLS settings and immutable pins. The SDK shares a successful anonymous pin check across `verify_identity()`, mutations and pinned catalog and execution reads. It checks again before each exchange and `bridge_connect(&node_token)`. Supply `ExchangeEnrollment::Rotate { expected_node_id }` for rotation. Exchange uses the ticket as bearer. Handle the returned Node credential privately. Never retry a ticket exchange automatically after losing the response.
+
+On Unix, call `HubClient::builder(url).unix_socket(path)` along with the Hub and history pins to send the same API requests over a trusted absolute socket path. Use the installation's literal loopback HTTP address and port, without a prefix or CA bundle. The URL supplies the Host header. This transport never falls back to TCP, follows redirects or uses an HTTP proxy. The caller must verify ownership of the socket and its directory. Service management stays private to the CLI and the local installation.
 
 Use `get_shared_account`, `put_shared_account`, `plan_tool`, `put_tool`, `test_tool` and `get_execution` with that pinned client. Build the PUT from the candidate you reviewed and the plan's `expected`, `proposed_version` and `pins`. Use the returned tool ID, version, digest and target when forming a test. Keep its request ID and original arguments if the outcome is uncertain. [Retry rules](portable-tools.md#api-and-retries) apply even after a timeout.
 

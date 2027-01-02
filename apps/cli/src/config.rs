@@ -89,6 +89,18 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    pub(crate) fn local(hub_url: String, pins: efferian_protocol::local::HubPins) -> Self {
+        Self {
+            hub_url,
+            hub_id: pins.hub_id,
+            history_id: pins.history_id,
+            token_file: "owner.token".into(),
+            default_profile: None,
+            ca_cert_pem: None,
+            allow_insecure_http: false,
+        }
+    }
+
     fn trust_matches(&self, other: &Self) -> bool {
         self.hub_id == other.hub_id
             && self.history_id == other.history_id
@@ -176,6 +188,10 @@ pub(crate) struct ContextStore {
 }
 
 impl ContextStore {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(crate) fn locate(explicit: Option<PathBuf>) -> Result<Self> {
         let directory = explicit
             .or_else(|| nonempty_env_path("EFFERIAN_CONFIG_DIR"))

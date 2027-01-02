@@ -8,7 +8,7 @@ use rusqlite::params;
 
 use super::{PlanValidationError as PlanError, SubmissionValidationError as SubmitError, *};
 use crate::storage::{
-    OpenMode, ShutdownReport, StorageConfig, WriteTxError,
+    InsertPermit, OpenMode, ShutdownReport, StorageConfig, WriteTxError,
     executions::{Invocation, InvokeWriteError, NewExecutionWrite},
     tests::{Fixture, TestResult},
 };
@@ -82,7 +82,8 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         binding_ref: invoke.binding_ref.as_deref(),
         arguments: &invoke.arguments,
     })?;
-    handle.execute_work(0, move |tx| {
+    let generation = handle.admission_generation().ok_or("admission closed")?;
+    handle.execute_invocation(generation, 0, move |tx, permit| {
         let changes = tx.conn().total_changes();
         assert!(validate_base(tx, &new).is_ok());
         assert!(matches!(validate_base(tx, &Publication {
@@ -183,8 +184,8 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             "UPDATE profiles SET previous_edition_id = NULL, last_version = 1",
             [],
         )?;
-        let submit = |tx: &mut WriteTx<'_>, request: &InvokeRequest| {
-            tx.insert_execution(caller, NewExecutionWrite {
+        let submit = |tx: &mut WriteTx<'_>, permit: &mut InsertPermit, request: &InvokeRequest| {
+            tx.insert_execution(permit, caller, NewExecutionWrite {
                 execution_id: ExecutionId::new(),
                 invocation: Invocation::Profile(request),
                 token,
@@ -203,7 +204,7 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             (InvokeRequest { caller_principal_id: other_caller, ..invoke.clone() }, SubmitError::CallerMismatch),
         ] {
             assert!(matches!(
-                submit(tx, &request),
+                submit(tx, permit, &request),
                 Err(WriteTxError::Domain(InvokeWriteError::Submission(error))) if error == expected
             ));
         }
@@ -233,13 +234,13 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
                 deadline_at_ms: 30_000,
             };
             assert!(matches!(
-                tx.insert_execution(caller, write),
+                tx.insert_execution(permit, caller, write),
                 Err(WriteTxError::Domain(InvokeWriteError::Submission(error))) if error == expected
             ));
         }
         assert_eq!(tx.conn().total_changes(), changes);
 
-        let accepted = submit(tx, &invoke)?;
+        let accepted = submit(tx, permit, &invoke)?;
         let recorded = tx.lookup_invocation_replay(caller, key)?
             .ok_or(WriteTxError::InvalidDatabase("missing accepted invocation"))?;
         assert_eq!(recorded.execution_id, accepted.execution_id);
@@ -254,7 +255,7 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
         assert_eq!(public_name, invoke.public_name);
         assert_eq!(Target::Node { node_id }, invoke.target);
         let changes = tx.conn().total_changes();
-        let retry = submit(tx, &InvokeRequest { wait_ms: None, ..invoke.clone() })?;
+        let retry = submit(tx, permit, &InvokeRequest { wait_ms: None, ..invoke.clone() })?;
         assert!(retry.replayed);
         assert_eq!(retry.execution_id, accepted.execution_id);
         for changed in [
@@ -263,8 +264,12 @@ async fn stale_plan_and_submission_seams_rejected() -> TestResult {
             InvokeRequest { profile_id: ProfileId::new(), ..invoke.clone() },
             InvokeRequest { public_name: "other".to_owned(), ..invoke.clone() },
         ] {
-            assert!(matches!(submit(tx, &changed), Err(WriteTxError::Domain(InvokeWriteError::RequestIdConflict))));
+            assert!(matches!(submit(tx, permit, &changed), Err(WriteTxError::Domain(InvokeWriteError::RequestIdConflict))));
         }
+        let second = InvokeRequest { request_id: RequestId::new(), ..invoke.clone() };
+        assert!(matches!(submit(tx, permit, &second), Err(WriteTxError::Domain(
+            InvokeWriteError::Submission(SubmitError::AdmissionClosed)
+        ))));
         assert_eq!(tx.conn().total_changes(), changes);
 
         // A retained tombstone blocks both changing and reusing the name.
@@ -291,8 +296,9 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
     let caller = fixture.principal;
     let token = fixture.token;
     let arguments = PreparedArgumentsDigest::new(&invoke.arguments)?;
+    let generation = handle.admission_generation().ok_or("admission closed")?;
     handle
-        .execute_work(0, move |tx| {
+        .execute_invocation(generation, 0, move |tx, permit| {
             let changes = tx.conn().total_changes();
             assert!(matches!(
                 validate_base(tx, &new),
@@ -318,7 +324,7 @@ async fn recovery_rejects_current_plan_submission_and_replay_key_before_lookup()
                 deadline_at_ms: 30_000,
             };
             assert!(matches!(
-                tx.insert_execution(caller, write),
+                tx.insert_execution(permit, caller, write),
                 Err(WriteTxError::Domain(InvokeWriteError::Submission(
                     SubmitError::AdmissionClosed
                 )))

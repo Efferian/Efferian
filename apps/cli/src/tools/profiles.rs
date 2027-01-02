@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     artifacts::{
-        Destination, Document, Prepared, absolute_name, parent, read_document, review_digest,
+        Destination, Document, Prepared, absolute_name, parent, read_document, read_document_with,
+        review_digest,
     },
     check_body,
+    preparation::local::{check_local_path, read_local_input, reserve_local_out},
 };
 use crate::{
     CliError, Context, Output, Result, Runtime,
@@ -106,9 +108,20 @@ struct Selection {
 impl Selection {
     // Both planning and publishing validate every local input. Only selected
     // dependencies go to the Hub. Never refresh pins or expand selectors here.
-    fn read(context: &Context, prepared: &Path, profile: &Path) -> Result<Self> {
-        let verified = Document::<Prepared>::verify(prepared, context)?;
-        let bytes = read_regular_file(profile, MAX_FILE_BYTES)?;
+    fn read(
+        context: &Context,
+        prepared: &Path,
+        profile: &Path,
+        local_config_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let verified = Document::<Prepared>::verify(prepared, context, local_config_dir)?;
+        let bytes = match local_config_dir {
+            Some(config_dir) => {
+                let profile = check_local_path(profile, config_dir)?;
+                read_local_input(&profile, config_dir, MAX_FILE_BYTES)?.0
+            }
+            None => read_regular_file(profile, MAX_FILE_BYTES)?,
+        };
         let file: ProfileFile = yaml::decode(&yaml::document(&bytes, "")?, "profile")?;
         validate_slug(&file.slug).map_err(|_| CliError::message("invalid profile slug"))?;
         if !(1..=MAX_PROFILE_BINDINGS).contains(&file.bindings.len()) {
@@ -276,8 +289,22 @@ fn digest(publication: &Publication) -> Result<String> {
 }
 
 impl Release {
-    fn verify(path: &Path, requested: &Path, context: &Context) -> Result<Self> {
-        let release: Self = read_document(path, "invalid publication plan file")?;
+    fn verify(
+        path: &Path,
+        requested: &Path,
+        context: &Context,
+        local_config_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let release: Self = match local_config_dir {
+            Some(config_dir) => {
+                let path = check_local_path(path, config_dir)?;
+                let _ = check_local_path(requested, config_dir)?;
+                read_document_with(&path, "invalid publication plan file", |input, limit| {
+                    read_local_input(input, config_dir, limit).map(|(bytes, _)| bytes)
+                })?
+            }
+            None => read_document(path, "invalid publication plan file")?,
+        };
         let publication = &release.publication;
         if release.kind != PLAN_KIND
             || release.contract_version != API_CONTRACT_VERSION
@@ -300,7 +327,7 @@ impl Release {
             ));
         }
         let profile = resolve_relative(parent(path), &release.profile, "/profile")?;
-        let selected = Selection::read(context, &prepared, &profile)?;
+        let selected = Selection::read(context, &prepared, &profile, local_config_dir)?;
         if release.prepared_digest != selected.prepared_digest
             || release.profile_digest != selected.profile_digest
             || publication.slug != selected.slug
@@ -357,8 +384,13 @@ impl ProfileCommand {
         let client = &runtime.client;
         match self {
             Self::Plan { file, profile, out } => {
-                let selection = Selection::read(&runtime.context, &file, &profile)?;
-                let out = Destination::reserve(&out)?;
+                let local_config_dir = runtime.local_config_dir.as_deref();
+                let selection =
+                    Selection::read(&runtime.context, &file, &profile, local_config_dir)?;
+                let out = match local_config_dir {
+                    Some(config_dir) => reserve_local_out(&out, config_dir)?,
+                    None => Destination::reserve(&out)?,
+                };
                 let prepared = out.relative_path(&file)?;
                 let profile = out.relative_path(&profile)?;
                 client.verify_identity().await?;
@@ -421,7 +453,12 @@ impl ProfileCommand {
 
 impl PublishArgs {
     pub(crate) async fn run(self, runtime: &Runtime) -> Result<()> {
-        let release = Release::verify(&self.plan, &self.file, &runtime.context)?;
+        let release = Release::verify(
+            &self.plan,
+            &self.file,
+            &runtime.context,
+            runtime.local_config_dir.as_deref(),
+        )?;
         let publication = &release.publication;
         let digest = &release.publication_digest;
         runtime.client.verify_identity().await?;

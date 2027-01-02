@@ -139,7 +139,7 @@ pub(crate) fn routes() -> RouteGroups {
     tag = "Nodes",
     security(("node_bearer" = [])),
     responses(
-        (status = 101, description = "Bridge WebSocket upgrade",
+        (status = 101, description = "Bridge WebSocket upgrade. A temporary registration refusal after the upgrade closes the socket with code 1013.",
             headers(("Upgrade" = String, description = "websocket"),
                     ("Connection" = String, description = "Upgrade"),
                     ("Sec-WebSocket-Accept" = String, description = "WebSocket acceptance value"))),
@@ -148,7 +148,7 @@ pub(crate) fn routes() -> RouteGroups {
             headers(("Upgrade" = String, description = "websocket"),
                     ("Sec-WebSocket-Version" = String, description = "Supported WebSocket version"))),
         (status = 429, description = "Node reconnect rate limited", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The bridge cannot admit the handshake", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "While local shutdown pauses registration, the Hub returns overloaded with retryable=true.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn connect(

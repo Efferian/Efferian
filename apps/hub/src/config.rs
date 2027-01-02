@@ -229,6 +229,26 @@ fn read_config_file(path: &Path) -> Result<String, ConfigError> {
 }
 
 impl Config {
+    /// A managed launch never reads environment or TOML overrides.
+    pub(crate) fn local(state_dir: PathBuf, listen: SocketAddr) -> Self {
+        let mut config = Self {
+            state_dir: Some(state_dir),
+            listen,
+            // Stay below default OS RLIMIT_NOFILE (1024 on Linux, 256 on macOS)
+            // so loopback TCP keep-alives cannot hit EMFILE and starve hub.sock.
+            max_tcp_connections: 128,
+            ..Self::default()
+        };
+        if listen.port() == 80 {
+            config.allowed_hosts = config.allowed_hosts_for_port(80);
+            config.allowed_hosts.push(Authority {
+                host: listen.ip().to_string(),
+                port: None,
+            });
+        }
+        config
+    }
+
     pub fn load(path: Option<&Path>, overrides: Overrides) -> Result<Self, ConfigError> {
         Self::load_with(path, overrides, |key| env::var_os(key))
     }

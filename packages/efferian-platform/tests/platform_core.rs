@@ -147,6 +147,31 @@ fn private_directories_check_the_raw_leaf_and_allow_an_ancestor_alias() -> TestR
         Err(PlatformError::InsecurePermissions { mode: 0o755, .. })
     ));
     assert_eq!(mode(&wide)?, 0o755);
+
+    // An existing entry inside a read-only 0500 parent must still report
+    // AlreadyExists instead of PermissionDenied.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = set_mode(&self.0, 0o700);
+        }
+    }
+    let readonly_parent = PrivateFs::create_exclusive_private_dir(&dir.path().join("ro-parent"))?;
+    let existing_child = PrivateFs::create_exclusive_private_dir(&readonly_parent.join("child"))?;
+    set_mode(&readonly_parent, 0o500)?;
+    let _restore = RestoreMode(readonly_parent.clone());
+    assert!(matches!(
+        PrivateFs::create_exclusive_private_dir(&existing_child),
+        Err(PlatformError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    if current_euid() != 0 {
+        assert!(matches!(
+            PrivateFs::create_exclusive_private_dir(&readonly_parent.join("missing")),
+            Err(PlatformError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
     Ok(())
 }
 
@@ -171,6 +196,74 @@ fn created_objects_have_exact_modes_under_restrictive_umask() -> TestResult {
         assert_eq!(mode(lock.path())?, 0o600);
         let ephemeral = PrivateFs::create_ephemeral_dir(&leaf, "temporary")?;
         assert_eq!(mode(ephemeral.path())?, 0o700);
+
+        // Concurrent ensure_private_dir_status + verify_private_dir under
+        // umask 0777 must never expose an intermediate 0000 mode.
+        let shared = base.join("concurrent-umask");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let target = shared.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (canonical, created) = PrivateFs::ensure_private_dir_status(&target)?;
+                let verified = PrivateFs::verify_private_dir(&target)?;
+                assert_eq!(canonical, verified);
+                Ok::<Vec<efferian_platform::CreatedDir>, PlatformError>(created)
+            }));
+        }
+        let mut created_count = 0usize;
+        for handle in handles {
+            let created = handle.join().map_err(|_| "thread panicked")??;
+            if !created.is_empty() {
+                assert_eq!(created.len(), 1);
+                created_count += 1;
+            }
+        }
+        assert_eq!(created_count, 1);
+        assert_eq!(mode(&shared)?, 0o700);
+
+        // Nested directory creation publishes atomically and reports exact
+        // newly created `CreatedDir` entries in shallowest-to-leaf order.
+        let nested_parent = base.join("nested-parent");
+        let nested_leaf = nested_parent.join("leaf");
+        let (leaf_canon, created_two) = PrivateFs::ensure_private_dir_status(&nested_leaf)?;
+        let parent_canon = leaf_canon.parent().ok_or("missing parent")?.to_path_buf();
+        let parent_meta = fs::symlink_metadata(&parent_canon)?;
+        let leaf_meta = fs::symlink_metadata(&leaf_canon)?;
+        assert_eq!(
+            created_two,
+            vec![
+                efferian_platform::CreatedDir {
+                    path: parent_canon,
+                    inode: (parent_meta.dev(), parent_meta.ino()),
+                },
+                efferian_platform::CreatedDir {
+                    path: leaf_canon.clone(),
+                    inode: (leaf_meta.dev(), leaf_meta.ino()),
+                },
+            ]
+        );
+        let (_, created_zero) = PrivateFs::ensure_private_dir_status(&nested_leaf)?;
+        assert!(created_zero.is_empty());
+        let nested_sibling = nested_parent.join("sibling");
+        let (sibling_canon, created_one) = PrivateFs::ensure_private_dir_status(&nested_sibling)?;
+        let sibling_meta = fs::symlink_metadata(&sibling_canon)?;
+        assert_eq!(
+            created_one,
+            vec![efferian_platform::CreatedDir {
+                path: sibling_canon,
+                inode: (sibling_meta.dev(), sibling_meta.ino()),
+            }]
+        );
+        // Reject `..` in non-existent suffix components without creating dirs.
+        let dotdot = base.join("dotdot-new/sub/../leaf");
+        assert!(matches!(
+            PrivateFs::ensure_private_dir_status(&dotdot),
+            Err(PlatformError::InvalidPath { .. })
+        ));
+        assert!(!base.join("dotdot-new").exists());
         return Ok(());
     }
     let dir = TestDir::new()?;
@@ -682,5 +775,40 @@ fn monotonic_clock_arithmetic_and_safe_path() -> TestResult {
     } else {
         assert_eq!(safe_path(), "/usr/local/bin:/usr/bin:/bin");
     }
+    Ok(())
+}
+
+#[test]
+fn is_executable_file_checks_regular_file_mode_and_access() -> TestResult {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new()?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    assert!(PrivateFs::is_executable_file(&exe));
+
+    let link = dir.path().join("exe-link");
+    symlink(&exe, &link)?;
+    assert!(!PrivateFs::is_executable_file(&link));
+
+    let subdir = dir.path().join("exec-dir");
+    fs::create_dir(&subdir)?;
+    set_mode(&subdir, 0o755)?;
+    assert!(!PrivateFs::is_executable_file(&subdir));
+
+    let non_exec = dir.path().join("plain");
+    fs::write(&non_exec, b"#!/bin/sh\n")?;
+    set_mode(&non_exec, 0o644)?;
+    assert!(!PrivateFs::is_executable_file(&non_exec));
+
+    if efferian_platform::current_euid() != 0 {
+        set_mode(&non_exec, 0o655)?;
+        assert!(!PrivateFs::is_executable_file(&non_exec));
+    }
+
+    assert!(!PrivateFs::is_executable_file(&dir.path().join("missing")));
+    let nul_path = Path::new(OsStr::from_bytes(b"/tmp/has\0nul"));
+    assert!(!PrivateFs::is_executable_file(nul_path));
     Ok(())
 }
